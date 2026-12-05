@@ -15,6 +15,7 @@ Tags: **AGREED** = confirmed by the maintainer. **PROPOSED** = suggestion, not y
 - **Models:** a decision model (Jev-like, "System One") chooses; an LLM writes and cross-checks. Each slot is self-hosted or uses an API key. The confidential filter is always self-hosted.
 - **Merge:** escalation levels, configured by each organization. Defaults: AI merges low-risk changes, humans approve high-risk ones.
 - **Tree:** 4–16 children per node. Humans set the top 2 levels. Find = search + tree.
+- **Code:** Rust core, WASM connectors (any language, sandboxed in Wasmtime), Python for ML only.
 - **Rules:** every part is a swappable slot. Only permissive licenses. The default stack has no license cost.
 
 ---
@@ -55,6 +56,13 @@ READ:   IDE → MCP → local (Git + DB)          # skips pub-sub, for speed
 | Git | Gitea / Forgejo (self-hosted) | GitLab Self-Managed, GitHub Enterprise Server |
 | Decision model | multilingual open model (for example Laya) | any, including the Jev API |
 | LLM | self-hosted open model | Claude / OpenAI / other API |
+
+**Implementation languages — AGREED**
+| Part | Language | Why |
+|---|---|---|
+| Core (MCP gateway, pub-sub workers, merge bot) | **Rust** (`tokio`, `axum`, `rmcp`, `sqlx`, `async-nats`, `gix`) | memory safety, low latency, single binary; it guards an organization's whole memory |
+| Connectors | **any language that compiles to WASM**, run in **Wasmtime** | sandbox by design; contributors use the language they know |
+| ML (fine-tuning, evaluation) | **Python**, kept separate | the ML ecosystem lives there |
 
 **Rules**
 - Every part is a **swappable slot**, including every language-related part.
@@ -219,4 +227,4 @@ rules:
 
 ## 16. Open items
 - OPEN: which decision model to test first (proposal: Kev + Laya).
-- OPEN: implementation language and prototype scope.
+- OPEN: prototype scope.

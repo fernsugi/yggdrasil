@@ -35,7 +35,7 @@ One person has different IDs in each service. Map them to **one employee ID** th
 - The Meet Android app can take notes for in-person meetings → helps with hallway talk.
 
 ## 6. Safety — AGREED
-- Connectors are third-party code: sandbox, smallest permissions.
+- Connectors are third-party code: they run as **WASM components in Wasmtime** (sandbox), with the smallest permissions. Authors can write them in any language that compiles to WASM.
 - Keys and tokens in a vault, never in Git.
 - The confidential filter (self-hosted) runs right after the connector. Data never reaches an external API before it.
 
