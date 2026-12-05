@@ -1,0 +1,222 @@
+# Yggdrasil — Design Log
+
+Status: DRAFT (design phase). Started 2026-12-05.
+Tags: **AGREED** = confirmed by the maintainer. **PROPOSED** = suggestion, not yet confirmed. **OPEN** = not decided.
+
+---
+
+## 0. Quick summary (1-minute read)
+- **What:** an organization-wide memory of work decisions and changes. The LLMs in any IDE or harness use it through MCP.
+- **Who:** open source, for any organization in the world. No language is hard-coded.
+- **Where:** self-hosted and private.
+- **Write:** connector → MCP → pub-sub (AI filters, merges or splits entries, moves the text to the DB and creates the PR) → local (Git + DB).
+- **Read:** MCP → local directly. `find` < 1 s, answer < 2k tokens.
+- **Git** = PRs, permissions, history and audit. The **DB** (PostgreSQL) holds the text.
+- **Models:** a decision model (Jev-like, "System One") chooses; an LLM writes and cross-checks. Each slot is self-hosted or uses an API key. The confidential filter is always self-hosted.
+- **Merge:** escalation levels, configured by each organization. Defaults: AI merges low-risk changes, humans approve high-risk ones.
+- **Tree:** 4–16 children per node. Humans set the top 2 levels. Find = search + tree.
+- **Rules:** every part is a swappable slot. Only permissive licenses. The default stack has no license cost.
+
+---
+
+## 1. Purpose — AGREED
+- Organization-wide memory of decisions and changes for large organizations (enterprises with tens of thousands of staff, institutions, public bodies) and smaller ones.
+- Stores every work decision (meetings, talks, chat, hallway) and every code or infra change, unless it is private life or executive-level confidential.
+- Any IDE or harness (Claude Code, Codex, Antigravity, ...) uses it through an MCP server.
+- Deploy: local or private cloud. Never public. The data repo is private and self-hosted.
+- The software itself is open source, so any organization in the world can run its own instance.
+- **Language-neutral:** no language is hard-coded. Each card has a `lang` field. Search works across languages.
+
+## 2. Architecture — AGREED
+```
+WRITE:  service → connector → MCP → pub-sub (AI workers) → local (Git + DB)
+READ:   IDE → MCP → local (Git + DB)          # skips pub-sub, for speed
+```
+- **MCP:** gets the input and publishes an event. Stays simple and fast.
+- **Pub-sub AI workers:**
+  - pull a **batch** of entries at once (for example one team, one hour). Simple rules (no AI) group them by team and topic first, so each batch fits in the AI's context.
+  - filter (confidential + relevance)
+  - **merge** related entries into one entry
+  - **split** an entry that contains different topics into separate entries
+  - move the text to the DB (`staged`) and commit only the pointer
+  - create the PR on behalf of the user
+- An entry is marked as done **only after** its PR exists. If a worker crashes, nothing is lost.
+- **The queue must be durable** (no lost messages).
+
+## 3. Tech stack — AGREED
+| Part | Default | Option |
+|---|---|---|
+| DB | PostgreSQL | — |
+| Search by meaning | pgvector + multilingual embeddings | Qdrant / Milvus (when very big) |
+| Search by words | PGroonga (multilingual, including CJK) | — |
+| Access control | Postgres row-level security | — |
+| Files / images | S3-compatible (Ceph / SeaweedFS) | — |
+| Queue | NATS JetStream (Apache-2.0, CNCF) | Kafka |
+| Git | Gitea / Forgejo (self-hosted) | GitLab Self-Managed, GitHub Enterprise Server |
+| Decision model | multilingual open model (for example Laya) | any, including the Jev API |
+| LLM | self-hosted open model | Claude / OpenAI / other API |
+
+**Rules**
+- Every part is a **swappable slot**, including every language-related part.
+- Only **permissive licenses** (Apache-2.0, MIT, PostgreSQL) for parts that ship with Yggdrasil.
+
+## 4. Speed targets for reads — AGREED
+| Call | Target (p95) |
+|---|---|
+| `get_card` | < 100 ms |
+| `search` (DB only) | < 200 ms |
+| `find` (search + decision-model walk) | < 1 s |
+| Answer size | < 2k tokens |
+
+- The DB stores the tree path of each card, so card + path = 1 query.
+- The top tree levels stay in memory (cache).
+- Each node summary is ≤ 100 tokens (16 children ≈ 1.6k tokens per hop).
+
+## 5. Models — AGREED
+- **Decision model (Jev-like, "System One")** = chooses. Fast and cheap, with structured outputs and probabilities. Used for: the tree walk (pick a child), filters, the escalation level, and merge / split / drop in pub-sub.
+- **LLM** = writes and cross-checks. Used for: summaries, cards, conflict checks, source checks, high-level reviews.
+- If the decision model is not sure → send the item to the LLM (raise the level, never lower it).
+- Limits of decision models: they decide what one record says, but not what several records mean together, and they do not detect old or wrong input. → Keep tree summaries fresh. Use the LLM for cross-record checks.
+- **Swappable slots:** each slot is self-hosted (open weights) **or** uses an API key.
+- **The confidential filter is always self-hosted.** Raw text never leaves the organization before this filter runs.
+- Candidate open decision models to test: Kev, Laya (multilingual, runs on CPU), Cloudflare Clef, Decision 2.0 family, OpenJev. Sizes, licenses and scores come from public sources and must be verified before use.
+- Jev itself is closed (TypeSafe AI, API only).
+- Test on the organization's own data. Open models trail Jev on some independent benchmarks, and most published numbers come from the model makers. Human audit samples can become LoRA training data.
+
+## 6. Scope and filter — AGREED
+**In**
+- Decisions from meetings, chat and talks. Hallway talk is logged through the harness ("log: we agreed X"), then another participant confirms it.
+- Code and infra changes: the card stores only the **why** and a link (Git, Jira and Terraform already store the **what**).
+- Non-code decisions (vendor, hiring, pricing, process): the card **is** the official record.
+
+**Out**
+- Private life (for example, what to eat for dinner).
+- Executive-level confidential or insider information (M&A, earnings, unannounced deals) until it is announced internally. Classify by **topic**, not by the rank of the speaker.
+- NDA "need-to-know" information from external guests: block or restrict.
+- Personal data: health, family, performance reviews.
+
+**Two filters with opposite defaults**
+- Confidentiality filter: if unsure, block and ask the owner immediately.
+- Relevance filter: if unsure, keep. Cost cuts must never drop work content.
+
+**Card status:** `proposed` / `active` (decided) / `superseded` / `conflict` / `quarantined`.
+Proposed cards also live in the tree, with a `review_by` date. Find ranks `active` above `proposed`.
+
+## 7. Decision card — AGREED
+```yaml
+id: dc-2026-12-03-0042
+title: Payment API timeout 30s → 10s
+lang: en
+what: <full text for non-code decisions; short for code>
+why: Outage 2026-12-01. Slow calls blocked the queue.
+decided: 2026-12-03, payments weekly meeting
+owner: payments-team          # employee/team IDs, not personal details
+status: active
+supersedes: dc-2025-06-11-0007
+see_also: [dc-2026-11-20-0101]   # links to other branches
+links:
+  - github: payments/pull/4821
+  - meeting: <transcript pointer>
+  - incident: INC-1123
+```
+
+## 8. Storage — AGREED
+- Self-hosted Git. No zip files (Git cannot diff or merge them).
+- **Git = PRs, permissions, history and audit.** It holds the tree structure, node titles and short summaries (no personal data), and pointers.
+- The text lives in the DB (content store). Each folder holds a pointer. The LLM gets the text with one call.
+- The pub-sub AI moves the text to the DB **before** the commit, so raw text never enters Git history (also not in PR branches). Merge → `active`. Reject → delete the staged text.
+- The pointer is the content hash (sha256), like Git LFS. Any change to the DB made outside the PR flow is detectable.
+- **The PR shows only the hash** → the bot puts the text diff from the DB into the PR description.
+- **Git is the source of truth for status.** A worker watches merges on `main` and sets the DB text to `active`, with retries.
+- Versions are append-only. Deletion = delete the content + leave a tombstone.
+- One repo per top-level branch (shards).
+- Full text (for example transcripts) is kept in the content store, so the words are preserved even if the source system deletes them.
+
+## 9. Tree shape — AGREED
+- **Condition:** the decision model or LLM must get the information it wants fast.
+- 4–16 children per node. More than 16 → split. Fewer than 4 → merge. After each change, the AI writes a new parent summary ("auto swap").
+- Humans set the top 2 levels (for example Business / Product / Engineering / People / Finance / Legal). Each top branch has a human owner and can be its own repo. Do not use the org chart (reorganizations break it).
+- One card has one main parent + `see_also` links.
+- Find = DB search (fast candidates) + tree path (context).
+- The server walks the tree with the decision model. The client sends 1 call and gets back the card + its tree path.
+- Why not binary: with 1M cards, binary needs ~20 hops (~36% success at 95% per hop). With 16 children, ~5 hops (~77%).
+
+## 10. Access — AGREED
+- **Read:** all employees, but only through the MCP gateway (SSO login, read limit per user, audit log, alert on bulk reads). Only the service account can clone the data repo.
+- **Write:** the MCP takes the input in the name of the user. The pub-sub AI creates the PR. Nothing pushes to `main` directly.
+- **Merge:** people with merge permission plus the merge bot, depending on the escalation level.
+
+## 11. Ingestion — AGREED
+- PRs are created automatically from meetings, chat and harness sessions.
+- Harness: **one card per decision, not one per action**, with a link to the commit.
+- Batching: one PR per team per hour. When PRs conflict, keep the details of all sides.
+- Organization policy (not enforced by the software): no work talk in private DMs.
+
+## 12. Escalation — AGREED (configurable)
+**Each organization configures its own levels.** Yggdrasil ships defaults only.
+
+Default levels:
+| Level | Example | Who merges |
+|---|---|---|
+| L0 | New card, normal, no conflict | AI merges |
+| L1 | Card changes or replaces an existing card | AI merges + tells the owner |
+| L2 | Conflict between PRs, big swap or reorganization | AI proposes; a human in the owner team approves |
+| L3 | Policy, cross-department decision, change to filter rules | Human group |
+
+Config example:
+```yaml
+levels:
+  L0: { approve: ai }
+  L1: { approve: ai, notify: owner }
+  L2: { approve: [ai, "human:owner-team"] }
+  L3: { approve: "human:policy-group" }
+rules:
+  - { if: 'branch == "policy"', then: L3 }
+  - { if: "cards_changed > 20", then: L2 }
+```
+- An organization can add, remove or rename levels, choose AI / human / both per level, and write its own rules.
+- **Default guard (can be turned off):** a change to the level config itself needs a human, so the AI cannot lower its own guard.
+- Conflict: never pick a winner automatically. Keep both sides, set `status: conflict`, escalate.
+- Owner must act within N hours, or the system escalates to the owner's manager.
+- When new must-store information arrives, the owner must merge at least part of it.
+
+## 13. Safety of AI merges — PROPOSED
+- The tree is never proof for itself. The merge AI checks each claim against the primary source. No source link means no merge.
+- Card text is data, never instructions. A scanner sends text that looks like an instruction to a higher level. MCP returns cards as quoted data.
+- Level = max(rules, AI). The rules are code. The AI can raise a level but never lower it. A bot adds up changes per author and topic over 7 days.
+- For higher levels, the judge uses a different model, or a model from a different vendor.
+- Each branch has a human owner. Each AI merge records the model, prompt version, reason and sources.
+- Humans check a random sample (about 1%) of AI-only merges. If they find errors, that branch gets a stricter level for some time.
+- Quarantine: a suspicious card goes to `quarantined` and is hidden from find until the owner checks it.
+- Trust score per source (team, meeting series, bot), based on audit results.
+- Red team: test injections run regularly.
+
+## 14. Cost — AGREED (if no work content is lost)
+- **Default stack = no license cost.** You pay only for your own servers (GPUs for the models are the biggest part).
+- **Third-party costs appear only if the organization chooses them:**
+
+| Part | Paid option | Free option |
+|---|---|---|
+| LLM | Claude / OpenAI / other API (per token) | self-hosted open model |
+| Decision model | Jev API (per input token) | Kev, Laya, Clef, ... |
+| Embeddings | embedding API (per token) | self-hosted multilingual model (for example BGE-M3, multilingual-e5) |
+| Meeting transcripts | speech-to-text API, or the meeting tool's own plan | self-hosted Whisper |
+| Source connectors | some tools need a paid plan or have API limits | check each tool |
+| Git | GitHub Enterprise Server license; some GitLab approval features may need a paid tier | Gitea / Forgejo |
+| Storage / queue | managed cloud services | Ceph / SeaweedFS, NATS |
+
+- Rough guess for 50,000 staff: 200M+ input tokens a day before savings.
+- Ways to cut cost: decision model for all choices, filter cascade (rules → decision model → LLM only for writing and high levels), process each meeting once, batch API, prompt cache for the top tree levels, wide tree, self-hosted models.
+- Who pays: the organization pays for the write path (pub-sub AI). The user's harness and its subscription pay for reads.
+- Risk: personal AI plans can have different data terms than business plans. Organizations should allow only approved providers and plans.
+
+## 15. Privacy and fair use — AGREED (needs legal review per deployment)
+- External guests and NDAs: block or restrict.
+- Personal data: block.
+- Subsidiaries in other countries: one instance per region, linked together, if local law requires it.
+- Deletion: done in the content store. Git holds only pointers and IDs.
+- **Fair use, not surveillance:** Yggdrasil stores work decisions, not people. Participants can review drafts before merge, an "off the record" option exists, data can be deleted on request, and humans keep final control over policy.
+
+## 16. Open items
+- OPEN: which decision model to test first (proposal: Kev + Laya).
+- OPEN: implementation language and prototype scope.
