@@ -40,6 +40,7 @@ READ:   IDE → MCP → local (Git + DB)          # skips pub-sub, for speed
   - filter (confidential + relevance)
   - **merge** related entries into one entry
   - **split** an entry that contains different topics into separate entries
+  - check for duplicates (see section 17)
   - move the text to the DB (`staged`) and commit only the pointer
   - create the PR on behalf of the user
 - An entry is marked as done **only after** its PR exists. If a worker crashes, nothing is lost.
@@ -244,6 +245,31 @@ rules:
 
 **Tech:** the Rust core serves the API; the UI is a TypeScript web app.
 
-## 17. Open items
+## 17. Duplicate detection — AGREED
+Runs in the pub-sub step, **before** a PR is created. A duplicate never becomes a new card: it adds a **new source link** to the existing card, so the card gets stronger evidence.
+
+**4 checks, cheapest first**
+| # | Check | Catches | Cost |
+|---|---|---|---|
+| 1 | Same source ID (`source` + `id`) | the same event delivered twice (retries, resent webhooks) | free, no AI |
+| 2 | Same content hash (sha256) | the same text arriving from two tools | free, no AI |
+| 3 | Similar cards (vector + word search) | the same decision in different words | cheap DB query |
+| 4 | Compare the new entry with the top matches | classifies: new / duplicate / update / conflict | decision model first, LLM confirms |
+
+**Result of check 4**
+- **New** → new card
+- **Duplicate** → add the source link to the existing card (no new card)
+- **Update** → new card with `supersedes` (L1 by default)
+- **Conflict** → keep both, `status: conflict` (L2 by default)
+
+**Example:** a meeting decides "timeout = 10s" (card created) → a chat message the next day repeats it (duplicate, link added) → the code PR changes it (duplicate, link added). Result: 1 card with 3 sources.
+
+**Extra rules**
+- **Same-hour race:** checks 3–4 also search **staged** cards (open PRs), and the merge bot repeats check 4 just before merge.
+- **Slow drift:** a nightly sweep finds near-duplicate active cards and opens a merge PR.
+- **Cross-record judgment:** comparing two records is weak for decision models. The decision model only clears obvious cases (clearly different topics); the LLM confirms close matches, which are few, so cost stays low.
+- The similarity threshold for check 3 is configurable per organization.
+
+## 18. Open items
 - OPEN: which decision model to test first (proposal: Kev + Laya).
 - OPEN: prototype scope.
