@@ -15,7 +15,8 @@ Tags: **AGREED** = confirmed by the maintainer. **PROPOSED** = suggestion, not y
 - **Models:** a decision model (Jev-like, "System One") chooses; an LLM writes and cross-checks. Each slot is self-hosted or uses an API key. The confidential filter is always self-hosted.
 - **Merge:** escalation levels, configured by each organization. Defaults: AI merges low-risk changes, humans approve high-risk ones.
 - **Tree:** 4–16 children per node. Humans set the top 2 levels. Find = search + tree.
-- **Code:** Rust core, WASM connectors (any language, sandboxed in Wasmtime), Python for ML only.
+- **Code:** Rust core, WASM connectors (any language, sandboxed in Wasmtime), Python for ML only, TypeScript for the admin panel UI.
+- **Admin panel:** for admins who are not engineers. It never writes directly: every change becomes a PR. The only exception is the emergency stop.
 - **Rules:** every part is a swappable slot. Only permissive licenses. The default stack has no license cost.
 
 ---
@@ -63,6 +64,7 @@ READ:   IDE → MCP → local (Git + DB)          # skips pub-sub, for speed
 | Core (MCP gateway, pub-sub workers, merge bot) | **Rust** (`tokio`, `axum`, `rmcp`, `sqlx`, `async-nats`, `gix`) | memory safety, low latency, single binary; it guards an organization's whole memory |
 | Connectors | **any language that compiles to WASM**, run in **Wasmtime** | sandbox by design; contributors use the language they know |
 | ML (fine-tuning, evaluation) | **Python**, kept separate | the ML ecosystem lives there |
+| Admin panel UI | **TypeScript** web app on top of the Rust API | largest pool of UI contributors |
 
 **Rules**
 - Every part is a **swappable slot**, including every language-related part.
@@ -225,6 +227,23 @@ rules:
 - Deletion: done in the content store. Git holds only pointers and IDs.
 - **Fair use, not surveillance:** Yggdrasil stores work decisions, not people. Participants can review drafts before merge, an "off the record" option exists, data can be deleted on request, and humans keep final control over policy.
 
-## 16. Open items
+## 16. Admin panel — AGREED
+**Why:** not all admins are engineers (HR, legal, security); reviewers need to see the real text diff (Git PRs show only hashes); daily work (conflicts, quarantine, alerts) needs one inbox.
+
+**Rule:** the panel never changes state directly. Every config change it makes is a **PR**. Exception: the **emergency stop** (stop ingestion, quarantine a card) acts at once, is logged and needs high permission.
+
+**Pages**
+1. **Inbox:** high-level reviews, conflicts, quarantined cards, with the full text diff
+2. **Connectors:** install from the allowlist, approve, manage keys (stored in the vault)
+3. **Levels, rules and filters:** edit → PR
+4. **Tree:** top 2 levels and their owners
+5. **Privacy:** deletion requests
+6. **Audit:** logs and bulk-read alerts
+7. **Health and cost:** queue lag, token use, errors
+8. **Emergency stop**
+
+**Tech:** the Rust core serves the API; the UI is a TypeScript web app.
+
+## 17. Open items
 - OPEN: which decision model to test first (proposal: Kev + Laya).
 - OPEN: prototype scope.
