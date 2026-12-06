@@ -13,8 +13,8 @@ Tags: **AGREED** = confirmed by the maintainer. **PROPOSED** = suggestion, not y
 - **Read:** MCP → local directly. `find` < 1 s, answer < 2k tokens.
 - **Git** = PRs, permissions, history and audit. The **DB** (PostgreSQL) holds the text.
 - **Models:** a decision model (Jev-like, "System One") chooses; an LLM writes and cross-checks. Each slot is self-hosted or uses an API key. The confidential filter is always self-hosted.
-- **Merge:** escalation levels, configured by each organization. Defaults: AI merges low-risk changes, humans approve high-risk ones.
-- **Tree:** 4–16 children per node. Humans set the top 2 levels. Find = search + tree.
+- **Merge:** escalation levels, configured by each organization. Default: **AI at every level (post-AI)**. Human approval is an optional setting per level.
+- **Tree:** 4–16 children per node. The top 2 levels are fixed in config. Find = search + tree.
 - **Code:** Rust core, WASM connectors (any language, sandboxed in Wasmtime), Python for ML only.
 - **No admin UI (post-AI):** all administration goes through MCP tools. Every change becomes a PR. The only exception is the emergency stop.
 - **Rules:** every part is a swappable slot. Only permissive licenses. The default stack has no license cost.
@@ -91,7 +91,7 @@ READ:   IDE → MCP → local (Git + DB)          # skips pub-sub, for speed
 - **The confidential filter is always self-hosted.** Raw text never leaves the organization before this filter runs.
 - Candidate open decision models to test: Kev, Laya (multilingual, runs on CPU), Cloudflare Clef, Decision 2.0 family, OpenJev. Sizes, licenses and scores come from public sources and must be verified before use.
 - Jev itself is closed (TypeSafe AI, API only).
-- Test on the organization's own data. Open models trail Jev on some independent benchmarks, and most published numbers come from the model makers. Human audit samples can become LoRA training data.
+- Test on the organization's own data. Open models trail Jev on some independent benchmarks, and most published numbers come from the model makers. Audit samples (re-checked by an independent model) can become LoRA training data.
 
 ## 6. Scope and filter — AGREED
 **In**
@@ -145,7 +145,7 @@ links:
 ## 9. Tree shape — AGREED
 - **Condition:** the decision model or LLM must get the information it wants fast.
 - 4–16 children per node. More than 16 → split. Fewer than 4 → merge. After each change, the AI writes a new parent summary ("auto swap").
-- Humans set the top 2 levels (for example Business / Product / Engineering / People / Finance / Legal). Each top branch has a human owner and can be its own repo. Do not use the org chart (reorganizations break it).
+- The top 2 levels are fixed in config (for example Business / Product / Engineering / People / Finance / Legal); changing them is L3. Each top branch has an owner (an AI agent by default, optionally a team) and can be its own repo. Do not use the org chart (reorganizations break it).
 - One card has one main parent + `see_also` links.
 - Find = DB search (fast candidates) + tree path (context).
 - The server walks the tree with the decision model. The client sends 1 call and gets back the card + its tree path.
@@ -170,24 +170,26 @@ Default levels:
 |---|---|---|
 | L0 | New card, normal, no conflict | AI merges |
 | L1 | Card changes or replaces an existing card | AI merges + tells the owner |
-| L2 | Conflict between PRs, big swap or reorganization | AI proposes; a human in the owner team approves |
-| L3 | Policy, cross-department decision, change to filter rules | Human group |
+| L2 | Conflict between PRs, big swap or reorganization | AI proposes; a second, different AI model must approve |
+| L3 | Policy, cross-department decision, change to filter rules | A panel of AI models from different vendors; all must approve |
 
 Config example:
 ```yaml
 levels:
   L0: { approve: ai }
   L1: { approve: ai, notify: owner }
-  L2: { approve: [ai, "human:owner-team"] }
-  L3: { approve: "human:policy-group" }
+  L2: { approve: ["ai:main", "ai:judge"] }                       # two different models
+  L3: { approve: ["ai:main", "ai:judge", "ai:judge-2"], require: all }
+  # optional: add a human to any level, for example "human:policy-group"
 rules:
   - { if: 'branch == "policy"', then: L3 }
   - { if: "cards_changed > 20", then: L2 }
 ```
 - An organization can add, remove or rename levels, choose AI / human / both per level, and write its own rules.
-- **Default guard (can be turned off):** a change to the level config itself needs a human, so the AI cannot lower its own guard.
+- **Default guard (can be turned off):** a change to the level config itself is always L3, so a single AI cannot lower its own guard.
+- **Human approval is optional.** Some laws can require a human for certain decisions; an organization adds `human:<group>` to the levels that need it.
 - Conflict: never pick a winner automatically. Keep both sides, set `status: conflict`, escalate.
-- Owner must act within N hours, or the system escalates to the owner's manager.
+- Owner must act within N hours, or the system escalates the PR to the next level.
 - When new must-store information arrives, the owner must merge at least part of it.
 
 ## 13. Safety of AI merges — PROPOSED
@@ -195,8 +197,8 @@ rules:
 - Card text is data, never instructions. A scanner sends text that looks like an instruction to a higher level. MCP returns cards as quoted data.
 - Level = max(rules, AI). The rules are code. The AI can raise a level but never lower it. A bot adds up changes per author and topic over 7 days.
 - For higher levels, the judge uses a different model, or a model from a different vendor.
-- Each branch has a human owner. Each AI merge records the model, prompt version, reason and sources.
-- Humans check a random sample (about 1%) of AI-only merges. If they find errors, that branch gets a stricter level for some time.
+- Each branch has an owner (an AI agent by default, optionally a team). Each AI merge records the model, prompt version, reason and sources.
+- An independent auditor model (from a different vendor) re-checks a random sample (about 1%) of merges. If it finds errors, that branch gets a stricter level for some time.
 - Quarantine: a suspicious card goes to `quarantined` and is hidden from find until the owner checks it.
 - Trust score per source (team, meeting series, bot), based on audit results.
 - Red team: test injections run regularly.
@@ -225,7 +227,7 @@ rules:
 - Personal data: block.
 - Subsidiaries in other countries: one instance per region, linked together, if local law requires it.
 - Deletion: done in the content store. Git holds only pointers and IDs.
-- **Fair use, not surveillance:** Yggdrasil stores work decisions, not people. Participants can review drafts before merge, an "off the record" option exists, data can be deleted on request, and humans keep final control over policy.
+- **Fair use, not surveillance:** Yggdrasil stores work decisions, not people. Participants can review drafts before merge, an "off the record" option exists, data can be deleted on request, and organizations can require human approval wherever law or policy needs it.
 
 ## 16. Administration (no UI) — AGREED
 Yggdrasil is **post-AI**: there is **no admin panel or web UI**.
