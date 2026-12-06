@@ -48,8 +48,8 @@ Rules:
 - **Sandbox always.** A connector can reach only its own service and the Yggdrasil MCP.
 - **Organization allowlist:** each organization runs its own mirror of the registry and installs only approved connectors.
 - **Pinned versions:** an update is a new review, not an automatic install.
-- **Scanners + human review.** Scanners alone are not enough.
-- The connector manifest declares its data types, permissions and languages. Install shows them to the admin.
+- **Scanners + an independent AI reviewer** (optionally a human). Automated scanners alone are not enough.
+- The connector manifest declares its data types, permissions and languages. Install checks them against the organization's policy and logs them.
 
 ## 8. Open source project — PROPOSED
 - The community can contribute connectors, filters, decision-model adapters, language support and docs.

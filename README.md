@@ -25,7 +25,7 @@ READ:   IDE / agent → MCP → local (Git + DB)
 - **Connectors** turn any service (meetings, chat, code hosting, tickets, docs) into one standard event format.
 - **Pub-sub AI workers** filter, merge related entries, split mixed ones, move the text to the DB and open a **pull request**.
 - **Git** holds the tree, pointers, PRs, permissions and history. **PostgreSQL** holds the text.
-- **Escalation levels** (configurable per organization) decide whether an AI or a human merges each PR.
+- **Escalation levels** (configurable per organization) decide how each PR is merged: by default AI only, with stronger multi-model checks for riskier changes. Human approval is optional.
 - **The tree** has 4–16 children per node, self-balancing. Find = search + tree walk, target < 1 s.
 - **Models are swappable**: a fast decision model chooses; an LLM writes and cross-checks. Self-hosted or API key.
 
@@ -36,7 +36,8 @@ READ:   IDE / agent → MCP → local (Git + DB)
 3. **Swappable everything.** Connectors, models, queue, storage, languages.
 4. **Language-neutral.** No language is hard-coded.
 5. **Permissive licenses only** for shipped parts.
-6. **Fair use, not surveillance.** Yggdrasil stores *work decisions*, not people. Filters remove private life and personal data, participants can review drafts, data can be deleted on request, and humans keep final control over policy. Deployers are expected to follow these rules and local law.
+6. **Fair use, not surveillance.** Yggdrasil stores *work decisions*, not people. Filters remove private life and personal data, participants can review drafts, data can be deleted on request, and organizations can require human approval wherever law or policy needs it. Deployers are expected to follow these rules and local law.
+7. **Post-AI by default.** AI agents ingest, review, merge and administer everything. There is no admin UI. Humans are an optional setting, not a required step.
 
 ## Docs
 
