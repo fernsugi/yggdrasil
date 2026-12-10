@@ -14,7 +14,11 @@ pub fn cosine(a: &[f32], b: &[f32]) -> f32 {
         na += x * x;
         nb += y * y;
     }
-    if na == 0.0 || nb == 0.0 { 0.0 } else { dot / (na.sqrt() * nb.sqrt()) }
+    if na == 0.0 || nb == 0.0 {
+        0.0
+    } else {
+        dot / (na.sqrt() * nb.sqrt())
+    }
 }
 
 /// Scale a vector to length 1 in place.
@@ -71,7 +75,12 @@ pub fn split_groups(vectors: &[Vec<f32>], groups: usize, min_size: usize) -> Vec
     while centers.len() < k {
         let next = (0..n)
             .min_by(|&a, &b| {
-                let near = |i: usize| centers.iter().map(|c| cosine(&vectors[i], c)).fold(f32::MIN, f32::max);
+                let near = |i: usize| {
+                    centers
+                        .iter()
+                        .map(|c| cosine(&vectors[i], c))
+                        .fold(f32::MIN, f32::max)
+                };
                 near(a).total_cmp(&near(b))
             })
             .expect("n > 0");
@@ -81,7 +90,11 @@ pub fn split_groups(vectors: &[Vec<f32>], groups: usize, min_size: usize) -> Vec
     for _ in 0..8 {
         for i in 0..n {
             assign[i] = (0..k)
-                .max_by(|&a, &b| cosine(&vectors[i], &centers[a]).total_cmp(&cosine(&vectors[i], &centers[b])).then(b.cmp(&a)))
+                .max_by(|&a, &b| {
+                    cosine(&vectors[i], &centers[a])
+                        .total_cmp(&cosine(&vectors[i], &centers[b]))
+                        .then(b.cmp(&a))
+                })
                 .expect("k > 0");
         }
         for (g, c) in centers.iter_mut().enumerate() {
@@ -95,17 +108,20 @@ pub fn split_groups(vectors: &[Vec<f32>], groups: usize, min_size: usize) -> Vec
     let want = min_size.min(n / k);
     loop {
         let size = |g: usize| assign.iter().filter(|&&a| a == g).count();
-        let Some(small) = (0..k).find(|&g| size(g) < want) else { break };
+        let Some(small) = (0..k).find(|&g| size(g) < want) else {
+            break;
+        };
         let big = (0..k).max_by_key(|&g| size(g)).expect("k > 0");
-        let Some(mover) = (0..n)
-            .filter(|&i| assign[i] == big)
-            .max_by(|&a, &b| cosine(&vectors[a], &centers[small]).total_cmp(&cosine(&vectors[b], &centers[small])))
-        else {
+        let Some(mover) = (0..n).filter(|&i| assign[i] == big).max_by(|&a, &b| {
+            cosine(&vectors[a], &centers[small]).total_cmp(&cosine(&vectors[b], &centers[small]))
+        }) else {
             break;
         };
         assign[mover] = small;
     }
-    let mut out: Vec<Vec<usize>> = (0..k).map(|g| (0..n).filter(|&i| assign[i] == g).collect()).collect();
+    let mut out: Vec<Vec<usize>> = (0..k)
+        .map(|g| (0..n).filter(|&i| assign[i] == g).collect())
+        .collect();
     out.retain(|g| !g.is_empty());
     out
 }

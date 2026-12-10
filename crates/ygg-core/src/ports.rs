@@ -79,11 +79,19 @@ pub struct Question {
 impl Question {
     /// A yes/no question. Option 0 is yes.
     pub fn yes_no(id: impl Into<String>, prompt: impl Into<String>) -> Self {
-        Self { id: id.into(), prompt: prompt.into(), options: vec!["yes".into(), "no".into()] }
+        Self {
+            id: id.into(),
+            prompt: prompt.into(),
+            options: vec!["yes".into(), "no".into()],
+        }
     }
     /// A choice question.
     pub fn choice(id: impl Into<String>, prompt: impl Into<String>, options: Vec<String>) -> Self {
-        Self { id: id.into(), prompt: prompt.into(), options }
+        Self {
+            id: id.into(),
+            prompt: prompt.into(),
+            options,
+        }
     }
 }
 
@@ -172,11 +180,17 @@ pub struct Verdict {
 impl Verdict {
     /// A verdict with no issues.
     pub fn ok() -> Self {
-        Self { ok: true, issues: vec![] }
+        Self {
+            ok: true,
+            issues: vec![],
+        }
     }
     /// A verdict with one issue.
     pub fn fail(issue: impl Into<String>) -> Self {
-        Self { ok: false, issues: vec![issue.into()] }
+        Self {
+            ok: false,
+            issues: vec![issue.into()],
+        }
     }
 }
 
@@ -203,7 +217,12 @@ pub trait Writer: Send + Sync {
     /// Check each claim of a card against the text of its sources.
     async fn verify(&self, card: &CardContent, sources: &[String]) -> Result<Verdict>;
     /// Write the title and summary of a node from its children.
-    async fn summarize(&self, current_title: Option<&str>, children: &[Brief], max_tokens: usize) -> Result<Brief>;
+    async fn summarize(
+        &self,
+        current_title: Option<&str>,
+        children: &[Brief],
+        max_tokens: usize,
+    ) -> Result<Brief>;
     /// Review a change to the tree structure or to the policy files.
     async fn review_change(&self, description: &str) -> Result<Verdict>;
     /// Token use so far.
@@ -221,6 +240,11 @@ pub trait Embedder: Send + Sync {
     fn dim(&self) -> usize;
     /// Cosine similarity at or above which two cards are duplicate candidates.
     fn duplicate_threshold(&self) -> f32;
+    /// Cosine similarity below which a card is not an answer to a query.
+    /// 0 keeps every nearest neighbour.
+    fn relevance_floor(&self) -> f32 {
+        0.0
+    }
     /// Embed texts.
     async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>>;
     /// Token use so far.
@@ -493,7 +517,10 @@ pub trait Store: Send + Sync {
     /// Delete a staged version. Merged versions are not touched.
     async fn discard_version(&self, hash: &ContentHash) -> Result<()>;
     /// Staged versions that were staged before `before`: hash and pull request.
-    async fn staged_before(&self, before: DateTime<Utc>) -> Result<Vec<(ContentHash, Option<String>)>>;
+    async fn staged_before(
+        &self,
+        before: DateTime<Utc>,
+    ) -> Result<Vec<(ContentHash, Option<String>)>>;
 
     // -- cards as merged in Git
     /// Make the store match a pointer from the main branch: activate its
@@ -675,7 +702,12 @@ pub trait Forge: Send + Sync {
     /// Paths that a pull request changes.
     async fn pr_paths(&self, id: &str) -> Result<Vec<String>>;
     /// Add a commit to the branch of a pull request.
-    async fn commit_to_pr(&self, id: &str, changes: Vec<FileChange>, message: &str) -> Result<String>;
+    async fn commit_to_pr(
+        &self,
+        id: &str,
+        changes: Vec<FileChange>,
+        message: &str,
+    ) -> Result<String>;
     /// Replace the description of a pull request.
     async fn set_body(&self, id: &str, body: &str) -> Result<()>;
     /// Add a comment to a pull request.
@@ -725,17 +757,32 @@ mod tests {
 
     #[test]
     fn answer_helpers() {
-        let a = Answer { id: "q".into(), probs: vec![0.2, 0.7, 0.1] };
+        let a = Answer {
+            id: "q".into(),
+            probs: vec![0.2, 0.7, 0.1],
+        };
         assert_eq!(a.best(), (1, 0.7));
         assert_eq!(a.yes(), 0.2);
         assert_eq!(a.p(9), 0.0);
         // A tie goes to the first option.
-        assert_eq!(Answer { id: "q".into(), probs: vec![0.5, 0.5] }.best().0, 0);
+        assert_eq!(
+            Answer {
+                id: "q".into(),
+                probs: vec![0.5, 0.5]
+            }
+            .best()
+            .0,
+            0
+        );
     }
 
     #[test]
     fn manual_clock_moves_only_when_told() {
-        let c = ManualClock::new(DateTime::parse_from_rfc3339("2026-12-10T00:00:00Z").unwrap().with_timezone(&Utc));
+        let c = ManualClock::new(
+            DateTime::parse_from_rfc3339("2026-12-10T00:00:00Z")
+                .unwrap()
+                .with_timezone(&Utc),
+        );
         let t0 = c.now();
         assert_eq!(c.now(), t0);
         c.advance(chrono::Duration::hours(25));
@@ -744,7 +791,12 @@ mod tests {
 
     #[test]
     fn source_outcome_is_tagged() {
-        let o = SourceOutcome::Dropped { reason: "private".into() };
-        assert_eq!(serde_json::to_string(&o).unwrap(), r#"{"outcome":"dropped","reason":"private"}"#);
+        let o = SourceOutcome::Dropped {
+            reason: "private".into(),
+        };
+        assert_eq!(
+            serde_json::to_string(&o).unwrap(),
+            r#"{"outcome":"dropped","reason":"private"}"#
+        );
     }
 }

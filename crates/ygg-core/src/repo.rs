@@ -29,7 +29,8 @@ pub struct CardsFile {
 impl CardsFile {
     /// Parse a `cards.jsonl`. Empty lines are skipped.
     pub fn parse(bytes: &[u8]) -> Result<Self> {
-        let text = std::str::from_utf8(bytes).map_err(|_| Error::invalid("cards.jsonl is not UTF-8"))?;
+        let text =
+            std::str::from_utf8(bytes).map_err(|_| Error::invalid("cards.jsonl is not UTF-8"))?;
         let mut pointers = BTreeMap::new();
         for (i, line) in text.lines().enumerate() {
             if line.trim().is_empty() {
@@ -39,7 +40,10 @@ impl CardsFile {
                 .map_err(|e| Error::invalid(format!("cards.jsonl line {}: {e}", i + 1)))?;
             p.validate()?;
             if pointers.insert(p.id.clone(), p).is_some() {
-                return Err(Error::invalid(format!("cards.jsonl line {}: duplicate card id", i + 1)));
+                return Err(Error::invalid(format!(
+                    "cards.jsonl line {}: duplicate card id",
+                    i + 1
+                )));
             }
         }
         Ok(Self { pointers })
@@ -88,7 +92,9 @@ pub fn parse_node(bytes: &[u8]) -> Result<NodeMeta> {
 
 /// Serialize a `node.yaml`.
 pub fn node_bytes(node: &NodeMeta) -> Vec<u8> {
-    serde_yaml_ng::to_string(node).expect("node serializes").into_bytes()
+    serde_yaml_ng::to_string(node)
+        .expect("node serializes")
+        .into_bytes()
 }
 
 /// One logical change to the tree repository.
@@ -144,7 +150,11 @@ pub struct Workspace {
 impl Workspace {
     /// Start from the tree of the main branch.
     pub fn new(tree: Tree) -> Self {
-        Self { tree, files: BTreeMap::new(), dirty: BTreeSet::new() }
+        Self {
+            tree,
+            files: BTreeMap::new(),
+            dirty: BTreeSet::new(),
+        }
     }
 
     /// The tree with all applied operations.
@@ -180,7 +190,10 @@ impl Workspace {
     }
 
     fn cards_path(&self, node: &NodeId) -> Result<String> {
-        let top = self.tree.top_of(node).ok_or_else(|| Error::invalid(format!("node {node} does not exist")))?;
+        let top = self
+            .tree
+            .top_of(node)
+            .ok_or_else(|| Error::invalid(format!("node {node} does not exist")))?;
         Ok(cards_file(top, node))
     }
 
@@ -188,7 +201,9 @@ impl Workspace {
         match self.files.get(path) {
             Some(Some(bytes)) => CardsFile::parse(bytes),
             Some(None) => Ok(CardsFile::default()),
-            None => Err(Error::internal(format!("file {path} was not loaded into the workspace"))),
+            None => Err(Error::internal(format!(
+                "file {path} was not loaded into the workspace"
+            ))),
         }
     }
 
@@ -203,7 +218,9 @@ impl Workspace {
             Op::PutCard { node, pointer } => {
                 pointer.validate()?;
                 if !self.tree.is_leaf(node) {
-                    return Err(Error::invalid(format!("node {node} has child nodes, so it cannot hold cards")));
+                    return Err(Error::invalid(format!(
+                        "node {node} has child nodes, so it cannot hold cards"
+                    )));
                 }
                 let path = self.cards_path(node)?;
                 let mut file = self.read_cards(&path)?;
@@ -212,14 +229,24 @@ impl Workspace {
             }
             Op::MoveCard { card, from, to } => {
                 if !self.tree.is_leaf(to) {
-                    return Err(Error::invalid(format!("node {to} has child nodes, so it cannot hold cards")));
+                    return Err(Error::invalid(format!(
+                        "node {to} has child nodes, so it cannot hold cards"
+                    )));
                 }
                 let from_path = self.cards_path(from)?;
                 let to_path = self.cards_path(to)?;
                 let mut src = self.read_cards(&from_path)?;
-                let pointer =
-                    src.take(card).ok_or_else(|| Error::Conflict(format!("card {card} is not in node {from}")))?;
-                self.write(from_path, if src.is_empty() { None } else { Some(src.to_bytes()) });
+                let pointer = src
+                    .take(card)
+                    .ok_or_else(|| Error::Conflict(format!("card {card} is not in node {from}")))?;
+                self.write(
+                    from_path,
+                    if src.is_empty() {
+                        None
+                    } else {
+                        Some(src.to_bytes())
+                    },
+                );
                 let mut dst = self.read_cards(&to_path)?;
                 dst.put(pointer);
                 self.write(to_path, Some(dst.to_bytes()));
@@ -227,7 +254,11 @@ impl Workspace {
             Op::PutNode { node } => {
                 let old_top = self.tree.top_of(&node.id).cloned();
                 self.tree.upsert(node.clone())?;
-                let top = self.tree.top_of(&node.id).cloned().expect("node was just inserted");
+                let top = self
+                    .tree
+                    .top_of(&node.id)
+                    .cloned()
+                    .expect("node was just inserted");
                 if old_top.as_ref().is_some_and(|t| *t != top) {
                     return Err(Error::invalid(format!(
                         "node {}: a move between top-level branches is not supported; make new nodes and move the cards",
@@ -243,7 +274,11 @@ impl Workspace {
                 if !self.read_cards(&cards)?.is_empty() {
                     return Err(Error::invalid(format!("node {id} still holds cards")));
                 }
-                let top = self.tree.top_of(id).cloned().expect("checked by cards_path");
+                let top = self
+                    .tree
+                    .top_of(id)
+                    .cloned()
+                    .expect("checked by cards_path");
                 self.tree.remove(id)?;
                 self.write(node_file(&top, id), None);
                 if self.files.get(&cards).is_some_and(Option::is_some) {
@@ -269,7 +304,10 @@ impl Workspace {
     pub fn changes(&self) -> Vec<FileChange> {
         self.dirty
             .iter()
-            .map(|p| FileChange { path: p.clone(), content: self.files.get(p).cloned().flatten() })
+            .map(|p| FileChange {
+                path: p.clone(),
+                content: self.files.get(p).cloned().flatten(),
+            })
             .collect()
     }
 }
@@ -322,7 +360,10 @@ pub struct PrDiff {
 impl PrDiff {
     /// Read the before and after content of every changed path.
     /// A path that is missing on one side was added or deleted.
-    pub fn from_files(before: &BTreeMap<String, Vec<u8>>, after: &BTreeMap<String, Vec<u8>>) -> Self {
+    pub fn from_files(
+        before: &BTreeMap<String, Vec<u8>>,
+        after: &BTreeMap<String, Vec<u8>>,
+    ) -> Self {
         let mut d = Self::default();
         let paths: BTreeSet<&String> = before.keys().chain(after.keys()).collect();
         // Card id -> (node, pointer) for pointers that left or entered a node.
@@ -351,7 +392,8 @@ impl PrDiff {
                         match old.get(&p.id) {
                             None => {
                                 if came.insert(p.id.clone(), (id.clone(), p.clone())).is_some() {
-                                    d.violations.push(format!("card {} appears in two nodes", p.id));
+                                    d.violations
+                                        .push(format!("card {} appears in two nodes", p.id));
                                 }
                             }
                             Some(o) if o != p => d.cards_changed.push(PointerChange {
@@ -372,11 +414,15 @@ impl PrDiff {
                         (Ok(old), Ok(new)) => {
                             if let Some(n) = &new {
                                 if n.id != id {
-                                    d.violations.push(format!("{path}: holds node id {}, expected {id}", n.id));
+                                    d.violations.push(format!(
+                                        "{path}: holds node id {}, expected {id}",
+                                        n.id
+                                    ));
                                 }
                                 if (n.parent.is_none()) != (top == id) {
-                                    d.violations
-                                        .push(format!("{path}: only a top-level node can be without a parent"));
+                                    d.violations.push(format!(
+                                        "{path}: only a top-level node can be without a parent"
+                                    ));
                                 }
                             }
                             match (old, new) {
@@ -393,7 +439,9 @@ impl PrDiff {
                     let text = a.map(|x| String::from_utf8_lossy(x).into_owned());
                     d.config_changed.push((name, text));
                 }
-                RepoPath::Marker => d.violations.push(format!("{path}: the repository marker cannot change")),
+                RepoPath::Marker => d
+                    .violations
+                    .push(format!("{path}: the repository marker cannot change")),
                 RepoPath::Unknown => d.violations.push(format!("{path}: unknown path")),
             }
         }
@@ -403,7 +451,11 @@ impl PrDiff {
                 Some((from, before)) => {
                     // A move that also changes the pointer is both a move and a change.
                     if before != pointer {
-                        d.cards_changed.push(PointerChange { node: to.clone(), before, after: pointer.clone() });
+                        d.cards_changed.push(PointerChange {
+                            node: to.clone(),
+                            before,
+                            after: pointer.clone(),
+                        });
                     }
                     d.cards_moved.push((card, from, to, pointer));
                 }
@@ -412,7 +464,10 @@ impl PrDiff {
         }
         d.cards_removed = gone.into_values().collect();
         for (node, p) in &d.cards_removed {
-            d.violations.push(format!("card {} was removed from node {node}; cards are never removed", p.id));
+            d.violations.push(format!(
+                "card {} was removed from node {node}; cards are never removed",
+                p.id
+            ));
         }
         d
     }
@@ -427,7 +482,10 @@ impl PrDiff {
         while !new_nodes.is_empty() {
             let before = new_nodes.len();
             new_nodes.retain(|n| {
-                let ready = n.parent.as_ref().is_none_or(|p| !added.contains(p) || placed.contains(p));
+                let ready = n
+                    .parent
+                    .as_ref()
+                    .is_none_or(|p| !added.contains(p) || placed.contains(p));
                 if ready {
                     placed.insert(n.id.clone());
                     ops.push(Op::PutNode { node: (*n).clone() });
@@ -439,17 +497,41 @@ impl PrDiff {
                 ops.extend(new_nodes.drain(..).map(|n| Op::PutNode { node: n.clone() }));
             }
         }
-        ops.extend(self.nodes_changed.iter().map(|(_, n)| Op::PutNode { node: n.clone() }));
+        ops.extend(
+            self.nodes_changed
+                .iter()
+                .map(|(_, n)| Op::PutNode { node: n.clone() }),
+        );
         for (card, from, to, pointer) in &self.cards_moved {
-            ops.push(Op::MoveCard { card: card.clone(), from: from.clone(), to: to.clone() });
-            ops.push(Op::PutCard { node: to.clone(), pointer: pointer.clone() });
+            ops.push(Op::MoveCard {
+                card: card.clone(),
+                from: from.clone(),
+                to: to.clone(),
+            });
+            ops.push(Op::PutCard {
+                node: to.clone(),
+                pointer: pointer.clone(),
+            });
         }
-        ops.extend(self.cards_added.iter().map(|(n, p)| Op::PutCard { node: n.clone(), pointer: p.clone() }));
-        ops.extend(self.cards_changed.iter().map(|c| Op::PutCard { node: c.node.clone(), pointer: c.after.clone() }));
-        ops.extend(self.nodes_removed.iter().map(|n| Op::RemoveNode { id: n.id.clone() }));
+        ops.extend(self.cards_added.iter().map(|(n, p)| Op::PutCard {
+            node: n.clone(),
+            pointer: p.clone(),
+        }));
+        ops.extend(self.cards_changed.iter().map(|c| Op::PutCard {
+            node: c.node.clone(),
+            pointer: c.after.clone(),
+        }));
+        ops.extend(
+            self.nodes_removed
+                .iter()
+                .map(|n| Op::RemoveNode { id: n.id.clone() }),
+        );
         for (name, text) in &self.config_changed {
             if let Some(content) = text {
-                ops.push(Op::PutConfig { name: name.clone(), content: content.clone() });
+                ops.push(Op::PutConfig {
+                    name: name.clone(),
+                    content: content.clone(),
+                });
             }
         }
         ops
@@ -480,7 +562,14 @@ mod tests {
         NodeId::parse(s).unwrap()
     }
     fn node(id: &str, parent: Option<&str>) -> NodeMeta {
-        NodeMeta { id: nid(id), parent: parent.map(nid), title: id.into(), summary: String::new(), owner: None, fixed: false }
+        NodeMeta {
+            id: nid(id),
+            parent: parent.map(nid),
+            title: id.into(),
+            summary: String::new(),
+            owner: None,
+            fixed: false,
+        }
     }
     fn pointer(n: u32) -> Pointer {
         Pointer::new(
@@ -490,10 +579,18 @@ mod tests {
         )
     }
     fn tree() -> Tree {
-        Tree::build([node("eng", None), node("pay", Some("eng")), node("ops", Some("eng"))]).unwrap()
+        Tree::build([
+            node("eng", None),
+            node("pay", Some("eng")),
+            node("ops", Some("eng")),
+        ])
+        .unwrap()
     }
     fn files(ws: &Workspace) -> BTreeMap<String, Vec<u8>> {
-        ws.changes().into_iter().filter_map(|c| c.content.map(|x| (c.path, x))).collect()
+        ws.changes()
+            .into_iter()
+            .filter_map(|c| c.content.map(|x| (c.path, x)))
+            .collect()
     }
 
     #[test]
@@ -514,10 +611,21 @@ mod tests {
     fn ops_become_files_and_files_become_ops() {
         let t = tree();
         let ops = vec![
-            Op::PutNode { node: node("n-new", Some("pay")) },
-            Op::PutCard { node: nid("n-new"), pointer: pointer(1) },
-            Op::PutCard { node: nid("ops"), pointer: pointer(2) },
-            Op::PutConfig { name: "levels".into(), content: "order: [L0]\n".into() },
+            Op::PutNode {
+                node: node("n-new", Some("pay")),
+            },
+            Op::PutCard {
+                node: nid("n-new"),
+                pointer: pointer(1),
+            },
+            Op::PutCard {
+                node: nid("ops"),
+                pointer: pointer(2),
+            },
+            Op::PutConfig {
+                name: "levels".into(),
+                content: "order: [L0]\n".into(),
+            },
         ];
         let mut ws = Workspace::new(t.clone());
         for p in Workspace::needed_paths(&t, &ops) {
@@ -556,8 +664,15 @@ mod tests {
         let mut changed = pointer(2);
         changed.status = CardStatus::Superseded;
         let ops = vec![
-            Op::MoveCard { card: pointer(1).id, from: nid("pay"), to: nid("ops") },
-            Op::PutCard { node: nid("pay"), pointer: changed.clone() },
+            Op::MoveCard {
+                card: pointer(1).id,
+                from: nid("pay"),
+                to: nid("ops"),
+            },
+            Op::PutCard {
+                node: nid("pay"),
+                pointer: changed.clone(),
+            },
         ];
         let mut ws = Workspace::new(t.clone());
         ws.load(pay.clone(), before.get(&pay).cloned());
@@ -584,7 +699,10 @@ mod tests {
         let after: BTreeMap<String, Vec<u8>> = [
             ("README.md".to_string(), b"hi".to_vec()),
             ("ygg.yaml".to_string(), b"x".to_vec()),
-            (node_file(&nid("eng"), &nid("ops")), node_bytes(&node("other", Some("eng")))),
+            (
+                node_file(&nid("eng"), &nid("ops")),
+                node_bytes(&node("other", Some("eng"))),
+            ),
         ]
         .into();
         let d = PrDiff::from_files(&before, &after);
@@ -601,10 +719,19 @@ mod tests {
         let mut ws = Workspace::new(t.clone());
         // Cards cannot go into a node with child nodes.
         ws.load(cards_file(&nid("eng"), &nid("eng")), None);
-        assert!(ws.apply(&Op::PutCard { node: nid("eng"), pointer: pointer(1) }).is_err());
+        assert!(
+            ws.apply(&Op::PutCard {
+                node: nid("eng"),
+                pointer: pointer(1)
+            })
+            .is_err()
+        );
         // A file that was not loaded is a bug, not an empty file.
         assert!(matches!(
-            ws.apply(&Op::PutCard { node: nid("pay"), pointer: pointer(1) }),
+            ws.apply(&Op::PutCard {
+                node: nid("pay"),
+                pointer: pointer(1)
+            }),
             Err(Error::Internal(_))
         ));
         // A node with cards cannot be removed.
@@ -615,6 +742,12 @@ mod tests {
         // An empty leaf can be removed.
         ws.load(cards_file(&nid("eng"), &nid("ops")), None);
         ws.apply(&Op::RemoveNode { id: nid("ops") }).unwrap();
-        assert_eq!(ws.changes(), [FileChange { path: node_file(&nid("eng"), &nid("ops")), content: None }]);
+        assert_eq!(
+            ws.changes(),
+            [FileChange {
+                path: node_file(&nid("eng"), &nid("ops")),
+                content: None
+            }]
+        );
     }
 }

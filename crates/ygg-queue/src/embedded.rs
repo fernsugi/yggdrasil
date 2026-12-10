@@ -28,8 +28,15 @@ const COMPACT_AFTER: usize = 10_000;
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "lowercase")]
 enum Record {
-    Pub { seq: u64, subject: String, payload: String, dedup: Option<String> },
-    Ack { seq: u64 },
+    Pub {
+        seq: u64,
+        subject: String,
+        payload: String,
+        dedup: Option<String>,
+    },
+    Ack {
+        seq: u64,
+    },
 }
 
 struct Message {
@@ -77,7 +84,13 @@ impl EmbeddedQueue {
             let mut valid_len = 0usize;
             let mut pos = 0usize;
             while pos < bytes.len() {
-                let Some(end) = bytes[pos..].iter().position(|b| *b == b'\n').map(|i| pos + i) else { break };
+                let Some(end) = bytes[pos..]
+                    .iter()
+                    .position(|b| *b == b'\n')
+                    .map(|i| pos + i)
+                else {
+                    break;
+                };
                 let line = &bytes[pos..end];
                 if !line.trim_ascii().is_empty() {
                     match serde_json::from_slice::<Record>(line) {
@@ -89,27 +102,58 @@ impl EmbeddedQueue {
                 valid_len = pos;
             }
             if valid_len < bytes.len() {
-                tracing::warn!(dropped_bytes = bytes.len() - valid_len, "queue log: cutting off a torn tail");
-                OpenOptions::new().write(true).open(&path)?.set_len(valid_len as u64)?;
+                tracing::warn!(
+                    dropped_bytes = bytes.len() - valid_len,
+                    "queue log: cutting off a torn tail"
+                );
+                OpenOptions::new()
+                    .write(true)
+                    .open(&path)?
+                    .set_len(valid_len as u64)?;
             }
         }
         let file = OpenOptions::new().create(true).append(true).open(&path)?;
         Ok(Self::build(Some(file), Some(path), visibility, records))
     }
 
-    fn build(file: Option<File>, path: Option<PathBuf>, visibility: Duration, records: Vec<Record>) -> Self {
-        let mut inner =
-            Inner { file, next_seq: 1, pending: BTreeMap::new(), dedup: BTreeSet::new(), dedup_order: VecDeque::new(), acked_in_log: 0 };
+    fn build(
+        file: Option<File>,
+        path: Option<PathBuf>,
+        visibility: Duration,
+        records: Vec<Record>,
+    ) -> Self {
+        let mut inner = Inner {
+            file,
+            next_seq: 1,
+            pending: BTreeMap::new(),
+            dedup: BTreeSet::new(),
+            dedup_order: VecDeque::new(),
+            acked_in_log: 0,
+        };
         let now = Instant::now();
         for r in records {
             match r {
-                Record::Pub { seq, subject, payload, dedup } => {
+                Record::Pub {
+                    seq,
+                    subject,
+                    payload,
+                    dedup,
+                } => {
                     inner.next_seq = inner.next_seq.max(seq + 1);
                     if let Some(id) = &dedup {
                         inner.remember(id);
                     }
                     let payload = B64.decode(payload).unwrap_or_default();
-                    inner.pending.insert(seq, Message { subject, payload, dedup, attempts: 0, visible_at: now });
+                    inner.pending.insert(
+                        seq,
+                        Message {
+                            subject,
+                            payload,
+                            dedup,
+                            attempts: 0,
+                            visible_at: now,
+                        },
+                    );
                 }
                 Record::Ack { seq } => {
                     if inner.pending.remove(&seq).is_some() {
@@ -118,7 +162,12 @@ impl EmbeddedQueue {
                 }
             }
         }
-        Self { inner: Mutex::new(inner), path, visibility, wake: Notify::new() }
+        Self {
+            inner: Mutex::new(inner),
+            path,
+            visibility,
+            wake: Notify::new(),
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -127,12 +176,19 @@ impl EmbeddedQueue {
 
     /// Rewrite the log so that it holds only the messages still pending.
     fn compact(&self, inner: &mut Inner) -> Result<()> {
-        let Some(path) = &self.path else { return Ok(()) };
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
         let tmp = path.with_extension("tmp");
         {
             let mut out = File::create(&tmp)?;
             for (seq, m) in &inner.pending {
-                let rec = Record::Pub { seq: *seq, subject: m.subject.clone(), payload: B64.encode(&m.payload), dedup: m.dedup.clone() };
+                let rec = Record::Pub {
+                    seq: *seq,
+                    subject: m.subject.clone(),
+                    payload: B64.encode(&m.payload),
+                    dedup: m.dedup.clone(),
+                };
                 writeln!(out, "{}", serde_json::to_string(&rec)?)?;
             }
             out.sync_all()?;
@@ -166,7 +222,10 @@ impl Inner {
 }
 
 fn seq_of(delivery: &Delivery) -> Result<u64> {
-    delivery.id.parse().map_err(|_| Error::invalid(format!("bad delivery id {:?}", delivery.id)))
+    delivery
+        .id
+        .parse()
+        .map_err(|_| Error::invalid(format!("bad delivery id {:?}", delivery.id)))
 }
 
 #[async_trait]

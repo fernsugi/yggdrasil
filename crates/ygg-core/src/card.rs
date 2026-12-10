@@ -28,6 +28,17 @@ pub enum CardKind {
     Info,
 }
 
+impl CardKind {
+    /// The kind as lowercase text.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Decision => "decision",
+            Self::Change => "change",
+            Self::Info => "info",
+        }
+    }
+}
+
 /// The state of a card in the tree. Git is the source of truth for it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -145,7 +156,10 @@ impl CardContent {
 
     /// Keys of the stored source documents this card links to.
     pub fn source_keys(&self) -> impl Iterator<Item = &str> {
-        self.links.iter().filter(|l| l.kind == "source").map(|l| l.target.as_str())
+        self.links
+            .iter()
+            .filter(|l| l.kind == "source")
+            .map(|l| l.target.as_str())
     }
 }
 
@@ -204,9 +218,13 @@ impl Pointer {
         if let Some(note) = &self.note {
             let ok = !note.is_empty()
                 && note.len() <= 40
-                && note.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+                && note
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
             if !ok {
-                return Err(Error::invalid(format!("pointer note must be a short code: {note:?}")));
+                return Err(Error::invalid(format!(
+                    "pointer note must be a short code: {note:?}"
+                )));
             }
         }
         if self.supersedes.contains(&self.id) || self.conflicts_with.contains(&self.id) {
@@ -249,7 +267,14 @@ pub struct CardVersion {
 impl CardVersion {
     /// A new staged version.
     pub fn staged(content: CardContent, embedding: Vec<f32>, at: DateTime<Utc>) -> Self {
-        Self { hash: content.hash(), content, embedding, state: VersionState::Staged, pr: None, staged_at: at }
+        Self {
+            hash: content.hash(),
+            content,
+            embedding,
+            state: VersionState::Staged,
+            pr: None,
+            staged_at: at,
+        }
     }
 }
 
@@ -313,8 +338,13 @@ mod tests {
             context: Some("payments weekly meeting".into()),
             owner: "payments-team".into(),
             people: vec!["emp-2".into(), "emp-1".into(), "emp-2".into()],
-            links: vec![Link::source("slack:1"), Link::new("github", "payments/pull/4821")],
-            created: DateTime::parse_from_rfc3339("2026-12-03T10:00:00Z").unwrap().with_timezone(&Utc),
+            links: vec![
+                Link::source("slack:1"),
+                Link::new("github", "payments/pull/4821"),
+            ],
+            created: DateTime::parse_from_rfc3339("2026-12-03T10:00:00Z")
+                .unwrap()
+                .with_timezone(&Utc),
         }
     }
 
@@ -329,7 +359,9 @@ mod tests {
 
     #[test]
     fn normalized_cleans_and_checks() {
-        let c = content("  Timeout   30s to 10s ", " Timeout is 10s. ").normalized().unwrap();
+        let c = content("  Timeout   30s to 10s ", " Timeout is 10s. ")
+            .normalized()
+            .unwrap();
         assert_eq!(c.title, "Timeout 30s to 10s");
         assert_eq!(c.people, ["emp-1", "emp-2"]);
         assert_eq!(c.source_keys().collect::<Vec<_>>(), ["slack:1"]);

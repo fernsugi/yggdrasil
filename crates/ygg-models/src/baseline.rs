@@ -6,15 +6,19 @@ use async_trait::async_trait;
 use regex::Regex;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
+use ygg_core::Result;
 use ygg_core::card::{CardContent, CardKind, Draft, DraftStatus};
 use ygg_core::event::{Event, EventKind};
-use ygg_core::math::{cosine, normalize};
-use ygg_core::ports::{Answer, Brief, Comparison, Decider, Embedder, Question, Relation, Verdict, Writer};
-use ygg_core::text::{contains_phrase, estimate_tokens, sentences, terms, truncate_chars, truncate_tokens};
-use ygg_core::Result;
+use ygg_core::math::normalize;
+use ygg_core::ports::{
+    Answer, Brief, Comparison, Decider, Embedder, Question, Relation, Verdict, Writer,
+};
+use ygg_core::text::{
+    contains_phrase, estimate_tokens, sentences, terms, truncate_chars, truncate_tokens,
+};
 
 /// Vector length of the baseline embedder.
-pub const HASH_DIM: usize = 384;
+pub const HASH_DIM: usize = 1024;
 
 fn fnv1a(bytes: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -25,24 +29,79 @@ fn fnv1a(bytes: &[u8]) -> u64 {
     h
 }
 
-/// Embed one text by hashing its terms into a fixed-size vector.
-pub fn hash_embed(text: &str) -> Vec<f32> {
+/// Very common words that say nothing about the topic. This small list only
+/// serves the baseline; real embedding models need no such list.
+const COMMON_WORDS: &[&str] = &[
+    // English
+    "the", "and", "for", "that", "this", "with", "from", "are", "was", "were", "will", "would",
+    "should", "could", "has", "have", "had", "not", "but", "all", "any", "can", "our", "their",
+    "they", "them", "its", "his", "her", "you", "your", "about", "into", "than", "then", "there",
+    "these", "those", "which", "what", "when", "where", "who", "why", "how", "also", "because",
+    "since", "now", "new", "due", "per", "via", "been", "being", "does", "did", "let", "may",
+    "must", "shall", "after", "before", "over", "decided", "agreed", "decision", "agree", "decide",
+    "team", "fyi", // Spanish, French, German, Portuguese
+    "que", "los", "las", "una", "por", "para", "con", "del", "porque", "les", "des", "une", "pour",
+    "avec", "dans", "que", "est", "sur", "pas", "der", "die", "das", "und", "ist", "nicht", "mit",
+    "den", "dem", "ein", "eine", "wir", "weil", "uma", "com", "não", "nos", "dos", "das",
+];
+
+/// The weighted terms of a text: term -> weight.
+pub fn weighted_terms(text: &str) -> BTreeMap<String, f32> {
     let mut counts: BTreeMap<String, f32> = BTreeMap::new();
     for t in terms(text) {
         *counts.entry(t).or_default() += 1.0;
     }
+    counts
+        .into_iter()
+        .map(|(term, tf)| {
+            let w = term_weight(&term) * (1.0 + tf.ln());
+            (term, w)
+        })
+        .collect()
+}
+
+/// Exact cosine similarity of two weighted term maps (no hashing).
+pub fn overlap(a: &BTreeMap<String, f32>, b: &BTreeMap<String, f32>) -> f32 {
+    let dot: f32 = a.iter().filter_map(|(k, x)| b.get(k).map(|y| x * y)).sum();
+    let norm = |m: &BTreeMap<String, f32>| m.values().map(|x| x * x).sum::<f32>().sqrt();
+    let (na, nb) = (norm(a), norm(b));
+    if na == 0.0 || nb == 0.0 {
+        0.0
+    } else {
+        dot / (na * nb)
+    }
+}
+
+/// Embed one text by hashing its terms into a fixed-size vector.
+pub fn hash_embed(text: &str) -> Vec<f32> {
     let mut v = vec![0f32; HASH_DIM];
-    for (term, tf) in counts {
-        let chars = term.chars().count();
-        // Very short spaced-script words carry little meaning ("a", "to", "of").
-        let weight = if chars <= 2 && term.is_ascii() { 0.25 } else { 1.0 };
+    for (term, weight) in weighted_terms(text) {
         let h = fnv1a(term.as_bytes());
         let idx = (h % HASH_DIM as u64) as usize;
         let sign = if (h >> 63) == 0 { 1.0 } else { -1.0 };
-        v[idx] += sign * weight * (1.0 + tf.ln());
+        v[idx] += sign * weight;
     }
     normalize(&mut v);
     v
+}
+
+fn term_weight(term: &str) -> f32 {
+    let chars = term.chars().count();
+    // Short words and very common words carry little meaning. A single
+    // character of an unspaced script counts less than a pair.
+    if COMMON_WORDS.contains(&term) {
+        0.05
+    } else if term.is_ascii() {
+        match chars {
+            0..=2 if term.chars().any(|c| c.is_ascii_digit()) => 1.0,
+            0..=2 => 0.1,
+            _ => 1.0,
+        }
+    } else if chars == 1 {
+        0.3
+    } else {
+        1.0
+    }
 }
 
 /// An embedder that hashes words. It finds texts that share words, in any
@@ -60,6 +119,9 @@ impl Embedder for HashEmbedder {
     }
     fn duplicate_threshold(&self) -> f32 {
         0.45
+    }
+    fn relevance_floor(&self) -> f32 {
+        0.12
     }
     async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
         Ok(texts.iter().map(|t| hash_embed(t)).collect())
@@ -79,21 +141,28 @@ impl Decider for BaselineDecider {
         false
     }
     async fn decide(&self, state: &str, questions: &[Question]) -> Result<Vec<Answer>> {
-        let s = hash_embed(state);
+        let s = weighted_terms(state);
         Ok(questions
             .iter()
             .map(|q| {
                 let yes_no = q.options.len() == 2 && q.options[0] == "yes" && q.options[1] == "no";
                 let probs = if yes_no {
                     // Overlap between the state and the question itself.
-                    let sim = cosine(&s, &hash_embed(&q.prompt)).max(0.0);
+                    let sim = overlap(&s, &weighted_terms(&q.prompt));
                     let p = 1.0 / (1.0 + (-(sim - 0.22) * 22.0).exp());
                     vec![p, 1.0 - p]
                 } else {
-                    let sims: Vec<f32> = q.options.iter().map(|o| cosine(&s, &hash_embed(o)).max(0.0)).collect();
+                    let sims: Vec<f32> = q
+                        .options
+                        .iter()
+                        .map(|o| overlap(&s, &weighted_terms(o)))
+                        .collect();
                     softmax(&sims, 14.0)
                 };
-                Answer { id: q.id.clone(), probs }
+                Answer {
+                    id: q.id.clone(),
+                    probs,
+                }
             })
             .collect())
     }
@@ -101,34 +170,150 @@ impl Decider for BaselineDecider {
 
 fn softmax(scores: &[f32], temperature: f32) -> Vec<f32> {
     let max = scores.iter().copied().fold(f32::MIN, f32::max);
-    let exps: Vec<f32> = scores.iter().map(|s| ((s - max) * temperature).exp()).collect();
+    let exps: Vec<f32> = scores
+        .iter()
+        .map(|s| ((s - max) * temperature).exp())
+        .collect();
     let sum: f32 = exps.iter().sum();
     exps.iter().map(|e| e / sum).collect()
 }
 
 const DECIDED: &[&str] = &[
-    "decided", "agreed", "we will", "we'll", "approved", "going with", "the decision", "resolved to", "signed off",
-    "we chose", "will switch", "will use", "will move", "is now", "are now", "set to", "changed to", "switched to",
-    "migrated to", "we adopt", "決定", "決めた", "決めました", "決まり", "合意", "承認", "することにし", "することにな", "採用",
-    "决定", "同意", "批准", "采用", "確定", "결정", "합의", "승인", "decidimos", "acordamos", "aprobado", "se decidió",
-    "beschlossen", "entschieden", "vereinbart", "genehmigt", "décidé", "convenu", "approuvé", "validé", "acordado",
+    "decided",
+    "agreed",
+    "we will",
+    "we'll",
+    "approved",
+    "going with",
+    "the decision",
+    "resolved to",
+    "signed off",
+    "we chose",
+    "will switch",
+    "will use",
+    "will move",
+    "is now",
+    "are now",
+    "set to",
+    "changed to",
+    "switched to",
+    "migrated to",
+    "we adopt",
+    "決定",
+    "決めた",
+    "決めました",
+    "決まり",
+    "合意",
+    "承認",
+    "することにし",
+    "することにな",
+    "採用",
+    "决定",
+    "同意",
+    "批准",
+    "采用",
+    "確定",
+    "결정",
+    "합의",
+    "승인",
+    "decidimos",
+    "acordamos",
+    "aprobado",
+    "se decidió",
+    "beschlossen",
+    "entschieden",
+    "vereinbart",
+    "genehmigt",
+    "décidé",
+    "convenu",
+    "approuvé",
+    "validé",
+    "acordado",
     "aprovado",
 ];
 const PROPOSED: &[&str] = &[
-    "propose", "proposal", "suggest", "maybe we should", "should we", "we should consider", "could we", "what if",
-    "提案", "検討", "建议", "考虑", "제안", "propongo", "sugiero", "vorschlag", "schlage vor", "je propose", "suggère",
-    "proponho", "sugiro",
+    "propose",
+    "proposal",
+    "suggest",
+    "maybe we should",
+    "should we",
+    "we should consider",
+    "could we",
+    "what if",
+    "提案",
+    "検討",
+    "建议",
+    "考虑",
+    "제안",
+    "propongo",
+    "sugiero",
+    "vorschlag",
+    "schlage vor",
+    "je propose",
+    "suggère",
+    "proponho",
+    "sugiro",
 ];
 const WHY: &[&str] = &[
-    "because", "since", "due to", "so that", "the reason", "in order to", "as a result of", "after the", "ため",
-    "ので", "理由", "因为", "由于", "때문", "porque", "debido a", "weil", "wegen", "parce que", "à cause de",
+    "because",
+    "since",
+    "due to",
+    "so that",
+    "the reason",
+    "in order to",
+    "as a result of",
+    "after the",
+    "ため",
+    "ので",
+    "理由",
+    "因为",
+    "由于",
+    "때문",
+    "porque",
+    "debido a",
+    "weil",
+    "wegen",
+    "parce que",
+    "à cause de",
 ];
 const CHANGE: &[&str] = &[
-    "change", "changed", "instead", "no longer", "revert", "replace", "replaced", "switch", "now", "from now on",
-    "→", "->", "変更", "代わり", "改为", "更改", "변경", "cambiar", "cambiamos", "ändern", "geändert", "remplacer",
+    "change",
+    "changed",
+    "instead",
+    "no longer",
+    "revert",
+    "replace",
+    "replaced",
+    "switch",
+    "now",
+    "from now on",
+    "→",
+    "->",
+    "変更",
+    "代わり",
+    "改为",
+    "更改",
+    "변경",
+    "cambiar",
+    "cambiamos",
+    "ändern",
+    "geändert",
+    "remplacer",
     "mudar",
 ];
-const NEGATION: &[&str] = &["not", "no longer", "don't", "won't", "never", "しない", "ません", "不", "nicht", "kein", "ne pas"];
+const NEGATION: &[&str] = &[
+    "not",
+    "no longer",
+    "don't",
+    "won't",
+    "never",
+    "しない",
+    "ません",
+    "不",
+    "nicht",
+    "kein",
+    "ne pas",
+];
 
 fn has_any(lower: &str, list: &[&str]) -> bool {
     list.iter().any(|m| contains_phrase(lower, m))
@@ -142,10 +327,17 @@ fn split_why(sentence: &str) -> (String, String) {
     if lower.len() == sentence.len() {
         let cut = WHY
             .iter()
-            .filter_map(|m| lower.find(m).filter(|&i| i > 0 && contains_phrase(&lower[i..], m) && sentence.is_char_boundary(i)))
+            .filter_map(|m| {
+                lower.find(m).filter(|&i| {
+                    i > 0 && contains_phrase(&lower[i..], m) && sentence.is_char_boundary(i)
+                })
+            })
             .min();
         if let Some(i) = cut {
-            return (sentence[..i].trim().trim_end_matches(',').to_string(), sentence[i..].trim().to_string());
+            return (
+                sentence[..i].trim().trim_end_matches(',').to_string(),
+                sentence[i..].trim().to_string(),
+            );
         }
     }
     (sentence.trim().to_string(), String::new())
@@ -156,7 +348,10 @@ static VALUE_TOKEN: LazyLock<Regex> =
 
 /// Numbers with their units, for example `10s`, `30 %`, `2026`.
 fn value_tokens(text: &str) -> BTreeSet<String> {
-    VALUE_TOKEN.find_iter(text).map(|m| m.as_str().replace(' ', "").to_lowercase()).collect()
+    VALUE_TOKEN
+        .find_iter(text)
+        .map(|m| m.as_str().replace(' ', "").to_lowercase())
+        .collect()
 }
 
 /// A writer that uses marker words and word overlap. It cannot rephrase;
@@ -172,7 +367,9 @@ impl BaselineWriter {
             .title
             .clone()
             .or_else(|| event.title.clone())
-            .unwrap_or_else(|| truncate_chars(sentences(&what).first().copied().unwrap_or(&what), 90));
+            .unwrap_or_else(|| {
+                truncate_chars(sentences(&what).first().copied().unwrap_or(&what), 90)
+            });
         Some(Draft {
             kind: h.kind.unwrap_or_default(),
             title,
@@ -220,11 +417,19 @@ impl Writer for BaselineWriter {
                     i += 1;
                 }
                 drafts.push(Draft {
-                    kind: if event.kind == EventKind::Code { CardKind::Change } else { CardKind::Decision },
+                    kind: if event.kind == EventKind::Code {
+                        CardKind::Change
+                    } else {
+                        CardKind::Decision
+                    },
                     title: truncate_chars(&what, 90),
                     what,
                     why,
-                    status: if decided { DraftStatus::Decided } else { DraftStatus::Proposed },
+                    status: if decided {
+                        DraftStatus::Decided
+                    } else {
+                        DraftStatus::Proposed
+                    },
                     decided: decided.then(|| event.time.date_naive()),
                     context: event.title.clone(),
                     owner: None,
@@ -241,7 +446,11 @@ impl Writer for BaselineWriter {
                 .clone()
                 .unwrap_or_else(|| truncate_chars(all.first().copied().unwrap_or(body), 90));
             drafts.push(Draft {
-                kind: if event.kind == EventKind::Code { CardKind::Change } else { CardKind::Info },
+                kind: if event.kind == EventKind::Code {
+                    CardKind::Change
+                } else {
+                    CardKind::Info
+                },
                 title,
                 what: truncate_chars(body, 1200),
                 why: String::new(),
@@ -256,7 +465,10 @@ impl Writer for BaselineWriter {
     }
 
     async fn compare(&self, existing: &CardContent, new: &CardContent) -> Result<Comparison> {
-        let sim = cosine(&hash_embed(&existing.search_text()), &hash_embed(&new.search_text()));
+        let sim = overlap(
+            &weighted_terms(&existing.search_text()),
+            &weighted_terms(&new.search_text()),
+        );
         let (old_vals, new_vals) = (value_tokens(&existing.what), value_tokens(&new.what));
         let (old_low, new_low) = (existing.what.to_lowercase(), new.what.to_lowercase());
         let negation_differs = has_any(&old_low, NEGATION) != has_any(&new_low, NEGATION);
@@ -275,7 +487,11 @@ impl Writer for BaselineWriter {
             rationale: format!(
                 "word overlap {sim:.2}; values {}; negation {}",
                 if values_differ { "differ" } else { "match" },
-                if negation_differs { "differs" } else { "matches" }
+                if negation_differs {
+                    "differs"
+                } else {
+                    "matches"
+                }
             ),
         })
     }
@@ -292,40 +508,71 @@ impl Writer for BaselineWriter {
                 issues.push(format!("value {v:?} is not in the sources"));
             }
         }
-        let claim: Vec<String> = terms(&card.what).into_iter().filter(|t| t.chars().count() >= 4 || !t.is_ascii()).collect();
+        let claim: Vec<String> = terms(&card.what)
+            .into_iter()
+            .filter(|t| t.chars().count() >= 4 || !t.is_ascii())
+            .collect();
         if !claim.is_empty() {
             let found = claim.iter().filter(|t| hay_terms.contains(*t)).count();
             if (found as f32) < 0.6 * claim.len() as f32 {
-                issues.push(format!("only {found} of {} claim words are in the sources", claim.len()));
+                issues.push(format!(
+                    "only {found} of {} claim words are in the sources",
+                    claim.len()
+                ));
             }
         }
-        Ok(Verdict { ok: issues.is_empty(), issues })
+        Ok(Verdict {
+            ok: issues.is_empty(),
+            issues,
+        })
     }
 
-    async fn summarize(&self, current_title: Option<&str>, children: &[Brief], max_tokens: usize) -> Result<Brief> {
+    async fn summarize(
+        &self,
+        current_title: Option<&str>,
+        children: &[Brief],
+        max_tokens: usize,
+    ) -> Result<Brief> {
         let title = match current_title {
             Some(t) if !t.trim().is_empty() => t.to_string(),
             _ => {
                 // The two most frequent longer words of the child titles.
                 let mut freq: BTreeMap<String, usize> = BTreeMap::new();
                 for c in children {
-                    for t in terms(&c.title).into_iter().filter(|t| t.chars().count() >= 4 || !t.is_ascii()) {
+                    for t in terms(&c.title)
+                        .into_iter()
+                        .filter(|t| t.chars().count() >= 4 || !t.is_ascii())
+                    {
                         *freq.entry(t).or_default() += 1;
                     }
                 }
                 let mut top: Vec<(String, usize)> = freq.into_iter().collect();
                 top.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
                 let words: Vec<String> = top.into_iter().take(2).map(|(w, _)| w).collect();
-                if words.is_empty() { "Group".to_string() } else { words.join(" / ") }
+                if words.is_empty() {
+                    "Group".to_string()
+                } else {
+                    words.join(" / ")
+                }
             }
         };
-        let joined = children.iter().map(|c| c.title.as_str()).collect::<Vec<_>>().join("; ");
+        let joined = children
+            .iter()
+            .map(|c| c.title.as_str())
+            .collect::<Vec<_>>()
+            .join("; ");
         let mut summary = truncate_tokens(&joined, max_tokens);
         while estimate_tokens(&summary) > max_tokens {
-            let shorter: String = summary.chars().take(summary.chars().count().saturating_sub(8)).collect();
+            let shorter: String = summary
+                .chars()
+                .take(summary.chars().count().saturating_sub(8))
+                .collect();
             summary = shorter;
         }
-        Ok(Brief { title: truncate_chars(&title, 100), summary })
+        Ok(Brief {
+            title: truncate_chars(&title, 100),
+            summary,
+        })
     }
 
     async fn review_change(&self, _description: &str) -> Result<Verdict> {
@@ -340,6 +587,7 @@ mod tests {
     use chrono::{NaiveDate, Utc};
     use ygg_core::event::{Hints, Link};
     use ygg_core::ids::CardId;
+    use ygg_core::math::cosine;
 
     fn event(content: &str) -> Event {
         Event {
@@ -398,17 +646,41 @@ mod tests {
         let q = Question::choice(
             "branch",
             "Which branch fits?",
-            vec!["Engineering: code, infrastructure, APIs and outages".into(), "Finance: budget, invoices and vendors".into()],
+            vec![
+                "Engineering: code, infrastructure, APIs and outages".into(),
+                "Finance: budget, invoices and vendors".into(),
+            ],
         );
-        let a = BaselineDecider.decide("The payment API had an outage, so we change the timeout", &[q.clone()]).await.unwrap();
+        let a = BaselineDecider
+            .decide(
+                "The payment API had an outage, so we change the timeout",
+                &[q.clone()],
+            )
+            .await
+            .unwrap();
         assert_eq!(a[0].best().0, 0);
-        let b = BaselineDecider.decide("New vendor invoices need budget approval", &[q]).await.unwrap();
+        let b = BaselineDecider
+            .decide("New vendor invoices need budget approval", &[q])
+            .await
+            .unwrap();
         assert_eq!(b[0].best().0, 1);
         assert!((a[0].probs.iter().sum::<f32>() - 1.0).abs() < 1e-4);
 
-        let yn = Question::yes_no("insider", "Does the text discuss a merger, an acquisition or unannounced earnings?");
-        let hot = BaselineDecider.decide("The merger and the acquisition of the unannounced target", &[yn.clone()]).await.unwrap();
-        let cold = BaselineDecider.decide("We set the payment API timeout to 10s", &[yn]).await.unwrap();
+        let yn = Question::yes_no(
+            "insider",
+            "Does the text discuss a merger, an acquisition or unannounced earnings?",
+        );
+        let hot = BaselineDecider
+            .decide(
+                "The merger and the acquisition of the unannounced target",
+                &[yn.clone()],
+            )
+            .await
+            .unwrap();
+        let cold = BaselineDecider
+            .decide("We set the payment API timeout to 10s", &[yn])
+            .await
+            .unwrap();
         assert!(hot[0].yes() > 0.5, "{}", hot[0].yes());
         assert!(cold[0].yes() < 0.2, "{}", cold[0].yes());
     }
@@ -427,7 +699,9 @@ mod tests {
         assert_eq!(d[1].status, DraftStatus::Proposed);
         assert!(d[1].decided.is_none());
 
-        let ja = event("決済APIのタイムアウトを10秒に変更することを決定しました。理由は12月1日の障害です。");
+        let ja = event(
+            "決済APIのタイムアウトを10秒に変更することを決定しました。理由は12月1日の障害です。",
+        );
         let d = BaselineWriter.extract(&ja).await.unwrap();
         assert_eq!(d.len(), 1);
         assert!(d[0].why.contains("理由"));
@@ -452,7 +726,10 @@ mod tests {
             ..Default::default()
         });
         let d = BaselineWriter.extract(&e).await.unwrap();
-        assert_eq!((d.len(), d[0].title.as_str(), d[0].why.as_str()), (1, "Timeout 30s to 10s", "Outage on 12/1."));
+        assert_eq!(
+            (d.len(), d[0].title.as_str(), d[0].why.as_str()),
+            (1, "Timeout 30s to 10s", "Outage on 12/1.")
+        );
     }
 
     #[tokio::test]
@@ -462,11 +739,26 @@ mod tests {
         let same = card("payments-team", "We set the payment API timeout to 10s");
         let update = card("payments-team", "The payment API timeout is 15s");
         let conflict = card("platform-team", "The payment API timeout is 60s");
-        let other = card("facilities", "The office moves to the new building in March");
-        assert_eq!(w.compare(&base, &same).await.unwrap().relation, Relation::Same);
-        assert_eq!(w.compare(&base, &update).await.unwrap().relation, Relation::Update);
-        assert_eq!(w.compare(&base, &conflict).await.unwrap().relation, Relation::Conflict);
-        assert_eq!(w.compare(&base, &other).await.unwrap().relation, Relation::Different);
+        let other = card(
+            "facilities",
+            "The office moves to the new building in March",
+        );
+        assert_eq!(
+            w.compare(&base, &same).await.unwrap().relation,
+            Relation::Same
+        );
+        assert_eq!(
+            w.compare(&base, &update).await.unwrap().relation,
+            Relation::Update
+        );
+        assert_eq!(
+            w.compare(&base, &conflict).await.unwrap().relation,
+            Relation::Conflict
+        );
+        assert_eq!(
+            w.compare(&base, &other).await.unwrap().relation,
+            Relation::Different
+        );
     }
 
     #[tokio::test]
@@ -485,12 +777,22 @@ mod tests {
     #[tokio::test]
     async fn summarize_respects_the_token_limit() {
         let kids: Vec<Brief> = (0..40)
-            .map(|i| Brief { title: format!("Payment timeout decision number {i}"), summary: String::new() })
+            .map(|i| Brief {
+                title: format!("Payment timeout decision number {i}"),
+                summary: String::new(),
+            })
             .collect();
         let b = BaselineWriter.summarize(None, &kids, 100).await.unwrap();
         assert!(estimate_tokens(&b.summary) <= 100);
-        assert!(b.title.contains("payment") || b.title.contains("timeout") || b.title.contains("decision"));
-        let named = BaselineWriter.summarize(Some("Payments"), &kids, 100).await.unwrap();
+        assert!(
+            b.title.contains("payment")
+                || b.title.contains("timeout")
+                || b.title.contains("decision")
+        );
+        let named = BaselineWriter
+            .summarize(Some("Payments"), &kids, 100)
+            .await
+            .unwrap();
         assert_eq!(named.title, "Payments");
     }
 }

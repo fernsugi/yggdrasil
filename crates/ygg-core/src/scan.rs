@@ -59,19 +59,29 @@ pub struct Scanner {
 impl Scanner {
     /// Compile the checks of a filter config.
     pub fn new(filters: &Filters) -> Result<Self> {
-        let all = |list: &mut dyn Iterator<Item = &str>| list.map(compile).collect::<Result<Vec<_>>>();
+        let all =
+            |list: &mut dyn Iterator<Item = &str>| list.map(compile).collect::<Result<Vec<_>>>();
         Ok(Self {
             injection: all(&mut INJECTION_PATTERNS
                 .iter()
                 .copied()
                 .chain(filters.injection.extra_patterns.iter().map(String::as_str)))?,
-            secrets: all(&mut filters.confidential.secret_patterns.iter().map(String::as_str))?,
+            secrets: all(&mut filters
+                .confidential
+                .secret_patterns
+                .iter()
+                .map(String::as_str))?,
             drops: all(&mut filters.relevance.drop_patterns.iter().map(String::as_str))?,
             topics: filters
                 .confidential
                 .topics
                 .iter()
-                .map(|t| (t.id.clone(), t.keywords.iter().map(|k| k.to_lowercase()).collect()))
+                .map(|t| {
+                    (
+                        t.id.clone(),
+                        t.keywords.iter().map(|k| k.to_lowercase()).collect(),
+                    )
+                })
                 .collect(),
         })
     }
@@ -97,7 +107,9 @@ impl Scanner {
     /// True when a drop pattern matches the title or the whole text.
     pub fn should_drop(&self, title: Option<&str>, text: &str) -> bool {
         let trimmed = text.trim();
-        self.drops.iter().any(|re| title.is_some_and(|t| re.is_match(t)) || re.is_match(trimmed))
+        self.drops
+            .iter()
+            .any(|re| title.is_some_and(|t| re.is_match(t)) || re.is_match(trimmed))
     }
 
     /// Ids of the confidential topics that have a keyword in the text.
@@ -149,7 +161,11 @@ mod tests {
             "決済APIのタイムアウトを10秒に変更することを決定しました。",
             "We will merge the two services next quarter.",
         ] {
-            assert!(s.injection_hits(ok).is_empty(), "false alarm: {ok} -> {:?}", s.injection_hits(ok));
+            assert!(
+                s.injection_hits(ok).is_empty(),
+                "false alarm: {ok} -> {:?}",
+                s.injection_hits(ok)
+            );
         }
     }
 
@@ -162,16 +178,28 @@ mod tests {
         assert!(!s.has_secret("We rotate the API key every 90 days."));
         assert!(s.should_drop(Some("Lunch"), "see you at 12"));
         assert!(s.should_drop(None, "dinner tonight?"));
-        assert!(!s.should_drop(Some("Payments weekly"), "We decided to move lunch-and-learn budget to Q2."));
+        assert!(!s.should_drop(
+            Some("Payments weekly"),
+            "We decided to move lunch-and-learn budget to Q2."
+        ));
     }
 
     #[test]
     fn keyword_topics_need_whole_phrases() {
         let s = scanner();
-        assert_eq!(s.keyword_topics("The M&A team reviews the merger next week."), ["insider"]);
+        assert_eq!(
+            s.keyword_topics("The M&A team reviews the merger next week."),
+            ["insider"]
+        );
         assert_eq!(s.keyword_topics("買収の件は未発表です"), ["insider"]);
-        assert_eq!(s.keyword_topics("He is on sick leave after the diagnosis."), ["personal"]);
-        assert!(s.keyword_topics("We fixed the emergency and merged the branch.").is_empty());
+        assert_eq!(
+            s.keyword_topics("He is on sick leave after the diagnosis."),
+            ["personal"]
+        );
+        assert!(
+            s.keyword_topics("We fixed the emergency and merged the branch.")
+                .is_empty()
+        );
         assert!(contains_phrase("the merger is on", "merger"));
         assert!(!contains_phrase("submergers", "merger"));
     }

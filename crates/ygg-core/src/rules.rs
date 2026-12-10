@@ -62,13 +62,29 @@ pub type Facts = BTreeMap<String, Value>;
 pub fn known_facts() -> Facts {
     let mut f = Facts::new();
     for name in [
-        "cards_added", "cards_changed", "updates", "status_changes", "duplicates", "conflicts",
-        "deletions", "quarantines", "cards_moved", "nodes_added", "nodes_changed", "nodes_removed",
+        "cards_added",
+        "cards_changed",
+        "updates",
+        "status_changes",
+        "duplicates",
+        "conflicts",
+        "deletions",
+        "quarantines",
+        "cards_moved",
+        "nodes_added",
+        "nodes_changed",
+        "nodes_removed",
         "author_cards_7d",
     ] {
         f.insert(name.into(), Value::Num(0.0));
     }
-    for name in ["config_changed", "top_level_changed", "injection_suspected", "strict", "unverified"] {
+    for name in [
+        "config_changed",
+        "top_level_changed",
+        "injection_suspected",
+        "strict",
+        "unverified",
+    ] {
         f.insert(name.into(), Value::Bool(false));
     }
     f.insert("source_trust".into(), Value::Num(1.0));
@@ -109,7 +125,9 @@ fn lex(src: &str) -> Result<Vec<Tok>> {
                 match chars.get(i) {
                     Some(&q) if q == c => break,
                     Some(&ch) => s.push(ch),
-                    None => return Err(Error::invalid(format!("rule {src:?}: text is not closed"))),
+                    None => {
+                        return Err(Error::invalid(format!("rule {src:?}: text is not closed")));
+                    }
                 }
                 i += 1;
             }
@@ -121,7 +139,9 @@ fn lex(src: &str) -> Result<Vec<Tok>> {
                 i += 1;
             }
             let text: String = chars[start..i].iter().collect();
-            let n = text.parse().map_err(|_| Error::invalid(format!("rule {src:?}: bad number {text:?}")))?;
+            let n = text
+                .parse()
+                .map_err(|_| Error::invalid(format!("rule {src:?}: bad number {text:?}")))?;
             out.push(Tok::Num(n));
         } else if c.is_ascii_alphabetic() || c == '_' {
             let start = i;
@@ -137,7 +157,9 @@ fn lex(src: &str) -> Result<Vec<Tok>> {
             });
         } else {
             let two: String = chars[i..chars.len().min(i + 2)].iter().collect();
-            let op = ["==", "!=", ">=", "<=", "&&", "||"].into_iter().find(|o| *o == two);
+            let op = ["==", "!=", ">=", "<=", "&&", "||"]
+                .into_iter()
+                .find(|o| *o == two);
             if let Some(op) = op {
                 out.push(Tok::Op(op));
                 i += 2;
@@ -145,7 +167,9 @@ fn lex(src: &str) -> Result<Vec<Tok>> {
                 out.push(Tok::Op(op));
                 i += 1;
             } else {
-                return Err(Error::invalid(format!("rule {src:?}: unexpected character {c:?}")));
+                return Err(Error::invalid(format!(
+                    "rule {src:?}: unexpected character {c:?}"
+                )));
             }
         }
     }
@@ -218,7 +242,10 @@ impl Parser<'_> {
         Ok(left)
     }
     fn term(&mut self) -> Result<Node> {
-        let tok = self.peek().cloned().ok_or_else(|| self.err("ends too early"))?;
+        let tok = self
+            .peek()
+            .cloned()
+            .ok_or_else(|| self.err("ends too early"))?;
         self.pos += 1;
         match tok {
             Tok::Num(n) => Ok(Node::Lit(Value::Num(n))),
@@ -244,12 +271,19 @@ impl Parser<'_> {
 impl Expr {
     /// Parse a condition.
     pub fn parse(src: &str) -> Result<Self> {
-        let mut p = Parser { src, toks: lex(src)?, pos: 0 };
+        let mut p = Parser {
+            src,
+            toks: lex(src)?,
+            pos: 0,
+        };
         let root = p.or()?;
         if p.pos != p.toks.len() {
             return Err(p.err("extra text after the condition"));
         }
-        Ok(Self { src: src.to_string(), root })
+        Ok(Self {
+            src: src.to_string(),
+            root,
+        })
     }
 
     /// The source text.
@@ -259,9 +293,14 @@ impl Expr {
 
     /// Evaluate against facts. A condition must give true or false.
     pub fn eval(&self, facts: &Facts) -> Result<bool> {
-        match eval(&self.root, facts).map_err(|e| Error::invalid(format!("rule {:?}: {e}", self.src)))? {
+        match eval(&self.root, facts)
+            .map_err(|e| Error::invalid(format!("rule {:?}: {e}", self.src)))?
+        {
             Value::Bool(b) => Ok(b),
-            other => Err(Error::invalid(format!("rule {:?}: gives {other}, not true or false", self.src))),
+            other => Err(Error::invalid(format!(
+                "rule {:?}: gives {other}, not true or false",
+                self.src
+            ))),
         }
     }
 
@@ -274,7 +313,10 @@ impl Expr {
 fn eval(node: &Node, facts: &Facts) -> std::result::Result<Value, String> {
     Ok(match node {
         Node::Lit(v) => v.clone(),
-        Node::Fact(name) => facts.get(name).cloned().ok_or_else(|| format!("unknown fact {name:?}"))?,
+        Node::Fact(name) => facts
+            .get(name)
+            .cloned()
+            .ok_or_else(|| format!("unknown fact {name:?}"))?,
         Node::Not(inner) => match eval(inner, facts)? {
             Value::Bool(b) => Value::Bool(!b),
             other => return Err(format!("'!' needs true or false, got {other}")),
@@ -315,9 +357,24 @@ mod tests {
 
     #[test]
     fn design_log_examples() {
-        assert!(Expr::parse(r#"branch == "policy""#).unwrap().eval(&facts()).unwrap());
-        assert!(Expr::parse("cards_changed > 20").unwrap().eval(&facts()).unwrap());
-        assert!(!Expr::parse("cards_changed > 30").unwrap().eval(&facts()).unwrap());
+        assert!(
+            Expr::parse(r#"branch == "policy""#)
+                .unwrap()
+                .eval(&facts())
+                .unwrap()
+        );
+        assert!(
+            Expr::parse("cards_changed > 20")
+                .unwrap()
+                .eval(&facts())
+                .unwrap()
+        );
+        assert!(
+            !Expr::parse("cards_changed > 30")
+                .unwrap()
+                .eval(&facts())
+                .unwrap()
+        );
     }
 
     #[test]
@@ -342,6 +399,11 @@ mod tests {
         assert!(Expr::parse("card_changed > 2").unwrap().check().is_err());
         assert!(Expr::parse("branch > 2").unwrap().check().is_err());
         assert!(Expr::parse("cards_changed").unwrap().check().is_err());
-        assert!(Expr::parse("cards_changed > 2 && strict").unwrap().check().is_ok());
+        assert!(
+            Expr::parse("cards_changed > 2 && strict")
+                .unwrap()
+                .check()
+                .is_ok()
+        );
     }
 }

@@ -46,13 +46,17 @@ impl std::str::FromStr for Approver {
     type Err = Error;
     fn from_str(s: &str) -> Result<Self> {
         let name_ok = |n: &str| {
-            !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            !n.is_empty()
+                && n.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
         };
         match s.split_once(':') {
             None if s == "ai" => Ok(Self::Ai("main".into())),
             Some(("ai", n)) if name_ok(n) => Ok(Self::Ai(n.into())),
             Some(("human", g)) if name_ok(g) => Ok(Self::Human(g.into())),
-            _ => Err(Error::invalid(format!("bad approver {s:?}: use ai, ai:<name> or human:<group>"))),
+            _ => Err(Error::invalid(format!(
+                "bad approver {s:?}: use ai, ai:<name> or human:<group>"
+            ))),
         }
     }
 }
@@ -64,7 +68,9 @@ impl Serialize for Approver {
 }
 impl<'de> Deserialize<'de> for Approver {
     fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
-        String::deserialize(d)?.parse().map_err(serde::de::Error::custom)
+        String::deserialize(d)?
+            .parse()
+            .map_err(serde::de::Error::custom)
     }
 }
 
@@ -101,7 +107,9 @@ impl<'de> Deserialize<'de> for Require {
             Repr::Word(w) if w == "all" => Ok(Self::All),
             Repr::Word(w) if w == "any" => Ok(Self::Any),
             Repr::N(n) if n > 0 => Ok(Self::N(n)),
-            _ => Err(serde::de::Error::custom("require must be all, any or a number above 0")),
+            _ => Err(serde::de::Error::custom(
+                "require must be all, any or a number above 0",
+            )),
         }
     }
 }
@@ -176,7 +184,10 @@ pub struct Guard {
 }
 impl Default for Guard {
     fn default() -> Self {
-        Self { enabled: true, level: None }
+        Self {
+            enabled: true,
+            level: None,
+        }
     }
 }
 
@@ -227,13 +238,23 @@ impl Levels {
         if file.levels.is_empty() {
             return Err(Error::invalid("levels: at least one level is needed"));
         }
-        let order = if file.order.is_empty() { file.levels.keys().cloned().collect() } else { file.order.clone() };
+        let order = if file.order.is_empty() {
+            file.levels.keys().cloned().collect()
+        } else {
+            file.order.clone()
+        };
         let named: BTreeSet<&String> = order.iter().collect();
         if named.len() != order.len() || named != file.levels.keys().collect() {
-            return Err(Error::invalid("levels: `order` must list every level exactly once"));
+            return Err(Error::invalid(
+                "levels: `order` must list every level exactly once",
+            ));
         }
         let known = |name: &String| -> Result<()> {
-            if file.levels.contains_key(name) { Ok(()) } else { Err(Error::invalid(format!("levels: unknown level {name:?}"))) }
+            if file.levels.contains_key(name) {
+                Ok(())
+            } else {
+                Err(Error::invalid(format!("levels: unknown level {name:?}")))
+            }
         };
         if let Some(d) = &file.default {
             known(d)?;
@@ -247,12 +268,17 @@ impl Levels {
             }
             let unique: BTreeSet<&Approver> = spec.approve.iter().collect();
             if unique.len() != spec.approve.len() {
-                return Err(Error::invalid(format!("levels: {name} lists an approver twice")));
+                return Err(Error::invalid(format!(
+                    "levels: {name} lists an approver twice"
+                )));
             }
             if let Require::N(n) = spec.require
                 && n > spec.approve.len()
             {
-                return Err(Error::invalid(format!("levels: {name} requires {n} approvals but has {} approvers", spec.approve.len())));
+                return Err(Error::invalid(format!(
+                    "levels: {name} requires {n} approvals but has {} approvers",
+                    spec.approve.len()
+                )));
             }
         }
         let mut rules = Vec::new();
@@ -263,7 +289,10 @@ impl Levels {
                 known(t)?;
             }
             if r.then.is_some() == r.raise.is_some() {
-                return Err(Error::invalid(format!("levels: rule {:?} needs exactly one of `then` and `raise`", r.condition)));
+                return Err(Error::invalid(format!(
+                    "levels: rule {:?} needs exactly one of `then` and `raise`",
+                    r.condition
+                )));
             }
             rules.push((expr, r.then.clone(), r.raise.unwrap_or(0)));
         }
@@ -276,7 +305,10 @@ impl Levels {
     }
     /// Position of a level in the order. Unknown names count as the top level.
     pub fn rank(&self, level: &str) -> usize {
-        self.order.iter().position(|l| l == level).unwrap_or(self.order.len() - 1)
+        self.order
+            .iter()
+            .position(|l| l == level)
+            .unwrap_or(self.order.len() - 1)
     }
     /// The lowest level.
     pub fn lowest(&self) -> &str {
@@ -296,7 +328,10 @@ impl Levels {
     }
     /// The spec of a level. Unknown names give the top level.
     pub fn spec(&self, level: &str) -> &LevelSpec {
-        self.file.levels.get(level).unwrap_or_else(|| &self.file.levels[self.top()])
+        self.file
+            .levels
+            .get(level)
+            .unwrap_or_else(|| &self.file.levels[self.top()])
     }
     /// Hours before a waiting change moves up.
     pub fn escalate_after_hours(&self) -> u32 {
@@ -317,7 +352,12 @@ impl Levels {
 
     /// The level that the rules give to a change with these facts.
     pub fn evaluate(&self, facts: &Facts) -> Result<LevelDecision> {
-        let mut level = self.file.default.as_deref().unwrap_or(self.lowest()).to_string();
+        let mut level = self
+            .file
+            .default
+            .as_deref()
+            .unwrap_or(self.lowest())
+            .to_string();
         let mut reasons = Vec::new();
         let mut raise = 0usize;
         for (expr, then, steps) in &self.rules {
@@ -375,9 +415,23 @@ pub enum ApprovalState {
 
 /// Decide from the latest review of each approver.
 pub fn approval_state(spec: &LevelSpec, reviews: &[Review]) -> ApprovalState {
-    let latest = |a: &Approver| reviews.iter().rev().find(|r| &r.approver == a).map(|r| r.approve);
-    let yes = spec.approve.iter().filter(|a| latest(a) == Some(true)).count();
-    let no = spec.approve.iter().filter(|a| latest(a) == Some(false)).count();
+    let latest = |a: &Approver| {
+        reviews
+            .iter()
+            .rev()
+            .find(|r| &r.approver == a)
+            .map(|r| r.approve)
+    };
+    let yes = spec
+        .approve
+        .iter()
+        .filter(|a| latest(a) == Some(true))
+        .count();
+    let no = spec
+        .approve
+        .iter()
+        .filter(|a| latest(a) == Some(false))
+        .count();
     let total = spec.approve.len();
     let needed = match spec.require {
         Require::All => total,
@@ -389,7 +443,13 @@ pub fn approval_state(spec: &LevelSpec, reviews: &[Review]) -> ApprovalState {
     } else if total - no < needed {
         ApprovalState::Rejected
     } else {
-        ApprovalState::Pending(spec.approve.iter().filter(|a| latest(a).is_none()).cloned().collect())
+        ApprovalState::Pending(
+            spec.approve
+                .iter()
+                .filter(|a| latest(a).is_none())
+                .cloned()
+                .collect(),
+        )
     }
 }
 
@@ -468,13 +528,21 @@ impl Filters {
     pub fn parse(yaml: &str) -> Result<Self> {
         let f: Self = serde_yaml_ng::from_str(yaml)?;
         let unit = |name: &str, v: f32| {
-            if (0.0..=1.0).contains(&v) { Ok(()) } else { Err(Error::invalid(format!("filters: {name} must be between 0 and 1"))) }
+            if (0.0..=1.0).contains(&v) {
+                Ok(())
+            } else {
+                Err(Error::invalid(format!(
+                    "filters: {name} must be between 0 and 1"
+                )))
+            }
         };
         unit("confidential.hold_threshold", f.confidential.hold_threshold)?;
         unit("confidential.keyword_floor", f.confidential.keyword_floor)?;
         unit("relevance.drop_threshold", f.relevance.drop_threshold)?;
         if f.relevance.drop_threshold < 0.5 {
-            return Err(Error::invalid("filters: relevance.drop_threshold below 0.5 would drop items when the model is not sure"));
+            return Err(Error::invalid(
+                "filters: relevance.drop_threshold below 0.5 would drop items when the model is not sure",
+            ));
         }
         let patterns = f
             .confidential
@@ -483,12 +551,16 @@ impl Filters {
             .chain(&f.relevance.drop_patterns)
             .chain(&f.injection.extra_patterns);
         for p in patterns {
-            Regex::new(p).map_err(|e| Error::invalid(format!("filters: bad pattern {p:?}: {e}")))?;
+            Regex::new(p)
+                .map_err(|e| Error::invalid(format!("filters: bad pattern {p:?}: {e}")))?;
         }
         let mut ids = BTreeSet::new();
         for t in &f.confidential.topics {
             if !ids.insert(&t.id) || t.prompt.trim().is_empty() {
-                return Err(Error::invalid(format!("filters: topic {:?} is a duplicate or has no prompt", t.id)));
+                return Err(Error::invalid(format!(
+                    "filters: topic {:?} is a duplicate or has no prompt",
+                    t.id
+                )));
             }
         }
         Ok(f)
@@ -525,7 +597,9 @@ impl<'de> Deserialize<'de> for AutoF32 {
         match Repr::deserialize(d)? {
             Repr::Word(w) if w == "auto" => Ok(Self::Auto),
             Repr::V(v) if (0.0..=1.0).contains(&v) => Ok(Self::Value(v)),
-            _ => Err(serde::de::Error::custom("use auto or a number between 0 and 1")),
+            _ => Err(serde::de::Error::custom(
+                "use auto or a number between 0 and 1",
+            )),
         }
     }
 }
@@ -647,13 +721,23 @@ impl Settings {
         let s: Self = serde_yaml_ng::from_str(yaml)?;
         let t = &s.tree;
         if t.min_children < 1 || t.max_children < 2 * t.min_children {
-            return Err(Error::invalid("settings: tree.max_children must be at least 2 x tree.min_children"));
+            return Err(Error::invalid(
+                "settings: tree.max_children must be at least 2 x tree.min_children",
+            ));
         }
         if !(0.0..=1.0).contains(&s.audit.sample_rate) {
-            return Err(Error::invalid("settings: audit.sample_rate must be between 0 and 1"));
+            return Err(Error::invalid(
+                "settings: audit.sample_rate must be between 0 and 1",
+            ));
         }
-        if s.batch.max_events == 0 || s.dedup.max_candidates == 0 || s.find.results == 0 || s.find.beam == 0 {
-            return Err(Error::invalid("settings: batch.max_events, dedup.max_candidates, find.results and find.beam must be above 0"));
+        if s.batch.max_events == 0
+            || s.dedup.max_candidates == 0
+            || s.find.results == 0
+            || s.find.beam == 0
+        {
+            return Err(Error::invalid(
+                "settings: batch.max_events, dedup.max_candidates, find.results and find.beam must be above 0",
+            ));
         }
         Ok(s)
     }
@@ -716,22 +800,39 @@ impl Connectors {
     /// Parse and check a `connectors.yaml`.
     pub fn parse(yaml: &str) -> Result<Self> {
         let c: Self = serde_yaml_ng::from_str(yaml)?;
-        let hex_of = |s: &str, bytes: usize| s.len() == bytes * 2 && s.bytes().all(|b| b.is_ascii_hexdigit());
+        let hex_of = |s: &str, bytes: usize| {
+            s.len() == bytes * 2 && s.bytes().all(|b| b.is_ascii_hexdigit())
+        };
         let mut names = BTreeSet::new();
         for e in &c.connectors {
             let slug = !e.name.is_empty()
                 && e.name.len() <= 64
-                && e.name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.'));
+                && e.name.bytes().all(|b| {
+                    b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.')
+                });
             if !slug || !names.insert(&e.name) {
-                return Err(Error::invalid(format!("connectors: name {:?} is not a slug or is listed twice", e.name)));
+                return Err(Error::invalid(format!(
+                    "connectors: name {:?} is not a slug or is listed twice",
+                    e.name
+                )));
             }
-            if !hex_of(&e.sha256, 32) || !hex_of(&e.publisher_key, 32) || !hex_of(&e.signature, 64) {
-                return Err(Error::invalid(format!("connectors: {} needs sha256 (64 hex), publisher_key (64 hex) and signature (128 hex)", e.name)));
+            if !hex_of(&e.sha256, 32) || !hex_of(&e.publisher_key, 32) || !hex_of(&e.signature, 64)
+            {
+                return Err(Error::invalid(format!(
+                    "connectors: {} needs sha256 (64 hex), publisher_key (64 hex) and signature (128 hex)",
+                    e.name
+                )));
             }
             for h in &e.hosts {
-                let ok = !h.is_empty() && !h.contains('/') && !h.contains('*') && !h.contains(char::is_whitespace);
+                let ok = !h.is_empty()
+                    && !h.contains('/')
+                    && !h.contains('*')
+                    && !h.contains(char::is_whitespace);
                 if !ok {
-                    return Err(Error::invalid(format!("connectors: {}: host {h:?} must be an exact host name", e.name)));
+                    return Err(Error::invalid(format!(
+                        "connectors: {}: host {h:?} must be an exact host name",
+                        e.name
+                    )));
                 }
             }
         }
@@ -763,7 +864,9 @@ impl Policy {
     /// Load from a function that returns the text of a policy file.
     /// A missing file falls back to its default.
     pub fn load(get: impl Fn(&str) -> Option<String>) -> Result<Self> {
-        let text = |name: &str| get(name).unwrap_or_else(|| default_file(name).expect("known name").to_string());
+        let text = |name: &str| {
+            get(name).unwrap_or_else(|| default_file(name).expect("known name").to_string())
+        };
         Ok(Self {
             levels: Levels::parse(&text("levels"))?,
             filters: Filters::parse(&text("filters"))?,
@@ -792,14 +895,24 @@ mod tests {
     use chrono::Utc;
 
     fn review(a: &str, approve: bool) -> Review {
-        Review { approver: a.parse().unwrap(), by: "m".into(), approve, reason: String::new(), prompt_version: None, at: Utc::now() }
+        Review {
+            approver: a.parse().unwrap(),
+            by: "m".into(),
+            approve,
+            reason: String::new(),
+            prompt_version: None,
+            at: Utc::now(),
+        }
     }
 
     #[test]
     fn defaults_are_valid() {
         let p = Policy::defaults();
         assert_eq!(p.levels.order(), ["L0", "L1", "L2", "L3"]);
-        assert_eq!(p.levels.ai_reviewers().into_iter().collect::<Vec<_>>(), ["judge", "judge-2", "main"]);
+        assert_eq!(
+            p.levels.ai_reviewers().into_iter().collect::<Vec<_>>(),
+            ["judge", "judge-2", "main"]
+        );
         assert_eq!(p.settings.tree.max_children, 16);
         assert_eq!(p.settings.dedup.similarity_threshold, AutoF32::Auto);
         assert!(p.connectors.connectors.is_empty());
@@ -843,12 +956,16 @@ rules:
         assert_eq!(l.evaluate(&f).unwrap().level, "L2");
 
         // Without any rule, the guard still protects the policy files.
-        let bare = Levels::parse("levels: { L0: { approve: ai }, L9: { approve: 'human:board' } }").unwrap();
+        let bare = Levels::parse("levels: { L0: { approve: ai }, L9: { approve: 'human:board' } }")
+            .unwrap();
         let mut f = known_facts();
         assert_eq!(bare.evaluate(&f).unwrap().level, "L0");
         f.insert("config_changed".into(), true.into());
         assert_eq!(bare.evaluate(&f).unwrap().level, "L9");
-        let off = Levels::parse("levels: { L0: { approve: ai }, L9: { approve: ai } }\nguard: { enabled: false }").unwrap();
+        let off = Levels::parse(
+            "levels: { L0: { approve: ai }, L9: { approve: ai } }\nguard: { enabled: false }",
+        )
+        .unwrap();
         assert_eq!(off.evaluate(&f).unwrap().level, "L0");
     }
 
@@ -874,28 +991,55 @@ rules:
     fn approval_logic() {
         let l = Policy::defaults().levels;
         let l3 = l.spec("L3");
-        assert_eq!(approval_state(l3, &[]), ApprovalState::Pending(l3.approve.clone()));
+        assert_eq!(
+            approval_state(l3, &[]),
+            ApprovalState::Pending(l3.approve.clone())
+        );
         let two = [review("ai:main", true), review("ai:judge", true)];
-        assert_eq!(approval_state(l3, &two), ApprovalState::Pending(vec!["ai:judge-2".parse().unwrap()]));
+        assert_eq!(
+            approval_state(l3, &two),
+            ApprovalState::Pending(vec!["ai:judge-2".parse().unwrap()])
+        );
         let all = [two[0].clone(), two[1].clone(), review("ai:judge-2", true)];
         assert_eq!(approval_state(l3, &all), ApprovalState::Approved);
         let no = [two[0].clone(), review("ai:judge", false)];
         assert_eq!(approval_state(l3, &no), ApprovalState::Rejected);
         // The latest review of an approver wins.
         let changed = [review("ai:main", false), review("ai:main", true)];
-        assert_eq!(approval_state(l.spec("L0"), &changed), ApprovalState::Approved);
+        assert_eq!(
+            approval_state(l.spec("L0"), &changed),
+            ApprovalState::Approved
+        );
 
-        let any = LevelSpec { approve: l3.approve.clone(), require: Require::Any, notify: None };
-        assert_eq!(approval_state(&any, &[review("ai:judge", true)]), ApprovalState::Approved);
-        let n2 = LevelSpec { approve: l3.approve.clone(), require: Require::N(2), notify: None };
-        assert_eq!(approval_state(&n2, &[review("ai:judge", false), review("ai:main", false)]), ApprovalState::Rejected);
+        let any = LevelSpec {
+            approve: l3.approve.clone(),
+            require: Require::Any,
+            notify: None,
+        };
+        assert_eq!(
+            approval_state(&any, &[review("ai:judge", true)]),
+            ApprovalState::Approved
+        );
+        let n2 = LevelSpec {
+            approve: l3.approve.clone(),
+            require: Require::N(2),
+            notify: None,
+        };
+        assert_eq!(
+            approval_state(&n2, &[review("ai:judge", false), review("ai:main", false)]),
+            ApprovalState::Rejected
+        );
     }
 
     #[test]
     fn filters_and_settings_are_checked() {
         let base = default_file("filters").unwrap();
-        assert!(Filters::parse(&base.replace("drop_threshold: 0.85", "drop_threshold: 0.2")).is_err());
-        assert!(Filters::parse(&base.replace("extra_patterns: []", "extra_patterns: ['(']")).is_err());
+        assert!(
+            Filters::parse(&base.replace("drop_threshold: 0.85", "drop_threshold: 0.2")).is_err()
+        );
+        assert!(
+            Filters::parse(&base.replace("extra_patterns: []", "extra_patterns: ['(']")).is_err()
+        );
         assert!(Settings::parse("tree: { max_children: 5, min_children: 4 }").is_err());
         assert!(Settings::parse("dedup: { similarity_threshold: 2 }").is_err());
         assert!(Settings::parse("typo: 1").is_err());
@@ -908,9 +1052,14 @@ rules:
     fn connector_entries_are_checked() {
         let good = format!(
             "connectors:\n  - {{ name: github-prs, version: 0.1.0, tier: official, sha256: '{}', publisher_key: '{}', signature: '{}', hosts: [api.github.com] }}",
-            "a".repeat(64), "b".repeat(64), "c".repeat(128)
+            "a".repeat(64),
+            "b".repeat(64),
+            "c".repeat(128)
         );
-        assert_eq!(Connectors::parse(&good).unwrap().connectors[0].tier, Tier::Official);
+        assert_eq!(
+            Connectors::parse(&good).unwrap().connectors[0].tier,
+            Tier::Official
+        );
         assert!(Connectors::parse(&good.replace("api.github.com", "'*.github.com'")).is_err());
         assert!(Connectors::parse(&good.replace(&"a".repeat(64), "abc")).is_err());
     }

@@ -6,10 +6,16 @@ use ygg_core::ports::{Forge, Merged, NewPr, PrState};
 use ygg_core::repo::FileChange;
 
 fn put(path: &str, text: &str) -> FileChange {
-    FileChange { path: path.into(), content: Some(text.as_bytes().to_vec()) }
+    FileChange {
+        path: path.into(),
+        content: Some(text.as_bytes().to_vec()),
+    }
 }
 fn del(path: &str) -> FileChange {
-    FileChange { path: path.into(), content: None }
+    FileChange {
+        path: path.into(),
+        content: None,
+    }
 }
 fn pr(tag: &str, base: &str, name: &str, changes: Vec<FileChange>) -> NewPr {
     NewPr {
@@ -28,35 +34,89 @@ fn pr(tag: &str, base: &str, name: &str, changes: Vec<FileChange>) -> NewPr {
 pub async fn run_all(f: Arc<dyn Forge>, tag: &str) {
     // First commit.
     if f.head().await.unwrap().is_none() {
-        let first = f.init(vec![put("ygg.yaml", "format: 1\n"), put("config/levels.yaml", "x: 1\n")], "init").await.unwrap();
+        let first = f
+            .init(
+                vec![
+                    put("ygg.yaml", "format: 1\n"),
+                    put("config/levels.yaml", "x: 1\n"),
+                ],
+                "init",
+            )
+            .await
+            .unwrap();
         assert_eq!(f.head().await.unwrap(), Some(first));
     }
-    assert!(matches!(f.init(vec![put("a", "b")], "again").await, Err(Error::Conflict(_))));
+    assert!(matches!(
+        f.init(vec![put("a", "b")], "again").await,
+        Err(Error::Conflict(_))
+    ));
     let start = f.head().await.unwrap().unwrap();
-    assert_eq!(f.read(&start, "ygg.yaml").await.unwrap().as_deref(), Some(b"format: 1\n".as_slice()));
+    assert_eq!(
+        f.read(&start, "ygg.yaml").await.unwrap().as_deref(),
+        Some(b"format: 1\n".as_slice())
+    );
     assert!(f.read(&start, "no/such/file").await.unwrap().is_none());
-    assert!(f.read(&start, "config").await.unwrap().is_none(), "a folder is not a file");
-    assert!(f.list(&start).await.unwrap().iter().any(|(p, _)| p == "config/levels.yaml"));
+    assert!(
+        f.read(&start, "config").await.unwrap().is_none(),
+        "a folder is not a file"
+    );
+    assert!(
+        f.list(&start)
+            .await
+            .unwrap()
+            .iter()
+            .any(|(p, _)| p == "config/levels.yaml")
+    );
 
     // Open a pull request with files in nested folders.
     let a = format!("tree/{tag}/aa/n-1/cards.jsonl");
     let b = format!("tree/{tag}/node.yaml");
-    let p1 = f.open_pr(pr(tag, &start, "one", vec![put(&a, "line 1\n"), put(&b, "id: x\n")])).await.unwrap();
-    assert_eq!((p1.state, p1.base_commit.as_str()), (PrState::Open, start.as_str()));
-    assert_eq!(f.head().await.unwrap().unwrap(), start, "opening a pull request must not move main");
-    assert_eq!(f.find_pr(&p1.branch).await.unwrap().map(|p| p.id), Some(p1.id.clone()));
+    let p1 = f
+        .open_pr(pr(
+            tag,
+            &start,
+            "one",
+            vec![put(&a, "line 1\n"), put(&b, "id: x\n")],
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        (p1.state, p1.base_commit.as_str()),
+        (PrState::Open, start.as_str())
+    );
+    assert_eq!(
+        f.head().await.unwrap().unwrap(),
+        start,
+        "opening a pull request must not move main"
+    );
+    assert_eq!(
+        f.find_pr(&p1.branch).await.unwrap().map(|p| p.id),
+        Some(p1.id.clone())
+    );
     assert!(f.find_pr("ygg/none").await.unwrap().is_none());
     assert!(f.open_prs().await.unwrap().iter().any(|p| p.id == p1.id));
     let mut paths = f.pr_paths(&p1.id).await.unwrap();
     paths.sort();
     assert_eq!(paths, [a.clone(), b.clone()]);
-    assert_eq!(f.read(&p1.head_commit, &a).await.unwrap().as_deref(), Some(b"line 1\n".as_slice()));
-    assert_eq!(f.read(&p1.branch, &a).await.unwrap().as_deref(), Some(b"line 1\n".as_slice()));
+    assert_eq!(
+        f.read(&p1.head_commit, &a).await.unwrap().as_deref(),
+        Some(b"line 1\n".as_slice())
+    );
+    assert_eq!(
+        f.read(&p1.branch, &a).await.unwrap().as_deref(),
+        Some(b"line 1\n".as_slice())
+    );
     assert!(f.read(&start, &a).await.unwrap().is_none());
-    assert!(matches!(f.open_pr(pr(tag, &start, "one", vec![put("x", "y")])).await, Err(Error::Conflict(_))));
+    assert!(matches!(
+        f.open_pr(pr(tag, &start, "one", vec![put("x", "y")])).await,
+        Err(Error::Conflict(_))
+    ));
 
     // Add a commit to the pull request.
-    let head2 = f.commit_to_pr(&p1.id, vec![put(&a, "line 1\nline 2\n"), del(&b)], "fix").await.unwrap();
+    let head2 = f
+        .commit_to_pr(&p1.id, vec![put(&a, "line 1\nline 2\n"), del(&b)], "fix")
+        .await
+        .unwrap();
     let info = f.get_pr(&p1.id).await.unwrap();
     assert_eq!(info.head_commit, head2);
     assert_eq!(f.pr_paths(&p1.id).await.unwrap(), [a.clone()]);
@@ -66,26 +126,54 @@ pub async fn run_all(f: Arc<dyn Forge>, tag: &str) {
     // Two more pull requests from the same base: one touches another file,
     // one touches the same file as the first.
     let c = format!("tree/{tag}/bb/n-2/cards.jsonl");
-    let p2 = f.open_pr(pr(tag, &start, "two", vec![put(&c, "other\n")])).await.unwrap();
-    let p3 = f.open_pr(pr(tag, &start, "three", vec![put(&a, "different\n")])).await.unwrap();
+    let p2 = f
+        .open_pr(pr(tag, &start, "two", vec![put(&c, "other\n")]))
+        .await
+        .unwrap();
+    let p3 = f
+        .open_pr(pr(tag, &start, "three", vec![put(&a, "different\n")]))
+        .await
+        .unwrap();
 
     // Merge the first.
-    let Merged::Done(m1) = f.merge(&p1.id, "merge one").await.unwrap() else { panic!("first merge must work") };
+    let Merged::Done(m1) = f.merge(&p1.id, "merge one").await.unwrap() else {
+        panic!("first merge must work")
+    };
     assert_eq!(f.head().await.unwrap().unwrap(), m1);
     let info = f.get_pr(&p1.id).await.unwrap();
-    assert_eq!((info.state, info.merged_commit.as_deref()), (PrState::Merged, Some(m1.as_str())));
-    assert_eq!(f.read(&m1, &a).await.unwrap().as_deref(), Some(b"line 1\nline 2\n".as_slice()));
+    assert_eq!(
+        (info.state, info.merged_commit.as_deref()),
+        (PrState::Merged, Some(m1.as_str()))
+    );
+    assert_eq!(
+        f.read(&m1, &a).await.unwrap().as_deref(),
+        Some(b"line 1\nline 2\n".as_slice())
+    );
     assert!(f.read(&m1, &b).await.unwrap().is_none());
     assert!(!f.open_prs().await.unwrap().iter().any(|p| p.id == p1.id));
-    assert!(f.merge(&p1.id, "again").await.is_err(), "a merged pull request cannot merge again");
+    assert!(
+        f.merge(&p1.id, "again").await.is_err(),
+        "a merged pull request cannot merge again"
+    );
 
     // The second does not touch the same file: it merges although main moved.
-    let Merged::Done(m2) = f.merge(&p2.id, "merge two").await.unwrap() else { panic!("second merge must work") };
-    assert_eq!(f.read(&m2, &c).await.unwrap().as_deref(), Some(b"other\n".as_slice()));
-    assert_eq!(f.read(&m2, &a).await.unwrap().as_deref(), Some(b"line 1\nline 2\n".as_slice()));
+    let Merged::Done(m2) = f.merge(&p2.id, "merge two").await.unwrap() else {
+        panic!("second merge must work")
+    };
+    assert_eq!(
+        f.read(&m2, &c).await.unwrap().as_deref(),
+        Some(b"other\n".as_slice())
+    );
+    assert_eq!(
+        f.read(&m2, &a).await.unwrap().as_deref(),
+        Some(b"line 1\nline 2\n".as_slice())
+    );
 
     // The third changed the same file as the first: conflict, nothing changes.
-    assert_eq!(f.merge(&p3.id, "merge three").await.unwrap(), Merged::Conflict);
+    assert_eq!(
+        f.merge(&p3.id, "merge three").await.unwrap(),
+        Merged::Conflict
+    );
     assert_eq!(f.head().await.unwrap().unwrap(), m2);
     assert_eq!(f.get_pr(&p3.id).await.unwrap().state, PrState::Open);
     f.close(&p3.id).await.unwrap();
@@ -95,15 +183,37 @@ pub async fn run_all(f: Arc<dyn Forge>, tag: &str) {
 
     // Delete a file through a pull request.
     // A branch from an older commit: main is merged in, not overwritten.
-    let p4 = f.open_pr(pr(tag, &m1, "four", vec![put(&format!("tree/{tag}/cc/n-3/node.yaml"), "id: n-3\n")])).await.unwrap();
+    let p4 = f
+        .open_pr(pr(
+            tag,
+            &m1,
+            "four",
+            vec![put(&format!("tree/{tag}/cc/n-3/node.yaml"), "id: n-3\n")],
+        ))
+        .await
+        .unwrap();
     assert_eq!(p4.base_commit, m1);
-    let Merged::Done(m4a) = f.merge(&p4.id, "merge four").await.unwrap() else { panic!("merge from an old base must work") };
-    assert_eq!(f.read(&m4a, &c).await.unwrap().as_deref(), Some(b"other\n".as_slice()), "a file merged after the base must stay");
+    let Merged::Done(m4a) = f.merge(&p4.id, "merge four").await.unwrap() else {
+        panic!("merge from an old base must work")
+    };
+    assert_eq!(
+        f.read(&m4a, &c).await.unwrap().as_deref(),
+        Some(b"other\n".as_slice()),
+        "a file merged after the base must stay"
+    );
     let now = f.head().await.unwrap().unwrap();
-    let p4 = f.open_pr(pr(tag, &now, "five", vec![del(&c)])).await.unwrap();
-    let Merged::Done(m4) = f.merge(&p4.id, "merge four").await.unwrap() else { panic!("fourth merge must work") };
+    let p4 = f
+        .open_pr(pr(tag, &now, "five", vec![del(&c)]))
+        .await
+        .unwrap();
+    let Merged::Done(m4) = f.merge(&p4.id, "merge four").await.unwrap() else {
+        panic!("fourth merge must work")
+    };
     assert!(f.read(&m4, &c).await.unwrap().is_none());
     assert!(!f.list(&m4).await.unwrap().iter().any(|(p, _)| p == &c));
 
-    assert!(matches!(f.get_pr("999999999").await, Err(Error::NotFound(_))));
+    assert!(matches!(
+        f.get_pr("999999999").await,
+        Err(Error::NotFound(_))
+    ));
 }

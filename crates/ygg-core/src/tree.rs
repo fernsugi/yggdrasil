@@ -39,13 +39,22 @@ impl NodeMeta {
         self.title = normalize_ws(&self.title);
         self.summary = normalize_ws(&self.summary);
         if self.title.is_empty() || self.title.chars().count() > MAX_NODE_TITLE_CHARS {
-            return Err(Error::invalid(format!("node {}: title must have 1 to {MAX_NODE_TITLE_CHARS} characters", self.id)));
+            return Err(Error::invalid(format!(
+                "node {}: title must have 1 to {MAX_NODE_TITLE_CHARS} characters",
+                self.id
+            )));
         }
         if estimate_tokens(&self.summary) > summary_max_tokens {
-            return Err(Error::invalid(format!("node {}: summary is longer than {summary_max_tokens} tokens", self.id)));
+            return Err(Error::invalid(format!(
+                "node {}: summary is longer than {summary_max_tokens} tokens",
+                self.id
+            )));
         }
         if self.parent.as_ref() == Some(&self.id) {
-            return Err(Error::invalid(format!("node {} is its own parent", self.id)));
+            return Err(Error::invalid(format!(
+                "node {} is its own parent",
+                self.id
+            )));
         }
         Ok(self)
     }
@@ -66,7 +75,10 @@ impl Tree {
             if tree.nodes.contains_key(&n.id) {
                 return Err(Error::invalid(format!("duplicate node id {}", n.id)));
             }
-            tree.children.entry(n.parent.clone()).or_default().insert(n.id.clone());
+            tree.children
+                .entry(n.parent.clone())
+                .or_default()
+                .insert(n.id.clone());
             tree.nodes.insert(n.id.clone(), n);
         }
         tree.check()?;
@@ -78,10 +90,16 @@ impl Tree {
             if let Some(p) = &n.parent
                 && !self.nodes.contains_key(p)
             {
-                return Err(Error::invalid(format!("node {}: parent {p} does not exist", n.id)));
+                return Err(Error::invalid(format!(
+                    "node {}: parent {p} does not exist",
+                    n.id
+                )));
             }
             if self.depth_checked(&n.id)? > MAX_DEPTH {
-                return Err(Error::invalid(format!("node {} is deeper than {MAX_DEPTH} levels", n.id)));
+                return Err(Error::invalid(format!(
+                    "node {} is deeper than {MAX_DEPTH} levels",
+                    n.id
+                )));
             }
         }
         Ok(())
@@ -108,7 +126,10 @@ impl Tree {
         {
             set.remove(&o.id);
         }
-        self.children.entry(node.parent.clone()).or_default().insert(node.id.clone());
+        self.children
+            .entry(node.parent.clone())
+            .or_default()
+            .insert(node.id.clone());
         let id = node.id.clone();
         self.nodes.insert(id.clone(), node);
         let result = self.check_node(&id);
@@ -119,7 +140,10 @@ impl Tree {
                 set.remove(&id);
             }
             if let Some(o) = old {
-                self.children.entry(o.parent.clone()).or_default().insert(o.id.clone());
+                self.children
+                    .entry(o.parent.clone())
+                    .or_default()
+                    .insert(o.id.clone());
                 self.nodes.insert(o.id.clone(), o);
             }
         }
@@ -131,7 +155,9 @@ impl Tree {
         if let Some(p) = &n.parent
             && !self.nodes.contains_key(p)
         {
-            return Err(Error::invalid(format!("node {id}: parent {p} does not exist")));
+            return Err(Error::invalid(format!(
+                "node {id}: parent {p} does not exist"
+            )));
         }
         // A new parent can make this node or its descendants too deep or cyclic.
         let mut stack = vec![id.clone()];
@@ -142,7 +168,9 @@ impl Tree {
                 return Err(Error::invalid(format!("node {id} is in a parent cycle")));
             }
             if self.depth_checked(&cur)? > MAX_DEPTH {
-                return Err(Error::invalid(format!("node {cur} is deeper than {MAX_DEPTH} levels")));
+                return Err(Error::invalid(format!(
+                    "node {cur} is deeper than {MAX_DEPTH} levels"
+                )));
             }
             stack.extend(self.children(Some(&cur)).cloned());
         }
@@ -154,7 +182,10 @@ impl Tree {
         if !self.is_leaf(id) {
             return Err(Error::invalid(format!("node {id} still has child nodes")));
         }
-        let node = self.nodes.remove(id).ok_or_else(|| Error::not_found(format!("node {id}")))?;
+        let node = self
+            .nodes
+            .remove(id)
+            .ok_or_else(|| Error::not_found(format!("node {id}")))?;
         if let Some(set) = self.children.get_mut(&node.parent) {
             set.remove(id);
         }
@@ -174,7 +205,9 @@ impl Tree {
 
     /// Child nodes of `parent`.
     pub fn child_nodes(&self, parent: Option<&NodeId>) -> Vec<&NodeMeta> {
-        self.children(parent).filter_map(|id| self.nodes.get(id)).collect()
+        self.children(parent)
+            .filter_map(|id| self.nodes.get(id))
+            .collect()
     }
 
     /// True when the node has no child nodes (so it can hold cards).
@@ -271,7 +304,11 @@ pub enum RepoPath {
 /// Folder of a node: `tree/<top>` for a top-level node,
 /// `tree/<top>/<bucket>/<id>` for all others.
 pub fn node_dir(top: &NodeId, id: &NodeId) -> String {
-    if top == id { format!("tree/{top}") } else { format!("tree/{top}/{}/{id}", id.bucket()) }
+    if top == id {
+        format!("tree/{top}")
+    } else {
+        format!("tree/{top}/{}/{id}", id.bucket())
+    }
 }
 
 /// Path of the `node.yaml` of a node.
@@ -304,8 +341,14 @@ pub fn classify(path: &str) -> RepoPath {
             _ => RepoPath::Unknown,
         },
         ["tree", top, file] => match (NodeId::parse(top), *file) {
-            (Ok(top), "node.yaml") => RepoPath::Node { id: top.clone(), top },
-            (Ok(top), "cards.jsonl") => RepoPath::Cards { id: top.clone(), top },
+            (Ok(top), "node.yaml") => RepoPath::Node {
+                id: top.clone(),
+                top,
+            },
+            (Ok(top), "cards.jsonl") => RepoPath::Cards {
+                id: top.clone(),
+                top,
+            },
             _ => RepoPath::Unknown,
         },
         ["tree", top, bucket, id, file] => match (NodeId::parse(top), NodeId::parse(id)) {
@@ -340,8 +383,17 @@ mod tests {
 
     #[test]
     fn build_and_navigate() {
-        let t = Tree::build([node("eng", None), node("pay", Some("eng")), node("api", Some("pay")), node("fin", None)]).unwrap();
-        assert_eq!(t.children(None).map(|n| n.as_str()).collect::<Vec<_>>(), ["eng", "fin"]);
+        let t = Tree::build([
+            node("eng", None),
+            node("pay", Some("eng")),
+            node("api", Some("pay")),
+            node("fin", None),
+        ])
+        .unwrap();
+        assert_eq!(
+            t.children(None).map(|n| n.as_str()).collect::<Vec<_>>(),
+            ["eng", "fin"]
+        );
         assert_eq!(t.path_titles(&id("api")), ["ENG", "PAY", "API"]);
         assert_eq!(t.top_of(&id("api")), Some(&id("eng")));
         assert_eq!(t.depth(&id("api")), 3);
@@ -359,7 +411,8 @@ mod tests {
 
     #[test]
     fn upsert_rolls_back_on_cycle() {
-        let mut t = Tree::build([node("a", None), node("b", Some("a")), node("c", Some("b"))]).unwrap();
+        let mut t =
+            Tree::build([node("a", None), node("b", Some("a")), node("c", Some("b"))]).unwrap();
         assert!(t.upsert(node("a", Some("c"))).is_err());
         assert_eq!(t.get(&id("a")).unwrap().parent, None);
         assert_eq!(t.path_titles(&id("c")), ["A", "B", "C"]);
@@ -375,13 +428,40 @@ mod tests {
         let (top, n) = (id("eng"), id("n-0a1b2c3d4e"));
         assert_eq!(node_file(&top, &top), "tree/eng/node.yaml");
         let f = cards_file(&top, &n);
-        assert_eq!(f, format!("tree/eng/{}/n-0a1b2c3d4e/cards.jsonl", n.bucket()));
-        assert_eq!(classify(&f), RepoPath::Cards { top: top.clone(), id: n.clone() });
-        assert_eq!(classify(&node_file(&top, &n)), RepoPath::Node { top: top.clone(), id: n });
-        assert_eq!(classify("tree/eng/node.yaml"), RepoPath::Node { top: top.clone(), id: top });
-        assert_eq!(classify("config/levels.yaml"), RepoPath::Config("levels".into()));
+        assert_eq!(
+            f,
+            format!("tree/eng/{}/n-0a1b2c3d4e/cards.jsonl", n.bucket())
+        );
+        assert_eq!(
+            classify(&f),
+            RepoPath::Cards {
+                top: top.clone(),
+                id: n.clone()
+            }
+        );
+        assert_eq!(
+            classify(&node_file(&top, &n)),
+            RepoPath::Node {
+                top: top.clone(),
+                id: n
+            }
+        );
+        assert_eq!(
+            classify("tree/eng/node.yaml"),
+            RepoPath::Node {
+                top: top.clone(),
+                id: top
+            }
+        );
+        assert_eq!(
+            classify("config/levels.yaml"),
+            RepoPath::Config("levels".into())
+        );
         assert_eq!(classify("ygg.yaml"), RepoPath::Marker);
-        assert_eq!(classify("tree/eng/zz/n-0a1b2c3d4e/node.yaml"), RepoPath::Unknown);
+        assert_eq!(
+            classify("tree/eng/zz/n-0a1b2c3d4e/node.yaml"),
+            RepoPath::Unknown
+        );
         assert_eq!(classify("README.md"), RepoPath::Unknown);
         assert_eq!(classify("config/../x.yaml"), RepoPath::Unknown);
     }

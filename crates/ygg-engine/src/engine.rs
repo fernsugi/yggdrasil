@@ -1,0 +1,613 @@
+//! The engine: one object that owns the slots and the loaded policy and tree.
+//! All workers are methods on it. Each method does one bounded pass, so a
+//! scheduler (or a test) decides when they run.
+
+use crate::actor::Actor;
+use chrono::{DateTime, Utc};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, RwLock};
+use ygg_core::card::{CardStatus, Pointer};
+use ygg_core::ids::{CardId, NodeId};
+use ygg_core::policy::{POLICY_FILES, Policy, default_file};
+use ygg_core::ports::{
+    Applied, AuditEntry, Clock, Decider, Embedder, Forge, Notice, Notifier, Queue, Store, Usage,
+    Writer,
+};
+use ygg_core::repo::{CardsFile, FileChange, node_bytes, parse_node};
+use ygg_core::scan::Scanner;
+use ygg_core::tree::{MARKER_FILE, NodeMeta, RepoPath, Tree, classify, config_file, node_file};
+use ygg_core::{Error, Result};
+
+/// One AI reviewer: a named pair of models that approves changes.
+#[derive(Clone)]
+pub struct Reviewer {
+    /// Name used in `levels.yaml`, for example `main` or `judge`.
+    pub name: String,
+    /// Vendor label. Reviewers of one level should come from different vendors.
+    pub vendor: String,
+    /// The model that verifies and reviews.
+    pub writer: Arc<dyn Writer>,
+}
+
+/// The model slots.
+#[derive(Clone)]
+pub struct Models {
+    /// Decision model for choices: tree walk, level, relevance.
+    pub decider: Arc<dyn Decider>,
+    /// Decision model for the confidential filter. Must be self-hosted:
+    /// it reads raw text before any filter has passed.
+    pub confidential: Arc<dyn Decider>,
+    /// Writer for extraction, comparison and summaries.
+    pub writer: Arc<dyn Writer>,
+    /// Embedding model.
+    pub embedder: Arc<dyn Embedder>,
+    /// AI reviewers by name.
+    pub reviewers: BTreeMap<String, Reviewer>,
+    /// The independent auditor for the sample check. `None` turns the check off.
+    pub auditor: Option<Reviewer>,
+}
+
+impl Models {
+    /// Token use of every slot, for the cost view.
+    pub fn usage(&self) -> BTreeMap<String, Usage> {
+        let mut out = BTreeMap::new();
+        out.insert(
+            format!("decider:{}", self.decider.id()),
+            self.decider.usage(),
+        );
+        out.insert(
+            format!("confidential:{}", self.confidential.id()),
+            self.confidential.usage(),
+        );
+        out.insert(format!("writer:{}", self.writer.id()), self.writer.usage());
+        out.insert(
+            format!("embedder:{}", self.embedder.id()),
+            self.embedder.usage(),
+        );
+        for r in self.reviewers.values().chain(self.auditor.iter()) {
+            out.insert(
+                format!("reviewer:{}:{}", r.name, r.writer.id()),
+                r.writer.usage(),
+            );
+        }
+        out
+    }
+}
+
+/// The policy and the tree of the main branch, as loaded.
+pub struct Loaded {
+    /// The policy files.
+    pub policy: Policy,
+    /// The compiled rule checks.
+    pub scanner: Scanner,
+    /// The tree index.
+    pub tree: Tree,
+    /// The commit of the main branch this was loaded from.
+    pub head: String,
+}
+
+/// What a pass over changed files did.
+#[derive(Debug, Default)]
+pub struct ApplyReport {
+    /// Cards whose content the store does not have.
+    pub missing: Vec<CardId>,
+    /// Pointers that were applied.
+    pub applied: usize,
+}
+
+/// The engine.
+pub struct Engine {
+    /// Content store.
+    pub store: Arc<dyn Store>,
+    /// Event queue.
+    pub queue: Arc<dyn Queue>,
+    /// Git forge.
+    pub forge: Arc<dyn Forge>,
+    /// Model slots.
+    pub models: Models,
+    /// Where notices go.
+    pub notifier: Arc<dyn Notifier>,
+    /// Time source.
+    pub clock: Arc<dyn Clock>,
+    /// Name of this process, for leases.
+    pub instance: String,
+    loaded: RwLock<Arc<Loaded>>,
+}
+
+/// Key-value namespaces in the store.
+pub(crate) mod ns {
+    pub const FLAGS: &str = "flags";
+    pub const SYNC: &str = "sync";
+    pub const BLOB: &str = "blob";
+    pub const TRUST: &str = "trust";
+    pub const STRICT: &str = "strict";
+    pub const OTR: &str = "otr";
+    pub const CLEARED: &str = "cleared";
+    pub const CONFLICT: &str = "idx.conflict";
+    pub const QUARANTINED: &str = "idx.quarantined";
+    pub const PROPOSED: &str = "idx.proposed";
+    pub const DIRTY: &str = "dirty";
+    pub const STATS: &str = "stats";
+    pub const FLAGGED: &str = "flagged";
+    pub const INJECTION: &str = "injection";
+}
+
+/// The default top level of a new tree. Organizations replace it.
+pub fn default_seed() -> Vec<NodeMeta> {
+    [
+        (
+            "business",
+            "Business",
+            "Strategy, customers, sales, marketing, partners and vendors.",
+        ),
+        (
+            "product",
+            "Product",
+            "What we build: roadmap, features, design, pricing and launches.",
+        ),
+        (
+            "engineering",
+            "Engineering",
+            "How we build and run it: code, architecture, infrastructure, incidents and tools.",
+        ),
+        (
+            "people",
+            "People",
+            "How we work: hiring, organization, working rules and offices.",
+        ),
+        (
+            "finance",
+            "Finance",
+            "Budget, spending, contracts, purchasing and reporting.",
+        ),
+        (
+            "legal",
+            "Legal",
+            "Compliance, policies, licenses, privacy and security rules.",
+        ),
+    ]
+    .into_iter()
+    .map(|(id, title, summary)| NodeMeta {
+        id: NodeId::parse(id).expect("valid id"),
+        parent: None,
+        title: title.into(),
+        summary: summary.into(),
+        owner: None,
+        fixed: true,
+    })
+    .collect()
+}
+
+impl Engine {
+    /// Make an engine. Call [`Engine::start`] before use.
+    pub fn new(
+        store: Arc<dyn Store>,
+        queue: Arc<dyn Queue>,
+        forge: Arc<dyn Forge>,
+        models: Models,
+        notifier: Arc<dyn Notifier>,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        let policy = Policy::defaults();
+        let scanner = Scanner::new(&policy.filters).expect("built-in filters compile");
+        Self {
+            store,
+            queue,
+            forge,
+            models,
+            notifier,
+            clock,
+            instance: format!("ygg-{}", uuid::Uuid::new_v4().simple()),
+            loaded: RwLock::new(Arc::new(Loaded {
+                policy,
+                scanner,
+                tree: Tree::default(),
+                head: String::new(),
+            })),
+        }
+    }
+
+    /// The loaded policy and tree.
+    pub fn loaded(&self) -> Arc<Loaded> {
+        self.loaded
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// The current time.
+    pub fn now(&self) -> DateTime<Utc> {
+        self.clock.now()
+    }
+
+    /// Make the first commit of an empty tree repository: the marker file,
+    /// the default policy files and the fixed top-level nodes.
+    pub async fn init_repo(&self, organization: &str, nodes: Vec<NodeMeta>) -> Result<String> {
+        self.init_repo_with(organization, nodes, &BTreeMap::new())
+            .await
+    }
+
+    /// Like [`Engine::init_repo`], with the organization's own text for some
+    /// policy files (`levels`, `filters`, `settings`, `connectors`).
+    pub async fn init_repo_with(
+        &self,
+        organization: &str,
+        nodes: Vec<NodeMeta>,
+        policy: &BTreeMap<String, String>,
+    ) -> Result<String> {
+        if self.forge.head().await?.is_some() {
+            return Err(Error::Conflict("the tree repository is not empty".into()));
+        }
+        if let Some(unknown) = policy.keys().find(|k| !POLICY_FILES.contains(&k.as_str())) {
+            return Err(Error::invalid(format!("unknown policy file {unknown:?}")));
+        }
+        let tree = Tree::build(nodes.clone())?;
+        let checked = Policy::load(|name| policy.get(name).cloned())?;
+        for name in checked.levels.ai_reviewers() {
+            if !self.models.reviewers.contains_key(&name) {
+                return Err(Error::invalid(format!(
+                    "the levels name the reviewer ai:{name}, but this deployment does not configure it"
+                )));
+            }
+        }
+        let summary_max = checked.settings.tree.summary_max_tokens;
+        let marker =
+            serde_yaml_ng::to_string(&json!({ "format": 1, "organization": organization }))
+                .map_err(|e| Error::internal(format!("marker: {e}")))?;
+        let mut files = vec![FileChange {
+            path: MARKER_FILE.into(),
+            content: Some(marker.into_bytes()),
+        }];
+        for name in POLICY_FILES {
+            let text = policy
+                .get(name)
+                .map(String::as_str)
+                .unwrap_or_else(|| default_file(name).expect("known policy file"));
+            files.push(FileChange {
+                path: config_file(name),
+                content: Some(text.as_bytes().to_vec()),
+            });
+        }
+        for node in nodes {
+            let node = node.normalized(summary_max)?;
+            let top = tree.top_of(&node.id).cloned().expect("node is in the tree");
+            files.push(FileChange {
+                path: node_file(&top, &node.id),
+                content: Some(node_bytes(&node)),
+            });
+        }
+        let commit = self
+            .forge
+            .init(files, "Initialize the Yggdrasil tree")
+            .await?;
+        self.audit(
+            "system",
+            "init",
+            &commit,
+            json!({ "organization": organization }),
+        )
+        .await;
+        self.sync().await?;
+        Ok(commit)
+    }
+
+    /// Load the policy and the tree. Brings the store in line with the main
+    /// branch when they differ.
+    pub async fn start(&self) -> Result<()> {
+        let head =
+            self.forge.head().await?.ok_or_else(|| {
+                Error::invalid("the tree repository is empty; initialize it first")
+            })?;
+        let synced = self
+            .store
+            .kv_get(ns::SYNC, "main")
+            .await?
+            .and_then(|v| v.as_str().map(str::to_string));
+        if synced.as_deref() == Some(head.as_str()) {
+            self.reload(&head, true).await
+        } else {
+            self.sync().await.map(|_| ())
+        }
+    }
+
+    /// Bring the store in line with the main branch: apply every file whose
+    /// blob changed since the last full pass. Safe to run at any time.
+    pub async fn sync(&self) -> Result<ApplyReport> {
+        let head = self
+            .forge
+            .head()
+            .await?
+            .ok_or_else(|| Error::invalid("the tree repository is empty"))?;
+        let files: BTreeMap<String, String> = self.forge.list(&head).await?.into_iter().collect();
+        let known: BTreeMap<String, String> = self
+            .store
+            .kv_list(ns::BLOB)
+            .await?
+            .into_iter()
+            .filter_map(|(k, v)| v.as_str().map(|s| (k, s.to_string())))
+            .collect();
+        let mut paths: BTreeSet<String> = files
+            .iter()
+            .filter(|(p, b)| known.get(*p) != Some(*b))
+            .map(|(p, _)| p.clone())
+            .collect();
+        let removed: Vec<String> = known
+            .keys()
+            .filter(|p| !files.contains_key(*p))
+            .cloned()
+            .collect();
+        paths.extend(removed.iter().cloned());
+        let report = self
+            .apply_paths(&head, &paths.iter().cloned().collect::<Vec<_>>())
+            .await?;
+        for p in &paths {
+            match files.get(p) {
+                Some(blob) => self.store.kv_put(ns::BLOB, p, json!(blob)).await?,
+                None => self.store.kv_delete(ns::BLOB, p).await?,
+            }
+        }
+        self.store.kv_put(ns::SYNC, "main", json!(head)).await?;
+        self.reload(&head, true).await?;
+        if !paths.is_empty() {
+            tracing::info!(head = %head, files = paths.len(), applied = report.applied, "synced the store with the main branch");
+        }
+        Ok(report)
+    }
+
+    /// Apply files of a commit to the store: nodes, pointers and policy.
+    pub(crate) async fn apply_paths(&self, commit: &str, paths: &[String]) -> Result<ApplyReport> {
+        let mut report = ApplyReport::default();
+        let mut policy_changed = false;
+        // Nodes first, so that every node exists before its cards arrive.
+        let mut ordered: Vec<&String> = paths.iter().collect();
+        ordered.sort_by_key(|p| !matches!(classify(p), RepoPath::Node { .. }));
+        for path in ordered {
+            let content = self.forge.read(commit, path).await?;
+            match classify(path) {
+                RepoPath::Node { id, .. } => match content {
+                    Some(bytes) => {
+                        let node = parse_node(&bytes)?;
+                        if let Some(parent) = &node.parent {
+                            self.mark_dirty(parent).await;
+                        }
+                        self.store.put_node(&node).await?;
+                    }
+                    None => self.store.remove_node(&id).await?,
+                },
+                RepoPath::Cards { id, .. } => {
+                    if let Some(bytes) = content {
+                        for pointer in CardsFile::parse(&bytes)?.iter() {
+                            match self.store.apply_pointer(&id, pointer).await? {
+                                Applied::Done => {
+                                    report.applied += 1;
+                                    self.index_pointer(&id, pointer).await?;
+                                }
+                                Applied::MissingContent => report.missing.push(pointer.id.clone()),
+                            }
+                        }
+                        self.mark_dirty(&id).await;
+                    }
+                }
+                RepoPath::Config(_) => policy_changed = true,
+                RepoPath::Marker | RepoPath::Unknown => {}
+            }
+        }
+        if !report.missing.is_empty() {
+            let ids: Vec<&str> = report.missing.iter().map(CardId::as_str).collect();
+            tracing::error!(cards = ?ids, "pointers on the main branch have no content in the store");
+            self.audit(
+                "system",
+                "error.missing_content",
+                commit,
+                json!({ "cards": ids }),
+            )
+            .await;
+            self.notifier
+                .notify(Notice {
+                    kind: "missing_content".into(),
+                    to: "admin".into(),
+                    title: format!(
+                        "{} cards on the main branch have no content in the store",
+                        ids.len()
+                    ),
+                    detail: json!({ "commit": commit, "cards": ids }),
+                })
+                .await;
+        }
+        self.reload(commit, policy_changed).await?;
+        Ok(report)
+    }
+
+    /// Keep small indexes of cards that need attention.
+    async fn index_pointer(&self, node: &NodeId, p: &Pointer) -> Result<()> {
+        let live = !p.deleted;
+        self.set_index(
+            live && p.status == CardStatus::Conflict,
+            ns::CONFLICT,
+            &p.id,
+            json!(node),
+        )
+        .await?;
+        let quarantined = live && p.status == CardStatus::Quarantined;
+        if !quarantined
+            && !p.deleted
+            && self
+                .store
+                .kv_get(ns::QUARANTINED, p.id.as_str())
+                .await?
+                .is_some()
+        {
+            // The card left quarantine through a merged pull request: show it again.
+            self.store.set_hidden(&p.id, false).await?;
+        }
+        self.set_index(quarantined, ns::QUARANTINED, &p.id, json!(node))
+            .await?;
+        let proposed = live && p.status == CardStatus::Proposed && p.review_by.is_some();
+        self.set_index(proposed, ns::PROPOSED, &p.id, json!(p.review_by))
+            .await
+    }
+
+    async fn set_index(&self, on: bool, space: &str, id: &CardId, value: Value) -> Result<()> {
+        if on {
+            self.store.kv_put(space, id.as_str(), value).await
+        } else {
+            self.store.kv_delete(space, id.as_str()).await
+        }
+    }
+
+    /// Count a change below a node, so that its summary gets refreshed.
+    async fn mark_dirty(&self, node: &NodeId) {
+        let n = self
+            .store
+            .kv_get(ns::DIRTY, node.as_str())
+            .await
+            .ok()
+            .flatten()
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let _ = self
+            .store
+            .kv_put(ns::DIRTY, node.as_str(), json!(n + 1))
+            .await;
+    }
+
+    /// Rebuild the loaded tree from the store. Reads the policy from the
+    /// forge when `policy` is true.
+    pub(crate) async fn reload(&self, commit: &str, policy: bool) -> Result<()> {
+        let tree = Tree::build(self.store.nodes().await?)?;
+        let old = self.loaded();
+        let (policy, scanner) = if policy || old.head.is_empty() {
+            let mut texts = BTreeMap::new();
+            for name in POLICY_FILES {
+                if let Some(bytes) = self.forge.read(commit, &config_file(name)).await? {
+                    texts.insert(name, String::from_utf8_lossy(&bytes).into_owned());
+                }
+            }
+            match Policy::load(|n| texts.get(n).cloned()) {
+                Ok(p) => {
+                    let s = Scanner::new(&p.filters)?;
+                    (p, s)
+                }
+                Err(e) => {
+                    // A broken policy on the main branch must not stop the system.
+                    // Keep the last good policy and tell the admins.
+                    tracing::error!(error = %e, "the policy on the main branch is not valid; keeping the last good policy");
+                    self.audit(
+                        "system",
+                        "error.policy",
+                        commit,
+                        json!({ "error": e.to_string() }),
+                    )
+                    .await;
+                    (old.policy.clone(), old.scanner.clone())
+                }
+            }
+        } else {
+            (old.policy.clone(), old.scanner.clone())
+        };
+        *self.loaded.write().unwrap_or_else(|p| p.into_inner()) = Arc::new(Loaded {
+            policy,
+            scanner,
+            tree,
+            head: commit.to_string(),
+        });
+        Ok(())
+    }
+
+    /// Write one line to the audit log. A failure is logged, never raised:
+    /// the audit log must not stop the work it records.
+    pub async fn audit(&self, actor: &str, action: &str, target: &str, detail: Value) {
+        let entry = AuditEntry {
+            id: uuid::Uuid::now_v7().to_string(),
+            at: self.now(),
+            actor: actor.to_string(),
+            action: action.to_string(),
+            target: target.to_string(),
+            detail,
+        };
+        if let Err(e) = self.store.audit(entry).await {
+            tracing::error!(error = %e, action, "cannot write the audit log");
+        }
+    }
+
+    /// Record an error of a worker in the audit log.
+    pub(crate) async fn note_error(&self, context: &str, target: &str, err: &Error) {
+        tracing::warn!(context, target, error = %err, "worker error");
+        self.audit(
+            "system",
+            &format!("error.{context}"),
+            target,
+            json!({ "error": err.to_string(), "code": err.code() }),
+        )
+        .await;
+    }
+
+    /// Read a switch (for example the emergency stop).
+    pub async fn flag(&self, name: &str) -> bool {
+        matches!(
+            self.store.kv_get(ns::FLAGS, name).await,
+            Ok(Some(Value::Bool(true)))
+        )
+    }
+
+    /// Trust score of a source system: 1.0 = no failed checks so far.
+    pub async fn trust(&self, source: &str) -> f32 {
+        self.store
+            .kv_get(ns::TRUST, source)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|v| v.get("score").and_then(Value::as_f64))
+            .map_or(1.0, |s| s as f32)
+    }
+
+    /// Move the trust score of a source system after a check.
+    pub(crate) async fn record_trust(&self, source: &str, good: bool) {
+        let old = self.trust(source).await;
+        let score = 0.9 * old + if good { 0.1 } else { 0.0 };
+        let _ = self
+            .store
+            .kv_put(
+                ns::TRUST,
+                source,
+                json!({ "score": score, "at": self.now() }),
+            )
+            .await;
+    }
+
+    /// True while a branch is under the stricter level after a failed audit.
+    pub(crate) async fn is_strict(&self, top: &NodeId) -> bool {
+        self.store
+            .kv_get(ns::STRICT, top.as_str())
+            .await
+            .ok()
+            .flatten()
+            .and_then(|v| serde_json::from_value::<DateTime<Utc>>(v).ok())
+            .is_some_and(|until| until > self.now())
+    }
+
+    /// Add to a named statistic.
+    pub(crate) async fn bump(&self, stat: &str, by: u64) {
+        let n = self
+            .store
+            .kv_get(ns::STATS, stat)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let _ = self.store.kv_put(ns::STATS, stat, json!(n + by)).await;
+    }
+
+    /// Check that the actor can do admin work, or owns the item.
+    pub(crate) fn owner_or_admin(actor: &Actor, owner: &str) -> Result<()> {
+        if actor.is_admin() || actor.id == owner || actor.groups.contains(owner) {
+            Ok(())
+        } else {
+            Err(Error::Denied(format!(
+                "only the owner ({owner}) or an admin can do this"
+            )))
+        }
+    }
+}

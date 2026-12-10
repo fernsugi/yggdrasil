@@ -16,7 +16,8 @@ use ygg_core::card::{CardRecord, CardVersion, Pointer, VersionState};
 use ygg_core::ids::{CardId, ContentHash, NodeId};
 use ygg_core::math::cosine;
 use ygg_core::ports::{
-    Applied, AuditEntry, AuditQuery, Clock, Hit, Hold, PrRecord, PrState, SearchScope, SourceDoc, Store, SystemClock,
+    Applied, AuditEntry, AuditQuery, Clock, Hit, Hold, PrRecord, PrState, SearchScope, SourceDoc,
+    Store, SystemClock,
 };
 use ygg_core::text::terms;
 use ygg_core::tree::NodeMeta;
@@ -74,13 +75,20 @@ impl State {
     }
 
     /// Is this version visible to a search with this scope? Gives the hit fields.
-    fn visible(&self, v: &CardVersion, scope: SearchScope) -> Option<(bool, Option<ygg_core::CardStatus>)> {
+    fn visible(
+        &self,
+        v: &CardVersion,
+        scope: SearchScope,
+    ) -> Option<(bool, Option<ygg_core::CardStatus>)> {
         match v.state {
             VersionState::Staged => scope.staged.then_some((true, None)),
             VersionState::Retired => None,
             VersionState::Active => {
                 let placed = self.cards.get(&v.content.id)?;
-                if placed.pointer.hash != v.hash || placed.pointer.deleted || (placed.hidden && !scope.hidden) {
+                if placed.pointer.hash != v.hash
+                    || placed.pointer.deleted
+                    || (placed.hidden && !scope.hidden)
+                {
                     return None;
                 }
                 Some((false, Some(placed.pointer.status)))
@@ -106,7 +114,12 @@ impl Default for MemoryStore {
 impl MemoryStore {
     /// An empty store without a snapshot file.
     pub fn new(clock: Arc<dyn Clock>) -> Self {
-        Self { state: Mutex::new(State::default()), clock, file: None, dirty: AtomicBool::new(false) }
+        Self {
+            state: Mutex::new(State::default()),
+            clock,
+            file: None,
+            dirty: AtomicBool::new(false),
+        }
     }
 
     /// Open a store with a snapshot file. Loads the file when it exists.
@@ -115,18 +128,26 @@ impl MemoryStore {
         let mut state = State::default();
         if file.exists() {
             let bytes = std::fs::read(&file)?;
-            state = serde_json::from_slice(&bytes).map_err(|e| Error::external(format!("snapshot {}: {e}", file.display())))?;
+            state = serde_json::from_slice(&bytes)
+                .map_err(|e| Error::external(format!("snapshot {}: {e}", file.display())))?;
             let versions: Vec<CardVersion> = state.versions.values().cloned().collect();
             for v in &versions {
                 state.index_version(v);
             }
         }
-        Ok(Self { state: Mutex::new(state), clock, file: Some(file), dirty: AtomicBool::new(false) })
+        Ok(Self {
+            state: Mutex::new(state),
+            clock,
+            file: Some(file),
+            dirty: AtomicBool::new(false),
+        })
     }
 
     /// Write the snapshot file when something changed since the last write.
     pub fn flush(&self) -> Result<()> {
-        let Some(file) = &self.file else { return Ok(()) };
+        let Some(file) = &self.file else {
+            return Ok(());
+        };
         if !self.dirty.swap(false, Ordering::SeqCst) {
             return Ok(());
         }
@@ -135,7 +156,9 @@ impl MemoryStore {
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     fn write(&self) -> MutexGuard<'_, State> {
@@ -155,7 +178,12 @@ fn write_atomic(file: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 fn top_k(mut hits: Vec<Hit>, k: usize) -> Vec<Hit> {
-    hits.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)).then_with(|| a.hash.cmp(&b.hash)));
+    hits.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| a.id.cmp(&b.id))
+            .then_with(|| a.hash.cmp(&b.hash))
+    });
     hits.truncate(k);
     hits
 }
@@ -189,13 +217,19 @@ impl Store for MemoryStore {
 
     async fn discard_version(&self, hash: &ContentHash) -> Result<()> {
         let mut s = self.write();
-        if s.versions.get(hash).is_some_and(|v| v.state == VersionState::Staged) {
+        if s.versions
+            .get(hash)
+            .is_some_and(|v| v.state == VersionState::Staged)
+        {
             s.drop_version(hash);
         }
         Ok(())
     }
 
-    async fn staged_before(&self, before: DateTime<Utc>) -> Result<Vec<(ContentHash, Option<String>)>> {
+    async fn staged_before(
+        &self,
+        before: DateTime<Utc>,
+    ) -> Result<Vec<(ContentHash, Option<String>)>> {
         Ok(self
             .lock()
             .versions
@@ -209,18 +243,32 @@ impl Store for MemoryStore {
         let mut s = self.write();
         let hidden = s.cards.get(&pointer.id).is_some_and(|p| p.hidden);
         if pointer.deleted {
-            let gone: Vec<ContentHash> =
-                s.versions.values().filter(|v| v.content.id == pointer.id).map(|v| v.hash.clone()).collect();
+            let gone: Vec<ContentHash> = s
+                .versions
+                .values()
+                .filter(|v| v.content.id == pointer.id)
+                .map(|v| v.hash.clone())
+                .collect();
             for h in gone {
                 s.drop_version(&h);
             }
-            s.cards.insert(pointer.id.clone(), Placed { pointer: pointer.clone(), node: node.clone(), hidden });
+            s.cards.insert(
+                pointer.id.clone(),
+                Placed {
+                    pointer: pointer.clone(),
+                    node: node.clone(),
+                    hidden,
+                },
+            );
             return Ok(Applied::Done);
         }
         match s.versions.get(&pointer.hash) {
             None => return Ok(Applied::MissingContent),
             Some(v) if v.content.id != pointer.id => {
-                return Err(Error::invalid(format!("hash {} belongs to card {}, not {}", pointer.hash, v.content.id, pointer.id)));
+                return Err(Error::invalid(format!(
+                    "hash {} belongs to card {}, not {}",
+                    pointer.hash, v.content.id, pointer.id
+                )));
             }
             Some(_) => {}
         }
@@ -233,13 +281,22 @@ impl Store for MemoryStore {
         let v = s.versions.get_mut(&pointer.hash).expect("checked above");
         v.state = VersionState::Active;
         v.pr = None;
-        s.cards.insert(pointer.id.clone(), Placed { pointer: pointer.clone(), node: node.clone(), hidden });
+        s.cards.insert(
+            pointer.id.clone(),
+            Placed {
+                pointer: pointer.clone(),
+                node: node.clone(),
+                hidden,
+            },
+        );
         Ok(Applied::Done)
     }
 
     async fn get_card(&self, id: &CardId) -> Result<Option<CardRecord>> {
         let s = self.lock();
-        let Some(placed) = s.cards.get(id) else { return Ok(None) };
+        let Some(placed) = s.cards.get(id) else {
+            return Ok(None);
+        };
         if placed.pointer.deleted {
             return Ok(None);
         }
@@ -268,7 +325,12 @@ impl Store for MemoryStore {
     }
 
     async fn card_count(&self) -> Result<u64> {
-        Ok(self.lock().cards.values().filter(|p| !p.pointer.deleted).count() as u64)
+        Ok(self
+            .lock()
+            .cards
+            .values()
+            .filter(|p| !p.pointer.deleted)
+            .count() as u64)
     }
 
     async fn set_hidden(&self, id: &CardId, hidden: bool) -> Result<()> {
@@ -288,7 +350,13 @@ impl Store for MemoryStore {
             .values()
             .filter_map(|v| {
                 let (staged, status) = s.visible(v, scope)?;
-                Some(Hit { id: v.content.id.clone(), hash: v.hash.clone(), score: cosine(query, &v.embedding), staged, status })
+                Some(Hit {
+                    id: v.content.id.clone(),
+                    hash: v.hash.clone(),
+                    score: cosine(query, &v.embedding),
+                    staged,
+                    status,
+                })
             })
             .collect();
         Ok(top_k(hits, k))
@@ -304,9 +372,12 @@ impl Store for MemoryStore {
             if !seen.insert(term.clone()) {
                 continue;
             }
-            let Some(postings) = s.index.get(&term) else { continue };
+            let Some(postings) = s.index.get(&term) else {
+                continue;
+            };
             // BM25 with one count per document (presence), which is enough for short cards.
-            let idf = ((n - postings.len() as f32 + 0.5) / (postings.len() as f32 + 0.5) + 1.0).ln();
+            let idf =
+                ((n - postings.len() as f32 + 0.5) / (postings.len() as f32 + 0.5) + 1.0).ln();
             for hash in postings {
                 let len = *s.doc_len.get(hash).unwrap_or(&1) as f32;
                 let tf_part = 2.2 / (1.0 + 1.2 * (0.25 + 0.75 * len / avg_len));
@@ -318,7 +389,13 @@ impl Store for MemoryStore {
             .filter_map(|(hash, score)| {
                 let v = s.versions.get(hash)?;
                 let (staged, status) = s.visible(v, scope)?;
-                Some(Hit { id: v.content.id.clone(), hash: hash.clone(), score, staged, status })
+                Some(Hit {
+                    id: v.content.id.clone(),
+                    hash: hash.clone(),
+                    score,
+                    staged,
+                    status,
+                })
             })
             .collect();
         Ok(top_k(hits, k))
@@ -334,7 +411,12 @@ impl Store for MemoryStore {
     }
 
     async fn find_source_by_hash(&self, content_hash: &str) -> Result<Option<SourceDoc>> {
-        Ok(self.lock().sources.values().find(|d| d.event.is_some() && d.content_hash == content_hash).cloned())
+        Ok(self
+            .lock()
+            .sources
+            .values()
+            .find(|d| d.event.is_some() && d.content_hash == content_hash)
+            .cloned())
     }
 
     async fn delete_source(&self, key: &str) -> Result<()> {
@@ -390,7 +472,9 @@ impl Store for MemoryStore {
             .lock()
             .prs
             .values()
-            .filter(|r| !pending || r.state == PrState::Open || (r.state == PrState::Merged && !r.applied))
+            .filter(|r| {
+                !pending || r.state == PrState::Open || (r.state == PrState::Merged && !r.applied)
+            })
             .cloned()
             .collect();
         prs.sort_by(|a, b| a.created.cmp(&b.created).then_with(|| a.id.cmp(&b.id)));
@@ -413,7 +497,11 @@ impl Store for MemoryStore {
             .iter()
             .rev()
             .filter(|e| q.actor.as_ref().is_none_or(|a| &e.actor == a))
-            .filter(|e| q.action.as_ref().is_none_or(|a| e.action.starts_with(a.as_str())))
+            .filter(|e| {
+                q.action
+                    .as_ref()
+                    .is_none_or(|a| e.action.starts_with(a.as_str()))
+            })
             .filter(|e| q.target.as_ref().is_none_or(|t| &e.target == t))
             .filter(|e| q.since.is_none_or(|t| e.at >= t))
             .take(q.limit.unwrap_or(100))
@@ -426,7 +514,11 @@ impl Store for MemoryStore {
     }
 
     async fn kv_put(&self, ns: &str, key: &str, value: serde_json::Value) -> Result<()> {
-        self.write().kv.entry(ns.to_string()).or_default().insert(key.to_string(), value);
+        self.write()
+            .kv
+            .entry(ns.to_string())
+            .or_default()
+            .insert(key.to_string(), value);
         Ok(())
     }
 
@@ -438,7 +530,12 @@ impl Store for MemoryStore {
     }
 
     async fn kv_list(&self, ns: &str) -> Result<Vec<(String, serde_json::Value)>> {
-        Ok(self.lock().kv.get(ns).map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default())
+        Ok(self
+            .lock()
+            .kv
+            .get(ns)
+            .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+            .unwrap_or_default())
     }
 
     async fn incr(&self, key: &str, by: u64, ttl: Duration) -> Result<u64> {
@@ -458,7 +555,8 @@ impl Store for MemoryStore {
         match s.leases.get(name) {
             Some((other, expires)) if other != holder && *expires > now => Ok(false),
             _ => {
-                s.leases.insert(name.to_string(), (holder.to_string(), until));
+                s.leases
+                    .insert(name.to_string(), (holder.to_string(), until));
                 Ok(true)
             }
         }

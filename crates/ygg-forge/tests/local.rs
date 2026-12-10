@@ -12,11 +12,17 @@ async fn local_forge_passes_the_forge_suite() {
 #[tokio::test]
 async fn state_survives_a_restart_and_git_can_read_it() {
     let dir = tempfile::tempdir().unwrap();
-    let put = |p: &str, t: &str| FileChange { path: p.into(), content: Some(t.as_bytes().to_vec()) };
+    let put = |p: &str, t: &str| FileChange {
+        path: p.into(),
+        content: Some(t.as_bytes().to_vec()),
+    };
     let pr_id;
     {
         let f = LocalForge::open(dir.path()).unwrap();
-        let base = f.init(vec![put("ygg.yaml", "format: 1\n")], "init").await.unwrap();
+        let base = f
+            .init(vec![put("ygg.yaml", "format: 1\n")], "init")
+            .await
+            .unwrap();
         let pr = f
             .open_pr(NewPr {
                 base,
@@ -37,8 +43,17 @@ async fn state_survives_a_restart_and_git_can_read_it() {
 
     // The real git program reads the same repository.
     let git = |args: &[&str]| {
-        let out = std::process::Command::new("git").arg("--git-dir").arg(f.git_dir()).args(args).output().unwrap();
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let out = std::process::Command::new("git")
+            .arg("--git-dir")
+            .arg(f.git_dir())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         String::from_utf8(out.stdout).unwrap()
     };
     assert_eq!(git(&["show", "main:tree/eng/node.yaml"]), "id: eng\n");
@@ -54,7 +69,15 @@ async fn bad_paths_are_refused() {
     let dir = tempfile::tempdir().unwrap();
     let f = LocalForge::open(dir.path()).unwrap();
     for bad in ["../x", "/abs", "a//b", "a/.git/config", ""] {
-        let r = f.init(vec![FileChange { path: bad.into(), content: Some(vec![1]) }], "init").await;
+        let r = f
+            .init(
+                vec![FileChange {
+                    path: bad.into(),
+                    content: Some(vec![1]),
+                }],
+                "init",
+            )
+            .await;
         assert!(r.is_err(), "path {bad:?} must be refused");
     }
 }

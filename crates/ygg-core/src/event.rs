@@ -49,7 +49,10 @@ pub struct Link {
 impl Link {
     /// Make a link.
     pub fn new(kind: impl Into<String>, target: impl Into<String>) -> Self {
-        Self { kind: kind.into(), target: target.into() }
+        Self {
+            kind: kind.into(),
+            target: target.into(),
+        }
     }
     /// The link that points to a stored source document.
     pub fn source(key: &str) -> Self {
@@ -73,15 +76,24 @@ impl<'de> Deserialize<'de> for Link {
             fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
                 f.write_str("a map with one entry (kind: target) or the keys kind and target")
             }
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<Link, A::Error> {
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Link, A::Error> {
                 let mut entries: Vec<(String, String)> = Vec::new();
                 while let Some((k, v)) = map.next_entry::<String, String>()? {
                     entries.push((k, v));
                 }
-                let get = |name: &str| entries.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone());
-                if let (Some(kind), Some(target)) =
-                    (get("kind"), get("target").or_else(|| get("url")).or_else(|| get("ref")))
-                {
+                let get = |name: &str| {
+                    entries
+                        .iter()
+                        .find(|(k, _)| k == name)
+                        .map(|(_, v)| v.clone())
+                };
+                if let (Some(kind), Some(target)) = (
+                    get("kind"),
+                    get("target").or_else(|| get("url")).or_else(|| get("ref")),
+                ) {
                     return Ok(Link { kind, target });
                 }
                 if entries.len() == 1 {
@@ -193,7 +205,10 @@ impl Event {
 
     /// The team, or `default` when the source did not set one.
     pub fn team_or_default(&self) -> &str {
-        self.team.as_deref().filter(|t| !t.is_empty()).unwrap_or("default")
+        self.team
+            .as_deref()
+            .filter(|t| !t.is_empty())
+            .unwrap_or("default")
     }
 
     /// Check the event. The gateway calls this before it accepts an event.
@@ -206,7 +221,9 @@ impl Event {
                 })
         };
         if !slug(&self.source) {
-            return Err(Error::invalid("source must be a slug of a-z, 0-9, '-', '_' or '.'"));
+            return Err(Error::invalid(
+                "source must be a slug of a-z, 0-9, '-', '_' or '.'",
+            ));
         }
         if self.id.is_empty() || self.id.len() > 256 || self.id.chars().any(char::is_control) {
             return Err(Error::invalid("id must have 1 to 256 printable characters"));
@@ -215,12 +232,16 @@ impl Event {
             return Err(Error::invalid("content is empty"));
         }
         if self.content.len() > MAX_EVENT_BYTES {
-            return Err(Error::invalid(format!("content is larger than {MAX_EVENT_BYTES} bytes")));
+            return Err(Error::invalid(format!(
+                "content is larger than {MAX_EVENT_BYTES} bytes"
+            )));
         }
         if let Some(team) = &self.team
             && !slug(team)
         {
-            return Err(Error::invalid("team must be a slug of a-z, 0-9, '-', '_' or '.'"));
+            return Err(Error::invalid(
+                "team must be a slug of a-z, 0-9, '-', '_' or '.'",
+            ));
         }
         if self.people.len() > 500 || self.links.len() > 200 {
             return Err(Error::invalid("too many people or links"));
@@ -248,7 +269,12 @@ pub fn parse_time(s: &str) -> Option<DateTime<Utc>> {
     if let Ok(t) = DateTime::parse_from_rfc3339(s) {
         return Some(t.with_timezone(&Utc));
     }
-    for fmt in ["%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"] {
+    for fmt in [
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%dT%H:%M",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%d %H:%M",
+    ] {
         if let Ok(t) = NaiveDateTime::parse_from_str(s, fmt) {
             return Some(t.and_utc());
         }
@@ -286,7 +312,10 @@ links:
         assert_eq!(e.kind, EventKind::Meeting);
         assert_eq!(e.key(), "google-meet:rec-123");
         assert_eq!(e.time.to_rfc3339(), "2026-12-05T10:00:00+00:00");
-        assert_eq!(e.links[0], Link::new("meeting", "https://meet.example/rec-123"));
+        assert_eq!(
+            e.links[0],
+            Link::new("meeting", "https://meet.example/rec-123")
+        );
         assert_eq!(e.team_or_default(), "default");
         e.validate().unwrap();
     }
@@ -317,7 +346,10 @@ links:
         e.content = "  ".into();
         assert!(e.validate().is_err());
         let mut e = sample();
-        e.hints = Some(Hints { action: HintAction::Confirm, ..Default::default() });
+        e.hints = Some(Hints {
+            action: HintAction::Confirm,
+            ..Default::default()
+        });
         assert!(e.validate().is_err());
     }
 

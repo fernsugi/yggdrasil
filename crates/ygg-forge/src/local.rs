@@ -58,11 +58,16 @@ impl LocalForge {
         };
         let meta_path = dir.join("pull-requests.json");
         let meta = if meta_path.exists() {
-            serde_json::from_slice(&std::fs::read(&meta_path)?).map_err(|e| Error::external(format!("pull-requests.json: {e}")))?
+            serde_json::from_slice(&std::fs::read(&meta_path)?)
+                .map_err(|e| Error::external(format!("pull-requests.json: {e}")))?
         } else {
             Meta::default()
         };
-        Ok(Self { repo: repo.into_sync(), meta_path, meta: Mutex::new(meta) })
+        Ok(Self {
+            repo: repo.into_sync(),
+            meta_path,
+            meta: Mutex::new(meta),
+        })
     }
 
     /// Folder of the bare Git repository.
@@ -77,7 +82,11 @@ impl LocalForge {
 
     /// The comments of a pull request.
     pub fn comments(&self, id: &str) -> Vec<String> {
-        self.lock().prs.get(id).map(|p| p.comments.clone()).unwrap_or_default()
+        self.lock()
+            .prs
+            .get(id)
+            .map(|p| p.comments.clone())
+            .unwrap_or_default()
     }
 
     fn lock(&self) -> MutexGuard<'_, Meta> {
@@ -108,22 +117,38 @@ fn resolve(repo: &gix::Repository, rev: &str) -> Result<ObjectId> {
     if rev.len() == 40 && rev.bytes().all(|b| b.is_ascii_hexdigit()) {
         return ObjectId::from_hex(rev.as_bytes()).map_err(ext);
     }
-    branch_id(repo, &format!("refs/heads/{rev}"))?.ok_or_else(|| Error::not_found(format!("revision {rev}")))
+    branch_id(repo, &format!("refs/heads/{rev}"))?
+        .ok_or_else(|| Error::not_found(format!("revision {rev}")))
 }
 
 fn tree_id_of(repo: &gix::Repository, commit: ObjectId) -> Result<ObjectId> {
-    Ok(repo.find_commit(commit).map_err(ext)?.tree_id().map_err(ext)?.detach())
+    Ok(repo
+        .find_commit(commit)
+        .map_err(ext)?
+        .tree_id()
+        .map_err(ext)?
+        .detach())
 }
 
 fn check_path(path: &str) -> Result<()> {
     let ok = !path.is_empty()
         && !path.starts_with('/')
-        && path.split('/').all(|part| !part.is_empty() && part != "." && part != ".." && part != ".git");
-    if ok { Ok(()) } else { Err(Error::invalid(format!("bad path {path:?}"))) }
+        && path
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part != ".." && part != ".git");
+    if ok {
+        Ok(())
+    } else {
+        Err(Error::invalid(format!("bad path {path:?}")))
+    }
 }
 
 /// A new tree: `base` with the changes applied.
-fn write_tree(repo: &gix::Repository, base: Option<ObjectId>, changes: &[FileChange]) -> Result<ObjectId> {
+fn write_tree(
+    repo: &gix::Repository,
+    base: Option<ObjectId>,
+    changes: &[FileChange],
+) -> Result<ObjectId> {
     let base = base.unwrap_or_else(|| repo.empty_tree().id().detach());
     let mut editor = repo.edit_tree(base).map_err(ext)?;
     for c in changes {
@@ -131,7 +156,9 @@ fn write_tree(repo: &gix::Repository, base: Option<ObjectId>, changes: &[FileCha
         match &c.content {
             Some(bytes) => {
                 let blob = repo.write_blob(bytes).map_err(ext)?.detach();
-                editor.upsert(c.path.as_str(), EntryKind::Blob, blob).map_err(ext)?;
+                editor
+                    .upsert(c.path.as_str(), EntryKind::Blob, blob)
+                    .map_err(ext)?;
             }
             None => {
                 editor.remove(c.path.as_str()).map_err(ext)?;
@@ -156,9 +183,19 @@ fn commit(
         time: gix::date::Time::now_utc(),
     };
     let (committer, author) = (who("yggdrasil"), who(author.unwrap_or("yggdrasil")));
-    let (mut b1, mut b2) = (gix::date::parse::TimeBuf::default(), gix::date::parse::TimeBuf::default());
+    let (mut b1, mut b2) = (
+        gix::date::parse::TimeBuf::default(),
+        gix::date::parse::TimeBuf::default(),
+    );
     let id = repo
-        .commit_as(committer.to_ref(&mut b1), author.to_ref(&mut b2), reference, message, tree, parents.iter().copied())
+        .commit_as(
+            committer.to_ref(&mut b1),
+            author.to_ref(&mut b2),
+            reference,
+            message,
+            tree,
+            parents.iter().copied(),
+        )
         .map_err(ext)?;
     Ok(id.detach())
 }
@@ -186,7 +223,11 @@ fn changed_paths(repo: &gix::Repository, from: ObjectId, to: ObjectId) -> Result
     let a = list_tree(repo, tree_id_of(repo, from)?)?;
     let b = list_tree(repo, tree_id_of(repo, to)?)?;
     let paths: BTreeSet<&String> = a.keys().chain(b.keys()).collect();
-    Ok(paths.into_iter().filter(|p| a.get(*p) != b.get(*p)).cloned().collect())
+    Ok(paths
+        .into_iter()
+        .filter(|p| a.get(*p) != b.get(*p))
+        .cloned()
+        .collect())
 }
 
 #[async_trait]
@@ -199,7 +240,9 @@ impl Forge for LocalForge {
         let _guard = self.lock();
         let repo = self.repo.to_thread_local();
         if main_id(&repo)?.is_some() {
-            return Err(Error::Conflict("the repository already has a main branch".into()));
+            return Err(Error::Conflict(
+                "the repository already has a main branch".into(),
+            ));
         }
         let tree = write_tree(&repo, None, &files)?;
         Ok(commit(&repo, MAIN, message, tree, &[], None)?.to_string())
@@ -210,7 +253,9 @@ impl Forge for LocalForge {
         let commit = resolve(&repo, rev)?;
         let tree = repo.find_tree(tree_id_of(&repo, commit)?).map_err(ext)?;
         match tree.lookup_entry_by_path(path).map_err(ext)? {
-            Some(entry) if entry.mode().is_blob() => Ok(Some(entry.object().map_err(ext)?.data.clone())),
+            Some(entry) if entry.mode().is_blob() => {
+                Ok(Some(entry.object().map_err(ext)?.data.clone()))
+            }
             _ => Ok(None),
         }
     }
@@ -218,7 +263,10 @@ impl Forge for LocalForge {
     async fn list(&self, rev: &str) -> Result<Vec<(String, String)>> {
         let repo = self.repo.to_thread_local();
         let commit = resolve(&repo, rev)?;
-        Ok(list_tree(&repo, tree_id_of(&repo, commit)?)?.into_iter().map(|(p, id)| (p, id.to_string())).collect())
+        Ok(list_tree(&repo, tree_id_of(&repo, commit)?)?
+            .into_iter()
+            .map(|(p, id)| (p, id.to_string()))
+            .collect())
     }
 
     async fn open_pr(&self, new: NewPr) -> Result<PrInfo> {
@@ -229,12 +277,30 @@ impl Forge for LocalForge {
         }
         let base = resolve(&repo, &new.base)?;
         let ref_name = format!("refs/heads/{}", new.branch);
-        if branch_id(&repo, &ref_name)?.is_some() || meta.prs.values().any(|p| p.info.branch == new.branch) {
-            return Err(Error::Conflict(format!("branch {} already exists", new.branch)));
+        if branch_id(&repo, &ref_name)?.is_some()
+            || meta.prs.values().any(|p| p.info.branch == new.branch)
+        {
+            return Err(Error::Conflict(format!(
+                "branch {} already exists",
+                new.branch
+            )));
         }
         let tree = write_tree(&repo, Some(tree_id_of(&repo, base)?), &new.changes)?;
-        repo.reference(ref_name.as_str(), base, PreviousValue::MustNotExist, "branch for pull request").map_err(ext)?;
-        let head = commit(&repo, &ref_name, &new.message, tree, &[base], new.author.as_deref())?;
+        repo.reference(
+            ref_name.as_str(),
+            base,
+            PreviousValue::MustNotExist,
+            "branch for pull request",
+        )
+        .map_err(ext)?;
+        let head = commit(
+            &repo,
+            &ref_name,
+            &new.message,
+            tree,
+            &[base],
+            new.author.as_deref(),
+        )?;
         meta.next += 1;
         let info = PrInfo {
             id: meta.next.to_string(),
@@ -246,24 +312,44 @@ impl Forge for LocalForge {
             merged_commit: None,
             url: None,
         };
-        meta.prs.insert(info.id.clone(), LocalPr { info: info.clone(), body: new.body, author: new.author, comments: vec![] });
+        meta.prs.insert(
+            info.id.clone(),
+            LocalPr {
+                info: info.clone(),
+                body: new.body,
+                author: new.author,
+                comments: vec![],
+            },
+        );
         self.save(&meta)?;
         Ok(info)
     }
 
     async fn find_pr(&self, branch: &str) -> Result<Option<PrInfo>> {
         let meta = self.lock();
-        let newest = meta.prs.values().filter(|p| p.info.branch == branch).max_by_key(|p| p.info.id.parse::<u64>().unwrap_or(0));
+        let newest = meta
+            .prs
+            .values()
+            .filter(|p| p.info.branch == branch)
+            .max_by_key(|p| p.info.id.parse::<u64>().unwrap_or(0));
         Ok(newest.map(|p| p.info.clone()))
     }
 
     async fn get_pr(&self, id: &str) -> Result<PrInfo> {
-        self.lock().prs.get(id).map(|p| p.info.clone()).ok_or_else(|| Error::not_found(format!("pull request {id}")))
+        self.lock()
+            .prs
+            .get(id)
+            .map(|p| p.info.clone())
+            .ok_or_else(|| Error::not_found(format!("pull request {id}")))
     }
 
     async fn open_prs(&self) -> Result<Vec<PrInfo>> {
         let meta = self.lock();
-        let mut prs: Vec<&LocalPr> = meta.prs.values().filter(|p| p.info.state == PrState::Open).collect();
+        let mut prs: Vec<&LocalPr> = meta
+            .prs
+            .values()
+            .filter(|p| p.info.state == PrState::Open)
+            .collect();
         prs.sort_by_key(|p| p.info.id.parse::<u64>().unwrap_or(0));
         Ok(prs.into_iter().map(|p| p.info.clone()).collect())
     }
@@ -271,20 +357,40 @@ impl Forge for LocalForge {
     async fn pr_paths(&self, id: &str) -> Result<Vec<String>> {
         let info = self.get_pr(id).await?;
         let repo = self.repo.to_thread_local();
-        changed_paths(&repo, resolve(&repo, &info.base_commit)?, resolve(&repo, &info.head_commit)?)
+        changed_paths(
+            &repo,
+            resolve(&repo, &info.base_commit)?,
+            resolve(&repo, &info.head_commit)?,
+        )
     }
 
-    async fn commit_to_pr(&self, id: &str, changes: Vec<FileChange>, message: &str) -> Result<String> {
+    async fn commit_to_pr(
+        &self,
+        id: &str,
+        changes: Vec<FileChange>,
+        message: &str,
+    ) -> Result<String> {
         let mut meta = self.lock();
         let repo = self.repo.to_thread_local();
-        let pr = meta.prs.get_mut(id).ok_or_else(|| Error::not_found(format!("pull request {id}")))?;
+        let pr = meta
+            .prs
+            .get_mut(id)
+            .ok_or_else(|| Error::not_found(format!("pull request {id}")))?;
         if pr.info.state != PrState::Open {
             return Err(Error::Conflict(format!("pull request {id} is not open")));
         }
         let ref_name = format!("refs/heads/{}", pr.info.branch);
-        let tip = branch_id(&repo, &ref_name)?.ok_or_else(|| Error::not_found(format!("branch {}", pr.info.branch)))?;
+        let tip = branch_id(&repo, &ref_name)?
+            .ok_or_else(|| Error::not_found(format!("branch {}", pr.info.branch)))?;
         let tree = write_tree(&repo, Some(tree_id_of(&repo, tip)?), &changes)?;
-        let head = commit(&repo, &ref_name, message, tree, &[tip], pr.author.as_deref())?;
+        let head = commit(
+            &repo,
+            &ref_name,
+            message,
+            tree,
+            &[tip],
+            pr.author.as_deref(),
+        )?;
         pr.info.head_commit = head.to_string();
         self.save(&meta)?;
         Ok(head.to_string())
@@ -292,25 +398,36 @@ impl Forge for LocalForge {
 
     async fn set_body(&self, id: &str, body: &str) -> Result<()> {
         let mut meta = self.lock();
-        meta.prs.get_mut(id).ok_or_else(|| Error::not_found(format!("pull request {id}")))?.body = body.to_string();
+        meta.prs
+            .get_mut(id)
+            .ok_or_else(|| Error::not_found(format!("pull request {id}")))?
+            .body = body.to_string();
         self.save(&meta)
     }
 
     async fn comment(&self, id: &str, text: &str) -> Result<()> {
         let mut meta = self.lock();
-        meta.prs.get_mut(id).ok_or_else(|| Error::not_found(format!("pull request {id}")))?.comments.push(text.to_string());
+        meta.prs
+            .get_mut(id)
+            .ok_or_else(|| Error::not_found(format!("pull request {id}")))?
+            .comments
+            .push(text.to_string());
         self.save(&meta)
     }
 
     async fn merge(&self, id: &str, message: &str) -> Result<Merged> {
         let mut meta = self.lock();
         let repo = self.repo.to_thread_local();
-        let pr = meta.prs.get_mut(id).ok_or_else(|| Error::not_found(format!("pull request {id}")))?;
+        let pr = meta
+            .prs
+            .get_mut(id)
+            .ok_or_else(|| Error::not_found(format!("pull request {id}")))?;
         if pr.info.state != PrState::Open {
             return Err(Error::Conflict(format!("pull request {id} is not open")));
         }
         let ref_name = format!("refs/heads/{}", pr.info.branch);
-        let head = branch_id(&repo, &ref_name)?.ok_or_else(|| Error::not_found(format!("branch {}", pr.info.branch)))?;
+        let head = branch_id(&repo, &ref_name)?
+            .ok_or_else(|| Error::not_found(format!("branch {}", pr.info.branch)))?;
         let base = resolve(&repo, &pr.info.base_commit)?;
         let main = main_id(&repo)?.ok_or_else(|| Error::internal("main branch vanished"))?;
 
@@ -325,7 +442,11 @@ impl Forge for LocalForge {
             let mut editor = repo.edit_tree(tree_id_of(&repo, main)?).map_err(ext)?;
             let paths: BTreeSet<&String> = base_files.keys().chain(head_files.keys()).collect();
             for path in paths {
-                let (b, h, m) = (base_files.get(path), head_files.get(path), main_files.get(path));
+                let (b, h, m) = (
+                    base_files.get(path),
+                    head_files.get(path),
+                    main_files.get(path),
+                );
                 if b == h || m == h {
                     continue;
                 }
@@ -333,7 +454,9 @@ impl Forge for LocalForge {
                     return Ok(Merged::Conflict);
                 }
                 match h {
-                    Some(blob) => editor.upsert(path.as_str(), EntryKind::Blob, *blob).map_err(ext)?,
+                    Some(blob) => editor
+                        .upsert(path.as_str(), EntryKind::Blob, *blob)
+                        .map_err(ext)?,
                     None => editor.remove(path.as_str()).map_err(ext)?,
                 };
             }
@@ -352,7 +475,10 @@ impl Forge for LocalForge {
     async fn close(&self, id: &str) -> Result<()> {
         let mut meta = self.lock();
         let repo = self.repo.to_thread_local();
-        let pr = meta.prs.get_mut(id).ok_or_else(|| Error::not_found(format!("pull request {id}")))?;
+        let pr = meta
+            .prs
+            .get_mut(id)
+            .ok_or_else(|| Error::not_found(format!("pull request {id}")))?;
         if pr.info.state == PrState::Open {
             pr.info.state = PrState::Closed;
             let ref_name = format!("refs/heads/{}", pr.info.branch);

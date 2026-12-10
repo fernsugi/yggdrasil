@@ -14,7 +14,10 @@ pub mod scan;
 pub mod text;
 pub mod tree;
 
-pub use card::{CardContent, CardKind, CardRecord, CardStatus, CardVersion, Draft, DraftStatus, Pointer, VersionState};
+pub use card::{
+    CardContent, CardKind, CardRecord, CardStatus, CardVersion, Draft, DraftStatus, Pointer,
+    VersionState,
+};
 pub use error::{Error, Result};
 pub use event::{Event, EventKind, HintAction, Hints, Link};
 pub use ids::{CardId, ContentHash, NodeId};

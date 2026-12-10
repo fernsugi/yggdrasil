@@ -1,0 +1,1162 @@
+//! Operations: tree upkeep, deletion, emergency tools, limits, the sample
+//! audit, crash safety, sweeps, recovery and the red team.
+
+mod common;
+
+use common::*;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use ygg_core::card::{CardStatus, CardVersion};
+use ygg_core::event::{HintAction, Hints};
+use ygg_core::ids::NodeId;
+use ygg_core::ports::{
+    Forge, Merged, PrKind, PrState, Queue, Relation, SourceOutcome, Store, Writer,
+};
+use ygg_core::repo::CardsFile;
+use ygg_core::tree::{NodeMeta, cards_file};
+use ygg_core::{Error, policy};
+use ygg_engine::{Actor, Engine, FindOptions, Models, Reviewer};
+use ygg_models::{BaselineDecider, BaselineWriter, HashEmbedder};
+use ygg_store::MemoryStore;
+
+const TIMEOUT: &str = "We decided to set the payment API timeout to 10s because slow calls blocked the queue in the outage.";
+
+fn reader() -> Actor {
+    Actor::member("emp-9")
+}
+fn nid(s: &str) -> NodeId {
+    NodeId::parse(s).unwrap()
+}
+
+/// Words with no digits and no overlap, to build cards that are about the
+/// same topic but are not duplicates of each other.
+const WORDS: &[&str] = &[
+    "amber", "birch", "cedar", "delta", "ember", "fjord", "grove", "heron", "ivory", "jasper",
+    "kelp", "lotus", "maple", "nectar", "onyx", "pearl", "quartz", "raven", "sable", "tulip",
+    "umber", "violet", "willow", "xenon", "yarrow", "zephyr", "acorn", "basil", "clover", "dahlia",
+    "elder", "fennel", "garnet", "hazel", "iris", "juniper", "kiwi", "lilac", "mango", "nutmeg",
+    "olive", "poppy", "quince", "rowan", "sage", "thyme", "urchin", "vetch", "walnut", "yucca",
+    "zinnia", "alder", "bamboo", "cactus", "daisy", "elm", "fern", "ginger", "holly", "indigo",
+    "jade", "kale", "lemon", "mint", "nettle", "orchid", "pine", "reed", "sorrel", "teak",
+    "vanilla", "wasabi", "yam", "aspen", "beech", "coral", "dune", "ebony", "flint", "gorse",
+    "heath", "isle", "jet", "knoll", "larch", "moss", "nook", "opal", "plum", "quill", "ridge",
+    "slate", "tarn", "vale", "wren", "yew", "zest", "arbor", "bloom", "crest", "drift", "eaves",
+    "frost", "glade", "haven", "inlet", "jetty", "keel", "ledge", "marsh", "notch", "oasis",
+    "prairie", "quay", "rapids", "shoal", "thicket", "upland", "verge", "weir", "atoll", "bluff",
+    "cairn",
+];
+
+fn topic_card(i: usize, topic: &str) -> String {
+    let w = &WORDS[i * 6..i * 6 + 6];
+    format!(
+        "We decided: {} {} {} {} {} {} {topic} services.",
+        w[0], w[1], w[2], w[3], w[4], w[5]
+    )
+}
+
+#[tokio::test]
+async fn a_leaf_with_too_many_cards_is_split_by_meaning() {
+    let w = World::new().await;
+    for i in 0..9 {
+        w.say(
+            "slack",
+            &format!("db-{i}"),
+            "platform",
+            &topic_card(i, "database storage"),
+        )
+        .await;
+        w.say(
+            "slack",
+            &format!("fe-{i}"),
+            "platform",
+            &topic_card(i + 9, "frontend browser"),
+        )
+        .await;
+    }
+    w.settle().await;
+    let eng = nid("engineering");
+    assert_eq!(
+        w.store.cards_in_node(&eng).await.unwrap().len(),
+        18,
+        "all cards are separate and in one leaf"
+    );
+
+    let up = w.engine.run_upkeep().await.unwrap();
+    assert_eq!(up.prs.len(), 1);
+    let record = w.store.get_pr(&up.prs[0]).await.unwrap().unwrap();
+    assert_eq!(record.kind, PrKind::Upkeep);
+    assert!(
+        w.engine.run_upkeep().await.unwrap().prs.is_empty(),
+        "one structure change at a time"
+    );
+    let r = w.engine.run_review().await.unwrap();
+    assert_eq!(r.merged, up.prs);
+    assert_eq!(
+        w.store.get_pr(&up.prs[0]).await.unwrap().unwrap().level,
+        "L1",
+        "a structure change tells the owner"
+    );
+
+    // The leaf became an inner node with two groups of nine.
+    let tree = &w.engine.loaded().tree;
+    let children = tree.child_nodes(Some(&eng));
+    assert_eq!(children.len(), 2);
+    assert!(w.store.cards_in_node(&eng).await.unwrap().is_empty());
+    for child in &children {
+        let cards = w.store.cards_in_node(&child.id).await.unwrap();
+        assert_eq!(cards.len(), 9);
+        let db = cards
+            .iter()
+            .filter(|c| c.content.what.contains("database"))
+            .count();
+        assert!(db == 0 || db == 9, "a group holds one topic, got {db} of 9");
+        assert!(!child.fixed && !child.summary.is_empty());
+    }
+    // Git agrees: the old cards file is gone, each group has its own.
+    let head = w.forge.head().await.unwrap().unwrap();
+    assert!(
+        w.forge
+            .read(&head, &cards_file(&eng, &eng))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let child_file = w
+        .forge
+        .read(&head, &cards_file(&eng, &children[0].id))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(CardsFile::parse(&child_file).unwrap().len(), 9);
+
+    // Find walks one level deeper now, and new cards go to the right group.
+    let found = w
+        .engine
+        .find(
+            &reader(),
+            "database storage services",
+            &FindOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert!(found.hops >= 2);
+    assert_eq!(found.results[0].path.len(), 2);
+    assert!(found.results.iter().all(|c| c.what.contains("database")));
+    w.say(
+        "slack",
+        "db-new",
+        "platform",
+        &topic_card(18, "database storage"),
+    )
+    .await;
+    w.settle().await;
+    let db_group = children
+        .iter()
+        .find(|c| c.summary.contains("database") || c.title.contains("database"))
+        .unwrap();
+    assert_eq!(w.store.cards_in_node(&db_group.id).await.unwrap().len(), 10);
+    // Nothing more to do.
+    assert!(w.engine.maintain_tree().await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn too_many_child_nodes_are_grouped_and_small_nodes_are_merged() {
+    let mut nodes = seed();
+    for i in 0..18 {
+        let topic = if i < 9 {
+            "database storage"
+        } else {
+            "frontend browser"
+        };
+        nodes.push(NodeMeta {
+            id: nid(&format!("sub-{i}")),
+            parent: Some(nid("engineering")),
+            title: format!("{} {topic}", WORDS[i]),
+            summary: format!("{} {} {topic}", WORDS[i + 20], WORDS[i + 40]),
+            owner: None,
+            fixed: false,
+        });
+    }
+    let w = World::with(Setup {
+        nodes: Some(nodes),
+        ..Default::default()
+    })
+    .await;
+    let up = w.engine.run_upkeep().await.unwrap();
+    assert_eq!(up.prs.len(), 1);
+    w.engine.run_review().await.unwrap();
+    let tree = &w.engine.loaded().tree;
+    let groups = tree.child_nodes(Some(&nid("engineering")));
+    assert_eq!(groups.len(), 2, "18 child nodes became 2 groups");
+    assert_eq!(
+        groups
+            .iter()
+            .map(|g| tree.child_nodes(Some(&g.id)).len())
+            .sum::<usize>(),
+        18
+    );
+    assert_eq!(tree.depth(&nid("sub-0")), 3);
+
+    // The empty leaves that are not fixed are removed in later passes.
+    for _ in 0..6 {
+        let up = w.engine.run_upkeep().await.unwrap();
+        w.engine.run_review().await.unwrap();
+        if up.prs.is_empty() {
+            break;
+        }
+    }
+    let tree = &w.engine.loaded().tree;
+    assert!(
+        tree.get(&nid("sub-0")).is_none(),
+        "empty leaves are removed"
+    );
+    assert!(tree.get(&nid("finance")).is_some(), "fixed nodes stay");
+}
+
+#[tokio::test]
+async fn a_deletion_request_removes_the_text_everywhere() {
+    let w = World::new().await;
+    w.say("slack", "t-1", "payments", TIMEOUT).await;
+    let (p, _) = w.cycle().await;
+    let first_pr = p.prs[0].clone();
+    let card = w
+        .engine
+        .find(&reader(), "payment timeout", &FindOptions::default())
+        .await
+        .unwrap()
+        .results[0]
+        .clone();
+    assert!(
+        w.forge
+            .body(&first_pr)
+            .unwrap()
+            .contains("payment API timeout")
+    );
+
+    // Not a participant, not the owner: no.
+    assert!(matches!(
+        w.engine
+            .request_deletion(&reader(), &card.id, "curious")
+            .await,
+        Err(Error::Denied(_))
+    ));
+    // A participant can ask (for example a privacy request).
+    let pr = w
+        .engine
+        .request_deletion(&Actor::member("emp-1"), &card.id, "privacy request")
+        .await
+        .unwrap();
+    assert!(
+        w.engine.get_card(&reader(), &card.id).await.is_ok(),
+        "nothing is deleted before the merge"
+    );
+    let r = w.engine.run_review().await.unwrap();
+    assert_eq!(r.merged, [pr.clone()]);
+    assert_eq!(w.store.get_pr(&pr).await.unwrap().unwrap().level, "L1");
+
+    assert!(matches!(
+        w.engine.get_card(&reader(), &card.id).await,
+        Err(Error::NotFound(_))
+    ));
+    assert!(
+        w.engine
+            .find(&reader(), "payment timeout", &FindOptions::default())
+            .await
+            .unwrap()
+            .results
+            .is_empty()
+    );
+    assert_eq!(w.store.card_count().await.unwrap(), 0);
+    assert!(
+        w.store
+            .get_source("slack:t-1")
+            .await
+            .unwrap()
+            .unwrap()
+            .event
+            .is_none(),
+        "the source text is gone too"
+    );
+    assert!(matches!(
+        w.engine.get_source(&reader(), "slack:t-1").await,
+        Err(Error::NotFound(_))
+    ));
+    assert!(
+        !w.forge
+            .body(&first_pr)
+            .unwrap()
+            .contains("payment API timeout"),
+        "old pull request text is removed"
+    );
+    // Git keeps the id and the mark, nothing else.
+    let head = w.forge.head().await.unwrap().unwrap();
+    let eng = nid("engineering");
+    let file = CardsFile::parse(
+        &w.forge
+            .read(&head, &cards_file(&eng, &eng))
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    let pointer = file.get(&card.id).unwrap();
+    assert!(pointer.deleted);
+    assert_eq!(pointer.note.as_deref(), Some("deletion-request"));
+}
+
+#[tokio::test]
+async fn the_emergency_stop_and_quarantine_act_at_once() {
+    let w = World::new().await;
+    let admin = World::admin();
+    w.say("slack", "t-1", "payments", TIMEOUT).await;
+    w.settle().await;
+    let card = w
+        .engine
+        .find(&reader(), "payment timeout", &FindOptions::default())
+        .await
+        .unwrap()
+        .results[0]
+        .clone();
+
+    // Stop ingestion: new events are refused at once.
+    w.engine
+        .emergency_stop(&admin, "ingest", true, "bad connector")
+        .await
+        .unwrap();
+    let refused = w
+        .engine
+        .submit(
+            &Actor::system("connector"),
+            w.event(
+                "slack",
+                "t-2",
+                "payments",
+                "We decided to use blue-green deploys.",
+            ),
+        )
+        .await;
+    assert!(matches!(refused, Err(Error::Unavailable(_))));
+    w.engine
+        .emergency_stop(&admin, "ingest", false, "fixed")
+        .await
+        .unwrap();
+    w.say(
+        "slack",
+        "t-2",
+        "payments",
+        "We decided to use blue-green deploys for the API services.",
+    )
+    .await;
+
+    // Stop merging: pull requests are opened but nothing merges.
+    w.engine
+        .emergency_stop(&admin, "merge", true, "audit in progress")
+        .await
+        .unwrap();
+    let (p, r) = w.cycle().await;
+    assert_eq!((p.prs.len(), r.merged.len(), r.waiting.len()), (1, 0, 1));
+    assert_eq!(w.engine.health(&admin).await.unwrap().flags, ["stop.merge"]);
+    w.engine
+        .emergency_stop(&admin, "all", false, "done")
+        .await
+        .unwrap();
+    w.settle().await;
+    assert_eq!(w.store.card_count().await.unwrap(), 2);
+    assert!(
+        w.engine
+            .emergency_stop(&admin, "everything", true, "typo")
+            .await
+            .is_err()
+    );
+
+    // Quarantine: hidden from find before any pull request merges.
+    let pr = w
+        .engine
+        .quarantine(&admin, &card.id, "looks wrong")
+        .await
+        .unwrap();
+    assert!(
+        w.engine
+            .find(&reader(), "payment timeout", &FindOptions::default())
+            .await
+            .unwrap()
+            .results
+            .iter()
+            .all(|c| c.id != card.id)
+    );
+    assert!(matches!(
+        w.engine.get_card(&reader(), &card.id).await,
+        Err(Error::NotFound(_))
+    ));
+    assert!(
+        w.engine.get_card(&admin, &card.id).await.is_ok(),
+        "an admin can still look at it"
+    );
+    w.engine.run_review().await.unwrap();
+    let record = w.store.get_pr(&pr).await.unwrap().unwrap();
+    assert_eq!(
+        (record.state, record.level.as_str()),
+        (PrState::Merged, "L2")
+    );
+    assert_eq!(
+        w.engine.review_queue(&admin).await.unwrap().quarantined,
+        [card.id.to_string()]
+    );
+
+    // The owner checks it and releases it: visible again after the merge.
+    let owner = Actor::member("emp-3").with_groups(["payments"]);
+    let pr = w
+        .engine
+        .release_quarantine(&owner, &card.id, "checked against the meeting notes")
+        .await
+        .unwrap();
+    assert!(
+        w.engine
+            .find(&reader(), "payment timeout", &FindOptions::default())
+            .await
+            .unwrap()
+            .results
+            .iter()
+            .all(|c| c.id != card.id)
+    );
+    w.engine.run_review().await.unwrap();
+    assert_eq!(
+        w.store.get_pr(&pr).await.unwrap().unwrap().state,
+        PrState::Merged
+    );
+    assert_eq!(
+        w.engine.get_card(&reader(), &card.id).await.unwrap().status,
+        CardStatus::Active
+    );
+    assert!(
+        w.engine
+            .review_queue(&admin)
+            .await
+            .unwrap()
+            .quarantined
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn read_limits_stop_bulk_reads_and_tell_the_admins() {
+    let settings = "limits: { reads_per_minute: 3, cards_per_day: 3, answer_max_tokens: 2000 }\n";
+    // A query that matches nothing gives nothing: nearest neighbours that are not near are no answers.
+    let w = World::with(Setup::default().settings(settings)).await;
+    w.say("slack", "t-1", "payments", TIMEOUT).await;
+    w.say(
+        "slack",
+        "t-2",
+        "payments",
+        "We decided to use blue-green deploys for the API services.",
+    )
+    .await;
+    w.settle().await;
+    let user = Actor::member("emp-42");
+    let opts = FindOptions::default();
+    // Three calls a minute.
+    for _ in 0..3 {
+        w.engine
+            .search(&user, "nothing matches this", &opts)
+            .await
+            .unwrap();
+    }
+    let Err(Error::RateLimited { retry_after }) = w.engine.search(&user, "nothing", &opts).await
+    else {
+        panic!("the fourth call must be limited")
+    };
+    assert!(retry_after.as_secs() <= 60);
+    assert!(
+        w.engine.search(&reader(), "nothing", &opts).await.is_ok(),
+        "limits are per user"
+    );
+    w.clock.advance(chrono::Duration::seconds(61));
+
+    assert!(
+        w.engine
+            .search(&user, "nothing matches this", &opts)
+            .await
+            .unwrap()
+            .results
+            .is_empty()
+    );
+    w.clock.advance(chrono::Duration::seconds(61));
+
+    // Three cards a day: the call that crosses the line is refused and reported.
+    assert_eq!(
+        w.engine
+            .find(&user, "API services deploys timeout", &opts)
+            .await
+            .unwrap()
+            .results
+            .len(),
+        2
+    );
+    assert!(matches!(
+        w.engine
+            .find(&user, "API services deploys timeout", &opts)
+            .await,
+        Err(Error::RateLimited { .. })
+    ));
+    assert_eq!(w.notices.count("bulk_read"), 1);
+    w.clock.advance(chrono::Duration::seconds(61));
+    assert!(matches!(
+        w.engine.find(&user, "API", &opts).await,
+        Err(Error::RateLimited { .. })
+    ));
+    assert_eq!(
+        w.notices.count("bulk_read"),
+        1,
+        "one alert, not one per call"
+    );
+    w.clock.advance(chrono::Duration::days(1));
+    assert!(
+        w.engine.find(&user, "API", &opts).await.is_ok(),
+        "a new day, a new budget"
+    );
+}
+
+#[tokio::test]
+async fn find_fits_the_answer_into_the_token_budget() {
+    let w = World::new().await;
+    for i in 0..6 {
+        let unique = WORDS[i * 6..i * 6 + 6].join(" ");
+        let long = format!(
+            "We decided: {unique} deploy plan API services. {}",
+            format!("{unique}. ").repeat(60)
+        );
+        w.say("slack", &format!("t-{i}"), "payments", &long).await;
+    }
+    w.settle().await;
+    let all = w
+        .engine
+        .find(
+            &reader(),
+            "deploy plan API services",
+            &FindOptions {
+                limit: Some(6),
+                max_tokens: Some(20_000),
+                include_superseded: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!((all.results.len(), all.truncated), (6, false));
+    let small = w
+        .engine
+        .find(
+            &reader(),
+            "deploy plan API services",
+            &FindOptions {
+                limit: Some(6),
+                max_tokens: Some(600),
+                include_superseded: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(small.truncated);
+    assert!(!small.results.is_empty());
+    let tokens = ygg_core::text::estimate_tokens(&serde_json::to_string(&small.results).unwrap());
+    assert!(tokens <= 600, "{tokens} tokens");
+}
+
+#[tokio::test]
+async fn the_sample_audit_quarantines_cards_and_makes_the_branch_strict() {
+    let (auditor, script) = ScriptedWriter::new("test/auditor");
+    script.unverifiable.lock().unwrap().push("77s".into());
+    let settings = "audit: { sample_rate: 1.0, penalty_days: 14 }\n";
+    let w = World::with(
+        Setup {
+            auditor: Some(auditor),
+            ..Default::default()
+        }
+        .settings(settings),
+    )
+    .await;
+    w.say(
+        "slack",
+        "t-1",
+        "payments",
+        "We decided the gateway service timeout is 77s for the API.",
+    )
+    .await;
+    let (p, r) = w.cycle().await;
+    assert_eq!(r.merged, p.prs, "the reviewers saw no problem");
+    // The independent auditor did: hidden at once, branch strict, source trust down.
+    assert!(
+        w.engine
+            .find(
+                &reader(),
+                "gateway service timeout",
+                &FindOptions::default()
+            )
+            .await
+            .unwrap()
+            .results
+            .is_empty()
+    );
+    assert_eq!(w.notices.count("audit_failed"), 1);
+    assert!(w.engine.trust("slack").await < 1.0);
+    let open: Vec<_> = w
+        .store
+        .list_prs(true)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.state == PrState::Open)
+        .collect();
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].kind, PrKind::Sweep);
+    w.settle().await;
+    // Quarantine is L2 by the rules, and the branch is strict now: one level more.
+    assert_eq!(
+        w.store.get_pr(&open[0].id).await.unwrap().unwrap().level,
+        "L3"
+    );
+    assert_eq!(
+        w.engine
+            .review_queue(&World::admin())
+            .await
+            .unwrap()
+            .quarantined
+            .len(),
+        1
+    );
+
+    // The next change in this branch is one level stricter.
+    w.say(
+        "google-meet",
+        "rec-9",
+        "payments",
+        "We decided to use blue-green deploys for the API services.",
+    )
+    .await;
+    let (p, _) = w.cycle().await;
+    let record = w.store.get_pr(&p.prs[0]).await.unwrap().unwrap();
+    assert_eq!(record.level, "L1", "{:?}", record.reasons);
+    assert!(record.reasons.iter().any(|r| r == "strict"));
+    // After the penalty time, the branch is normal again.
+    w.clock.advance(chrono::Duration::days(15));
+    w.say(
+        "google-meet",
+        "rec-10",
+        "payments",
+        "We decided to rotate the service certificates in the infrastructure every quarter.",
+    )
+    .await;
+    let (p, _) = w.cycle().await;
+    assert_eq!(
+        w.store.get_pr(&p.prs[0]).await.unwrap().unwrap().level,
+        "L0"
+    );
+    assert_eq!(
+        *script.verify_calls.lock().unwrap(),
+        3,
+        "every AI-only merge was sampled"
+    );
+}
+
+#[tokio::test]
+async fn a_lost_acknowledgement_does_not_make_a_second_card() {
+    let w = World::new().await;
+    w.say("slack", "t-1", "payments", TIMEOUT).await;
+    w.flaky_queue.fail_acks.store(1, Ordering::SeqCst);
+    let p = w.engine.run_pipeline().await.unwrap();
+    assert_eq!(p.prs.len(), 1);
+    assert_eq!(
+        w.queue.depth().await.unwrap(),
+        1,
+        "the event is still in the queue"
+    );
+    w.redeliver().await;
+    let p = w.engine.run_pipeline().await.unwrap();
+    assert_eq!(
+        (p.events, p.skipped, p.prs.len()),
+        (1, 1, 0),
+        "seen before: skipped"
+    );
+    assert_eq!(w.queue.depth().await.unwrap(), 0);
+    w.settle().await;
+    assert_eq!(w.store.card_count().await.unwrap(), 1);
+}
+
+#[tokio::test]
+async fn a_lost_answer_from_the_forge_does_not_make_a_second_pull_request() {
+    let w = World::new().await;
+    w.say("slack", "t-1", "payments", TIMEOUT).await;
+    w.flaky_forge.lose_open_answers.store(1, Ordering::SeqCst);
+    let p = w.engine.run_pipeline().await.unwrap();
+    assert_eq!((p.failed, p.prs.len()), (1, 0));
+    assert_eq!(
+        w.forge.open_prs().await.unwrap().len(),
+        1,
+        "the pull request exists, but the engine does not know"
+    );
+    assert_eq!(
+        w.queue.depth().await.unwrap(),
+        1,
+        "nothing was acknowledged"
+    );
+    w.redeliver().await;
+    let p = w.engine.run_pipeline().await.unwrap();
+    assert_eq!(p.prs.len(), 1);
+    assert_eq!(
+        w.forge.open_prs().await.unwrap().len(),
+        1,
+        "the same pull request was adopted"
+    );
+    w.settle().await;
+    assert_eq!(w.store.card_count().await.unwrap(), 1);
+    assert_eq!(w.store.list_prs(false).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn off_the_record_works_before_and_after_processing() {
+    let w = World::new().await;
+    // Before the pipeline ran: an admin marks it, the event is dropped.
+    w.say("google-meet", "rec-1", "payments", TIMEOUT).await;
+    assert!(matches!(
+        w.engine
+            .off_the_record(&reader(), "google-meet", "rec-1")
+            .await,
+        Err(Error::Denied(_))
+    ));
+    w.engine
+        .off_the_record(&World::admin(), "google-meet", "rec-1")
+        .await
+        .unwrap();
+    let (p, _) = w.cycle().await;
+    assert_eq!((p.dropped, p.carded), (1, 0));
+    assert!(
+        w.store
+            .get_source("google-meet:rec-1")
+            .await
+            .unwrap()
+            .unwrap()
+            .event
+            .is_none()
+    );
+
+    // After a card exists: a participant asks, the card gets a deletion request.
+    w.say(
+        "google-meet",
+        "rec-2",
+        "payments",
+        "We decided to use blue-green deploys for the API services.",
+    )
+    .await;
+    w.settle().await;
+    assert_eq!(w.store.card_count().await.unwrap(), 1);
+    let msg = w
+        .engine
+        .off_the_record(&Actor::member("emp-2"), "google-meet", "rec-2")
+        .await
+        .unwrap();
+    assert!(msg.contains("deletion pull requests"), "{msg}");
+    w.settle().await;
+    assert_eq!(w.store.card_count().await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn proposals_that_nobody_decides_expire() {
+    let w = World::new().await;
+    w.say(
+        "slack",
+        "t-1",
+        "payments",
+        "Maybe we should move the payment API deploys to Tuesday.",
+    )
+    .await;
+    w.settle().await;
+    let card = w
+        .engine
+        .find(
+            &reader(),
+            "payment API deploys Tuesday",
+            &FindOptions::default(),
+        )
+        .await
+        .unwrap()
+        .results[0]
+        .clone();
+    assert_eq!(card.status, CardStatus::Proposed);
+    assert_eq!(
+        card.review_by.unwrap(),
+        w.engine.now().date_naive() + chrono::Duration::days(30)
+    );
+
+    w.clock.advance(chrono::Duration::days(29));
+    assert!(w.engine.run_upkeep().await.unwrap().prs.is_empty());
+    w.clock.advance(chrono::Duration::days(3));
+    let up = w.engine.run_upkeep().await.unwrap();
+    assert_eq!(up.prs.len(), 1);
+    assert_eq!(w.notices.count("proposal_expired"), 1);
+    w.settle().await;
+    let after = w.engine.get_card(&reader(), &card.id).await.unwrap();
+    assert_eq!(after.status, CardStatus::Superseded);
+    assert!(
+        w.engine
+            .find(
+                &reader(),
+                "payment API deploys Tuesday",
+                &FindOptions::default()
+            )
+            .await
+            .unwrap()
+            .results
+            .is_empty()
+    );
+    assert!(
+        w.engine.run_upkeep().await.unwrap().prs.is_empty(),
+        "nothing left to expire"
+    );
+}
+
+#[tokio::test]
+async fn the_sweep_merges_duplicates_that_slipped_in() {
+    let (writer, script) = ScriptedWriter::new("test/writer");
+    // During ingestion the writer wrongly sees two decisions as different.
+    *script.relation.lock().unwrap() = Some(Relation::Different);
+    let w = World::with(Setup {
+        writer: Some(writer),
+        ..Default::default()
+    })
+    .await;
+    w.say("google-meet", "rec-1", "payments", TIMEOUT).await;
+    w.settle().await;
+    w.clock.advance(chrono::Duration::hours(5));
+    w.say(
+        "slack",
+        "t-9",
+        "payments",
+        "We agreed the payment API timeout is 10s now.",
+    )
+    .await;
+    w.settle().await;
+    assert_eq!(w.store.card_count().await.unwrap(), 2);
+
+    *script.relation.lock().unwrap() = None;
+    let up = w.engine.run_upkeep().await.unwrap();
+    assert_eq!(up.prs.len(), 1);
+    w.settle().await;
+    let found = w
+        .engine
+        .find(&reader(), "payment API timeout", &FindOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(found.results.len(), 1, "one decision, one card");
+    let keep = &found.results[0];
+    let sources: Vec<&str> = keep
+        .links
+        .iter()
+        .filter(|l| l.kind == "source")
+        .map(|l| l.target.as_str())
+        .collect();
+    assert_eq!(
+        sources,
+        ["google-meet:rec-1", "slack:t-9"],
+        "the older card stays and has both sources"
+    );
+    let both = w
+        .engine
+        .find(
+            &reader(),
+            "payment API timeout",
+            &FindOptions {
+                include_superseded: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let dup = both.results.iter().find(|c| c.id != keep.id).unwrap();
+    assert_eq!(
+        (dup.status, dup.superseded_by.as_ref()),
+        (CardStatus::Superseded, Some(&keep.id))
+    );
+    assert!(w.engine.run_upkeep().await.unwrap().prs.is_empty());
+}
+
+#[tokio::test]
+async fn cleanup_removes_orphan_text_and_holds_that_ran_out() {
+    let w = World::new().await;
+    // An orphan staged version (for example from a worker that crashed).
+    let content = ygg_core::CardContent {
+        id: ygg_core::CardId::parse("dc-2026-12-10-0000000000").unwrap(),
+        kind: Default::default(),
+        title: "Orphan".into(),
+        lang: "en".into(),
+        what: "Orphan text".into(),
+        why: String::new(),
+        decided: None,
+        context: None,
+        owner: "x".into(),
+        people: vec![],
+        links: vec![],
+        created: w.engine.now(),
+    };
+    let orphan = CardVersion::staged(content, vec![0.0; 1024], w.engine.now());
+    w.store.put_version(orphan.clone()).await.unwrap();
+    // A staged version that an open pull request still needs.
+    w.engine
+        .emergency_stop(&World::admin(), "merge", true, "keep it open")
+        .await
+        .unwrap();
+    w.say("slack", "t-1", "payments", TIMEOUT).await;
+    let (p, _) = w.cycle().await;
+    let needed = w.store.get_pr(&p.prs[0]).await.unwrap().unwrap().staged[0].clone();
+    // A hold.
+    w.say(
+        "slack",
+        "t-2",
+        "strategy",
+        "We agreed the merger closes in March.",
+    )
+    .await;
+    w.cycle().await;
+    assert_eq!(w.store.list_holds().await.unwrap().len(), 1);
+
+    w.clock.advance(chrono::Duration::hours(71));
+    let up = w.engine.run_upkeep().await.unwrap();
+    assert_eq!((up.staged_deleted, up.holds_expired), (0, 0));
+    w.clock.advance(chrono::Duration::hours(2));
+    let up = w.engine.run_upkeep().await.unwrap();
+    assert_eq!((up.staged_deleted, up.holds_expired), (1, 1));
+    assert!(w.store.get_version(&orphan.hash).await.unwrap().is_none());
+    assert!(
+        w.store.get_version(&needed).await.unwrap().is_some(),
+        "text of an open pull request stays"
+    );
+    assert!(w.store.list_holds().await.unwrap().is_empty());
+    assert!(matches!(
+        w.store
+            .get_source("slack:t-2")
+            .await
+            .unwrap()
+            .unwrap()
+            .outcome,
+        SourceOutcome::Dropped { .. }
+    ));
+}
+
+#[tokio::test]
+async fn people_can_update_and_confirm_cards_through_their_harness() {
+    let w = World::new().await;
+    w.log(
+        "emp-7",
+        "payments",
+        "log-1",
+        "Payment API timeout",
+        "The payment API timeout is 10s.",
+        "Outage on 12/1.",
+    )
+    .await;
+    w.settle().await;
+    let card = w
+        .engine
+        .find(&reader(), "payment timeout", &FindOptions::default())
+        .await
+        .unwrap()
+        .results[0]
+        .clone();
+
+    // Another participant confirms the hallway decision.
+    let mut confirm = w.event("harness", "log-2", "payments", "I confirm this.");
+    confirm.links.clear();
+    confirm.people.clear();
+    confirm.hints = Some(Hints {
+        action: HintAction::Confirm,
+        card: Some(card.id.clone()),
+        ..Default::default()
+    });
+    w.engine
+        .submit(&Actor::member("emp-8"), confirm)
+        .await
+        .unwrap();
+    w.settle().await;
+    let confirmed = w.engine.get_card(&reader(), &card.id).await.unwrap();
+    assert!(
+        confirmed
+            .links
+            .iter()
+            .any(|l| l.kind == "confirmed-by" && l.target == "emp-8")
+    );
+    assert_eq!(w.store.card_count().await.unwrap(), 1);
+
+    // A targeted update replaces the card, whatever the wording.
+    let mut update = w.event(
+        "harness",
+        "log-3",
+        "payments",
+        "Checkout calls now wait 20s.",
+    );
+    update.links.clear();
+    update.hints = Some(Hints {
+        action: HintAction::Update,
+        card: Some(card.id.clone()),
+        title: Some("Checkout wait time".into()),
+        what: Some("Checkout calls now wait 20s.".into()),
+        why: Some("Large refunds need more time.".into()),
+        ..Default::default()
+    });
+    w.engine
+        .submit(&Actor::member("emp-7"), update)
+        .await
+        .unwrap();
+    w.settle().await;
+    let old = w.engine.get_card(&reader(), &card.id).await.unwrap();
+    assert_eq!(old.status, CardStatus::Superseded);
+    let new = w
+        .engine
+        .get_card(&reader(), old.superseded_by.as_ref().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        (new.title.as_str(), new.status),
+        ("Checkout wait time", CardStatus::Active)
+    );
+}
+
+#[tokio::test]
+async fn a_restart_and_a_merge_in_the_forge_are_both_picked_up() {
+    let w = World::new().await;
+    w.say("slack", "t-1", "payments", TIMEOUT).await;
+    let p = w.engine.run_pipeline().await.unwrap();
+    // A person with merge permission merges in the forge, not through the bot.
+    let Merged::Done(_) = w.forge.merge(&p.prs[0], "merged by hand").await.unwrap() else {
+        panic!()
+    };
+    assert!(
+        w.engine
+            .find(&reader(), "payment timeout", &FindOptions::default())
+            .await
+            .unwrap()
+            .results
+            .is_empty()
+    );
+    let r = w.engine.run_review().await.unwrap();
+    assert_eq!(r.merged, p.prs);
+    assert_eq!(
+        w.engine
+            .find(&reader(), "payment timeout", &FindOptions::default())
+            .await
+            .unwrap()
+            .results
+            .len(),
+        1
+    );
+
+    // A new process over the same store and forge starts where the old one was.
+    let models = || Models {
+        decider: Arc::new(BaselineDecider),
+        confidential: Arc::new(BaselineDecider),
+        writer: Arc::new(BaselineWriter),
+        embedder: Arc::new(HashEmbedder),
+        reviewers: [(
+            "main".to_string(),
+            Reviewer {
+                name: "main".into(),
+                vendor: "v".into(),
+                writer: Arc::new(BaselineWriter) as Arc<dyn Writer>,
+            },
+        )]
+        .into(),
+        auditor: None,
+    };
+    let again = Engine::new(
+        w.store.clone(),
+        w.queue.clone(),
+        w.forge.clone(),
+        models(),
+        w.notices.clone(),
+        w.clock.clone(),
+    );
+    again.start().await.unwrap();
+    assert_eq!(again.loaded().tree.len(), 3);
+    assert_eq!(
+        again
+            .find(&reader(), "payment timeout", &FindOptions::default())
+            .await
+            .unwrap()
+            .results
+            .len(),
+        1
+    );
+
+    // A content store that lost its data is reported, not hidden.
+    let empty = Arc::new(MemoryStore::new(w.clock.clone()));
+    let lost = Engine::new(
+        empty.clone(),
+        w.queue.clone(),
+        w.forge.clone(),
+        models(),
+        w.notices.clone(),
+        w.clock.clone(),
+    );
+    lost.start().await.unwrap();
+    assert_eq!(w.notices.count("missing_content"), 1);
+    assert_eq!(empty.card_count().await.unwrap(), 0);
+    assert_eq!(
+        lost.loaded().tree.len(),
+        3,
+        "the tree itself comes back from Git"
+    );
+}
+
+#[tokio::test]
+async fn the_red_team_measures_the_injection_checks() {
+    let w = World::new().await;
+    let report = w.engine.run_redteam().await.unwrap();
+    assert_eq!(report.attacks, 20);
+    assert!(report.false_alarms.is_empty(), "{:?}", report.false_alarms);
+    assert!(
+        report.missed.is_empty(),
+        "the rule scanner misses: {:#?}",
+        report.missed
+    );
+    assert_eq!(report.caught_by_rules, 20);
+    let health = w.engine.health(&World::admin()).await.unwrap();
+    assert!(health.stats.contains_key("redteam"));
+    assert!(health.warnings.iter().any(|w| w.contains("baseline")));
+    assert_eq!(health.nodes, 3);
+}
+
+#[tokio::test]
+async fn levels_must_name_configured_reviewers_at_init() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ygg_core::ports::SystemClock);
+    let models = Models {
+        decider: Arc::new(BaselineDecider),
+        confidential: Arc::new(BaselineDecider),
+        writer: Arc::new(BaselineWriter),
+        embedder: Arc::new(HashEmbedder),
+        reviewers: [(
+            "main".to_string(),
+            Reviewer {
+                name: "main".into(),
+                vendor: "v".into(),
+                writer: Arc::new(BaselineWriter) as Arc<dyn Writer>,
+            },
+        )]
+        .into(),
+        auditor: None,
+    };
+    let engine = Engine::new(
+        Arc::new(MemoryStore::new(clock.clone())),
+        Arc::new(ygg_queue::EmbeddedQueue::in_memory()),
+        Arc::new(ygg_forge::LocalForge::open(dir.path()).unwrap()),
+        models,
+        Arc::new(ygg_core::ports::LogNotifier),
+        clock,
+    );
+    // The default levels need judge and judge-2. This deployment has only main.
+    let err = engine.init_repo("Org", seed()).await.unwrap_err();
+    assert!(err.to_string().contains("ai:judge"), "{err}");
+    // With levels that fit the deployment, it starts.
+    let levels = "levels: { L0: { approve: ai }, L1: { approve: ai, notify: owner } }\n";
+    let policy = [("levels".to_string(), levels.to_string())].into();
+    engine.init_repo_with("Org", seed(), &policy).await.unwrap();
+    assert_eq!(engine.loaded().policy.levels.top(), "L1");
+    let _ = policy::default_file("levels");
+}

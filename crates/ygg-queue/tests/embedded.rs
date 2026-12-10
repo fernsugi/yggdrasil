@@ -39,17 +39,29 @@ async fn a_torn_last_line_does_not_break_the_queue() {
         q.publish("s", b"a", None).await.unwrap();
     }
     use std::io::Write;
-    let mut f = std::fs::OpenOptions::new().append(true).open(dir.path().join("queue.log")).unwrap();
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .open(dir.path().join("queue.log"))
+        .unwrap();
     write!(f, "{{\"t\":\"pub\",\"seq\":2,\"subj").unwrap();
     drop(f);
     let q = EmbeddedQueue::open(dir.path(), Duration::from_secs(60)).unwrap();
     assert_eq!(q.depth().await.unwrap(), 1);
     q.publish("s", b"c", None).await.unwrap();
-    assert_eq!(q.pull(10, Duration::from_millis(100)).await.unwrap().len(), 2);
+    assert_eq!(
+        q.pull(10, Duration::from_millis(100)).await.unwrap().len(),
+        2
+    );
     drop(q);
     // The record written after the torn line must survive the next restart.
     let q = EmbeddedQueue::open(dir.path(), Duration::from_secs(60)).unwrap();
-    let payloads: Vec<Vec<u8>> = q.pull(10, Duration::from_millis(100)).await.unwrap().into_iter().map(|d| d.payload).collect();
+    let payloads: Vec<Vec<u8>> = q
+        .pull(10, Duration::from_millis(100))
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|d| d.payload)
+        .collect();
     assert_eq!(payloads, [b"a".to_vec(), b"c".to_vec()]);
 }
 

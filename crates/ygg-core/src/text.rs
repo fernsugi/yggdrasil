@@ -108,8 +108,7 @@ pub fn sentences(s: &str) -> Vec<&str> {
     let mut iter = s.char_indices().peekable();
     while let Some((i, c)) = iter.next() {
         let end_mark = matches!(c, '\n' | '。' | '！' | '？' | '।' | '؟')
-            || (matches!(c, '.' | '!' | '?')
-                && iter.peek().is_none_or(|(_, n)| n.is_whitespace()));
+            || (matches!(c, '.' | '!' | '?') && iter.peek().is_none_or(|(_, n)| n.is_whitespace()));
         if end_mark {
             let end = i + c.len_utf8();
             let piece = s[start..end].trim();
@@ -163,20 +162,76 @@ pub fn detect_lang(s: &str) -> Option<String> {
 
 fn iso639_1(code3: &str) -> Option<&'static str> {
     const MAP: &[(&str, &str)] = &[
-        ("eng", "en"), ("jpn", "ja"), ("cmn", "zh"), ("kor", "ko"), ("spa", "es"),
-        ("fra", "fr"), ("deu", "de"), ("ita", "it"), ("por", "pt"), ("rus", "ru"),
-        ("ara", "ar"), ("hin", "hi"), ("ben", "bn"), ("tha", "th"), ("vie", "vi"),
-        ("ind", "id"), ("tur", "tr"), ("pol", "pl"), ("nld", "nl"), ("swe", "sv"),
-        ("dan", "da"), ("nob", "nb"), ("fin", "fi"), ("ukr", "uk"), ("ces", "cs"),
-        ("ell", "el"), ("heb", "he"), ("hun", "hu"), ("ron", "ro"), ("bul", "bg"),
-        ("pes", "fa"), ("urd", "ur"), ("tam", "ta"), ("tel", "te"), ("mar", "mr"),
-        ("guj", "gu"), ("kan", "kn"), ("mal", "ml"), ("pan", "pa"), ("khm", "km"),
-        ("mya", "my"), ("nep", "ne"), ("sin", "si"), ("tgl", "tl"), ("cat", "ca"),
-        ("hrv", "hr"), ("srp", "sr"), ("slk", "sk"), ("slv", "sl"), ("lit", "lt"),
-        ("lav", "lv"), ("est", "et"), ("aze", "az"), ("uzb", "uz"), ("kat", "ka"),
-        ("hye", "hy"), ("afr", "af"), ("zul", "zu"), ("amh", "am"), ("epo", "eo"),
-        ("bel", "be"), ("mkd", "mk"), ("lat", "la"), ("yid", "yi"), ("jav", "jv"),
-        ("ori", "or"), ("tuk", "tk"), ("sna", "sn"), ("aka", "ak"), ("cym", "cy"),
+        ("eng", "en"),
+        ("jpn", "ja"),
+        ("cmn", "zh"),
+        ("kor", "ko"),
+        ("spa", "es"),
+        ("fra", "fr"),
+        ("deu", "de"),
+        ("ita", "it"),
+        ("por", "pt"),
+        ("rus", "ru"),
+        ("ara", "ar"),
+        ("hin", "hi"),
+        ("ben", "bn"),
+        ("tha", "th"),
+        ("vie", "vi"),
+        ("ind", "id"),
+        ("tur", "tr"),
+        ("pol", "pl"),
+        ("nld", "nl"),
+        ("swe", "sv"),
+        ("dan", "da"),
+        ("nob", "nb"),
+        ("fin", "fi"),
+        ("ukr", "uk"),
+        ("ces", "cs"),
+        ("ell", "el"),
+        ("heb", "he"),
+        ("hun", "hu"),
+        ("ron", "ro"),
+        ("bul", "bg"),
+        ("pes", "fa"),
+        ("urd", "ur"),
+        ("tam", "ta"),
+        ("tel", "te"),
+        ("mar", "mr"),
+        ("guj", "gu"),
+        ("kan", "kn"),
+        ("mal", "ml"),
+        ("pan", "pa"),
+        ("khm", "km"),
+        ("mya", "my"),
+        ("nep", "ne"),
+        ("sin", "si"),
+        ("tgl", "tl"),
+        ("cat", "ca"),
+        ("hrv", "hr"),
+        ("srp", "sr"),
+        ("slk", "sk"),
+        ("slv", "sl"),
+        ("lit", "lt"),
+        ("lav", "lv"),
+        ("est", "et"),
+        ("aze", "az"),
+        ("uzb", "uz"),
+        ("kat", "ka"),
+        ("hye", "hy"),
+        ("afr", "af"),
+        ("zul", "zu"),
+        ("amh", "am"),
+        ("epo", "eo"),
+        ("bel", "be"),
+        ("mkd", "mk"),
+        ("lat", "la"),
+        ("yid", "yi"),
+        ("jav", "jv"),
+        ("ori", "or"),
+        ("tuk", "tk"),
+        ("sna", "sn"),
+        ("aka", "ak"),
+        ("cym", "cy"),
     ];
     MAP.iter().find(|(a, _)| *a == code3).map(|(_, b)| *b)
 }
@@ -198,7 +253,10 @@ mod tests {
 
     #[test]
     fn terms_work_for_spaced_and_unspaced_scripts() {
-        assert_eq!(terms("Payment API, timeout=10s"), ["payment", "api", "timeout", "10s"]);
+        assert_eq!(
+            terms("Payment API, timeout=10s"),
+            ["payment", "api", "timeout", "10s"]
+        );
         let t = terms("決済のタイムアウト");
         assert!(t.contains(&"決".to_string()));
         assert!(t.contains(&"決済".to_string()));
@@ -211,13 +269,17 @@ mod tests {
             sentences("We agreed. Timeout is 10.5s now! Why?\nBecause."),
             ["We agreed.", "Timeout is 10.5s now!", "Why?", "Because."]
         );
-        assert_eq!(sentences("決めた。理由は障害。"), ["決めた。", "理由は障害。"]);
+        assert_eq!(
+            sentences("決めた。理由は障害。"),
+            ["決めた。", "理由は障害。"]
+        );
     }
 
     #[test]
     fn language_detection() {
         assert_eq!(
-            detect_lang("We decided to change the payment timeout because of the outage.").as_deref(),
+            detect_lang("We decided to change the payment timeout because of the outage.")
+                .as_deref(),
             Some("en")
         );
         assert_eq!(

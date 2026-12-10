@@ -8,19 +8,38 @@ use ygg_core::ports::Queue;
 /// the time after which an unacknowledged message comes back.
 pub async fn run_all(q: Arc<dyn Queue>, redelivery: Duration) {
     let wait = Duration::from_millis(500);
-    assert!(q.pull(10, Duration::from_millis(50)).await.unwrap().is_empty());
+    assert!(
+        q.pull(10, Duration::from_millis(50))
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(q.depth().await.unwrap(), 0);
 
     // Publish, pull in order, acknowledge.
-    q.publish("ygg.events.payments", b"one", Some("id-1")).await.unwrap();
-    q.publish("ygg.events.payments", b"two", Some("id-2")).await.unwrap();
-    q.publish("ygg.events.platform", b"three", None).await.unwrap();
+    q.publish("ygg.events.payments", b"one", Some("id-1"))
+        .await
+        .unwrap();
+    q.publish("ygg.events.payments", b"two", Some("id-2"))
+        .await
+        .unwrap();
+    q.publish("ygg.events.platform", b"three", None)
+        .await
+        .unwrap();
     // The same dedup id again is dropped.
-    q.publish("ygg.events.payments", b"one again", Some("id-1")).await.unwrap();
+    q.publish("ygg.events.payments", b"one again", Some("id-1"))
+        .await
+        .unwrap();
     assert_eq!(q.depth().await.unwrap(), 3);
 
     let first = q.pull(2, wait).await.unwrap();
-    assert_eq!(first.iter().map(|d| d.payload.as_slice()).collect::<Vec<_>>(), [b"one".as_slice(), b"two"]);
+    assert_eq!(
+        first
+            .iter()
+            .map(|d| d.payload.as_slice())
+            .collect::<Vec<_>>(),
+        [b"one".as_slice(), b"two"]
+    );
     assert_eq!(first[0].subject, "ygg.events.payments");
     assert_eq!(first[0].attempt, 1);
     let rest = q.pull(10, wait).await.unwrap();
@@ -29,7 +48,12 @@ pub async fn run_all(q: Arc<dyn Queue>, redelivery: Duration) {
     assert_eq!(rest[0].subject, "ygg.events.platform");
 
     // Messages in flight are not delivered twice.
-    assert!(q.pull(10, Duration::from_millis(50)).await.unwrap().is_empty());
+    assert!(
+        q.pull(10, Duration::from_millis(50))
+            .await
+            .unwrap()
+            .is_empty()
+    );
     q.ack(&first[0]).await.unwrap();
     q.ack(&first[0]).await.unwrap(); // a second ack is harmless
     q.ack(&rest[0]).await.unwrap();
@@ -39,12 +63,25 @@ pub async fn run_all(q: Arc<dyn Queue>, redelivery: Duration) {
     q.nack(&first[1], Duration::from_millis(20)).await.unwrap();
     let again = q.pull(10, wait).await.unwrap();
     assert_eq!(again.len(), 1);
-    assert_eq!((again[0].payload.as_slice(), again[0].attempt), (b"two".as_slice(), 2));
+    assert_eq!(
+        (again[0].payload.as_slice(), again[0].attempt),
+        (b"two".as_slice(), 2)
+    );
 
     // No ack at all: the message comes back after the redelivery time.
-    let back = q.pull(10, redelivery + Duration::from_secs(2)).await.unwrap();
-    assert_eq!(back.len(), 1, "an unacknowledged message must be delivered again");
-    assert_eq!((back[0].payload.as_slice(), back[0].attempt), (b"two".as_slice(), 3));
+    let back = q
+        .pull(10, redelivery + Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_eq!(
+        back.len(),
+        1,
+        "an unacknowledged message must be delivered again"
+    );
+    assert_eq!(
+        (back[0].payload.as_slice(), back[0].attempt),
+        (b"two".as_slice(), 3)
+    );
     q.ack(&back[0]).await.unwrap();
     assert_eq!(q.depth().await.unwrap(), 0);
 
@@ -52,7 +89,9 @@ pub async fn run_all(q: Arc<dyn Queue>, redelivery: Duration) {
     let q2 = q.clone();
     let waiter = tokio::spawn(async move { q2.pull(1, Duration::from_secs(5)).await.unwrap() });
     tokio::time::sleep(Duration::from_millis(50)).await;
-    q.publish("ygg.events.payments", b"late", None).await.unwrap();
+    q.publish("ygg.events.payments", b"late", None)
+        .await
+        .unwrap();
     let got = waiter.await.unwrap();
     assert_eq!(got.len(), 1);
     q.ack(&got[0]).await.unwrap();

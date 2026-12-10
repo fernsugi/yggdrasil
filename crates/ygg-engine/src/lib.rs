@@ -1,1 +1,20 @@
-//! ygg-engine
+//! The Yggdrasil engine: the write path (pipeline), the merge bot, the read
+//! path (find), upkeep jobs and admin operations. It talks to the outside
+//! world only through the slot traits of `ygg-core`.
+
+pub mod actor;
+pub mod admin;
+pub mod engine;
+pub mod find;
+pub mod pipeline;
+pub mod review;
+pub mod upkeep;
+pub mod walk;
+
+pub use actor::{Actor, Scope};
+pub use admin::{Health, ReviewQueue};
+pub use engine::{Engine, Models, Reviewer, default_seed};
+pub use find::{Browse, FindOptions, FindResult, Found};
+pub use pipeline::PipelineReport;
+pub use review::ReviewReport;
+pub use upkeep::{RedTeamReport, UpkeepReport};
