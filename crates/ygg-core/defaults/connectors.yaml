@@ -1,0 +1,16 @@
+# The connectors this organization allows. Only connectors in this list run.
+# Each entry pins one exact package (sha256). An update is a new review.
+#
+# Example:
+# connectors:
+#   - name: github-prs
+#     version: 0.1.0
+#     tier: official                 # official | verified | community
+#     sha256: "<sha256 of the .wasm component>"
+#     publisher_key: "<ed25519 public key, hex>"
+#     signature: "<ed25519 signature of the sha256, hex>"
+#     hosts: ["api.github.com"]      # the only hosts the connector can reach
+#     secrets: ["GITHUB_TOKEN"]      # the only secrets the connector can read
+#     poll_seconds: 300
+#     config: { repo: "acme/payments", team: "payments" }
+connectors: []

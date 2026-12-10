@@ -19,3 +19,17 @@ __pycache__/
 *.pyc
 .venv/
 target/
+
+# Rust
+/target/
+**/*.rs.bk
+
+# Yggdrasil local data
+/data/
+/.ygg/
+*.wasm
+!connectors/**/prebuilt/*.wasm
+
+# Python
+.pytest_cache/
+*.egg-info/

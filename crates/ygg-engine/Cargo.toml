@@ -1,0 +1,29 @@
+[package]
+name = "ygg-engine"
+description = "Yggdrasil engine: pipeline, merge bot, activation and tree upkeep"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ygg-core.workspace = true
+async-trait.workspace = true
+chrono.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+ygg-store.workspace = true
+ygg-queue.workspace = true
+ygg-forge.workspace = true
+ygg-models.workspace = true
+tempfile.workspace = true

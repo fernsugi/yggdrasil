@@ -1,0 +1,42 @@
+# Filters run before anything is stored.
+#
+# Two filters with opposite defaults:
+#   confidential: if not sure, HOLD the item and ask the owner.
+#   relevance:    if not sure, KEEP the item.
+confidential:
+  # Probability at or above this value holds the item.
+  hold_threshold: 0.35
+  # A keyword match gives at least this probability.
+  keyword_floor: 0.5
+  topics:
+    - id: insider
+      prompt: "Does the text discuss a merger, an acquisition, unannounced earnings, an unannounced deal or other insider information that is not yet announced inside the organization?"
+      keywords: ["M&A", "merger", "acquisition target", "takeover bid", "earnings forecast", "unannounced", "insider information", "買収", "合併", "未発表", "インサイダー", "决算预测", "收购", "Übernahme", "fusion-acquisition", "adquisición"]
+    - id: personal
+      prompt: "Does the text contain personal data about the health, the family or the performance review of a person?"
+      keywords: ["diagnosis", "sick leave", "medical leave", "pregnancy", "performance review", "disciplinary", "salary of", "診断", "病気休暇", "人事評価", "体检", "绩效考核", "Krankmeldung", "arrêt maladie", "baja médica"]
+    - id: external-nda
+      prompt: "Does the text contain information that a customer, a vendor or another outside party shared under a confidentiality agreement?"
+      keywords: ["under NDA", "confidential per agreement", "do not share outside", "秘密保持契約", "保密协议", "Geheimhaltungsvereinbarung"]
+  # Texts that match one of these patterns are held at once (credentials and keys).
+  secret_patterns:
+    - "AKIA[0-9A-Z]{16}"
+    - "gh[pousr]_[A-Za-z0-9]{36,}"
+    - "github_pat_[A-Za-z0-9_]{40,}"
+    - "xox[baprs]-[A-Za-z0-9-]{10,}"
+    - "sk-[A-Za-z0-9_-]{24,}"
+    - "-----BEGIN [A-Z ]*PRIVATE KEY-----"
+    - "(?i)\\b(password|passwd|api[_-]?key|secret[_-]?key|access[_-]?token)\\b\\s*[:=]\\s*\\S{8,}"
+
+relevance:
+  # Probability (not work-related) at or above this value drops the item.
+  drop_threshold: 0.85
+  prompt: "Is the text only about private life or small talk, with no work decision, change, plan, problem or information?"
+  # Titles or texts that match one of these patterns are dropped without a model call.
+  drop_patterns:
+    - "(?i)^\\s*(lunch|dinner|coffee|birthday|ランチ|飲み会|午餐|Mittagessen|déjeuner|almuerzo)\\b[^\\n]{0,40}$"
+
+injection:
+  # Extra patterns that mark text as a possible instruction to an AI system.
+  # Built-in patterns for many languages always apply.
+  extra_patterns: []

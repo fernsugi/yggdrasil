@@ -1,0 +1,33 @@
+# General settings of this Yggdrasil tree.
+dedup:
+  # Cosine similarity at or above this value makes a card a duplicate candidate.
+  # `auto` uses the value that fits the embedding model in use.
+  similarity_threshold: auto
+  max_candidates: 5
+tree:
+  max_children: 16
+  min_children: 4
+  summary_max_tokens: 100
+batch:
+  # One pull request per team for each window. 0 = process at once.
+  window_minutes: 60
+  max_events: 200
+proposed:
+  # A proposed card must be decided within this many days.
+  review_days: 30
+audit:
+  # Share of AI-only merges that an independent model checks again.
+  sample_rate: 0.01
+  # After a failed check, the branch gets one level more for this many days.
+  penalty_days: 14
+limits:
+  reads_per_minute: 120
+  cards_per_day: 5000
+  answer_max_tokens: 2000
+retention:
+  staged_gc_hours: 72
+  hold_hours: 72
+find:
+  search_k: 24
+  beam: 2
+  results: 5

@@ -1,0 +1,917 @@
+//! Policy: the files under `config/` in the tree repository. Each
+//! organization owns them. Every change to them is a pull request.
+
+use crate::error::{Error, Result};
+use crate::rules::{Expr, Facts, Value};
+use regex::Regex;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+/// Names of the policy files, without `.yaml`.
+pub const POLICY_FILES: [&str; 4] = ["levels", "filters", "settings", "connectors"];
+
+/// Default text of a policy file.
+pub fn default_file(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "levels" => include_str!("../defaults/levels.yaml"),
+        "filters" => include_str!("../defaults/filters.yaml"),
+        "settings" => include_str!("../defaults/settings.yaml"),
+        "connectors" => include_str!("../defaults/connectors.yaml"),
+        _ => return None,
+    })
+}
+
+// ---------------------------------------------------------------- approvers
+
+/// Who can approve a change: an AI reviewer or a group of people.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Approver {
+    /// A configured AI reviewer, by name. `ai` alone means `ai:main`.
+    Ai(String),
+    /// Any person in this group.
+    Human(String),
+}
+
+impl fmt::Display for Approver {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Ai(n) => write!(f, "ai:{n}"),
+            Self::Human(g) => write!(f, "human:{g}"),
+        }
+    }
+}
+
+impl std::str::FromStr for Approver {
+    type Err = Error;
+    fn from_str(s: &str) -> Result<Self> {
+        let name_ok = |n: &str| {
+            !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        };
+        match s.split_once(':') {
+            None if s == "ai" => Ok(Self::Ai("main".into())),
+            Some(("ai", n)) if name_ok(n) => Ok(Self::Ai(n.into())),
+            Some(("human", g)) if name_ok(g) => Ok(Self::Human(g.into())),
+            _ => Err(Error::invalid(format!("bad approver {s:?}: use ai, ai:<name> or human:<group>"))),
+        }
+    }
+}
+
+impl Serialize for Approver {
+    fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        s.serialize_str(&self.to_string())
+    }
+}
+impl<'de> Deserialize<'de> for Approver {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        String::deserialize(d)?.parse().map_err(serde::de::Error::custom)
+    }
+}
+
+/// How many of the approvers of a level must approve.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Require {
+    /// Every approver.
+    #[default]
+    All,
+    /// At least one approver.
+    Any,
+    /// At least this many approvers.
+    N(usize),
+}
+
+impl Serialize for Require {
+    fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        match self {
+            Self::All => s.serialize_str("all"),
+            Self::Any => s.serialize_str("any"),
+            Self::N(n) => s.serialize_u64(*n as u64),
+        }
+    }
+}
+impl<'de> Deserialize<'de> for Require {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Repr {
+            Word(String),
+            N(usize),
+        }
+        match Repr::deserialize(d)? {
+            Repr::Word(w) if w == "all" => Ok(Self::All),
+            Repr::Word(w) if w == "any" => Ok(Self::Any),
+            Repr::N(n) if n > 0 => Ok(Self::N(n)),
+            _ => Err(serde::de::Error::custom("require must be all, any or a number above 0")),
+        }
+    }
+}
+
+fn one_or_many<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Vec<Approver>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Repr {
+        One(Approver),
+        Many(Vec<Approver>),
+    }
+    Ok(match Repr::deserialize(d)? {
+        Repr::One(a) => vec![a],
+        Repr::Many(v) => v,
+    })
+}
+
+// ------------------------------------------------------------------- levels
+
+/// One escalation level.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LevelSpec {
+    /// Who approves at this level.
+    #[serde(deserialize_with = "one_or_many")]
+    pub approve: Vec<Approver>,
+    /// How many of them must approve.
+    #[serde(default)]
+    pub require: Require,
+    /// Who gets a notice after a merge at this level (`owner` or a channel name).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notify: Option<String>,
+}
+
+/// One escalation rule.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuleSpec {
+    /// The condition.
+    #[serde(rename = "if")]
+    pub condition: String,
+    /// The level a matching change gets at least.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub then: Option<String>,
+    /// How many levels a matching change goes up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raise: Option<usize>,
+}
+
+/// Escalation of changes that wait too long.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Escalation {
+    /// Hours a change can wait for an approval before it moves one level up.
+    pub after_hours: u32,
+}
+impl Default for Escalation {
+    fn default() -> Self {
+        Self { after_hours: 24 }
+    }
+}
+
+/// The guard on the policy files themselves.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Guard {
+    /// When true, a change to a policy file is reviewed at `level`.
+    pub enabled: bool,
+    /// The guard level. Default: the top level.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<String>,
+}
+impl Default for Guard {
+    fn default() -> Self {
+        Self { enabled: true, level: None }
+    }
+}
+
+/// The content of `config/levels.yaml`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LevelsFile {
+    /// Level names from low risk to high risk. Default: the names in sorted order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub order: Vec<String>,
+    /// The level of a change that no rule matches. Default: the lowest level.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<String>,
+    /// The levels.
+    pub levels: BTreeMap<String, LevelSpec>,
+    /// The rules.
+    #[serde(default)]
+    pub rules: Vec<RuleSpec>,
+    /// Escalation of waiting changes.
+    #[serde(default)]
+    pub escalation: Escalation,
+    /// The guard on the policy files.
+    #[serde(default)]
+    pub guard: Guard,
+}
+
+/// The level of a change and why.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LevelDecision {
+    /// The level name.
+    pub level: String,
+    /// The rules that set it.
+    pub reasons: Vec<String>,
+}
+
+/// Checked, ready-to-use escalation levels.
+#[derive(Clone, Debug)]
+pub struct Levels {
+    file: LevelsFile,
+    order: Vec<String>,
+    rules: Vec<(Expr, Option<String>, usize)>,
+}
+
+impl Levels {
+    /// Parse and check a `levels.yaml`.
+    pub fn parse(yaml: &str) -> Result<Self> {
+        let file: LevelsFile = serde_yaml_ng::from_str(yaml)?;
+        if file.levels.is_empty() {
+            return Err(Error::invalid("levels: at least one level is needed"));
+        }
+        let order = if file.order.is_empty() { file.levels.keys().cloned().collect() } else { file.order.clone() };
+        let named: BTreeSet<&String> = order.iter().collect();
+        if named.len() != order.len() || named != file.levels.keys().collect() {
+            return Err(Error::invalid("levels: `order` must list every level exactly once"));
+        }
+        let known = |name: &String| -> Result<()> {
+            if file.levels.contains_key(name) { Ok(()) } else { Err(Error::invalid(format!("levels: unknown level {name:?}"))) }
+        };
+        if let Some(d) = &file.default {
+            known(d)?;
+        }
+        if let Some(g) = &file.guard.level {
+            known(g)?;
+        }
+        for (name, spec) in &file.levels {
+            if spec.approve.is_empty() {
+                return Err(Error::invalid(format!("levels: {name} has no approver")));
+            }
+            let unique: BTreeSet<&Approver> = spec.approve.iter().collect();
+            if unique.len() != spec.approve.len() {
+                return Err(Error::invalid(format!("levels: {name} lists an approver twice")));
+            }
+            if let Require::N(n) = spec.require
+                && n > spec.approve.len()
+            {
+                return Err(Error::invalid(format!("levels: {name} requires {n} approvals but has {} approvers", spec.approve.len())));
+            }
+        }
+        let mut rules = Vec::new();
+        for r in &file.rules {
+            let expr = Expr::parse(&r.condition)?;
+            expr.check()?;
+            if let Some(t) = &r.then {
+                known(t)?;
+            }
+            if r.then.is_some() == r.raise.is_some() {
+                return Err(Error::invalid(format!("levels: rule {:?} needs exactly one of `then` and `raise`", r.condition)));
+            }
+            rules.push((expr, r.then.clone(), r.raise.unwrap_or(0)));
+        }
+        Ok(Self { file, order, rules })
+    }
+
+    /// Level names from low to high.
+    pub fn order(&self) -> &[String] {
+        &self.order
+    }
+    /// Position of a level in the order. Unknown names count as the top level.
+    pub fn rank(&self, level: &str) -> usize {
+        self.order.iter().position(|l| l == level).unwrap_or(self.order.len() - 1)
+    }
+    /// The lowest level.
+    pub fn lowest(&self) -> &str {
+        &self.order[0]
+    }
+    /// The highest level.
+    pub fn top(&self) -> &str {
+        self.order.last().expect("checked: not empty")
+    }
+    /// The higher of two levels.
+    pub fn max<'a>(&'a self, a: &'a str, b: &'a str) -> &'a str {
+        if self.rank(a) >= self.rank(b) { a } else { b }
+    }
+    /// The level `steps` above `level`, capped at the top.
+    pub fn raised(&self, level: &str, steps: usize) -> &str {
+        &self.order[(self.rank(level) + steps).min(self.order.len() - 1)]
+    }
+    /// The spec of a level. Unknown names give the top level.
+    pub fn spec(&self, level: &str) -> &LevelSpec {
+        self.file.levels.get(level).unwrap_or_else(|| &self.file.levels[self.top()])
+    }
+    /// Hours before a waiting change moves up.
+    pub fn escalate_after_hours(&self) -> u32 {
+        self.file.escalation.after_hours
+    }
+    /// Every AI reviewer name that some level uses.
+    pub fn ai_reviewers(&self) -> BTreeSet<String> {
+        self.file
+            .levels
+            .values()
+            .flat_map(|s| &s.approve)
+            .filter_map(|a| match a {
+                Approver::Ai(n) => Some(n.clone()),
+                Approver::Human(_) => None,
+            })
+            .collect()
+    }
+
+    /// The level that the rules give to a change with these facts.
+    pub fn evaluate(&self, facts: &Facts) -> Result<LevelDecision> {
+        let mut level = self.file.default.as_deref().unwrap_or(self.lowest()).to_string();
+        let mut reasons = Vec::new();
+        let mut raise = 0usize;
+        for (expr, then, steps) in &self.rules {
+            if !expr.eval(facts)? {
+                continue;
+            }
+            reasons.push(expr.source().to_string());
+            match then {
+                Some(t) => level = self.max(&level, t).to_string(),
+                None => raise += steps,
+            }
+        }
+        if self.file.guard.enabled && facts.get("config_changed") == Some(&Value::Bool(true)) {
+            let guard = self.file.guard.level.as_deref().unwrap_or(self.top());
+            if self.rank(guard) > self.rank(&level) {
+                level = guard.to_string();
+                reasons.push("guard: policy files changed".into());
+            }
+        }
+        if raise > 0 {
+            level = self.raised(&level, raise).to_string();
+        }
+        Ok(LevelDecision { level, reasons })
+    }
+}
+
+/// A recorded approval or rejection.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Review {
+    /// The approver slot this review fills.
+    pub approver: Approver,
+    /// Who gave it: a model id or a person id.
+    pub by: String,
+    /// True for approve, false for reject.
+    pub approve: bool,
+    /// The reason.
+    pub reason: String,
+    /// The prompt version of an AI review.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_version: Option<String>,
+    /// When.
+    pub at: chrono::DateTime<chrono::Utc>,
+}
+
+/// Whether the reviews so far are enough for a level.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ApprovalState {
+    /// Enough approvals. The change can merge.
+    Approved,
+    /// Too many rejections. The change cannot merge at this level.
+    Rejected,
+    /// More reviews are needed from these approvers.
+    Pending(Vec<Approver>),
+}
+
+/// Decide from the latest review of each approver.
+pub fn approval_state(spec: &LevelSpec, reviews: &[Review]) -> ApprovalState {
+    let latest = |a: &Approver| reviews.iter().rev().find(|r| &r.approver == a).map(|r| r.approve);
+    let yes = spec.approve.iter().filter(|a| latest(a) == Some(true)).count();
+    let no = spec.approve.iter().filter(|a| latest(a) == Some(false)).count();
+    let total = spec.approve.len();
+    let needed = match spec.require {
+        Require::All => total,
+        Require::Any => 1,
+        Require::N(n) => n.min(total),
+    };
+    if yes >= needed {
+        ApprovalState::Approved
+    } else if total - no < needed {
+        ApprovalState::Rejected
+    } else {
+        ApprovalState::Pending(spec.approve.iter().filter(|a| latest(a).is_none()).cloned().collect())
+    }
+}
+
+// ------------------------------------------------------------------ filters
+
+/// One confidential topic.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Topic {
+    /// Short id, for example `insider`.
+    pub id: String,
+    /// The yes/no question for the decision model.
+    pub prompt: String,
+    /// Words and phrases that point to this topic.
+    #[serde(default)]
+    pub keywords: Vec<String>,
+}
+
+/// The confidential filter: if not sure, hold and ask the owner.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfidentialFilter {
+    /// Probability at or above which an item is held.
+    pub hold_threshold: f32,
+    /// A keyword match gives at least this probability.
+    #[serde(default = "default_keyword_floor")]
+    pub keyword_floor: f32,
+    /// The topics.
+    #[serde(default)]
+    pub topics: Vec<Topic>,
+    /// Regular expressions for credentials. A match holds the item at once.
+    #[serde(default)]
+    pub secret_patterns: Vec<String>,
+}
+fn default_keyword_floor() -> f32 {
+    0.5
+}
+
+/// The relevance filter: if not sure, keep.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RelevanceFilter {
+    /// Probability (not work-related) at or above which an item is dropped.
+    pub drop_threshold: f32,
+    /// The yes/no question for the decision model.
+    pub prompt: String,
+    /// Regular expressions that drop an item without a model call.
+    #[serde(default)]
+    pub drop_patterns: Vec<String>,
+}
+
+/// Extra injection patterns.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InjectionFilter {
+    /// Regular expressions, added to the built-in ones.
+    #[serde(default)]
+    pub extra_patterns: Vec<String>,
+}
+
+/// The content of `config/filters.yaml`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Filters {
+    /// The confidential filter.
+    pub confidential: ConfidentialFilter,
+    /// The relevance filter.
+    pub relevance: RelevanceFilter,
+    /// Injection patterns.
+    #[serde(default)]
+    pub injection: InjectionFilter,
+}
+
+impl Filters {
+    /// Parse and check a `filters.yaml`.
+    pub fn parse(yaml: &str) -> Result<Self> {
+        let f: Self = serde_yaml_ng::from_str(yaml)?;
+        let unit = |name: &str, v: f32| {
+            if (0.0..=1.0).contains(&v) { Ok(()) } else { Err(Error::invalid(format!("filters: {name} must be between 0 and 1"))) }
+        };
+        unit("confidential.hold_threshold", f.confidential.hold_threshold)?;
+        unit("confidential.keyword_floor", f.confidential.keyword_floor)?;
+        unit("relevance.drop_threshold", f.relevance.drop_threshold)?;
+        if f.relevance.drop_threshold < 0.5 {
+            return Err(Error::invalid("filters: relevance.drop_threshold below 0.5 would drop items when the model is not sure"));
+        }
+        let patterns = f
+            .confidential
+            .secret_patterns
+            .iter()
+            .chain(&f.relevance.drop_patterns)
+            .chain(&f.injection.extra_patterns);
+        for p in patterns {
+            Regex::new(p).map_err(|e| Error::invalid(format!("filters: bad pattern {p:?}: {e}")))?;
+        }
+        let mut ids = BTreeSet::new();
+        for t in &f.confidential.topics {
+            if !ids.insert(&t.id) || t.prompt.trim().is_empty() {
+                return Err(Error::invalid(format!("filters: topic {:?} is a duplicate or has no prompt", t.id)));
+            }
+        }
+        Ok(f)
+    }
+}
+
+// ----------------------------------------------------------------- settings
+
+/// `auto`, or a fixed number.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum AutoF32 {
+    /// Use the value that fits the model in use.
+    #[default]
+    Auto,
+    /// Use this value.
+    Value(f32),
+}
+impl Serialize for AutoF32 {
+    fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        match self {
+            Self::Auto => s.serialize_str("auto"),
+            Self::Value(v) => s.serialize_f32(*v),
+        }
+    }
+}
+impl<'de> Deserialize<'de> for AutoF32 {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Repr {
+            Word(String),
+            V(f32),
+        }
+        match Repr::deserialize(d)? {
+            Repr::Word(w) if w == "auto" => Ok(Self::Auto),
+            Repr::V(v) if (0.0..=1.0).contains(&v) => Ok(Self::Value(v)),
+            _ => Err(serde::de::Error::custom("use auto or a number between 0 and 1")),
+        }
+    }
+}
+
+macro_rules! settings_section {
+    ($(#[$m:meta])* $name:ident { $($(#[$fm:meta])* $field:ident : $ty:ty = $default:expr),* $(,)? }) => {
+        $(#[$m])*
+        #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+        #[serde(default, deny_unknown_fields)]
+        pub struct $name { $($(#[$fm])* pub $field: $ty),* }
+        impl Default for $name {
+            fn default() -> Self { Self { $($field: $default),* } }
+        }
+    };
+}
+
+settings_section!(
+    /// Duplicate detection.
+    Dedup {
+        /// Cosine similarity at or above which a card is a duplicate candidate.
+        similarity_threshold: AutoF32 = AutoF32::Auto,
+        /// How many candidates the compare step reads.
+        max_candidates: usize = 5,
+    }
+);
+settings_section!(
+    /// Tree shape.
+    TreeSettings {
+        /// A node with more children than this is split.
+        max_children: usize = 16,
+        /// A node with fewer children than this is merged into a neighbour.
+        min_children: usize = 4,
+        /// Longest node summary, in tokens.
+        summary_max_tokens: usize = 100,
+    }
+);
+settings_section!(
+    /// Batching of events into pull requests.
+    Batch {
+        /// One pull request per team for each window. 0 = process at once.
+        window_minutes: u32 = 60,
+        /// Most events in one pull request.
+        max_events: usize = 200,
+    }
+);
+settings_section!(
+    /// Proposed cards.
+    Proposed {
+        /// Days until a proposed card must be decided.
+        review_days: u32 = 30,
+    }
+);
+settings_section!(
+    /// The independent audit of AI-only merges.
+    Audit {
+        /// Share of merges that the auditor checks again.
+        sample_rate: f32 = 0.01,
+        /// Days a branch stays one level stricter after a failed check.
+        penalty_days: u32 = 14,
+    }
+);
+settings_section!(
+    /// Read limits for each user.
+    Limits {
+        /// Read calls per minute.
+        reads_per_minute: u64 = 120,
+        /// Cards per day. More than this is a bulk read: alert and stop.
+        cards_per_day: u64 = 5000,
+        /// Largest answer of a read tool, in tokens.
+        answer_max_tokens: usize = 2000,
+    }
+);
+settings_section!(
+    /// How long things are kept.
+    Retention {
+        /// Hours after which staged text without an open pull request is deleted.
+        staged_gc_hours: u32 = 72,
+        /// Hours a held item waits for its owner before it is deleted.
+        hold_hours: u32 = 72,
+    }
+);
+settings_section!(
+    /// Find tuning.
+    Find {
+        /// Candidates from each search (meaning and words).
+        search_k: usize = 24,
+        /// Branches the tree walk follows at each level.
+        beam: usize = 2,
+        /// Cards in an answer.
+        results: usize = 5,
+    }
+);
+
+/// The content of `config/settings.yaml`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Settings {
+    /// Duplicate detection.
+    pub dedup: Dedup,
+    /// Tree shape.
+    pub tree: TreeSettings,
+    /// Batching.
+    pub batch: Batch,
+    /// Proposed cards.
+    pub proposed: Proposed,
+    /// Audit.
+    pub audit: Audit,
+    /// Read limits.
+    pub limits: Limits,
+    /// Retention.
+    pub retention: Retention,
+    /// Find tuning.
+    pub find: Find,
+}
+
+impl Settings {
+    /// Parse and check a `settings.yaml`.
+    pub fn parse(yaml: &str) -> Result<Self> {
+        let s: Self = serde_yaml_ng::from_str(yaml)?;
+        let t = &s.tree;
+        if t.min_children < 1 || t.max_children < 2 * t.min_children {
+            return Err(Error::invalid("settings: tree.max_children must be at least 2 x tree.min_children"));
+        }
+        if !(0.0..=1.0).contains(&s.audit.sample_rate) {
+            return Err(Error::invalid("settings: audit.sample_rate must be between 0 and 1"));
+        }
+        if s.batch.max_events == 0 || s.dedup.max_candidates == 0 || s.find.results == 0 || s.find.beam == 0 {
+            return Err(Error::invalid("settings: batch.max_events, dedup.max_candidates, find.results and find.beam must be above 0"));
+        }
+        Ok(s)
+    }
+}
+
+// --------------------------------------------------------------- connectors
+
+/// How much the organization trusts the publisher of a connector.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Tier {
+    /// From the Yggdrasil core team.
+    Official,
+    /// From a known publisher, reviewed.
+    Verified,
+    /// From the community. Use at own risk.
+    Community,
+}
+
+/// One allowed connector, pinned to an exact package.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectorEntry {
+    /// Connector name. Also the `source` of its events.
+    pub name: String,
+    /// Version text.
+    pub version: String,
+    /// Trust tier.
+    pub tier: Tier,
+    /// SHA-256 of the WebAssembly component, in hex.
+    pub sha256: String,
+    /// Ed25519 public key of the publisher, in hex.
+    pub publisher_key: String,
+    /// Ed25519 signature of the sha256 text, in hex.
+    pub signature: String,
+    /// The only hosts the connector can reach.
+    #[serde(default)]
+    pub hosts: Vec<String>,
+    /// The only secrets the connector can read.
+    #[serde(default)]
+    pub secrets: Vec<String>,
+    /// Seconds between polls. 0 = webhook only.
+    #[serde(default)]
+    pub poll_seconds: u64,
+    /// Free config that the connector gets.
+    #[serde(default)]
+    pub config: serde_json::Value,
+}
+
+/// The content of `config/connectors.yaml`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Connectors {
+    /// The allowlist.
+    #[serde(default)]
+    pub connectors: Vec<ConnectorEntry>,
+}
+
+impl Connectors {
+    /// Parse and check a `connectors.yaml`.
+    pub fn parse(yaml: &str) -> Result<Self> {
+        let c: Self = serde_yaml_ng::from_str(yaml)?;
+        let hex_of = |s: &str, bytes: usize| s.len() == bytes * 2 && s.bytes().all(|b| b.is_ascii_hexdigit());
+        let mut names = BTreeSet::new();
+        for e in &c.connectors {
+            let slug = !e.name.is_empty()
+                && e.name.len() <= 64
+                && e.name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.'));
+            if !slug || !names.insert(&e.name) {
+                return Err(Error::invalid(format!("connectors: name {:?} is not a slug or is listed twice", e.name)));
+            }
+            if !hex_of(&e.sha256, 32) || !hex_of(&e.publisher_key, 32) || !hex_of(&e.signature, 64) {
+                return Err(Error::invalid(format!("connectors: {} needs sha256 (64 hex), publisher_key (64 hex) and signature (128 hex)", e.name)));
+            }
+            for h in &e.hosts {
+                let ok = !h.is_empty() && !h.contains('/') && !h.contains('*') && !h.contains(char::is_whitespace);
+                if !ok {
+                    return Err(Error::invalid(format!("connectors: {}: host {h:?} must be an exact host name", e.name)));
+                }
+            }
+        }
+        Ok(c)
+    }
+}
+
+// ------------------------------------------------------------------- policy
+
+/// All policy files, parsed and checked.
+#[derive(Clone, Debug)]
+pub struct Policy {
+    /// Escalation levels.
+    pub levels: Levels,
+    /// Filters.
+    pub filters: Filters,
+    /// Settings.
+    pub settings: Settings,
+    /// Connector allowlist.
+    pub connectors: Connectors,
+}
+
+impl Policy {
+    /// The built-in defaults.
+    pub fn defaults() -> Self {
+        Self::load(|name| default_file(name).map(str::to_string)).expect("built-in policy is valid")
+    }
+
+    /// Load from a function that returns the text of a policy file.
+    /// A missing file falls back to its default.
+    pub fn load(get: impl Fn(&str) -> Option<String>) -> Result<Self> {
+        let text = |name: &str| get(name).unwrap_or_else(|| default_file(name).expect("known name").to_string());
+        Ok(Self {
+            levels: Levels::parse(&text("levels"))?,
+            filters: Filters::parse(&text("filters"))?,
+            settings: Settings::parse(&text("settings"))?,
+            connectors: Connectors::parse(&text("connectors"))?,
+        })
+    }
+
+    /// Check the new text of one policy file. The merge bot calls this on
+    /// every pull request that changes a policy file.
+    pub fn validate_file(name: &str, yaml: &str) -> Result<()> {
+        match name {
+            "levels" => Levels::parse(yaml).map(|_| ()),
+            "filters" => Filters::parse(yaml).map(|_| ()),
+            "settings" => Settings::parse(yaml).map(|_| ()),
+            "connectors" => Connectors::parse(yaml).map(|_| ()),
+            other => Err(Error::invalid(format!("unknown policy file {other:?}"))),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rules::known_facts;
+    use chrono::Utc;
+
+    fn review(a: &str, approve: bool) -> Review {
+        Review { approver: a.parse().unwrap(), by: "m".into(), approve, reason: String::new(), prompt_version: None, at: Utc::now() }
+    }
+
+    #[test]
+    fn defaults_are_valid() {
+        let p = Policy::defaults();
+        assert_eq!(p.levels.order(), ["L0", "L1", "L2", "L3"]);
+        assert_eq!(p.levels.ai_reviewers().into_iter().collect::<Vec<_>>(), ["judge", "judge-2", "main"]);
+        assert_eq!(p.settings.tree.max_children, 16);
+        assert_eq!(p.settings.dedup.similarity_threshold, AutoF32::Auto);
+        assert!(p.connectors.connectors.is_empty());
+        for name in POLICY_FILES {
+            Policy::validate_file(name, default_file(name).unwrap()).unwrap();
+        }
+    }
+
+    #[test]
+    fn design_log_level_config_parses() {
+        let l = Levels::parse(
+            r#"
+levels:
+  L0: { approve: ai }
+  L1: { approve: ai, notify: owner }
+  L2: { approve: ["ai:main", "ai:judge"] }
+  L3: { approve: ["ai:main", "ai:judge", "ai:judge-2"], require: all }
+rules:
+  - { if: 'branch == "policy"', then: L3 }
+  - { if: "cards_changed > 20", then: L2 }
+"#,
+        )
+        .unwrap();
+        let mut f = known_facts();
+        assert_eq!(l.evaluate(&f).unwrap().level, "L0");
+        f.insert("cards_changed".into(), 21usize.into());
+        assert_eq!(l.evaluate(&f).unwrap().level, "L2");
+        f.insert("branch".into(), "policy".into());
+        let d = l.evaluate(&f).unwrap();
+        assert_eq!(d.level, "L3");
+        assert_eq!(d.reasons.len(), 2);
+    }
+
+    #[test]
+    fn guard_and_raise() {
+        let l = Policy::defaults().levels;
+        let mut f = known_facts();
+        f.insert("strict".into(), true.into());
+        assert_eq!(l.evaluate(&f).unwrap().level, "L1");
+        f.insert("updates".into(), 1usize.into());
+        assert_eq!(l.evaluate(&f).unwrap().level, "L2");
+
+        // Without any rule, the guard still protects the policy files.
+        let bare = Levels::parse("levels: { L0: { approve: ai }, L9: { approve: 'human:board' } }").unwrap();
+        let mut f = known_facts();
+        assert_eq!(bare.evaluate(&f).unwrap().level, "L0");
+        f.insert("config_changed".into(), true.into());
+        assert_eq!(bare.evaluate(&f).unwrap().level, "L9");
+        let off = Levels::parse("levels: { L0: { approve: ai }, L9: { approve: ai } }\nguard: { enabled: false }").unwrap();
+        assert_eq!(off.evaluate(&f).unwrap().level, "L0");
+    }
+
+    #[test]
+    fn bad_level_configs_are_rejected() {
+        for bad in [
+            "levels: {}",
+            "levels: { L0: { approve: [] } }",
+            "levels: { L0: { approve: robot } }",
+            "levels: { L0: { approve: ai } }\norder: [L0, L1]",
+            "levels: { L0: { approve: ai } }\nrules: [{ if: 'nope > 1', then: L0 }]",
+            "levels: { L0: { approve: ai } }\nrules: [{ if: 'strict', then: L7 }]",
+            "levels: { L0: { approve: ai } }\nrules: [{ if: 'strict' }]",
+            "levels: { L0: { approve: [ai, 'ai:main'] } }",
+            "levels: { L0: { approve: ai, require: 2 } }",
+            "levels: { L0: { approve: ai, typo: 1 } }",
+        ] {
+            assert!(Levels::parse(bad).is_err(), "should fail: {bad}");
+        }
+    }
+
+    #[test]
+    fn approval_logic() {
+        let l = Policy::defaults().levels;
+        let l3 = l.spec("L3");
+        assert_eq!(approval_state(l3, &[]), ApprovalState::Pending(l3.approve.clone()));
+        let two = [review("ai:main", true), review("ai:judge", true)];
+        assert_eq!(approval_state(l3, &two), ApprovalState::Pending(vec!["ai:judge-2".parse().unwrap()]));
+        let all = [two[0].clone(), two[1].clone(), review("ai:judge-2", true)];
+        assert_eq!(approval_state(l3, &all), ApprovalState::Approved);
+        let no = [two[0].clone(), review("ai:judge", false)];
+        assert_eq!(approval_state(l3, &no), ApprovalState::Rejected);
+        // The latest review of an approver wins.
+        let changed = [review("ai:main", false), review("ai:main", true)];
+        assert_eq!(approval_state(l.spec("L0"), &changed), ApprovalState::Approved);
+
+        let any = LevelSpec { approve: l3.approve.clone(), require: Require::Any, notify: None };
+        assert_eq!(approval_state(&any, &[review("ai:judge", true)]), ApprovalState::Approved);
+        let n2 = LevelSpec { approve: l3.approve.clone(), require: Require::N(2), notify: None };
+        assert_eq!(approval_state(&n2, &[review("ai:judge", false), review("ai:main", false)]), ApprovalState::Rejected);
+    }
+
+    #[test]
+    fn filters_and_settings_are_checked() {
+        let base = default_file("filters").unwrap();
+        assert!(Filters::parse(&base.replace("drop_threshold: 0.85", "drop_threshold: 0.2")).is_err());
+        assert!(Filters::parse(&base.replace("extra_patterns: []", "extra_patterns: ['(']")).is_err());
+        assert!(Settings::parse("tree: { max_children: 5, min_children: 4 }").is_err());
+        assert!(Settings::parse("dedup: { similarity_threshold: 2 }").is_err());
+        assert!(Settings::parse("typo: 1").is_err());
+        let s = Settings::parse("dedup: { similarity_threshold: 0.8 }").unwrap();
+        assert_eq!(s.dedup.similarity_threshold, AutoF32::Value(0.8));
+        assert_eq!(s.batch.window_minutes, 60);
+    }
+
+    #[test]
+    fn connector_entries_are_checked() {
+        let good = format!(
+            "connectors:\n  - {{ name: github-prs, version: 0.1.0, tier: official, sha256: '{}', publisher_key: '{}', signature: '{}', hosts: [api.github.com] }}",
+            "a".repeat(64), "b".repeat(64), "c".repeat(128)
+        );
+        assert_eq!(Connectors::parse(&good).unwrap().connectors[0].tier, Tier::Official);
+        assert!(Connectors::parse(&good.replace("api.github.com", "'*.github.com'")).is_err());
+        assert!(Connectors::parse(&good.replace(&"a".repeat(64), "abc")).is_err());
+    }
+}

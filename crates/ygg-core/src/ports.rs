@@ -1,0 +1,750 @@
+//! The slots. Every outside part of Yggdrasil (content store, queue, Git
+//! forge, models, notices, clock) sits behind one of these traits, so an
+//! organization can swap each part.
+
+use crate::card::{CardContent, CardRecord, CardStatus, CardVersion, Draft, Pointer};
+use crate::error::Result;
+use crate::event::Event;
+use crate::ids::{CardId, ContentHash, NodeId};
+use crate::policy::Review;
+use crate::repo::{FileChange, Op};
+use crate::tree::NodeMeta;
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::sync::Mutex;
+use std::time::Duration;
+
+// -------------------------------------------------------------------- clock
+
+/// Source of the current time. Tests use a clock they can move.
+pub trait Clock: Send + Sync {
+    /// The current time.
+    fn now(&self) -> DateTime<Utc>;
+}
+
+/// The real clock.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SystemClock;
+impl Clock for SystemClock {
+    fn now(&self) -> DateTime<Utc> {
+        Utc::now()
+    }
+}
+
+/// A clock that only moves when told to.
+#[derive(Debug)]
+pub struct ManualClock(Mutex<DateTime<Utc>>);
+impl ManualClock {
+    /// Start at `at`.
+    pub fn new(at: DateTime<Utc>) -> Self {
+        Self(Mutex::new(at))
+    }
+    /// Move forward.
+    pub fn advance(&self, by: chrono::Duration) {
+        let mut t = self.0.lock().expect("clock lock");
+        *t += by;
+    }
+}
+impl Clock for ManualClock {
+    fn now(&self) -> DateTime<Utc> {
+        *self.0.lock().expect("clock lock")
+    }
+}
+
+// ------------------------------------------------------------------- models
+
+/// Token use of a model slot, for the cost view.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Usage {
+    /// Number of calls.
+    pub calls: u64,
+    /// Input tokens.
+    pub input_tokens: u64,
+    /// Output tokens.
+    pub output_tokens: u64,
+}
+
+/// One typed question for a decision model.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Question {
+    /// Id to match the answer to the question.
+    pub id: String,
+    /// The question.
+    pub prompt: String,
+    /// The allowed answers. A yes/no question uses `["yes", "no"]`.
+    pub options: Vec<String>,
+}
+
+impl Question {
+    /// A yes/no question. Option 0 is yes.
+    pub fn yes_no(id: impl Into<String>, prompt: impl Into<String>) -> Self {
+        Self { id: id.into(), prompt: prompt.into(), options: vec!["yes".into(), "no".into()] }
+    }
+    /// A choice question.
+    pub fn choice(id: impl Into<String>, prompt: impl Into<String>, options: Vec<String>) -> Self {
+        Self { id: id.into(), prompt: prompt.into(), options }
+    }
+}
+
+/// The answer to one question: a probability for each option.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Answer {
+    /// Id of the question.
+    pub id: String,
+    /// Probability of each option, in option order.
+    pub probs: Vec<f32>,
+}
+
+impl Answer {
+    /// Index and probability of the most likely option.
+    pub fn best(&self) -> (usize, f32) {
+        self.probs
+            .iter()
+            .copied()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(&b.1).then(b.0.cmp(&a.0)))
+            .unwrap_or((0, 0.0))
+    }
+    /// Probability of option `i`.
+    pub fn p(&self, i: usize) -> f32 {
+        self.probs.get(i).copied().unwrap_or(0.0)
+    }
+    /// Probability of "yes" for a yes/no question.
+    pub fn yes(&self) -> f32 {
+        self.p(0)
+    }
+}
+
+/// A decision model ("System One"): it chooses, it does not write.
+/// It reads a state and typed questions and gives probabilities.
+#[async_trait]
+pub trait Decider: Send + Sync {
+    /// Model id for logs and audit entries.
+    fn id(&self) -> String;
+    /// Answer all questions about one state.
+    async fn decide(&self, state: &str, questions: &[Question]) -> Result<Vec<Answer>>;
+    /// False for stand-ins that read word overlap, not meaning. The engine
+    /// then skips the judgments that need meaning and uses its rules only.
+    fn semantic(&self) -> bool {
+        true
+    }
+    /// Token use so far.
+    fn usage(&self) -> Usage {
+        Usage::default()
+    }
+}
+
+/// How a new card relates to an existing card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Relation {
+    /// The same decision again. Add a source link, no new card.
+    Same,
+    /// A newer decision that replaces the existing one.
+    Update,
+    /// A decision that disagrees with the existing one. Keep both.
+    Conflict,
+    /// A different topic.
+    Different,
+}
+
+/// The result of comparing two cards.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Comparison {
+    /// The relation.
+    pub relation: Relation,
+    /// Why the model thinks so.
+    #[serde(default)]
+    pub rationale: String,
+}
+
+/// The result of checking a card against its sources, or of a review.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Verdict {
+    /// True when everything is supported and nothing is wrong.
+    pub ok: bool,
+    /// What is not supported or what is wrong.
+    #[serde(default)]
+    pub issues: Vec<String>,
+}
+
+impl Verdict {
+    /// A verdict with no issues.
+    pub fn ok() -> Self {
+        Self { ok: true, issues: vec![] }
+    }
+    /// A verdict with one issue.
+    pub fn fail(issue: impl Into<String>) -> Self {
+        Self { ok: false, issues: vec![issue.into()] }
+    }
+}
+
+/// Title and summary of a node or of a card, for summaries.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Brief {
+    /// Title.
+    pub title: String,
+    /// Short summary.
+    pub summary: String,
+}
+
+/// A writer model (an LLM): it writes and cross-checks.
+#[async_trait]
+pub trait Writer: Send + Sync {
+    /// Model id for logs and audit entries.
+    fn id(&self) -> String;
+    /// Version of the prompts, recorded with every AI review.
+    fn prompt_version(&self) -> String;
+    /// Split an event into drafts: decisions, changes and work information.
+    async fn extract(&self, event: &Event) -> Result<Vec<Draft>>;
+    /// Compare a new card with an existing card.
+    async fn compare(&self, existing: &CardContent, new: &CardContent) -> Result<Comparison>;
+    /// Check each claim of a card against the text of its sources.
+    async fn verify(&self, card: &CardContent, sources: &[String]) -> Result<Verdict>;
+    /// Write the title and summary of a node from its children.
+    async fn summarize(&self, current_title: Option<&str>, children: &[Brief], max_tokens: usize) -> Result<Brief>;
+    /// Review a change to the tree structure or to the policy files.
+    async fn review_change(&self, description: &str) -> Result<Verdict>;
+    /// Token use so far.
+    fn usage(&self) -> Usage {
+        Usage::default()
+    }
+}
+
+/// An embedding model: text to vectors, for search by meaning.
+#[async_trait]
+pub trait Embedder: Send + Sync {
+    /// Model id.
+    fn id(&self) -> String;
+    /// Vector length.
+    fn dim(&self) -> usize;
+    /// Cosine similarity at or above which two cards are duplicate candidates.
+    fn duplicate_threshold(&self) -> f32;
+    /// Embed texts.
+    async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>>;
+    /// Token use so far.
+    fn usage(&self) -> Usage {
+        Usage::default()
+    }
+}
+
+// -------------------------------------------------------------------- store
+
+/// Which versions a search reads.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SearchScope {
+    /// Also search staged versions (cards in open pull requests).
+    pub staged: bool,
+    /// Also return cards that an emergency quarantine hides.
+    pub hidden: bool,
+}
+
+/// One search result.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Hit {
+    /// The card.
+    pub id: CardId,
+    /// The version that matched.
+    pub hash: ContentHash,
+    /// Higher is better. Vector search: cosine similarity.
+    pub score: f32,
+    /// True when the match is a staged version.
+    pub staged: bool,
+    /// The card status, for merged cards.
+    pub status: Option<CardStatus>,
+}
+
+/// What happened when a pointer from Git was applied to the store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Applied {
+    /// The store now matches the pointer.
+    Done,
+    /// The store has no content for the pointer's hash.
+    MissingContent,
+}
+
+/// What became of an event.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum SourceOutcome {
+    /// It gave these cards (through this pull request).
+    Carded {
+        /// The cards.
+        cards: Vec<CardId>,
+        /// The pull request.
+        pr: Option<String>,
+    },
+    /// Its text was the same as another event.
+    SameAs {
+        /// Key of the other event.
+        key: String,
+    },
+    /// The relevance filter dropped it. No text is kept.
+    Dropped {
+        /// Why.
+        reason: String,
+    },
+    /// The confidential filter held it for the owner.
+    Held {
+        /// Id of the hold.
+        hold: String,
+    },
+    /// It held no work information.
+    Empty,
+    /// Its pull request was rejected. No text is kept.
+    Rejected,
+}
+
+/// A stored source document: the event text that cards point to.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SourceDoc {
+    /// `source:id` of the event.
+    pub key: String,
+    /// Hash of the cleaned text.
+    pub content_hash: String,
+    /// The event with its text. `None` when no text is kept.
+    pub event: Option<Event>,
+    /// What became of the event.
+    pub outcome: SourceOutcome,
+    /// When it was recorded.
+    pub at: DateTime<Utc>,
+}
+
+/// Why something waits for its owner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HoldReason {
+    /// The confidential filter is not sure.
+    Confidential,
+    /// The text holds something that looks like a credential.
+    Secret,
+    /// A reviewer found claims that the sources do not support.
+    Unverified,
+    /// The pipeline failed on this item several times.
+    Failed,
+}
+
+/// Something that waits for its owner.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Hold {
+    /// Hold id.
+    pub id: String,
+    /// Why it waits.
+    pub reason: HoldReason,
+    /// Details, for example the topic and probability.
+    pub detail: String,
+    /// The owner who must decide.
+    pub owner: String,
+    /// The team of the item.
+    pub team: String,
+    /// The event, for event holds.
+    pub event: Option<Event>,
+    /// The cards, for card holds.
+    #[serde(default)]
+    pub cards: Vec<CardContent>,
+    /// When the hold was made.
+    pub created: DateTime<Utc>,
+    /// When it is deleted if nobody decides.
+    pub expires: DateTime<Utc>,
+}
+
+/// What made a pull request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PrKind {
+    /// The ingestion pipeline.
+    Ingest,
+    /// Tree upkeep: split, merge, summaries.
+    Upkeep,
+    /// A sweep: duplicates, expired proposals, quarantine.
+    Sweep,
+    /// An admin tool call: policy, connectors, deletion.
+    Admin,
+    /// Someone outside Yggdrasil opened it in the forge.
+    External,
+}
+
+impl PrKind {
+    /// The kind as lowercase text (the `kind` fact).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ingest => "ingest",
+            Self::Upkeep => "upkeep",
+            Self::Sweep => "sweep",
+            Self::Admin => "admin",
+            Self::External => "external",
+        }
+    }
+}
+
+/// State of a pull request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PrState {
+    /// Open.
+    Open,
+    /// Merged.
+    Merged,
+    /// Closed without a merge.
+    Closed,
+}
+
+/// What Yggdrasil knows about a pull request.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PrRecord {
+    /// Id of the pull request in the forge.
+    pub id: String,
+    /// Branch name.
+    pub branch: String,
+    /// What made it.
+    pub kind: PrKind,
+    /// The team, for ingest pull requests.
+    pub team: Option<String>,
+    /// The identity that caused it.
+    pub author: Option<String>,
+    /// Title.
+    pub title: String,
+    /// State.
+    pub state: PrState,
+    /// Current escalation level. It only goes up.
+    pub level: String,
+    /// Why it has this level.
+    pub reasons: Vec<String>,
+    /// The logical operations.
+    pub ops: Vec<Op>,
+    /// Content versions staged for it.
+    pub staged: Vec<ContentHash>,
+    /// Keys of the events it carries.
+    pub sources: Vec<String>,
+    /// Reviews so far.
+    pub reviews: Vec<Review>,
+    /// When it was opened.
+    pub created: DateTime<Utc>,
+    /// When it started to wait at its current level.
+    pub waiting_since: DateTime<Utc>,
+    /// The merge commit, after a merge.
+    pub merged_commit: Option<String>,
+    /// True after the store was updated from the merge.
+    #[serde(default)]
+    pub applied: bool,
+    /// A newer pull request that replaced this one.
+    #[serde(default)]
+    pub replaced_by: Option<String>,
+    /// How often this change was rebuilt on a newer main branch.
+    #[serde(default)]
+    pub rebuilds: u32,
+    /// The newest commit of the branch that the reviews are for.
+    #[serde(default)]
+    pub head: String,
+    /// Marks, for example `unverified` for cards that an owner released by hand.
+    #[serde(default)]
+    pub flags: std::collections::BTreeSet<String>,
+}
+
+/// One line of the audit log.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AuditEntry {
+    /// Entry id (sortable by time).
+    pub id: String,
+    /// When.
+    pub at: DateTime<Utc>,
+    /// Who: a person id, a model id or a worker name.
+    pub actor: String,
+    /// What, for example `read.find`, `merge`, `admin.emergency_stop`.
+    pub action: String,
+    /// On what: a card id, a pull request id, a config name.
+    pub target: String,
+    /// Details.
+    pub detail: serde_json::Value,
+}
+
+/// A filter for reading the audit log. Empty fields match everything.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct AuditQuery {
+    /// Exact actor.
+    #[serde(default)]
+    pub actor: Option<String>,
+    /// Action prefix, for example `admin.`.
+    #[serde(default)]
+    pub action: Option<String>,
+    /// Exact target.
+    #[serde(default)]
+    pub target: Option<String>,
+    /// Only entries at or after this time.
+    #[serde(default)]
+    pub since: Option<DateTime<Utc>>,
+    /// Most entries to return (newest first).
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+/// The content store: card text, source text, the tree cache, holds,
+/// pull request records, the audit log and small shared state.
+#[async_trait]
+pub trait Store: Send + Sync {
+    // -- card versions
+    /// Save a staged version. Saving the same hash again changes nothing.
+    async fn put_version(&self, v: CardVersion) -> Result<()>;
+    /// Read a version by hash.
+    async fn get_version(&self, hash: &ContentHash) -> Result<Option<CardVersion>>;
+    /// Set the pull request of a staged version.
+    async fn set_version_pr(&self, hash: &ContentHash, pr: Option<&str>) -> Result<()>;
+    /// Delete a staged version. Merged versions are not touched.
+    async fn discard_version(&self, hash: &ContentHash) -> Result<()>;
+    /// Staged versions that were staged before `before`: hash and pull request.
+    async fn staged_before(&self, before: DateTime<Utc>) -> Result<Vec<(ContentHash, Option<String>)>>;
+
+    // -- cards as merged in Git
+    /// Make the store match a pointer from the main branch: activate its
+    /// version, set its state and its node. A deleted pointer removes all text.
+    async fn apply_pointer(&self, node: &NodeId, pointer: &Pointer) -> Result<Applied>;
+    /// Read a merged card.
+    async fn get_card(&self, id: &CardId) -> Result<Option<CardRecord>>;
+    /// The merged cards of one node.
+    async fn cards_in_node(&self, node: &NodeId) -> Result<Vec<CardRecord>>;
+    /// Number of merged cards with text.
+    async fn card_count(&self) -> Result<u64>;
+    /// Hide or show a card at once (emergency quarantine).
+    async fn set_hidden(&self, id: &CardId, hidden: bool) -> Result<()>;
+    /// Search by meaning. Best first.
+    async fn search_vector(&self, query: &[f32], k: usize, scope: SearchScope) -> Result<Vec<Hit>>;
+    /// Search by words. Best first.
+    async fn search_text(&self, query: &str, k: usize, scope: SearchScope) -> Result<Vec<Hit>>;
+
+    // -- source documents
+    /// Save or replace a source document.
+    async fn put_source(&self, doc: SourceDoc) -> Result<()>;
+    /// Read a source document by event key.
+    async fn get_source(&self, key: &str) -> Result<Option<SourceDoc>>;
+    /// Find a source document with text by the hash of its text.
+    async fn find_source_by_hash(&self, content_hash: &str) -> Result<Option<SourceDoc>>;
+    /// Forget a source document, so that its event can be processed again.
+    async fn delete_source(&self, key: &str) -> Result<()>;
+
+    // -- tree cache
+    /// Save or replace a node.
+    async fn put_node(&self, node: &NodeMeta) -> Result<()>;
+    /// Remove a node.
+    async fn remove_node(&self, id: &NodeId) -> Result<()>;
+    /// All nodes.
+    async fn nodes(&self) -> Result<Vec<NodeMeta>>;
+
+    // -- holds
+    /// Save a hold.
+    async fn put_hold(&self, hold: Hold) -> Result<()>;
+    /// Read a hold.
+    async fn get_hold(&self, id: &str) -> Result<Option<Hold>>;
+    /// All holds, oldest first.
+    async fn list_holds(&self) -> Result<Vec<Hold>>;
+    /// Delete a hold.
+    async fn remove_hold(&self, id: &str) -> Result<()>;
+
+    // -- pull request records
+    /// Save or replace a pull request record.
+    async fn put_pr(&self, record: &PrRecord) -> Result<()>;
+    /// Read a pull request record.
+    async fn get_pr(&self, id: &str) -> Result<Option<PrRecord>>;
+    /// Pull request records. `pending` = open, or merged but not yet applied.
+    async fn list_prs(&self, pending: bool) -> Result<Vec<PrRecord>>;
+
+    // -- audit log
+    /// Append an entry.
+    async fn audit(&self, entry: AuditEntry) -> Result<()>;
+    /// Read entries, newest first.
+    async fn audit_query(&self, query: &AuditQuery) -> Result<Vec<AuditEntry>>;
+
+    // -- small shared state
+    /// Read a value.
+    async fn kv_get(&self, ns: &str, key: &str) -> Result<Option<serde_json::Value>>;
+    /// Write a value.
+    async fn kv_put(&self, ns: &str, key: &str, value: serde_json::Value) -> Result<()>;
+    /// Delete a value.
+    async fn kv_delete(&self, ns: &str, key: &str) -> Result<()>;
+    /// All values of a namespace, in key order.
+    async fn kv_list(&self, ns: &str) -> Result<Vec<(String, serde_json::Value)>>;
+    /// Add to a counter and return the new total. The counter can be dropped after `ttl`.
+    async fn incr(&self, key: &str, by: u64, ttl: Duration) -> Result<u64>;
+    /// Take or renew a lease. True when `holder` has it now.
+    async fn try_lease(&self, name: &str, holder: &str, ttl: Duration) -> Result<bool>;
+}
+
+// -------------------------------------------------------------------- queue
+
+/// One message from the queue.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Delivery {
+    /// Id used to acknowledge it.
+    pub id: String,
+    /// Subject it was published to.
+    pub subject: String,
+    /// The message.
+    pub payload: Vec<u8>,
+    /// How often it was delivered, starting at 1.
+    pub attempt: u32,
+}
+
+/// A durable queue with at-least-once delivery. A message stays in the
+/// queue until a worker acknowledges it, so a crash loses nothing.
+#[async_trait]
+pub trait Queue: Send + Sync {
+    /// Publish a message. `dedup_id` drops a second message with the same id.
+    async fn publish(&self, subject: &str, payload: &[u8], dedup_id: Option<&str>) -> Result<()>;
+    /// Take up to `max` messages. Waits up to `wait` when the queue is empty.
+    async fn pull(&self, max: usize, wait: Duration) -> Result<Vec<Delivery>>;
+    /// Acknowledge: the work for this message is safely done.
+    async fn ack(&self, delivery: &Delivery) -> Result<()>;
+    /// Give a message back, to be delivered again after `delay`.
+    async fn nack(&self, delivery: &Delivery, delay: Duration) -> Result<()>;
+    /// Messages that are not acknowledged yet.
+    async fn depth(&self) -> Result<u64>;
+}
+
+// -------------------------------------------------------------------- forge
+
+/// A pull request to open.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewPr {
+    /// Branch name. Must be new.
+    pub branch: String,
+    /// The commit of the main branch that the changes were made against.
+    /// The branch starts there, so a newer main branch is merged, not overwritten.
+    pub base: String,
+    /// Title.
+    pub title: String,
+    /// Description. Holds the text diff, because Git shows only hashes.
+    pub body: String,
+    /// Commit message.
+    pub message: String,
+    /// The identity the change is made for.
+    pub author: Option<String>,
+    /// The file changes.
+    pub changes: Vec<FileChange>,
+}
+
+/// A pull request in the forge.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrInfo {
+    /// Id in the forge.
+    pub id: String,
+    /// Branch name.
+    pub branch: String,
+    /// Title.
+    pub title: String,
+    /// State.
+    pub state: PrState,
+    /// The commit of the main branch that the branch started from.
+    pub base_commit: String,
+    /// The newest commit of the branch.
+    pub head_commit: String,
+    /// The merge commit, after a merge.
+    pub merged_commit: Option<String>,
+    /// Web address, if the forge has one.
+    pub url: Option<String>,
+}
+
+/// Result of a merge attempt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Merged {
+    /// Merged. The new commit of the main branch.
+    Done(String),
+    /// The main branch moved and the change no longer applies cleanly.
+    Conflict,
+}
+
+/// The Git forge that hosts the tree repository: files, branches and pull
+/// requests. Nothing writes to the main branch except a merge.
+#[async_trait]
+pub trait Forge: Send + Sync {
+    /// The newest commit of the main branch. `None` for an empty repository.
+    async fn head(&self) -> Result<Option<String>>;
+    /// Make the first commit of an empty repository.
+    async fn init(&self, files: Vec<FileChange>, message: &str) -> Result<String>;
+    /// Read a file at a commit or branch.
+    async fn read(&self, rev: &str, path: &str) -> Result<Option<Vec<u8>>>;
+    /// All files at a commit or branch: path and blob id.
+    async fn list(&self, rev: &str) -> Result<Vec<(String, String)>>;
+    /// Open a pull request from a new branch off the main branch.
+    async fn open_pr(&self, new: NewPr) -> Result<PrInfo>;
+    /// Find a pull request by its branch name.
+    async fn find_pr(&self, branch: &str) -> Result<Option<PrInfo>>;
+    /// Read a pull request.
+    async fn get_pr(&self, id: &str) -> Result<PrInfo>;
+    /// All open pull requests.
+    async fn open_prs(&self) -> Result<Vec<PrInfo>>;
+    /// Paths that a pull request changes.
+    async fn pr_paths(&self, id: &str) -> Result<Vec<String>>;
+    /// Add a commit to the branch of a pull request.
+    async fn commit_to_pr(&self, id: &str, changes: Vec<FileChange>, message: &str) -> Result<String>;
+    /// Replace the description of a pull request.
+    async fn set_body(&self, id: &str, body: &str) -> Result<()>;
+    /// Add a comment to a pull request.
+    async fn comment(&self, id: &str, text: &str) -> Result<()>;
+    /// Merge a pull request into the main branch.
+    async fn merge(&self, id: &str, message: &str) -> Result<Merged>;
+    /// Close a pull request without a merge.
+    async fn close(&self, id: &str) -> Result<()>;
+}
+
+// ----------------------------------------------------------------- notifier
+
+/// A notice for an owner or a channel.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Notice {
+    /// Kind, for example `merged`, `hold`, `bulk_read`, `audit_failed`.
+    pub kind: String,
+    /// Who it is for: an owner id or a channel name.
+    pub to: String,
+    /// One line.
+    pub title: String,
+    /// Details as data.
+    pub detail: serde_json::Value,
+}
+
+/// Where notices go (a log, a webhook).
+#[async_trait]
+pub trait Notifier: Send + Sync {
+    /// Send a notice. A failure here must never stop the work.
+    async fn notify(&self, notice: Notice);
+}
+
+/// A notifier that writes notices to the log.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LogNotifier;
+
+#[async_trait]
+impl Notifier for LogNotifier {
+    async fn notify(&self, notice: Notice) {
+        tracing::info!(kind = %notice.kind, to = %notice.to, title = %notice.title, "notice");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn answer_helpers() {
+        let a = Answer { id: "q".into(), probs: vec![0.2, 0.7, 0.1] };
+        assert_eq!(a.best(), (1, 0.7));
+        assert_eq!(a.yes(), 0.2);
+        assert_eq!(a.p(9), 0.0);
+        // A tie goes to the first option.
+        assert_eq!(Answer { id: "q".into(), probs: vec![0.5, 0.5] }.best().0, 0);
+    }
+
+    #[test]
+    fn manual_clock_moves_only_when_told() {
+        let c = ManualClock::new(DateTime::parse_from_rfc3339("2026-12-10T00:00:00Z").unwrap().with_timezone(&Utc));
+        let t0 = c.now();
+        assert_eq!(c.now(), t0);
+        c.advance(chrono::Duration::hours(25));
+        assert_eq!((c.now() - t0).num_hours(), 25);
+    }
+
+    #[test]
+    fn source_outcome_is_tagged() {
+        let o = SourceOutcome::Dropped { reason: "private".into() };
+        assert_eq!(serde_json::to_string(&o).unwrap(), r#"{"outcome":"dropped","reason":"private"}"#);
+    }
+}

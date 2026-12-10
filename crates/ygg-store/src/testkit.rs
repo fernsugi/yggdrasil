@@ -1,0 +1,370 @@
+//! One test suite for every content store. Each store must pass it, so the
+//! engine can use any of them the same way.
+
+use chrono::{Duration as ChronoDuration, NaiveDate, Utc};
+use serde_json::json;
+use std::sync::Arc;
+use std::time::Duration;
+use ygg_core::card::{CardContent, CardKind, CardStatus, CardVersion, Pointer, VersionState};
+use ygg_core::event::{Event, EventKind, Link};
+use ygg_core::ids::{CardId, ContentHash, NodeId};
+use ygg_core::policy::Review;
+use ygg_core::ports::{
+    Applied, AuditEntry, AuditQuery, Hold, HoldReason, PrKind, PrRecord, PrState, SearchScope, SourceDoc,
+    SourceOutcome, Store,
+};
+use ygg_core::tree::NodeMeta;
+
+/// A short random tag, so that runs against a shared database do not collide.
+pub fn tag() -> String {
+    uuid::Uuid::new_v4().simple().to_string()[..10].to_string()
+}
+
+/// Card content with a unique id.
+pub fn content(tag: &str, title: &str, what: &str) -> CardContent {
+    CardContent {
+        id: CardId::derive(NaiveDate::from_ymd_opt(2026, 12, 3).unwrap(), &format!("{tag}:{title}")),
+        kind: CardKind::Decision,
+        title: title.into(),
+        lang: "en".into(),
+        what: what.into(),
+        why: "Outage.".into(),
+        decided: NaiveDate::from_ymd_opt(2026, 12, 3),
+        context: None,
+        owner: "payments-team".into(),
+        people: vec!["emp-1".into()],
+        links: vec![Link::source(&format!("slack:{tag}"))],
+        created: Utc::now(),
+    }
+}
+
+/// A unit vector along one axis, as a simple embedding.
+pub fn axis(dim: usize, i: usize) -> Vec<f32> {
+    let mut v = vec![0.0; dim];
+    v[i % dim] = 1.0;
+    v
+}
+
+fn node(id: &str) -> NodeMeta {
+    NodeMeta { id: NodeId::parse(id).unwrap(), parent: None, title: id.into(), summary: "s".into(), owner: None, fixed: true }
+}
+
+/// Run every check. `dim` is the embedding length the store was made for.
+pub async fn run_all(store: Arc<dyn Store>, dim: usize) {
+    versions_and_cards(&*store, dim).await;
+    deletion_and_hiding(&*store, dim).await;
+    text_search(&*store, dim).await;
+    sources(&*store).await;
+    nodes(&*store).await;
+    holds(&*store).await;
+    pull_requests(&*store).await;
+    audit(&*store).await;
+    kv_counters_leases(&*store).await;
+}
+
+async fn versions_and_cards(s: &dyn Store, dim: usize) {
+    let t = tag();
+    let n = NodeId::parse(&format!("n-{t}")).unwrap();
+    let c1 = content(&t, "Timeout", &format!("Payment timeout is 10s {t}"));
+    let v1 = CardVersion::staged(c1.clone(), axis(dim, 1), Utc::now());
+    s.put_version(v1.clone()).await.unwrap();
+    s.put_version(v1.clone()).await.unwrap(); // idempotent
+    s.set_version_pr(&v1.hash, Some("pr-1")).await.unwrap();
+    let got = s.get_version(&v1.hash).await.unwrap().unwrap();
+    assert_eq!((got.state, got.pr.as_deref()), (VersionState::Staged, Some("pr-1")));
+    assert_eq!(got.content, c1);
+
+    // A wrong hash is refused.
+    let mut bad = v1.clone();
+    bad.hash = ContentHash::of(&"other").unwrap();
+    assert!(s.put_version(bad).await.is_err());
+
+    // Staged text is invisible to readers, visible to the duplicate check.
+    let merged_only = SearchScope::default();
+    let with_staged = SearchScope { staged: true, hidden: false };
+    let find = |hits: Vec<ygg_core::ports::Hit>| hits.into_iter().find(|h| h.id == c1.id);
+    assert!(find(s.search_vector(&axis(dim, 1), 50, merged_only).await.unwrap()).is_none());
+    let hit = find(s.search_vector(&axis(dim, 1), 50, with_staged).await.unwrap()).unwrap();
+    assert!(hit.staged && hit.status.is_none() && hit.score > 0.99);
+    assert!(s.staged_before(Utc::now() + ChronoDuration::seconds(5)).await.unwrap().iter().any(|(h, pr)| h == &v1.hash && pr.as_deref() == Some("pr-1")));
+    assert!(!s.staged_before(Utc::now() - ChronoDuration::hours(1)).await.unwrap().iter().any(|(h, _)| h == &v1.hash));
+
+    // A pointer without content is reported, not applied.
+    let ghost = Pointer::new(c1.id.clone(), ContentHash::of(&"ghost").unwrap(), CardStatus::Active);
+    assert_eq!(s.apply_pointer(&n, &ghost).await.unwrap(), Applied::MissingContent);
+    assert!(s.get_card(&c1.id).await.unwrap().is_none());
+
+    // Merge: the pointer activates the version.
+    let p1 = Pointer::new(c1.id.clone(), v1.hash.clone(), CardStatus::Active);
+    assert_eq!(s.apply_pointer(&n, &p1).await.unwrap(), Applied::Done);
+    let card = s.get_card(&c1.id).await.unwrap().unwrap();
+    assert_eq!((card.content.clone(), card.pointer.clone(), card.node.clone(), card.hidden), (c1.clone(), p1.clone(), n.clone(), false));
+    let hit = find(s.search_vector(&axis(dim, 1), 50, merged_only).await.unwrap()).unwrap();
+    assert_eq!((hit.staged, hit.status), (false, Some(CardStatus::Active)));
+    s.discard_version(&v1.hash).await.unwrap(); // no effect on merged text
+    assert!(s.get_version(&v1.hash).await.unwrap().is_some());
+
+    // A hash of another card is refused.
+    let other = content(&t, "Other", "Other card");
+    let wrong = Pointer::new(other.id.clone(), v1.hash.clone(), CardStatus::Active);
+    assert!(s.apply_pointer(&n, &wrong).await.is_err());
+
+    // Update: a new version replaces the old one.
+    let mut c2 = c1.clone();
+    c2.what = format!("Payment timeout is 15s {t}");
+    let v2 = CardVersion::staged(c2.clone(), axis(dim, 2), Utc::now());
+    s.put_version(v2.clone()).await.unwrap();
+    let mut p2 = Pointer::new(c1.id.clone(), v2.hash.clone(), CardStatus::Conflict);
+    p2.conflicts_with = vec![other.id.clone()];
+    assert_eq!(s.apply_pointer(&n, &p2).await.unwrap(), Applied::Done);
+    assert_eq!(s.get_version(&v1.hash).await.unwrap().unwrap().state, VersionState::Retired);
+    assert_eq!(s.get_version(&v2.hash).await.unwrap().unwrap().state, VersionState::Active);
+    let card = s.get_card(&c1.id).await.unwrap().unwrap();
+    assert_eq!((card.content.what.clone(), card.pointer.status), (c2.what.clone(), CardStatus::Conflict));
+    assert_eq!(card.pointer.conflicts_with, [other.id.clone()]);
+    let hits = s.search_vector(&axis(dim, 1), 50, with_staged).await.unwrap();
+    assert!(!hits.iter().any(|h| h.hash == v1.hash), "a retired version must not be found");
+
+    // A status-only change keeps the version.
+    let mut p3 = p2.clone();
+    p3.status = CardStatus::Active;
+    p3.conflicts_with.clear();
+    assert_eq!(s.apply_pointer(&n, &p3).await.unwrap(), Applied::Done);
+    assert_eq!(s.get_card(&c1.id).await.unwrap().unwrap().pointer, p3);
+
+    // Discarding a staged version removes it.
+    let c3 = content(&t, "Draft", "Draft text");
+    let v3 = CardVersion::staged(c3.clone(), axis(dim, 3), Utc::now());
+    s.put_version(v3.clone()).await.unwrap();
+    s.discard_version(&v3.hash).await.unwrap();
+    assert!(s.get_version(&v3.hash).await.unwrap().is_none());
+
+    assert_eq!(s.cards_in_node(&n).await.unwrap().iter().map(|c| c.content.id.clone()).collect::<Vec<_>>(), [c1.id.clone()]);
+    assert!(s.card_count().await.unwrap() >= 1);
+}
+
+async fn deletion_and_hiding(s: &dyn Store, dim: usize) {
+    let t = tag();
+    let n = NodeId::parse(&format!("n-{t}")).unwrap();
+    let c = content(&t, "Secret plan", &format!("Plan {t}"));
+    let v = CardVersion::staged(c.clone(), axis(dim, 4), Utc::now());
+    s.put_version(v.clone()).await.unwrap();
+    let p = Pointer::new(c.id.clone(), v.hash.clone(), CardStatus::Active);
+    s.apply_pointer(&n, &p).await.unwrap();
+    let before = s.card_count().await.unwrap();
+
+    // Emergency quarantine hides at once.
+    s.set_hidden(&c.id, true).await.unwrap();
+    let found = |hits: Vec<ygg_core::ports::Hit>| hits.iter().any(|h| h.id == c.id);
+    assert!(!found(s.search_vector(&axis(dim, 4), 50, SearchScope::default()).await.unwrap()));
+    assert!(found(s.search_vector(&axis(dim, 4), 50, SearchScope { staged: false, hidden: true }).await.unwrap()));
+    assert!(s.get_card(&c.id).await.unwrap().unwrap().hidden);
+    s.set_hidden(&c.id, false).await.unwrap();
+    assert!(found(s.search_vector(&axis(dim, 4), 50, SearchScope::default()).await.unwrap()));
+    assert!(s.set_hidden(&CardId::parse("dc-none").unwrap(), true).await.is_err());
+
+    // A deleted pointer removes all text of the card.
+    let mut gone = p.clone();
+    gone.deleted = true;
+    assert_eq!(s.apply_pointer(&n, &gone).await.unwrap(), Applied::Done);
+    assert!(s.get_card(&c.id).await.unwrap().is_none());
+    assert!(s.get_version(&v.hash).await.unwrap().is_none());
+    assert!(!found(s.search_vector(&axis(dim, 4), 50, SearchScope { staged: true, hidden: true }).await.unwrap()));
+    assert!(!found(s.search_text(&format!("Plan {t}"), 50, SearchScope { staged: true, hidden: true }).await.unwrap()));
+    assert_eq!(s.card_count().await.unwrap(), before - 1);
+    assert!(s.cards_in_node(&n).await.unwrap().is_empty());
+}
+
+async fn text_search(s: &dyn Store, dim: usize) {
+    let t = tag();
+    let n = NodeId::parse(&format!("n-{t}")).unwrap();
+    let texts = [
+        ("Timeout", format!("The payment gateway timeout is ten seconds zq{t}")),
+        ("Vendor", format!("We chose a new logistics vendor zq{t}")),
+        ("決済", format!("決済APIのタイムアウトを変更 zq{t}")),
+    ];
+    let mut ids = Vec::new();
+    for (i, (title, what)) in texts.iter().enumerate() {
+        let c = content(&t, title, what);
+        let v = CardVersion::staged(c.clone(), axis(dim, 10 + i), Utc::now());
+        s.put_version(v.clone()).await.unwrap();
+        s.apply_pointer(&n, &Pointer::new(c.id.clone(), v.hash, CardStatus::Active)).await.unwrap();
+        ids.push(c.id);
+    }
+    let scope = SearchScope::default();
+    let first = |hits: Vec<ygg_core::ports::Hit>| hits.into_iter().find(|h| ids.contains(&h.id)).map(|h| h.id);
+    assert_eq!(first(s.search_text(&format!("payment gateway timeout zq{t}"), 20, scope).await.unwrap()), Some(ids[0].clone()));
+    assert_eq!(first(s.search_text(&format!("logistics vendor zq{t}"), 20, scope).await.unwrap()), Some(ids[1].clone()));
+    assert_eq!(first(s.search_text("決済APIのタイムアウト", 20, scope).await.unwrap()), Some(ids[2].clone()));
+    assert!(s.search_text("qqqqzzzzxxxx-no-such-word", 20, scope).await.unwrap().is_empty());
+    assert!(s.search_text(&format!("zq{t}"), 2, scope).await.unwrap().len() <= 2);
+}
+
+async fn sources(s: &dyn Store) {
+    let t = tag();
+    let event = Event {
+        source: "slack".into(),
+        kind: EventKind::Chat,
+        id: t.clone(),
+        time: Utc::now(),
+        people: vec![],
+        lang: None,
+        team: None,
+        title: None,
+        content: format!("text {t}"),
+        links: vec![],
+        hints: None,
+        submitted_by: None,
+    };
+    let doc = SourceDoc {
+        key: event.key(),
+        content_hash: event.content_hash(),
+        event: Some(event.clone()),
+        outcome: SourceOutcome::Carded { cards: vec![], pr: Some("pr-9".into()) },
+        at: Utc::now(),
+    };
+    s.put_source(doc.clone()).await.unwrap();
+    assert_eq!(s.get_source(&doc.key).await.unwrap().unwrap().event, Some(event.clone()));
+    assert_eq!(s.find_source_by_hash(&doc.content_hash).await.unwrap().unwrap().key, doc.key);
+    // Replace: the text is removed, so the hash lookup no longer finds it.
+    s.put_source(SourceDoc { event: None, outcome: SourceOutcome::Rejected, ..doc.clone() }).await.unwrap();
+    assert_eq!(s.get_source(&doc.key).await.unwrap().unwrap().outcome, SourceOutcome::Rejected);
+    assert!(s.find_source_by_hash(&doc.content_hash).await.unwrap().is_none());
+    assert!(s.get_source("none:none").await.unwrap().is_none());
+    s.delete_source(&doc.key).await.unwrap();
+    assert!(s.get_source(&doc.key).await.unwrap().is_none());
+}
+
+async fn nodes(s: &dyn Store) {
+    let t = tag();
+    let mut n = node(&format!("n-{t}"));
+    s.put_node(&n).await.unwrap();
+    n.title = "Renamed".into();
+    n.owner = Some("agent-1".into());
+    s.put_node(&n).await.unwrap();
+    assert_eq!(s.nodes().await.unwrap().into_iter().find(|x| x.id == n.id), Some(n.clone()));
+    s.remove_node(&n.id).await.unwrap();
+    assert!(!s.nodes().await.unwrap().iter().any(|x| x.id == n.id));
+}
+
+async fn holds(s: &dyn Store) {
+    let t = tag();
+    let mk = |i: i64| Hold {
+        id: format!("h-{t}-{i}"),
+        reason: HoldReason::Confidential,
+        detail: "insider 0.8".into(),
+        owner: "payments-team".into(),
+        team: "payments".into(),
+        event: None,
+        cards: vec![content(&t, "held", "held text")],
+        created: Utc::now() + ChronoDuration::milliseconds(i),
+        expires: Utc::now() + ChronoDuration::hours(72),
+    };
+    s.put_hold(mk(2)).await.unwrap();
+    s.put_hold(mk(1)).await.unwrap();
+    let mine: Vec<String> = s.list_holds().await.unwrap().into_iter().filter(|h| h.id.contains(&t)).map(|h| h.id).collect();
+    assert_eq!(mine, [format!("h-{t}-1"), format!("h-{t}-2")]);
+    assert_eq!(s.get_hold(&format!("h-{t}-1")).await.unwrap().unwrap().cards.len(), 1);
+    s.remove_hold(&format!("h-{t}-1")).await.unwrap();
+    assert!(s.get_hold(&format!("h-{t}-1")).await.unwrap().is_none());
+    s.remove_hold(&format!("h-{t}-2")).await.unwrap();
+}
+
+async fn pull_requests(s: &dyn Store) {
+    let t = tag();
+    let mut r = PrRecord {
+        id: format!("pr-{t}"),
+        branch: format!("ygg/batch-{t}"),
+        kind: PrKind::Ingest,
+        team: Some("payments".into()),
+        author: None,
+        title: "batch".into(),
+        state: PrState::Open,
+        level: "L0".into(),
+        reasons: vec![],
+        ops: vec![],
+        staged: vec![],
+        sources: vec!["slack:1".into()],
+        reviews: vec![Review {
+            approver: "ai:main".parse().unwrap(),
+            by: "model".into(),
+            approve: true,
+            reason: "ok".into(),
+            prompt_version: Some("p1".into()),
+            at: Utc::now(),
+        }],
+        created: Utc::now(),
+        waiting_since: Utc::now(),
+        merged_commit: None,
+        applied: false,
+        replaced_by: None,
+        rebuilds: 0,
+        head: "abc".into(),
+        flags: ["unverified".to_string()].into(),
+    };
+    s.put_pr(&r).await.unwrap();
+    assert_eq!(s.get_pr(&r.id).await.unwrap().unwrap(), r);
+    let pending = |list: Vec<PrRecord>| list.iter().any(|x| x.id == r.id);
+    assert!(pending(s.list_prs(true).await.unwrap()));
+    r.state = PrState::Merged;
+    s.put_pr(&r).await.unwrap();
+    assert!(pending(s.list_prs(true).await.unwrap()), "merged but not applied is still pending");
+    r.applied = true;
+    s.put_pr(&r).await.unwrap();
+    assert!(!pending(s.list_prs(true).await.unwrap()));
+    assert!(pending(s.list_prs(false).await.unwrap()));
+}
+
+async fn audit(s: &dyn Store) {
+    let t = tag();
+    let actor = format!("emp-{t}");
+    for (i, action) in ["read.find", "read.get_card", "admin.emergency_stop"].into_iter().enumerate() {
+        s.audit(AuditEntry {
+            id: format!("{t}-{i}"),
+            at: Utc::now() + ChronoDuration::milliseconds(i as i64),
+            actor: actor.clone(),
+            action: action.into(),
+            target: format!("target-{i}"),
+            detail: json!({"i": i}),
+        })
+        .await
+        .unwrap();
+    }
+    let q = |action: Option<&str>, limit: Option<usize>| AuditQuery {
+        actor: Some(actor.clone()),
+        action: action.map(str::to_string),
+        target: None,
+        since: None,
+        limit,
+    };
+    let all = s.audit_query(&q(None, None)).await.unwrap();
+    assert_eq!(all.iter().map(|e| e.action.as_str()).collect::<Vec<_>>(), ["admin.emergency_stop", "read.get_card", "read.find"]);
+    assert_eq!(s.audit_query(&q(Some("read."), None)).await.unwrap().len(), 2);
+    assert_eq!(s.audit_query(&q(None, Some(1))).await.unwrap().len(), 1);
+    let by_target = AuditQuery { target: Some("target-1".into()), ..q(None, None) };
+    assert_eq!(s.audit_query(&by_target).await.unwrap()[0].detail, json!({"i": 1}));
+    let future = AuditQuery { since: Some(Utc::now() + ChronoDuration::hours(1)), ..q(None, None) };
+    assert!(s.audit_query(&future).await.unwrap().is_empty());
+}
+
+async fn kv_counters_leases(s: &dyn Store) {
+    let t = tag();
+    let ns = format!("ns-{t}");
+    assert!(s.kv_get(&ns, "a").await.unwrap().is_none());
+    s.kv_put(&ns, "b", json!({"x": 1})).await.unwrap();
+    s.kv_put(&ns, "a", json!(true)).await.unwrap();
+    s.kv_put(&ns, "a", json!(false)).await.unwrap();
+    assert_eq!(s.kv_get(&ns, "a").await.unwrap(), Some(json!(false)));
+    assert_eq!(s.kv_list(&ns).await.unwrap(), [("a".to_string(), json!(false)), ("b".to_string(), json!({"x": 1}))]);
+    s.kv_delete(&ns, "a").await.unwrap();
+    assert_eq!(s.kv_list(&ns).await.unwrap().len(), 1);
+
+    let key = format!("reads:{t}");
+    assert_eq!(s.incr(&key, 2, Duration::from_secs(60)).await.unwrap(), 2);
+    assert_eq!(s.incr(&key, 3, Duration::from_secs(60)).await.unwrap(), 5);
+
+    let lease = format!("lease-{t}");
+    assert!(s.try_lease(&lease, "a", Duration::from_secs(60)).await.unwrap());
+    assert!(!s.try_lease(&lease, "b", Duration::from_secs(60)).await.unwrap());
+    assert!(s.try_lease(&lease, "a", Duration::from_secs(60)).await.unwrap(), "the holder can renew");
+}

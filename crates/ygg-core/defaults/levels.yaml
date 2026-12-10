@@ -1,0 +1,31 @@
+# Escalation levels. Each organization changes this file to fit its own rules.
+# Levels go from low risk to high risk. The riskier the change, the more
+# reviewers must agree. By default every reviewer is an AI model (post-AI).
+#
+# To require a person at a level, add `human:<group>` to its `approve` list.
+order: [L0, L1, L2, L3]
+default: L0
+
+levels:
+  L0: { approve: ai }
+  L1: { approve: ai, notify: owner }
+  L2: { approve: ["ai:main", "ai:judge"] }                           # two different models
+  L3: { approve: ["ai:main", "ai:judge", "ai:judge-2"], require: all } # a panel of models
+
+# Rules are code, not AI. The level of a change is the highest level that a
+# rule or the AI gives. The AI can raise a level. It can never lower one.
+rules:
+  - { if: "config_changed || top_level_changed", then: L3 }
+  - { if: "conflicts > 0 || injection_suspected || quarantines > 0 || unverified", then: L2 }
+  - { if: "cards_changed > 20 || cards_moved > 64 || nodes_changed > 8 || nodes_removed > 8", then: L2 }
+  - { if: "updates > 0 || status_changes > 0 || deletions > 0 || cards_moved > 0", then: L1 }
+  - { if: "nodes_added > 0 || nodes_changed > 0 || nodes_removed > 0", then: L1 }
+  - { if: "author_cards_7d > 200 || source_trust < 0.5", then: L1 }
+  - { if: "strict", raise: 1 }
+
+# A change that waits for an approval longer than this moves one level up.
+escalation: { after_hours: 24 }
+
+# The guard: a change to the policy files is always reviewed at the top level,
+# so that one AI cannot lower its own guard. Set `enabled: false` to turn it off.
+guard: { enabled: true }

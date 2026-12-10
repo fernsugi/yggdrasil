@@ -1,0 +1,333 @@
+//! The standard event format. Every connector converts its data to this shape,
+//! so the pipeline never needs to know the source system.
+
+use crate::card::{CardKind, DraftStatus};
+use crate::error::{Error, Result};
+use crate::ids::{CardId, sha256_hex};
+use crate::text::normalize_ws;
+use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
+use serde::de::{self, MapAccess, Visitor};
+use serde::ser::SerializeMap;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::fmt;
+
+/// Largest accepted event text, in bytes.
+pub const MAX_EVENT_BYTES: usize = 1_000_000;
+
+/// What kind of thing happened in the source system.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EventKind {
+    /// A meeting transcript or meeting notes.
+    Meeting,
+    /// A chat thread or message.
+    Chat,
+    /// A code or infrastructure change.
+    Code,
+    /// A document.
+    Doc,
+    /// A ticket or issue.
+    Ticket,
+    /// Spoken talk that a person logged (hallway talk).
+    Voice,
+    /// An email thread.
+    Email,
+    /// A note that a person or an agent logged directly.
+    Note,
+}
+
+/// A link to a source: one key (the kind) and one value (the target).
+/// In YAML: `- github: payments/pull/4821`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Link {
+    /// The kind of link, for example `github`, `meeting`, `incident`, `source`.
+    pub kind: String,
+    /// The target: a URL, a path or an id in that system.
+    pub target: String,
+}
+
+impl Link {
+    /// Make a link.
+    pub fn new(kind: impl Into<String>, target: impl Into<String>) -> Self {
+        Self { kind: kind.into(), target: target.into() }
+    }
+    /// The link that points to a stored source document.
+    pub fn source(key: &str) -> Self {
+        Self::new("source", key)
+    }
+}
+
+impl Serialize for Link {
+    fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        let mut m = s.serialize_map(Some(1))?;
+        m.serialize_entry(&self.kind, &self.target)?;
+        m.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for Link {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = Link;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a map with one entry (kind: target) or the keys kind and target")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<Link, A::Error> {
+                let mut entries: Vec<(String, String)> = Vec::new();
+                while let Some((k, v)) = map.next_entry::<String, String>()? {
+                    entries.push((k, v));
+                }
+                let get = |name: &str| entries.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone());
+                if let (Some(kind), Some(target)) =
+                    (get("kind"), get("target").or_else(|| get("url")).or_else(|| get("ref")))
+                {
+                    return Ok(Link { kind, target });
+                }
+                if entries.len() == 1 {
+                    let (kind, target) = entries.remove(0);
+                    return Ok(Link { kind, target });
+                }
+                Err(de::Error::custom("a link needs exactly one entry"))
+            }
+        }
+        d.deserialize_map(V)
+    }
+}
+
+/// What the sender wants done with a structured event.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HintAction {
+    /// Store new information (the default).
+    #[default]
+    Log,
+    /// Change an existing card. `Hints::card` names it.
+    Update,
+    /// Confirm an existing card as a participant. `Hints::card` names it.
+    Confirm,
+}
+
+/// Structured fields that a harness can send with an event. When a person
+/// says "log: we agreed X", the harness already knows the parts.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Hints {
+    /// What to do.
+    #[serde(default)]
+    pub action: HintAction,
+    /// The card this event is about (for update and confirm).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card: Option<CardId>,
+    /// Card kind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<CardKind>,
+    /// Card title.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// What was decided or what changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub what: Option<String>,
+    /// Why.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+    /// Decided or only proposed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<DraftStatus>,
+    /// The day of the decision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided: Option<NaiveDate>,
+    /// The owner (a team or person id).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+}
+
+/// One item from a source system, in the standard shape.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Event {
+    /// The source system, for example `google-meet`, `slack`, `github`, `harness`.
+    pub source: String,
+    /// The kind of event.
+    #[serde(rename = "type")]
+    pub kind: EventKind,
+    /// The id of this item in the source system.
+    pub id: String,
+    /// When it happened.
+    #[serde(deserialize_with = "lenient_time")]
+    pub time: DateTime<Utc>,
+    /// Mapped person ids of the people involved.
+    #[serde(default)]
+    pub people: Vec<String>,
+    /// Language code of the text, if the source knows it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lang: Option<String>,
+    /// The team that owns this item, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team: Option<String>,
+    /// A title (meeting name, thread subject, pull request title).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// The text.
+    pub content: String,
+    /// Links to the source and to related items.
+    #[serde(default)]
+    pub links: Vec<Link>,
+    /// Optional structured fields.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hints: Option<Hints>,
+    /// The identity that submitted the event through the gateway.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submitted_by: Option<String>,
+}
+
+impl Event {
+    /// `source:id`. Unique for each item of each source system.
+    pub fn key(&self) -> String {
+        format!("{}:{}", self.source, self.id)
+    }
+
+    /// Hash of the text after whitespace cleanup. Equal text from two tools
+    /// gives the same hash.
+    pub fn content_hash(&self) -> String {
+        sha256_hex(normalize_ws(&self.content).as_bytes())
+    }
+
+    /// The team, or `default` when the source did not set one.
+    pub fn team_or_default(&self) -> &str {
+        self.team.as_deref().filter(|t| !t.is_empty()).unwrap_or("default")
+    }
+
+    /// Check the event. The gateway calls this before it accepts an event.
+    pub fn validate(&self) -> Result<()> {
+        let slug = |s: &str| {
+            !s.is_empty()
+                && s.len() <= 64
+                && s.bytes().all(|b| {
+                    b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.')
+                })
+        };
+        if !slug(&self.source) {
+            return Err(Error::invalid("source must be a slug of a-z, 0-9, '-', '_' or '.'"));
+        }
+        if self.id.is_empty() || self.id.len() > 256 || self.id.chars().any(char::is_control) {
+            return Err(Error::invalid("id must have 1 to 256 printable characters"));
+        }
+        if self.content.trim().is_empty() {
+            return Err(Error::invalid("content is empty"));
+        }
+        if self.content.len() > MAX_EVENT_BYTES {
+            return Err(Error::invalid(format!("content is larger than {MAX_EVENT_BYTES} bytes")));
+        }
+        if let Some(team) = &self.team
+            && !slug(team)
+        {
+            return Err(Error::invalid("team must be a slug of a-z, 0-9, '-', '_' or '.'"));
+        }
+        if self.people.len() > 500 || self.links.len() > 200 {
+            return Err(Error::invalid("too many people or links"));
+        }
+        if let Some(h) = &self.hints
+            && h.action != HintAction::Log
+            && h.card.is_none()
+        {
+            return Err(Error::invalid("update and confirm need hints.card"));
+        }
+        Ok(())
+    }
+}
+
+/// Accept RFC 3339 and the short forms `2026-12-05T10:00` and `2026-12-05`
+/// (both read as UTC).
+fn lenient_time<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<DateTime<Utc>, D::Error> {
+    let s = String::deserialize(d)?;
+    parse_time(&s).ok_or_else(|| de::Error::custom(format!("bad time: {s:?}")))
+}
+
+/// Parse a time in RFC 3339 or a short UTC form.
+pub fn parse_time(s: &str) -> Option<DateTime<Utc>> {
+    let s = s.trim();
+    if let Ok(t) = DateTime::parse_from_rfc3339(s) {
+        return Some(t.with_timezone(&Utc));
+    }
+    for fmt in ["%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"] {
+        if let Ok(t) = NaiveDateTime::parse_from_str(s, fmt) {
+            return Some(t.and_utc());
+        }
+    }
+    NaiveDate::parse_from_str(s, "%Y-%m-%d")
+        .ok()
+        .and_then(|d| d.and_hms_opt(0, 0, 0))
+        .map(|t| t.and_utc())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> Event {
+        serde_yaml_ng::from_str(
+            r#"
+source: google-meet
+type: meeting
+id: rec-123
+time: 2026-12-05T10:00
+people: [emp-123, emp-456]
+lang: ja
+content: "We agreed to set the timeout to 10s."
+links:
+  - meeting: https://meet.example/rec-123
+"#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn parses_the_design_log_shape() {
+        let e = sample();
+        assert_eq!(e.kind, EventKind::Meeting);
+        assert_eq!(e.key(), "google-meet:rec-123");
+        assert_eq!(e.time.to_rfc3339(), "2026-12-05T10:00:00+00:00");
+        assert_eq!(e.links[0], Link::new("meeting", "https://meet.example/rec-123"));
+        assert_eq!(e.team_or_default(), "default");
+        e.validate().unwrap();
+    }
+
+    #[test]
+    fn round_trips_through_json() {
+        let e = sample();
+        let json = serde_json::to_string(&e).unwrap();
+        assert!(json.contains(r#""type":"meeting""#));
+        assert!(json.contains(r#"{"meeting":"https://meet.example/rec-123"}"#));
+        let back: Event = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, e);
+    }
+
+    #[test]
+    fn link_accepts_long_form() {
+        let l: Link = serde_json::from_str(r#"{"kind":"github","url":"a/b/pull/1"}"#).unwrap();
+        assert_eq!(l, Link::new("github", "a/b/pull/1"));
+        assert!(serde_json::from_str::<Link>(r#"{"a":"1","b":"2"}"#).is_err());
+    }
+
+    #[test]
+    fn validation_rejects_bad_events() {
+        let mut e = sample();
+        e.source = "Bad Source".into();
+        assert!(e.validate().is_err());
+        let mut e = sample();
+        e.content = "  ".into();
+        assert!(e.validate().is_err());
+        let mut e = sample();
+        e.hints = Some(Hints { action: HintAction::Confirm, ..Default::default() });
+        assert!(e.validate().is_err());
+    }
+
+    #[test]
+    fn same_text_same_hash() {
+        let a = sample();
+        let mut b = sample();
+        b.source = "zoom".into();
+        b.content = "We agreed  to set the\ntimeout to 10s. ".into();
+        assert_eq!(a.content_hash(), b.content_hash());
+        assert_ne!(a.key(), b.key());
+    }
+}

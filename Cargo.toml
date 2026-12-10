@@ -1,0 +1,78 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+license = "Apache-2.0"
+repository = "https://github.com/fernsugi/yggdrasil"
+homepage = "https://github.com/fernsugi/yggdrasil"
+
+[workspace.dependencies]
+ygg-core = { path = "crates/ygg-core" }
+ygg-models = { path = "crates/ygg-models" }
+ygg-store = { path = "crates/ygg-store" }
+ygg-queue = { path = "crates/ygg-queue" }
+ygg-forge = { path = "crates/ygg-forge" }
+ygg-engine = { path = "crates/ygg-engine" }
+ygg-connect = { path = "crates/ygg-connect" }
+ygg-mcp = { path = "crates/ygg-mcp" }
+
+anyhow = "1"
+async-nats = "0.53"
+async-trait = "0.1"
+axum = "0.8"
+base64 = "0.23"
+chrono = { version = "0.4", default-features = false, features = ["std", "clock", "serde"] }
+clap = { version = "4", features = ["derive", "env"] }
+ed25519-dalek = "3"
+futures = "0.3"
+gix = { version = "0.91", default-features = false, features = ["sha1", "parallel"] }
+hex = "0.4"
+hmac = "0.13"
+http = "1"
+jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto"] }
+regex = "1"
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "http2", "charset"] }
+rmcp = { version = "3.13", default-features = false, features = ["server", "base64", "transport-streamable-http-server", "transport-io"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml_ng = "0.10"
+sha2 = "0.11"
+similar = "3"
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-native-roots", "postgres", "chrono", "json"] }
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "io-util", "io-std", "net", "signal"] }
+tokio-util = "0.7"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+url = "2"
+uuid = { version = "1", features = ["v4", "v7", "serde"] }
+wasmtime = { version = "51", default-features = false, features = ["runtime", "cranelift", "component-model", "async", "std", "anyhow", "parallel-compilation"] }
+wasmtime-wasi = { version = "51", default-features = false, features = ["p2"] }
+whatlang = "0.18"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "allow"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+too_many_arguments = "allow"
+type_complexity = "allow"
+large_enum_variant = "allow"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = "debuginfo"

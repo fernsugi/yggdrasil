@@ -1,0 +1,356 @@
+//! Decision cards. The text of a card lives in the content store. Git holds
+//! only a small pointer for each card: its id, its content hash and its state.
+
+use crate::error::{Error, Result};
+use crate::event::Link;
+use crate::ids::{CardId, ContentHash, NodeId};
+use crate::text::{normalize_ws, truncate_chars};
+use chrono::{DateTime, NaiveDate, Utc};
+use serde::{Deserialize, Serialize};
+
+/// Longest card title, in characters.
+pub const MAX_TITLE_CHARS: usize = 160;
+/// Longest `what` text, in characters.
+pub const MAX_WHAT_CHARS: usize = 6000;
+/// Longest `why` text, in characters.
+pub const MAX_WHY_CHARS: usize = 3000;
+
+/// What a card records.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CardKind {
+    /// A decision. The card is the official record.
+    #[default]
+    Decision,
+    /// A code or infrastructure change. The card holds the why and a link.
+    Change,
+    /// Work information or a discussion without a decision.
+    Info,
+}
+
+/// The state of a card in the tree. Git is the source of truth for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CardStatus {
+    /// Not decided yet. Has a `review_by` date.
+    Proposed,
+    /// Decided and current.
+    Active,
+    /// Replaced by a newer card, merged into another card, or expired.
+    Superseded,
+    /// Disagrees with another card. Both sides are kept.
+    Conflict,
+    /// Suspicious. Hidden from find until the owner checks it.
+    Quarantined,
+}
+
+impl CardStatus {
+    /// The status as lowercase text.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Proposed => "proposed",
+            Self::Active => "active",
+            Self::Superseded => "superseded",
+            Self::Conflict => "conflict",
+            Self::Quarantined => "quarantined",
+        }
+    }
+    /// Rank for find results: lower comes first.
+    pub fn rank(self) -> u8 {
+        match self {
+            Self::Active => 0,
+            Self::Conflict => 1,
+            Self::Proposed => 2,
+            Self::Superseded => 3,
+            Self::Quarantined => 4,
+        }
+    }
+}
+
+/// Whether a draft is a decision or only a proposal.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DraftStatus {
+    /// It was decided.
+    #[default]
+    Decided,
+    /// It was only proposed.
+    Proposed,
+}
+
+/// The text of a card. Immutable: a change makes a new version with a new hash.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CardContent {
+    /// Card id. Stays the same across versions.
+    pub id: CardId,
+    /// What the card records.
+    #[serde(default)]
+    pub kind: CardKind,
+    /// Short title.
+    pub title: String,
+    /// Language code of the text.
+    pub lang: String,
+    /// What was decided, what changed, or the information.
+    pub what: String,
+    /// Why. Can be empty for information cards.
+    #[serde(default)]
+    pub why: String,
+    /// The day of the decision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided: Option<NaiveDate>,
+    /// Where it was decided, for example "payments weekly meeting".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<String>,
+    /// The owner: a team id or a person id. Never personal details.
+    pub owner: String,
+    /// Person ids of the people involved.
+    #[serde(default)]
+    pub people: Vec<String>,
+    /// Sources and related items. Every card needs at least one.
+    #[serde(default)]
+    pub links: Vec<Link>,
+    /// When the first version of this card was written.
+    pub created: DateTime<Utc>,
+}
+
+impl CardContent {
+    /// The hash of this version.
+    pub fn hash(&self) -> ContentHash {
+        ContentHash::of(self).expect("card content always serializes")
+    }
+
+    /// Clean the text fields and check the limits.
+    pub fn normalized(mut self) -> Result<Self> {
+        self.title = truncate_chars(&normalize_ws(&self.title), MAX_TITLE_CHARS);
+        self.what = truncate_chars(self.what.trim(), MAX_WHAT_CHARS);
+        self.why = truncate_chars(self.why.trim(), MAX_WHY_CHARS);
+        self.context = self.context.map(|c| truncate_chars(&normalize_ws(&c), 200));
+        self.people.sort();
+        self.people.dedup();
+        self.links.sort();
+        self.links.dedup();
+        if self.title.is_empty() || self.what.is_empty() {
+            return Err(Error::invalid("a card needs a title and a 'what' text"));
+        }
+        if self.owner.trim().is_empty() {
+            return Err(Error::invalid("a card needs an owner"));
+        }
+        Ok(self)
+    }
+
+    /// The text used for search and for similarity.
+    pub fn search_text(&self) -> String {
+        format!("{}\n{}\n{}", self.title, self.what, self.why)
+    }
+
+    /// Keys of the stored source documents this card links to.
+    pub fn source_keys(&self) -> impl Iterator<Item = &str> {
+        self.links.iter().filter(|l| l.kind == "source").map(|l| l.target.as_str())
+    }
+}
+
+/// The Git side of a card: one JSON line in the `cards.jsonl` of its node.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pointer {
+    /// Card id.
+    pub id: CardId,
+    /// Hash of the current content version in the content store.
+    pub hash: ContentHash,
+    /// State of the card.
+    pub status: CardStatus,
+    /// Cards that this card replaces.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supersedes: Vec<CardId>,
+    /// The card that replaced this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_by: Option<CardId>,
+    /// Related cards in other branches.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub see_also: Vec<CardId>,
+    /// Cards that disagree with this one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflicts_with: Vec<CardId>,
+    /// For proposed cards: the day by which someone must decide.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_by: Option<NaiveDate>,
+    /// True after a deletion request. The content store has no text for it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deleted: bool,
+    /// A short machine note, for example `expired` or `merged-duplicate`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+impl Pointer {
+    /// A pointer with no relations.
+    pub fn new(id: CardId, hash: ContentHash, status: CardStatus) -> Self {
+        Self {
+            id,
+            hash,
+            status,
+            supersedes: vec![],
+            superseded_by: None,
+            see_also: vec![],
+            conflicts_with: vec![],
+            review_by: None,
+            deleted: false,
+            note: None,
+        }
+    }
+
+    /// Check the pointer. Notes must be short codes so that no free text
+    /// (and no personal data) gets into Git through them.
+    pub fn validate(&self) -> Result<()> {
+        if let Some(note) = &self.note {
+            let ok = !note.is_empty()
+                && note.len() <= 40
+                && note.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+            if !ok {
+                return Err(Error::invalid(format!("pointer note must be a short code: {note:?}")));
+            }
+        }
+        if self.supersedes.contains(&self.id) || self.conflicts_with.contains(&self.id) {
+            return Err(Error::invalid("a card cannot point to itself"));
+        }
+        Ok(())
+    }
+}
+
+/// How far a content version is on its way into the tree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VersionState {
+    /// Written by a worker for an open pull request. Not visible to readers.
+    Staged,
+    /// Merged. This is the current version of its card.
+    Active,
+    /// Merged earlier, replaced by a newer version.
+    Retired,
+}
+
+/// One stored content version of a card.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CardVersion {
+    /// Hash of `content`.
+    pub hash: ContentHash,
+    /// The text.
+    pub content: CardContent,
+    /// Embedding of the search text.
+    pub embedding: Vec<f32>,
+    /// State of this version.
+    pub state: VersionState,
+    /// The pull request that carries this version, while it is staged.
+    #[serde(default)]
+    pub pr: Option<String>,
+    /// When the version was staged.
+    pub staged_at: DateTime<Utc>,
+}
+
+impl CardVersion {
+    /// A new staged version.
+    pub fn staged(content: CardContent, embedding: Vec<f32>, at: DateTime<Utc>) -> Self {
+        Self { hash: content.hash(), content, embedding, state: VersionState::Staged, pr: None, staged_at: at }
+    }
+}
+
+/// A card as readers see it: the active text, the Git state and the place.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CardRecord {
+    /// The active text.
+    pub content: CardContent,
+    /// The Git state.
+    pub pointer: Pointer,
+    /// The node that holds the card.
+    pub node: NodeId,
+    /// True when an emergency quarantine hides the card right now.
+    #[serde(default)]
+    pub hidden: bool,
+}
+
+/// A draft from the writer model, before it becomes card content.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Draft {
+    /// What the card records.
+    #[serde(default)]
+    pub kind: CardKind,
+    /// Short title.
+    pub title: String,
+    /// What was decided, what changed, or the information.
+    pub what: String,
+    /// Why.
+    #[serde(default)]
+    pub why: String,
+    /// Decided or only proposed.
+    #[serde(default)]
+    pub status: DraftStatus,
+    /// The day of the decision.
+    #[serde(default)]
+    pub decided: Option<NaiveDate>,
+    /// Where it was decided.
+    #[serde(default)]
+    pub context: Option<String>,
+    /// The owner, if the text names one.
+    #[serde(default)]
+    pub owner: Option<String>,
+    /// Language of the draft text.
+    #[serde(default)]
+    pub lang: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    pub(crate) fn content(title: &str, what: &str) -> CardContent {
+        CardContent {
+            id: CardId::derive(NaiveDate::from_ymd_opt(2026, 12, 3).unwrap(), title),
+            kind: CardKind::Decision,
+            title: title.into(),
+            lang: "en".into(),
+            what: what.into(),
+            why: "Outage 2026-12-01.".into(),
+            decided: NaiveDate::from_ymd_opt(2026, 12, 3),
+            context: Some("payments weekly meeting".into()),
+            owner: "payments-team".into(),
+            people: vec!["emp-2".into(), "emp-1".into(), "emp-2".into()],
+            links: vec![Link::source("slack:1"), Link::new("github", "payments/pull/4821")],
+            created: DateTime::parse_from_rfc3339("2026-12-03T10:00:00Z").unwrap().with_timezone(&Utc),
+        }
+    }
+
+    #[test]
+    fn hash_changes_with_text_only() {
+        let a = content("Timeout 30s to 10s", "Timeout is 10s.");
+        let mut b = a.clone();
+        assert_eq!(a.hash(), b.hash());
+        b.what = "Timeout is 15s.".into();
+        assert_ne!(a.hash(), b.hash());
+    }
+
+    #[test]
+    fn normalized_cleans_and_checks() {
+        let c = content("  Timeout   30s to 10s ", " Timeout is 10s. ").normalized().unwrap();
+        assert_eq!(c.title, "Timeout 30s to 10s");
+        assert_eq!(c.people, ["emp-1", "emp-2"]);
+        assert_eq!(c.source_keys().collect::<Vec<_>>(), ["slack:1"]);
+        assert!(content("", "x").normalized().is_err());
+        let mut no_owner = content("t", "w");
+        no_owner.owner = " ".into();
+        assert!(no_owner.normalized().is_err());
+    }
+
+    #[test]
+    fn pointer_line_is_compact_and_round_trips() {
+        let c = content("t", "w");
+        let mut p = Pointer::new(c.id.clone(), c.hash(), CardStatus::Active);
+        let line = serde_json::to_string(&p).unwrap();
+        assert!(!line.contains("supersedes") && !line.contains("deleted"));
+        assert_eq!(serde_json::from_str::<Pointer>(&line).unwrap(), p);
+        p.note = Some("Free text!".into());
+        assert!(p.validate().is_err());
+        p.note = Some("expired".into());
+        p.validate().unwrap();
+        p.supersedes = vec![p.id.clone()];
+        assert!(p.validate().is_err());
+    }
+}

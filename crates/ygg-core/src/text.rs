@@ -1,0 +1,229 @@
+//! Language-neutral text helpers. Nothing here assumes English.
+
+/// True for scripts that do not put spaces between words
+/// (Han, Kana, Hangul, Thai, Lao, Khmer, Myanmar).
+pub fn is_unspaced_script(c: char) -> bool {
+    matches!(c as u32,
+        0x0E00..=0x0E7F      // Thai
+        | 0x0E80..=0x0EFF    // Lao
+        | 0x1000..=0x109F    // Myanmar
+        | 0x1780..=0x17FF    // Khmer
+        | 0x3040..=0x30FF    // Hiragana, Katakana
+        | 0x3400..=0x4DBF    // CJK extension A
+        | 0x4E00..=0x9FFF    // CJK unified
+        | 0xAC00..=0xD7AF    // Hangul syllables
+        | 0xF900..=0xFAFF    // CJK compatibility
+        | 0x20000..=0x2FA1F  // CJK extensions B and later
+    )
+}
+
+/// Rough token count: one token per unspaced-script character,
+/// one token per four other characters. Good enough for budgets.
+pub fn estimate_tokens(s: &str) -> usize {
+    let mut dense = 0usize;
+    let mut other = 0usize;
+    for c in s.chars() {
+        if is_unspaced_script(c) {
+            dense += 1;
+        } else {
+            other += 1;
+        }
+    }
+    dense + other.div_ceil(4)
+}
+
+/// Cut `s` to at most `max` characters. Adds `…` when it cuts.
+pub fn truncate_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+/// Cut `s` so that its estimated token count is at most `max_tokens`.
+pub fn truncate_tokens(s: &str, max_tokens: usize) -> String {
+    if estimate_tokens(s) <= max_tokens {
+        return s.to_string();
+    }
+    let mut out = String::new();
+    let mut dense = 0usize;
+    let mut other = 0usize;
+    for c in s.chars() {
+        if is_unspaced_script(c) {
+            dense += 1;
+        } else {
+            other += 1;
+        }
+        if dense + other.div_ceil(4) >= max_tokens {
+            break;
+        }
+        out.push(c);
+    }
+    out.push('…');
+    out
+}
+
+/// Trim and collapse all whitespace runs to one space.
+pub fn normalize_ws(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Split text into search terms. Words for spaced scripts (lowercased),
+/// single characters and character pairs for unspaced scripts.
+pub fn terms(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut word = String::new();
+    let mut prev_dense: Option<char> = None;
+    for c in s.chars() {
+        if is_unspaced_script(c) {
+            if !word.is_empty() {
+                out.push(std::mem::take(&mut word));
+            }
+            out.push(c.to_string());
+            if let Some(p) = prev_dense {
+                out.push(format!("{p}{c}"));
+            }
+            prev_dense = Some(c);
+        } else {
+            prev_dense = None;
+            if c.is_alphanumeric() {
+                word.extend(c.to_lowercase());
+            } else if !word.is_empty() {
+                out.push(std::mem::take(&mut word));
+            }
+        }
+    }
+    if !word.is_empty() {
+        out.push(word);
+    }
+    out
+}
+
+/// Split text into sentences on line breaks and sentence marks of many scripts.
+pub fn sentences(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut iter = s.char_indices().peekable();
+    while let Some((i, c)) = iter.next() {
+        let end_mark = matches!(c, '\n' | '。' | '！' | '？' | '।' | '؟')
+            || (matches!(c, '.' | '!' | '?')
+                && iter.peek().is_none_or(|(_, n)| n.is_whitespace()));
+        if end_mark {
+            let end = i + c.len_utf8();
+            let piece = s[start..end].trim();
+            if !piece.is_empty() {
+                out.push(piece);
+            }
+            start = end;
+        }
+    }
+    let tail = s[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+    out
+}
+
+/// Phrase match. A phrase that starts or ends with a letter or digit must
+/// stand alone there, so `merger` does not match `mergers-and-more` halfway
+/// through a longer word. Phrases in unspaced scripts match anywhere.
+pub fn contains_phrase(haystack: &str, phrase: &str) -> bool {
+    if phrase.is_empty() {
+        return false;
+    }
+    let spaced = |c: char| c.is_alphanumeric() && !is_unspaced_script(c);
+    let need_start = phrase.chars().next().is_some_and(spaced);
+    let need_end = phrase.chars().last().is_some_and(spaced);
+    let mut from = 0;
+    while let Some(pos) = haystack[from..].find(phrase) {
+        let start = from + pos;
+        let end = start + phrase.len();
+        let before_ok = !need_start || !haystack[..start].chars().next_back().is_some_and(spaced);
+        let after_ok = !need_end || !haystack[end..].chars().next().is_some_and(spaced);
+        if before_ok && after_ok {
+            return true;
+        }
+        from = start + haystack[start..].chars().next().map_or(1, char::len_utf8);
+    }
+    false
+}
+
+/// Detect the language of `s`. Returns an ISO 639-1 code when one exists,
+/// otherwise the ISO 639-3 code. `None` when the text is too short to tell.
+pub fn detect_lang(s: &str) -> Option<String> {
+    let info = whatlang::detect(s)?;
+    if !info.is_reliable() && s.chars().count() < 40 {
+        return None;
+    }
+    let code3 = info.lang().code();
+    Some(iso639_1(code3).unwrap_or(code3).to_string())
+}
+
+fn iso639_1(code3: &str) -> Option<&'static str> {
+    const MAP: &[(&str, &str)] = &[
+        ("eng", "en"), ("jpn", "ja"), ("cmn", "zh"), ("kor", "ko"), ("spa", "es"),
+        ("fra", "fr"), ("deu", "de"), ("ita", "it"), ("por", "pt"), ("rus", "ru"),
+        ("ara", "ar"), ("hin", "hi"), ("ben", "bn"), ("tha", "th"), ("vie", "vi"),
+        ("ind", "id"), ("tur", "tr"), ("pol", "pl"), ("nld", "nl"), ("swe", "sv"),
+        ("dan", "da"), ("nob", "nb"), ("fin", "fi"), ("ukr", "uk"), ("ces", "cs"),
+        ("ell", "el"), ("heb", "he"), ("hun", "hu"), ("ron", "ro"), ("bul", "bg"),
+        ("pes", "fa"), ("urd", "ur"), ("tam", "ta"), ("tel", "te"), ("mar", "mr"),
+        ("guj", "gu"), ("kan", "kn"), ("mal", "ml"), ("pan", "pa"), ("khm", "km"),
+        ("mya", "my"), ("nep", "ne"), ("sin", "si"), ("tgl", "tl"), ("cat", "ca"),
+        ("hrv", "hr"), ("srp", "sr"), ("slk", "sk"), ("slv", "sl"), ("lit", "lt"),
+        ("lav", "lv"), ("est", "et"), ("aze", "az"), ("uzb", "uz"), ("kat", "ka"),
+        ("hye", "hy"), ("afr", "af"), ("zul", "zu"), ("amh", "am"), ("epo", "eo"),
+        ("bel", "be"), ("mkd", "mk"), ("lat", "la"), ("yid", "yi"), ("jav", "jv"),
+        ("ori", "or"), ("tuk", "tk"), ("sna", "sn"), ("aka", "ak"), ("cym", "cy"),
+    ];
+    MAP.iter().find(|(a, _)| *a == code3).map(|(_, b)| *b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tokens_and_truncate() {
+        assert_eq!(estimate_tokens(""), 0);
+        assert_eq!(estimate_tokens("abcd"), 1);
+        assert_eq!(estimate_tokens("決定しました"), 6);
+        assert_eq!(truncate_chars("hello world", 6), "hello…");
+        assert_eq!(truncate_chars("hi", 6), "hi");
+        let long = "word ".repeat(400);
+        assert!(estimate_tokens(&truncate_tokens(&long, 100)) <= 101);
+    }
+
+    #[test]
+    fn terms_work_for_spaced_and_unspaced_scripts() {
+        assert_eq!(terms("Payment API, timeout=10s"), ["payment", "api", "timeout", "10s"]);
+        let t = terms("決済のタイムアウト");
+        assert!(t.contains(&"決".to_string()));
+        assert!(t.contains(&"決済".to_string()));
+        assert!(terms("Größe ÉCOLE").contains(&"größe".to_string()));
+    }
+
+    #[test]
+    fn sentence_split() {
+        assert_eq!(
+            sentences("We agreed. Timeout is 10.5s now! Why?\nBecause."),
+            ["We agreed.", "Timeout is 10.5s now!", "Why?", "Because."]
+        );
+        assert_eq!(sentences("決めた。理由は障害。"), ["決めた。", "理由は障害。"]);
+    }
+
+    #[test]
+    fn language_detection() {
+        assert_eq!(
+            detect_lang("We decided to change the payment timeout because of the outage.").as_deref(),
+            Some("en")
+        );
+        assert_eq!(
+            detect_lang("決済APIのタイムアウトを10秒に変更することを決定しました。").as_deref(),
+            Some("ja")
+        );
+        assert_eq!(detect_lang("ok"), None);
+    }
+}
