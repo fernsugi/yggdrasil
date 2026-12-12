@@ -64,18 +64,33 @@ Commits on the branch: `0494071` (workspace, core, baseline parts),
 
 ### Work in progress (second session, 2026-12-12)
 
-The second session runs steps A and B at the same time, with one agent per
-part and two adversarial reviewers behind each part:
+The second session builds steps A and B with one agent per part. Each part
+has its own git worktree and local branch, and the agent commits as it goes:
 
-- Step A (`yggd`) is built in the main checkout.
-- Step B is built in git worktrees, one per adapter: model clients,
-  `PgStore`, `NatsQueue`, `GiteaForge` + `GitHubForge`. Each adapter owns its
-  config type (`PgConfig`, `NatsConfig`, `GiteaConfig`, `GitHubConfig`,
-  `ygg_models::config`). After the merge, `yggd` gets one new enum variant
-  per adapter in its config.
+| Part | Worktree | Local branch |
+|---|---|---|
+| `yggd` (step A) | `.claude/worktrees/yggd` | `wip/yggd` |
+| Model clients | `.claude/worktrees/models` | `wip/models` |
+| `PgStore` | `.claude/worktrees/pgstore` | `wip/pgstore` |
+| `NatsQueue` | `.claude/worktrees/nats` | `wip/nats` |
+| `GiteaForge` + `GitHubForge` | `.claude/worktrees/forges` | `wip/forges` |
 
-If you read this and the table above still says "next" for `yggd`, that work
-was not pushed: start step A again from section 5.
+- A second agent reviews each part as an attacker and fixes what it can prove.
+- The lead then squashes each `wip/*` branch into one commit on
+  `feat/implementation` and pushes. Only `feat/implementation` is pushed.
+- The `wip/*` branches are local. They are lost when the cloud machine is
+  reclaimed. What is not on `feat/implementation` on GitHub does not exist:
+  if the table in this section 3 still says "next" or "not started" for a
+  part, build that part again from section 5.
+- Each adapter owns its config type (`PgConfig`, `NatsConfig`, `GiteaConfig`,
+  `GitHubConfig`, `ygg_models::config`). After the merge, `yggd` gets one new
+  enum variant per adapter in its config.
+- The account has a usage limit that can stop all agents at once. Keep each
+  step small, commit often, push after each finished part.
+
+CI: `.github/workflows/ci.yml` runs fmt, clippy (`-D warnings`) and the tests
+on every push to this branch. It is green at `b68e024`. Pushing workflow
+files works with the session token.
 
 ## 4. Code map
 
