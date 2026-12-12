@@ -4,7 +4,7 @@ A working file for the AI or person that continues the implementation.
 Keep it current: update it each time you stop. Remove it (or move what is
 still useful into `docs/`) before the implementation pull request is merged.
 
-- Last update: 2026-12-12
+- Last update: 2026-12-12 (second session)
 - Branch: `feat/implementation`, made from `main` at `a52ad0e`
 - Start state: `cargo test --workspace` gives 112 passed, 0 failed.
   `cargo clippy --workspace --all-targets` gives no warnings. `cargo fmt --all` is applied.
@@ -61,6 +61,21 @@ How this is read (the owner agreed):
 
 Commits on the branch: `0494071` (workspace, core, baseline parts),
 `bba2e11` (engine), then the gateway commit and this file.
+
+### Work in progress (second session, 2026-12-12)
+
+The second session runs steps A and B at the same time, with one agent per
+part and two adversarial reviewers behind each part:
+
+- Step A (`yggd`) is built in the main checkout.
+- Step B is built in git worktrees, one per adapter: model clients,
+  `PgStore`, `NatsQueue`, `GiteaForge` + `GitHubForge`. Each adapter owns its
+  config type (`PgConfig`, `NatsConfig`, `GiteaConfig`, `GitHubConfig`,
+  `ygg_models::config`). After the merge, `yggd` gets one new enum variant
+  per adapter in its config.
+
+If you read this and the table above still says "next" for `yggd`, that work
+was not pushed: start step A again from section 5.
 
 ## 4. Code map
 
@@ -205,17 +220,37 @@ Commits on the branch: `0494071` (workspace, core, baseline parts),
 - TLS uses rustls with ring (pure Rust build, no C toolchain). ring has no
   post-quantum key exchange; a move to aws-lc-rs can come later.
 
-## 7. Environment facts (cloud sandbox used so far)
+## 7. Environment facts
 
-- 2 CPU cores, about 7 GB RAM, no GPU, no Docker daemon.
+The cloud sandbox differs between sessions. Check first (`nproc`, `free -g`,
+`which go docker psql`), then plan.
+
+First session: 2 CPU cores, about 7 GB RAM, no GPU, no Docker daemon.
+Second session: 4 cores, 15 GB RAM, no GPU, no Docker daemon, but
+PostgreSQL 16 and Go are installed.
+
 - Rust 1.97 (edition 2024). Cold build of all dependencies: about 3 minutes.
-- Network allowlist: crates.io, PyPI, npm and GitHub work.
+- Network: crates.io, PyPI, npm, the Go module proxy (`proxy.golang.org`) and
+  the Ubuntu package archive work. GitHub works only for this repository.
   `static.rust-lang.org`, docs.rs and Docker registries are blocked, so
-  `rustup target add wasm32-wasip2` fails here: build WASM guests in CI.
+  `rustup target add wasm32-wasip2` fails here: build Rust WASM guests in CI.
 - The dependency versions are newer than most model training data. Read the
   crate source in `~/.cargo/registry/src/*/<crate>-<version>/` before you use an API.
-- Do not download binaries from unknown places (for example a nats-server
-  build). Packages from the registries are fine.
+- Do not download binaries from unknown places. Build from the official
+  source instead. This works without Docker:
+  - PostgreSQL with pgvector: `apt-get install postgresql-16-pgvector`, then
+    `initdb` and `pg_ctl` as the `postgres` user (the server refuses to run as root).
+    PGroonga is not in the Ubuntu archive: test that path in CI.
+  - NATS: `go install github.com/nats-io/nats-server/v2@latest`
+    (binary in `~/go/bin`). Start it with `nats-server -js -sd <dir>`.
+  - Gitea: `go mod download code.gitea.io/gitea@<version>` gives the source
+    through the Go proxy. Copy it out of the module cache, then
+    `go build -tags 'sqlite sqlite_unlock_notify'`. No frontend build is
+    needed for the API: set `STATIC_ROOT_PATH` to the source folder. Gitea
+    refuses to run as root: use a system user. Make an admin with
+    `gitea admin user create` and a token with
+    `gitea admin user generate-access-token --scopes all --raw`.
+- Python: `pip install componentize-py` works (for the Python WASM guest).
 
 ## 8. Library facts that cost time to find
 
