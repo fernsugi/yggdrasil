@@ -11,6 +11,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+ygg-http.workspace = true
 ygg-core.workspace = true
 ygg-engine.workspace = true
 async-trait.workspace = true
@@ -32,3 +33,10 @@ uuid.workspace = true
 [dev-dependencies]
 tempfile.workspace = true
 tokio.workspace = true
+ygg-store.workspace = true
+ygg-queue.workspace = true
+ygg-forge.workspace = true
+ygg-models.workspace = true
+base64.workspace = true
+ed25519-dalek.workspace = true
+rmcp = { version = "3.13", default-features = false, features = ["client", "transport-streamable-http-client-reqwest"] }

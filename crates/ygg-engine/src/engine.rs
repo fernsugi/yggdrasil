@@ -139,32 +139,32 @@ pub fn default_seed() -> Vec<NodeMeta> {
         (
             "business",
             "Business",
-            "Strategy, customers, sales, marketing, partners and vendors.",
+            "Strategy, market, each customer and partner, sales, marketing, vendor choice and deals.",
         ),
         (
             "product",
             "Product",
-            "What we build: roadmap, features, design, pricing and launches.",
+            "What we build: roadmap, each feature, user experience, design, pricing, plans and launch dates.",
         ),
         (
             "engineering",
             "Engineering",
-            "How we build and run it: code, architecture, infrastructure, incidents and tools.",
+            "How we build and run it: code and API design, each service and database, architecture, infrastructure, deploy and test rules, performance and timeout settings, queue use, incident and outage follow-up, tools.",
         ),
         (
             "people",
             "People",
-            "How we work: hiring, organization, working rules and offices.",
+            "How we work: hiring, each team and role, organization, working rules, meeting rules, remote work and offices.",
         ),
         (
             "finance",
             "Finance",
-            "Budget, spending, contracts, purchasing and reporting.",
+            "Budget, spending, cost, each invoice and contract, purchasing, payroll, tax and reporting.",
         ),
         (
             "legal",
             "Legal",
-            "Compliance, policies, licenses, privacy and security rules.",
+            "Compliance, each policy and license, privacy, data protection, security rules and audit duties.",
         ),
     ]
     .into_iter()

@@ -23,7 +23,7 @@ use ygg_core::tree::{RepoPath, Tree, classify};
 use ygg_core::{Error, Result};
 
 /// What one pass of the merge bot did.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ReviewReport {
     /// Pull requests merged in this pass.
     pub merged: Vec<String>,

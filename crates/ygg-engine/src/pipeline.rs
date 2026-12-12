@@ -32,7 +32,7 @@ use ygg_core::{Error, Result};
 const MAX_ATTEMPTS: u32 = 5;
 
 /// What one pipeline pass did.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PipelineReport {
     /// Events taken from the queue.
     pub events: usize,

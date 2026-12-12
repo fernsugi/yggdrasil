@@ -19,6 +19,7 @@ ygg-forge = { path = "crates/ygg-forge" }
 ygg-engine = { path = "crates/ygg-engine" }
 ygg-connect = { path = "crates/ygg-connect" }
 ygg-mcp = { path = "crates/ygg-mcp" }
+ygg-http = { path = "crates/ygg-http" }
 
 anyhow = "1"
 async-nats = "0.53"
