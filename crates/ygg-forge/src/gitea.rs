@@ -982,12 +982,16 @@ impl Forge for GiteaForge {
                 )));
             }
             let text = e.to_string();
+            // Forgejo says no more than this when another push was faster. A
+            // hook that refuses the push without a word looks the same.
+            let silent = is_status(&e, 409) && text.contains("PushRejected without");
             let busy = match () {
                 // The main branch moved during the merge.
                 () if is_status(&e, 409) && text.contains("out of date") => true,
                 // Another push to the main branch was a little faster, or is
                 // still at work.
                 () if is_status(&e, 409) && text.contains(LOCKED) => true,
+                () if silent => true,
                 // A rule or a hook of the repository.
                 () if is_status(&e, 409) && text.contains("PushRejected") => {
                     return Err(Error::Denied(text));
@@ -1003,6 +1007,9 @@ impl Forge for GiteaForge {
                 return Err(e);
             }
             if Instant::now() >= deadline {
+                if silent {
+                    return Err(Error::Denied(text));
+                }
                 tracing::warn!(id, error = %text, "the forge does not merge: building the change again");
                 return Ok(Merged::Conflict);
             }

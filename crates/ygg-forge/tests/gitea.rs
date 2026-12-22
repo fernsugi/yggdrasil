@@ -182,7 +182,7 @@ impl Person {
         p
     }
 
-    fn run(&self, args: &[&str]) {
+    fn run(&self, args: &[&str]) -> String {
         let out = std::process::Command::new("git")
             .arg("-C")
             .arg(self.dir.path())
@@ -196,6 +196,7 @@ impl Person {
             .unwrap();
         // The arguments and the output can show the token.
         assert!(out.status.success(), "git {} failed", args[0]);
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
     }
 
     /// Add a commit with one new file.
@@ -899,18 +900,33 @@ async fn one_strange_pull_request_does_not_hide_the_others() {
         git.commit("other");
         git.run(&["push", "-q", "-f", &git.url, "HEAD:refs/heads/ygg/odd"]);
         let deadline = std::time::Instant::now() + Duration::from_secs(60);
-        while f.get_pr(&odd.id).await.is_ok() {
+        let new_head = loop {
+            match f.get_pr(&odd.id).await {
+                Ok(now) if now.head_commit == odd.head_commit => {}
+                Ok(now) => break now.head_commit,
+                Err(_) => break git.run(&["rev-parse", "HEAD"]),
+            }
             assert!(std::time::Instant::now() < deadline);
             tokio::time::sleep(Duration::from_millis(200)).await;
+        };
+        // Gitea then has no merge base: an error. Forgejo keeps the old one:
+        // the whole difference. Never an empty change, and never a merge.
+        match f.pr_paths(&odd.id).await {
+            Err(Error::Invalid(_)) => {}
+            Ok(paths) => assert!(paths.contains(&"other".to_string()), "{paths:?}"),
+            Err(e) => panic!("{e:?}"),
         }
-        // An error, and never an empty change.
-        for r in [
-            f.get_pr(&odd.id).await.map(|_| ()),
-            f.pr_paths(&odd.id).await.map(|_| ()),
-            f.merge(&odd.id, &odd.head_commit, "odd").await.map(|_| ()),
-        ] {
-            assert!(matches!(r, Err(Error::Invalid(_))), "{r:?}");
-        }
+        let old = f.merge(&odd.id, &odd.head_commit, "odd").await;
+        assert!(
+            matches!(old, Err(Error::Invalid(_) | Error::Conflict(_))),
+            "{old:?}"
+        );
+        let new = f.merge(&odd.id, &new_head, "odd").await;
+        assert!(
+            matches!(new, Err(Error::Invalid(_)) | Ok(Merged::Conflict)),
+            "{new:?}"
+        );
+        assert_eq!(f.head().await.unwrap().unwrap(), base);
         let ids: Vec<String> = f
             .open_prs()
             .await

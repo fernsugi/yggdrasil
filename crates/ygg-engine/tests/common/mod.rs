@@ -262,9 +262,14 @@ pub struct FlakyForge {
 
 /// Take one from a counter. False when it is empty.
 fn take(counter: &AtomicUsize) -> bool {
-    counter
-        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-        .is_ok()
+    let mut now = counter.load(Ordering::SeqCst);
+    while now > 0 {
+        match counter.compare_exchange(now, now - 1, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return true,
+            Err(newer) => now = newer,
+        }
+    }
+    false
 }
 
 #[async_trait]
