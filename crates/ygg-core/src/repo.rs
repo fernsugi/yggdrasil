@@ -87,7 +87,9 @@ impl CardsFile {
 
 /// Parse a `node.yaml`.
 pub fn parse_node(bytes: &[u8]) -> Result<NodeMeta> {
-    Ok(serde_yaml_ng::from_slice(bytes)?)
+    let text = std::str::from_utf8(bytes)
+        .map_err(|e| Error::invalid(format!("the file of a tree node is not UTF-8: {e}")))?;
+    crate::yaml::from_str(text)
 }
 
 /// Serialize a `node.yaml`.

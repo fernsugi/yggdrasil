@@ -910,9 +910,12 @@ fn parse(
         FileKind::Json => serde_json::from_str(&text)
             .map(document)
             .map_err(|e| format!("the file is not JSON: {e}")),
-        FileKind::Yaml => standard::yaml(&text)
+        FileKind::Yaml => ygg_core::yaml::from_str(&text)
             .map(document)
-            .map_err(|e| format!("the file is not YAML: {e}")),
+            .map_err(|e| match e {
+                Error::Invalid(reason) => format!("the file is not YAML: {reason}"),
+                other => other.to_string(),
+            }),
         FileKind::Jsonl => {
             let (mut items, mut lines) = (Vec::new(), Vec::new());
             for (i, line) in text.lines().enumerate() {

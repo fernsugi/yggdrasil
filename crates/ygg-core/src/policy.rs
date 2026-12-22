@@ -234,7 +234,7 @@ pub struct Levels {
 impl Levels {
     /// Parse and check a `levels.yaml`.
     pub fn parse(yaml: &str) -> Result<Self> {
-        let file: LevelsFile = serde_yaml_ng::from_str(yaml)?;
+        let file: LevelsFile = crate::yaml::from_str(yaml)?;
         if file.levels.is_empty() {
             return Err(Error::invalid("levels: at least one level is needed"));
         }
@@ -526,7 +526,7 @@ pub struct Filters {
 impl Filters {
     /// Parse and check a `filters.yaml`.
     pub fn parse(yaml: &str) -> Result<Self> {
-        let f: Self = serde_yaml_ng::from_str(yaml)?;
+        let f: Self = crate::yaml::from_str(yaml)?;
         let unit = |name: &str, v: f32| {
             if (0.0..=1.0).contains(&v) {
                 Ok(())
@@ -723,7 +723,7 @@ pub struct Settings {
 impl Settings {
     /// Parse and check a `settings.yaml`.
     pub fn parse(yaml: &str) -> Result<Self> {
-        let s: Self = serde_yaml_ng::from_str(yaml)?;
+        let s: Self = crate::yaml::from_str(yaml)?;
         let t = &s.tree;
         if t.min_children < 1 || t.max_children < 2 * t.min_children {
             return Err(Error::invalid(
@@ -806,7 +806,7 @@ pub struct Connectors {
 impl Connectors {
     /// Parse and check a `connectors.yaml`.
     pub fn parse(yaml: &str) -> Result<Self> {
-        let c: Self = serde_yaml_ng::from_str(yaml)?;
+        let c: Self = crate::yaml::from_str(yaml)?;
         let hex_of = |s: &str, bytes: usize| {
             s.len() == bytes * 2 && s.bytes().all(|b| b.is_ascii_hexdigit())
         };

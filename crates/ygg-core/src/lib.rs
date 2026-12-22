@@ -13,6 +13,7 @@ pub mod rules;
 pub mod scan;
 pub mod text;
 pub mod tree;
+pub mod yaml;
 
 pub use card::{
     CardContent, CardKind, CardRecord, CardStatus, CardVersion, Draft, DraftStatus, Pointer,

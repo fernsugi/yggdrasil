@@ -4,11 +4,10 @@
 //! One document holds one event or a list of events. A list is taken as a
 //! whole or not at all.
 
-use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::fmt;
 
-use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
+use serde::de::{self, Deserializer, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use ygg_core::Error;
@@ -91,94 +90,6 @@ impl<'de> Deserialize<'de> for Id {
             }
         }
         d.deserialize_any(V)
-    }
-}
-
-/// Read a YAML document. An alias repeats what its anchor holds, so a few
-/// bytes can stand for a document that fills the memory. The document can be
-/// about as large as one of the same length without aliases.
-pub fn yaml(text: &str) -> Result<Value, String> {
-    let room = Cell::new(text.len().saturating_mul(2).saturating_add(1024));
-    let document = serde_yaml_ng::Deserializer::from_str(text);
-    Room(&room).deserialize(document).map_err(|e| e.to_string())
-}
-
-/// Reads one value and takes its size from the room that is left.
-#[derive(Clone, Copy)]
-struct Room<'a>(&'a Cell<usize>);
-
-impl Room<'_> {
-    fn take<E: de::Error>(self, text: usize) -> Result<(), E> {
-        // Without aliases every value has a byte or more in the text.
-        match self.0.get().checked_sub(text + 1) {
-            Some(left) => {
-                self.0.set(left);
-                Ok(())
-            }
-            None => Err(E::custom("the aliases in it repeat too much")),
-        }
-    }
-
-    fn value<E: de::Error>(self, v: impl Into<Value>) -> Result<Value, E> {
-        self.take(0)?;
-        Ok(v.into())
-    }
-}
-
-impl<'de> DeserializeSeed<'de> for Room<'_> {
-    type Value = Value;
-    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> {
-        d.deserialize_any(self)
-    }
-}
-
-impl<'de> Visitor<'de> for Room<'_> {
-    type Value = Value;
-
-    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.write_str("a value without a tag")
-    }
-    fn visit_bool<E: de::Error>(self, v: bool) -> Result<Value, E> {
-        self.value(v)
-    }
-    fn visit_i64<E: de::Error>(self, v: i64) -> Result<Value, E> {
-        self.value(v)
-    }
-    fn visit_u64<E: de::Error>(self, v: u64) -> Result<Value, E> {
-        self.value(v)
-    }
-    fn visit_f64<E: de::Error>(self, v: f64) -> Result<Value, E> {
-        self.value(v)
-    }
-    fn visit_unit<E: de::Error>(self) -> Result<Value, E> {
-        self.value(Value::Null)
-    }
-    fn visit_none<E: de::Error>(self) -> Result<Value, E> {
-        self.value(Value::Null)
-    }
-    fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> {
-        self.deserialize(d)
-    }
-    fn visit_str<E: de::Error>(self, v: &str) -> Result<Value, E> {
-        self.take(v.len())?;
-        Ok(v.into())
-    }
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
-        self.take(0)?;
-        let mut list = Vec::new();
-        while let Some(v) = seq.next_element_seed(self)? {
-            list.push(v);
-        }
-        Ok(Value::Array(list))
-    }
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
-        self.take(0)?;
-        let mut out = serde_json::Map::new();
-        while let Some(key) = map.next_key::<String>()? {
-            self.take(key.len())?;
-            out.insert(key, map.next_value_seed(self)?);
-        }
-        Ok(Value::Object(out))
     }
 }
 
@@ -290,36 +201,6 @@ mod tests {
         .unwrap();
         assert_eq!((e.kind, e.team.as_deref()), (EventKind::Chat, Some("ops")));
         assert_eq!(e.links[0].0, "url");
-    }
-
-    #[test]
-    fn yaml_is_read_like_json() {
-        let text = "{a: [1, -2, 1.5, true, ~, 'x', '7', []], 3: {b: .nan, 決定: \"\\u65e5\\n\"}, c: 2026-12-05}";
-        let want: Value = serde_yaml_ng::from_str(text).unwrap();
-        assert_eq!(yaml(text).unwrap(), want);
-        assert_eq!(want["a"][6], "7");
-        for bad in ["a: [", "- !tag x", "a: 1\n---\nb: 2", "[*a]"] {
-            assert!(yaml(bad).is_err(), "{bad}");
-        }
-    }
-
-    #[test]
-    fn yaml_without_aliases_always_has_room() {
-        // The forms that have the most values for each byte.
-        for (start, form, end) in [
-            ("[", "1,", "1]"),
-            ("[", "{},", "1]"),
-            ("[", "{a},", "1]"),
-            ("", "- \n", "- 1"),
-            ("", "-\n", "- 1"),
-            ("[\"", "\\P", "\"]"),
-            ("[\"", "\\_", "\"]"),
-        ] {
-            let text = format!("{start}{}{end}", form.repeat(50_000));
-            assert!(yaml(&text).is_ok(), "{form:?}");
-        }
-        let keys: String = (0..50_000).map(|n| format!("{n},")).collect();
-        assert!(yaml(&format!("{{{keys}}}")).is_ok());
     }
 
     #[test]
