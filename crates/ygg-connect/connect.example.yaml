@@ -1,0 +1,122 @@
+# Example config of the connector parts (crates/ygg-connect).
+#
+# This is the deployment side only. Which WASM connectors are allowed is
+# policy: it lives in config/connectors.yaml of the tree repository, and a
+# change there is a pull request.
+#
+# No secret is in this file, only names of environment variables.
+
+# The folder with the package files (*.wasm) of the WASM connectors. A
+# package is found by the sha256 in the allowlist. The file name does not
+# matter.
+packages: ./packages
+
+# Where the WASM connectors get their secrets from. A connector gets only the
+# secrets that its allowlist entry grants.
+secrets:
+  # The secret GITHUB_TOKEN is in the variable YGG_SECRET_GITHUB_TOKEN.
+  env_prefix: YGG_SECRET_
+  # A folder with one file per secret (vault agent, container secrets). It is
+  # asked first.
+  # dir: /run/secrets/yggdrasil
+
+# Let WASM connectors use plain http to this machine. Only for tests and
+# development.
+allow_http_loopback: false
+
+# Limits for one call into a WASM connector. These are the defaults. Times
+# are in seconds.
+limits:
+  fuel: 20000000000
+  timeout: 120
+  memory_bytes: 268435456
+  max_events: 1000
+  max_event_bytes: 1000000
+  max_response_bytes: 16777216
+  max_request_bytes: 1048576
+  max_requests: 200
+  request_timeout: 30
+  max_log_lines: 200
+  max_log_bytes: 2000
+  max_stdio_bytes: 65536
+
+# How the WASM connectors run. These are the defaults. Times are in seconds.
+runner:
+  # Time between two looks at the allowlist.
+  tick: 2
+  # Most batches of one connector in one run.
+  max_batches: 20
+  # Connectors that run at the same time.
+  max_parallel: 4
+  # Longest wait after repeated failures.
+  max_backoff: 3600
+  # At a shutdown, a running poll gets this time to end.
+  shutdown_grace: 10
+  # POST /connectors/<name>/webhook
+  webhook_body_bytes: 1048576
+  webhook_per_minute: 120
+  webhook_parallel: 4
+
+# In-house systems that send events to POST /ingest/<source>. The body is
+# JSON: one event or a list of events:
+#
+#   {"id": "T-17", "type": "ticket", "time": "2026-12-05T10:00:00Z",
+#    "people": ["u-17"], "title": "Timeouts", "content": "We agreed ..."}
+#
+# Each request has two headers:
+#
+#   X-Ygg-Timestamp: <unix seconds>
+#   X-Ygg-Signature: v1=<hex of HMAC-SHA256(secret, timestamp + "." + body)>
+#
+# Every source name here and under `folders` is there once, and no WASM
+# connector can have it.
+webhooks:
+  - source: acme-tickets
+    # The variables with the signing secret (16 bytes or more). Two at once
+    # let you change the secret without a gap. Each source needs its own.
+    secret_env: [YGG_INGEST_ACME_TICKETS, YGG_INGEST_ACME_TICKETS_OLD]
+    # For events that name no team.
+    team: payments
+    # For events that have no type: meeting, chat, code, doc, ticket, voice,
+    # email or note. Without this, every event needs a type.
+    kind: ticket
+    # external: people are account names of this system. They are mapped to
+    #   person ids (admin tool for identities). This is the default.
+    # mapped: people are person ids already.
+    people: external
+    max_body_bytes: 4194304
+    max_events: 1000
+    # How far the timestamp can be from the clock of this server, in seconds.
+    window_seconds: 300
+
+  - source: acme-hr
+    secret_env: [YGG_INGEST_ACME_HR]
+    people: mapped
+
+# Folders where people or programs drop files: .json, .jsonl, .yaml, .yml
+# (events), .eml (e-mail), .txt and .md (text). The folder must exist. Taken
+# files go to done/, refused files go to failed/ with a text file that says
+# why.
+#
+# The people of an e-mail are its addresses in lower case: map the identity
+# sam@example.com, not Sam@Example.com.
+folders:
+  - source: meeting-notes
+    path: ./drop/meeting-notes
+    # The kind of text files and of events that have no type.
+    kind: meeting
+    team: payments
+    # Take a file when it has not changed for this time, in seconds.
+    settle_seconds: 5
+    # Time between two looks at the folder, in seconds.
+    poll_seconds: 10
+    # A YAML file can have 4 MiB at most. Use JSON for more.
+    max_file_bytes: 26214400
+    max_events: 10000
+    # move (to done/) or delete.
+    on_success: move
+
+  - source: legacy-wiki
+    path: ./drop/legacy-wiki
+    # The character set of old text files. The default is UTF-8.
+    charset: shift_jis

@@ -1,0 +1,14 @@
+{
+  "name": "github-prs",
+  "version": "0.1.0",
+  "abi": "yggdrasil:connector@0.1.0",
+  "description": "Merged pull requests of a GitHub repository",
+  "publisher": "Yggdrasil contributors",
+  "license": "Apache-2.0",
+  "data_types": ["code"],
+  "languages": ["*"],
+  "hosts": ["api.github.com"],
+  "secrets": ["GITHUB_TOKEN"],
+  "poll": true,
+  "webhook": false
+}

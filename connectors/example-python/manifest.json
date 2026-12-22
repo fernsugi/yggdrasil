@@ -1,0 +1,14 @@
+{
+  "name": "example-python",
+  "version": "0.1.0",
+  "abi": "yggdrasil:connector@0.1.0",
+  "description": "Example: reads the items of a small JSON API",
+  "publisher": "Yggdrasil contributors",
+  "license": "Apache-2.0",
+  "data_types": ["ticket", "doc"],
+  "languages": ["*"],
+  "hosts": ["api.example.com"],
+  "secrets": ["EXAMPLE_API_TOKEN", "EXAMPLE_WEBHOOK_SECRET"],
+  "poll": true,
+  "webhook": true
+}

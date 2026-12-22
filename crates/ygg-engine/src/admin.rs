@@ -4,7 +4,7 @@
 //! which acts at once.
 
 use crate::actor::{Actor, Scope};
-use crate::engine::{Engine, ns};
+use crate::engine::{CONNECTOR_STATE, Engine, ns};
 use crate::off_record::put_all;
 use crate::votes::add_votes;
 use serde::{Deserialize, Serialize};
@@ -78,6 +78,9 @@ pub struct Health {
     pub warnings: Vec<String>,
     /// Counters and the last red-team result.
     pub stats: BTreeMap<String, Value>,
+    /// The state of each connector, by name. A connector that the allowlist
+    /// names but that no runner has loaded has the state `waiting`.
+    pub connectors: BTreeMap<String, Value>,
     /// The newest worker errors.
     pub recent_errors: Vec<AuditEntry>,
 }
@@ -796,6 +799,17 @@ impl Engine {
                 "no auditor model is configured: the sample audit of AI merges is off".into(),
             );
         }
+        let mut connectors: BTreeMap<String, Value> = l
+            .policy
+            .connectors
+            .connectors
+            .iter()
+            .map(|c| {
+                let state = json!({ "state": "waiting", "version": c.version });
+                (c.name.clone(), state)
+            })
+            .collect();
+        connectors.extend(self.store.kv_list(CONNECTOR_STATE).await?);
         let failing = self.store.kv_list(ns::FAILURES).await?.len();
         if failing > 0 {
             warnings.push(format!("events that failed and wait for another try: {failing}. See the entries error.pipeline.event in the audit log"));
@@ -816,6 +830,7 @@ impl Engine {
             usage: self.models.usage(),
             warnings,
             stats: self.store.kv_list(ns::STATS).await?.into_iter().collect(),
+            connectors,
             recent_errors: self.store.audit_query(&errors).await?,
         })
     }

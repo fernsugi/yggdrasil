@@ -29,12 +29,16 @@ base64 = "0.23"
 chrono = { version = "0.4", default-features = false, features = ["std", "clock", "serde"] }
 clap = { version = "4", features = ["derive", "env"] }
 ed25519-dalek = "3"
+encoding_rs = "0.8"
 futures = "0.3"
+getrandom = "0.4"
 gix = { version = "0.91", default-features = false, features = ["sha1", "parallel"] }
 hex = "0.4"
 hmac = "0.13"
 http = "1"
+mail-parser = { version = "0.11", default-features = false, features = ["full_encoding"] }
 jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto"] }
+libc = "0.2"
 nkeys = "0.4"
 rcgen = "0.14"
 regex = "1"
@@ -59,6 +63,9 @@ uuid = { version = "1", features = ["v4", "v7", "serde"] }
 wasmtime = { version = "51", default-features = false, features = ["runtime", "cranelift", "component-model", "async", "std", "anyhow", "parallel-compilation"] }
 wasmtime-wasi = { version = "51", default-features = false, features = ["p2"] }
 whatlang = "0.18"
+wat = "1.263"
+wit-component = "0.263"
+wit-parser = "0.263"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -76,6 +83,43 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
+
+# The compiler inside wasmtime is very slow without optimization: a connector
+# made with componentize-py (18 MB) takes minutes to compile in a debug build.
+[profile.dev.package."bumpalo"]
+opt-level = 2
+[profile.dev.package."cranelift-assembler-x64"]
+opt-level = 2
+[profile.dev.package."cranelift-bforest"]
+opt-level = 2
+[profile.dev.package."cranelift-bitset"]
+opt-level = 2
+[profile.dev.package."cranelift-codegen"]
+opt-level = 2
+[profile.dev.package."cranelift-control"]
+opt-level = 2
+[profile.dev.package."cranelift-entity"]
+opt-level = 2
+[profile.dev.package."cranelift-frontend"]
+opt-level = 2
+[profile.dev.package."hashbrown:0.17"]
+opt-level = 2
+[profile.dev.package."regalloc2"]
+opt-level = 2
+[profile.dev.package."rustc-hash"]
+opt-level = 2
+[profile.dev.package."smallvec"]
+opt-level = 2
+[profile.dev.package."wasmparser:0.263"]
+opt-level = 2
+[profile.dev.package."wasmtime"]
+opt-level = 2
+[profile.dev.package."wasmtime-environ"]
+opt-level = 2
+[profile.dev.package."wasmtime-internal-core"]
+opt-level = 2
+[profile.dev.package."wasmtime-internal-cranelift"]
+opt-level = 2
 
 [profile.release]
 lto = "thin"

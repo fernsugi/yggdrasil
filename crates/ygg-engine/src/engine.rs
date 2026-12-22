@@ -150,6 +150,10 @@ pub(crate) mod ns {
     pub const OTR_TODO: &str = "otr.todo";
 }
 
+/// Key-value namespace in the store where connector runners keep the state
+/// of each connector, by name. [`Engine::health`] shows it.
+pub const CONNECTOR_STATE: &str = "connector.state";
+
 /// The default top level of a new tree. Organizations replace it.
 pub fn default_seed() -> Vec<NodeMeta> {
     [

@@ -20,7 +20,7 @@ pub mod walk;
 
 pub use actor::{Actor, Scope};
 pub use admin::{Health, ReviewQueue};
-pub use engine::{Engine, Models, Reviewer, default_seed};
+pub use engine::{CONNECTOR_STATE, Engine, Models, Reviewer, default_seed};
 pub use find::{Browse, FindOptions, FindResult, Found};
 pub use pipeline::PipelineReport;
 pub use review::ReviewReport;

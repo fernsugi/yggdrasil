@@ -4,6 +4,7 @@
 mod common;
 
 use common::*;
+use serde_json::json;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use ygg_core::card::{CardStatus, CardVersion};
@@ -1231,4 +1232,36 @@ async fn levels_must_name_configured_reviewers_at_init() {
     engine.init_repo_with("Org", seed(), &policy).await.unwrap();
     assert_eq!(engine.loaded().policy.levels.top(), "L1");
     let _ = policy::default_file("levels");
+}
+
+#[tokio::test]
+async fn health_shows_the_state_of_each_connector() {
+    let entry = |name: &str| {
+        format!(
+            "  - {{ name: {name}, version: 1.0.0, tier: community, sha256: '{}', publisher_key: '{}', signature: '{}' }}\n",
+            "a".repeat(64),
+            "b".repeat(64),
+            "c".repeat(128)
+        )
+    };
+    let mut setup = Setup::default();
+    setup.policy.insert(
+        "connectors".into(),
+        format!("connectors:\n{}{}", entry("chat-a"), entry("chat-b")),
+    );
+    let w = World::with(setup).await;
+    w.store
+        .kv_put(
+            ygg_engine::CONNECTOR_STATE,
+            "chat-a",
+            json!({ "state": "error", "last_error": "no answer" }),
+        )
+        .await
+        .unwrap();
+    let health = w.engine.health(&World::admin()).await.unwrap();
+    assert_eq!(health.connectors.len(), 2);
+    assert_eq!(health.connectors["chat-a"]["state"], "error");
+    assert_eq!(health.connectors["chat-a"]["last_error"], "no answer");
+    // Allowed, but no runner loaded it yet.
+    assert_eq!(health.connectors["chat-b"]["state"], "waiting");
 }

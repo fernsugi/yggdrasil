@@ -206,6 +206,11 @@ async fn pgroonga_or_a_clear_answer_without_it() {
             s.close().await;
             wait_for_index_use(&db, "ygg_card_versions_pgroonga").await;
         } else {
+            assert_ne!(
+                std::env::var("YGG_REQUIRE_PGROONGA").as_deref(),
+                Ok("1"),
+                "this server has no PGroonga, but YGG_REQUIRE_PGROONGA=1 asks for it"
+            );
             eprintln!("skipped: this server has no PGroonga");
             let err = PgStore::connect(&db.url, &db.config, Arc::new(SystemClock), DIM)
                 .await

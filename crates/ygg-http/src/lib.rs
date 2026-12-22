@@ -136,7 +136,7 @@ async fn send_once(
 }
 
 /// The causes of an error, without the address: an address can hold a token.
-fn reason(e: reqwest::Error) -> String {
+pub fn reason(e: reqwest::Error) -> String {
     let e = e.without_url();
     let mut text = e.to_string();
     let mut cause = std::error::Error::source(&e);

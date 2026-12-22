@@ -47,13 +47,14 @@ jobs:
         include:
           - forge: Gitea
             image: gitea/gitea:1.27.3-rootless
-            packages: -p ygg-store -p ygg-queue -p ygg-forge -p yggd
+            packages: -p ygg-store -p ygg-queue -p ygg-forge -p ygg-models -p yggd
           - forge: Forgejo
             image: codeberg.org/forgejo/forgejo:15-rootless
             packages: -p ygg-forge
     env:
       # A missing server is a failure here, not a skipped test.
       YGG_REQUIRE_INTEGRATION: "1"
+      YGG_REQUIRE_PGROONGA: "1"
     steps:
       - uses: actions/checkout@v5
       - name: Install Rust
@@ -70,6 +71,43 @@ jobs:
       - name: Tests
         run: cargo test ${{ matrix.packages }}
 
+  connectors:
+    name: connectors (WASM guests in Rust and Python)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      YGG_REQUIRE_INTEGRATION: "1"
+      YGG_TEST_GUEST_GITHUB_PRS: connectors/github-prs/target/wasm32-wasip2/release/github_prs.wasm
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt --target wasm32-wasip2
+          rustup default stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            connectors/github-prs
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - name: Install the compiler for Python connectors
+        run: pip install componentize-py==0.26.0
+      - name: Check and build the GitHub connector
+        working-directory: connectors/github-prs
+        run: |
+          cargo fmt -- --check
+          cargo clippy --all-targets --features check-guest -- -D warnings
+          cargo test
+          cargo build --release --target wasm32-wasip2
+      - name: Start PostgreSQL and get the NATS server
+        run: |
+          scripts/test-servers.sh start
+          cat target/test-servers/env >> "$GITHUB_ENV"
+      - name: Tests
+        run: cargo test -p ygg-connect
+
   licenses:
     name: licenses and advisories
     runs-on: ubuntu-latest
@@ -80,6 +118,11 @@ jobs:
         with:
           command: check
           arguments: --all-features
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check
+          manifest-path: connectors/github-prs/Cargo.toml
+          arguments: --all-features --config deny.toml
 
   ml:
     name: ml tools (Python ${{ matrix.python }})

@@ -1,0 +1,171 @@
+/// The contract between Yggdrasil and a connector.
+///
+/// A connector is a WebAssembly component. It reads a source system (a chat
+/// service, an issue tracker, a meeting tool) and gives back events in one
+/// shape. Yggdrasil runs it in a sandbox: the only way out is `http-fetch`,
+/// to the hosts that the organization granted.
+///
+/// Every connector exports both `poll-events` and `webhook`. The manifest says
+/// which of them the connector serves. Return an error from the one you do not serve.
+package yggdrasil:connector@0.1.0;
+
+/// The shapes that both sides use.
+interface types {
+    /// What kind of thing happened in the source system.
+    enum event-kind {
+        /// A meeting transcript or meeting notes.
+        meeting,
+        /// A chat thread or message.
+        chat,
+        /// A code or infrastructure change.
+        code,
+        /// A document.
+        doc,
+        /// A ticket or issue.
+        ticket,
+        /// Spoken talk that a person logged.
+        voice,
+        /// An email thread.
+        email,
+        /// A note that a person or an agent logged.
+        note,
+    }
+
+    /// A link to the source or to a related item.
+    record link {
+        /// The kind of link, for example `issue`, `meeting` or `url`. The
+        /// kinds `source` and `confirmed-by` belong to Yggdrasil: an event
+        /// that uses them is refused.
+        kind: string,
+        /// A URL, a path or an id in that system.
+        target: string,
+    }
+
+    /// One item from the source system.
+    record event {
+        /// The kind of item. It must be one of the data types in the manifest.
+        kind: event-kind,
+        /// The id of the item in the source system. The same item must keep
+        /// the same id: Yggdrasil drops repeats by this id.
+        id: string,
+        /// When it happened, as RFC 3339 text, for example
+        /// `2026-12-05T10:00:00Z`.
+        time: string,
+        /// The people involved, as ids or account names of the source
+        /// system. Yggdrasil maps them to its own person ids.
+        people: list<string>,
+        /// Language code of the text, if the source knows it.
+        lang: option<string>,
+        /// The team that owns the item, if known (a slug, for example `payments`).
+        team: option<string>,
+        /// A title, for example a meeting name or an issue title.
+        title: option<string>,
+        /// The text.
+        content: string,
+        /// Links to the source and to related items.
+        links: list<link>,
+    }
+
+    /// The result of one poll.
+    record batch {
+        /// The new items.
+        events: list<event>,
+        /// Where the next poll starts. Yggdrasil keeps it and gives it back.
+        /// `none` keeps the old cursor. At most 64 KiB.
+        cursor: option<string>,
+        /// True when more items wait. Yggdrasil polls again at once.
+        more: bool,
+    }
+
+    /// An HTTP header: name and value.
+    type header = tuple<string, string>;
+
+    /// A request that the connector sends to its service.
+    record http-request {
+        /// GET, HEAD, POST, PUT, PATCH or DELETE.
+        method: string,
+        /// An https URL on a granted host.
+        url: string,
+        /// Request headers. Host and hop-by-hop headers are refused. The URL
+        /// and the headers can have 64 KiB together.
+        headers: list<header>,
+        /// The request body.
+        body: option<list<u8>>,
+    }
+
+    /// The answer of the service. Redirects are not followed: a 3xx answer
+    /// comes back as it is.
+    record http-response {
+        /// HTTP status code.
+        status: u16,
+        /// Response headers.
+        headers: list<header>,
+        /// The response body.
+        body: list<u8>,
+    }
+
+    /// A webhook call that a service sent to Yggdrasil.
+    record webhook-request {
+        /// HTTP method.
+        method: string,
+        /// The query string, without the `?`.
+        query: string,
+        /// Request headers. The connector checks the signature of its service.
+        headers: list<header>,
+        /// The request body.
+        body: list<u8>,
+    }
+
+    /// The answer to a webhook call.
+    record webhook-reply {
+        /// HTTP status code for the service, 200 to 599.
+        status: u16,
+        /// Content type of the body.
+        content-type: option<string>,
+        /// A body, for example the echo of a challenge.
+        body: option<list<u8>>,
+        /// The items that the call carried.
+        events: list<event>,
+    }
+
+    /// How important a log line is.
+    enum log-level {
+        debug,
+        info,
+        warn,
+        error,
+    }
+}
+
+/// What Yggdrasil gives the connector.
+interface host {
+    use types.{http-request, http-response, log-level};
+
+    /// Send an HTTP request to a granted host.
+    http-fetch: func(request: http-request) -> result<http-response, string>;
+
+    /// Read a secret that the organization granted, for example an API token.
+    get-secret: func(name: string) -> result<string, string>;
+
+    /// The organization's config for this connector, as JSON text.
+    get-config: func() -> string;
+
+    /// Write a line to the Yggdrasil log.
+    log: func(level: log-level, message: string);
+}
+
+/// A connector.
+world connector {
+    use types.{batch, webhook-request, webhook-reply};
+
+    import host;
+
+    /// Fetch new items. `cursor` is the cursor of the last batch, or `none`
+    /// on the first poll. (It is not just `poll`: the C library of the
+    /// `wasm32-wasip2` target has a function with that name, and then no Rust
+    /// or C connector links.)
+    export poll-events: func(cursor: option<string>) -> result<batch, string>;
+
+    /// Handle a webhook call from the service.
+    export webhook: func(request: webhook-request) -> result<webhook-reply, string>;
+}
