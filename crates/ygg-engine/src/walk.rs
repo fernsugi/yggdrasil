@@ -1,9 +1,9 @@
 //! The tree walk: a decision model picks a child at each node, from the top
 //! level down to a leaf. Find and placement both use it.
 
+use crate::ask;
 use crate::engine::Engine;
 use ygg_core::ids::NodeId;
-use ygg_core::ports::Question;
 use ygg_core::text::truncate_chars;
 use ygg_core::tree::{NodeMeta, Tree};
 use ygg_core::{Error, Result};
@@ -111,21 +111,7 @@ impl Engine {
     /// Ask the decision model which of these nodes fits. Gives one probability
     /// for each node.
     async fn pick(&self, state: &str, nodes: &[&NodeMeta]) -> Result<Vec<f32>> {
-        let options = nodes
-            .iter()
-            .map(|n| {
-                if n.summary.is_empty() {
-                    n.title.clone()
-                } else {
-                    format!("{}: {}", n.title, n.summary)
-                }
-            })
-            .collect();
-        let q = Question::choice(
-            "branch",
-            "Which branch of the tree fits this text best?",
-            options,
-        );
+        let q = ask::branch(nodes.iter().copied());
         let answers = self
             .models
             .decider

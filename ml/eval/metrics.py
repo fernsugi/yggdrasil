@@ -3,19 +3,23 @@
 Definitions (all on labelled questions only):
 - accuracy: share of questions where the top option equals the expected one.
 - yes/no questions (two options "yes" and "no", any case): precision, recall and
-  F1 of the class "yes", and a threshold sweep: predict "yes" when p(yes) >= t.
+  F1 of the class "yes", specificity (the share of real "no" that stays "no"),
+  and a threshold sweep: predict "yes" when p(yes) >= t.
 - choice questions: macro F1 over the labels seen, top-1 and top-3 accuracy.
 - ECE: 10 equal-width bins on the top probability; sum of (bin share) *
   |accuracy - mean confidence|.
 - Brier: mean over questions of the sum over options of (p - 1[expected])^2.
   For two options this is twice the usual binary Brier score.
+- "any": some tasks ask several yes/no questions about one text, and one "yes"
+  is enough to act. Then the case counts as "yes" with the highest p(yes) of its
+  questions, and its label is "yes" when one label is.
 - latency: per request, linear-interpolated percentiles.
 """
 
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 
 @dataclass(frozen=True)
@@ -71,6 +75,27 @@ def prf(tp: int, fp: int, fn: int) -> tuple[float, float, float]:
     return p, r, f
 
 
+def specificity(tn: int, fp: int) -> float | None:
+    """None without a real "no": then there is nothing to measure."""
+    return tn / (tn + fp) if tn + fp else None
+
+
+def any_yes(items: list[Item]) -> list[Item]:
+    """One item for each case with several yes/no questions, all labelled."""
+    cases: dict[int, list[Item]] = {}
+    for it in items:
+        cases.setdefault(it.case, []).append(it)
+    out = []
+    for group in cases.values():
+        if len(group) < 2 or not all(is_yesno(i) and i.expected is not None for i in group):
+            continue
+        p = max(i.probs[yes_index(i.options)] for i in group)
+        truth = any(i.expected.strip().casefold() == "yes" for i in group)
+        out.append(replace(group[0], qid="any", options=("yes", "no"), probs=(p, 1.0 - p),
+                           expected="yes" if truth else "no"))
+    return out
+
+
 def ece(confidences: list[float], correct: list[bool], bins: int = 10) -> float | None:
     n = len(confidences)
     if not n:
@@ -98,7 +123,7 @@ def brier(items: list[Item]) -> float | None:
 def threshold_sweep(items: list[Item], thresholds: list[float]) -> list[dict]:
     rows = []
     for t in thresholds:
-        tp = fp = fn = 0
+        tp = fp = fn = tn = 0
         for it in items:
             p_yes = it.probs[yes_index(it.options)]
             said = p_yes >= t
@@ -106,8 +131,10 @@ def threshold_sweep(items: list[Item], thresholds: list[float]) -> list[dict]:
             tp += said and truth
             fp += said and not truth
             fn += (not said) and truth
+            tn += (not said) and (not truth)
         p, r, f = prf(tp, fp, fn)
-        rows.append({"threshold": round(t, 4), "precision": p, "recall": r, "f1": f})
+        rows.append({"threshold": round(t, 4), "precision": p, "recall": r, "f1": f,
+                     "specificity": specificity(tn, fp)})
     return rows
 
 
@@ -151,7 +178,8 @@ def top_k_accuracy(items: list[Item], k: int) -> float | None:
 THRESHOLDS = [round(0.05 * i, 2) for i in range(1, 20)]
 
 
-def summarize(items: list[Item], recall_target: float = 0.98) -> dict:
+def summarize(items: list[Item], recall_target: float = 0.98,
+              thresholds: list[float] = THRESHOLDS) -> dict:
     """All metrics for one group of items (one task, or one task and language)."""
     labelled = [i for i in items if i.expected is not None]
     out: dict = {
@@ -175,16 +203,18 @@ def summarize(items: list[Item], recall_target: float = 0.98) -> dict:
     }
     out["confusion"] = confusion(labelled)
     if out["kind"] == "yesno":
-        tp = fp = fn = 0
+        tp = fp = fn = tn = 0
         for i in labelled:
             said = i.predicted.strip().casefold() == "yes"
             truth = i.expected.strip().casefold() == "yes"
             tp += said and truth
             fp += said and not truth
             fn += (not said) and truth
+            tn += (not said) and (not truth)
         p, r, f = prf(tp, fp, fn)
-        out["yes"] = {"precision": p, "recall": r, "f1": f, "support": tp + fn}
-        sweep = threshold_sweep(labelled, THRESHOLDS)
+        out["yes"] = {"precision": p, "recall": r, "f1": f,
+                      "specificity": specificity(tn, fp), "support": tp + fn}
+        sweep = threshold_sweep(labelled, thresholds)
         out["sweep"] = sweep
         out["recall_target"] = recall_target
         out["best_threshold_for_recall"] = best_threshold_for_recall(sweep, recall_target)

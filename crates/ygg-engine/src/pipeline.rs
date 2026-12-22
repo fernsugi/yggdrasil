@@ -6,6 +6,7 @@
 //! only after its pull request exists, so a crash loses nothing.
 
 use crate::actor::{Actor, Scope};
+use crate::ask;
 use crate::engine::{Engine, Loaded, ns};
 use crate::walk::chunks;
 use chrono::Duration as ChronoDuration;
@@ -21,8 +22,8 @@ use ygg_core::ids::{CardId, ContentHash, NodeId, sha256_hex};
 use ygg_core::math::{cosine, line_diff};
 use ygg_core::policy::AutoF32;
 use ygg_core::ports::{
-    Delivery, Hold, HoldReason, NewPr, Notice, PrKind, PrRecord, PrState, Question, Relation,
-    SearchScope, SourceDoc, SourceOutcome,
+    Delivery, Hold, HoldReason, NewPr, Notice, PrKind, PrRecord, PrState, Relation, SearchScope,
+    SourceDoc, SourceOutcome,
 };
 use ygg_core::repo::{Op, Workspace};
 use ygg_core::text::{detect_lang, normalize_ws, truncate_chars};
@@ -416,7 +417,7 @@ impl Engine {
         // Relevance filter: if not sure, keep. Needs a model that reads meaning.
         if self.models.decider.semantic() && event.hints.is_none() {
             let rel = &l.policy.filters.relevance;
-            let q = Question::yes_no("irrelevant", &rel.prompt);
+            let q = ask::irrelevant(&l.policy.filters);
             let mut least = 1.0f32;
             for chunk in chunks(&text, 6000) {
                 let a = self
@@ -486,11 +487,7 @@ impl Engine {
         for topic in l.scanner.keyword_topics(text) {
             best.insert(topic, f.keyword_floor);
         }
-        let questions: Vec<Question> = f
-            .topics
-            .iter()
-            .map(|t| Question::yes_no(&t.id, &t.prompt))
-            .collect();
+        let questions = ask::confidential(&l.policy.filters);
         // A stand-in model that reads word overlap cannot judge a topic.
         // With it, the keywords and the credential patterns do the work.
         if !questions.is_empty() && self.models.confidential.semantic() {
@@ -1009,20 +1006,12 @@ impl Engine {
         let mut conflicts = Vec::new();
         for existing in candidates {
             if self.models.decider.semantic() {
-                let state = format!(
-                    "A: {}\n{}\n\nB: {}\n{}",
-                    existing.title, existing.what, content.title, content.what
-                );
-                let q = Question::yes_no(
-                    "same_topic",
-                    "Are text A and text B about the same decision or the same topic?",
-                );
                 let a = self
                     .models
                     .decider
-                    .decide(&state, std::slice::from_ref(&q))
+                    .decide(&ask::pair(&existing, content), &[ask::same_topic()])
                     .await?;
-                if a.first().is_some_and(|a| a.yes() < 0.15) {
+                if a.first().is_some_and(|a| a.yes() < ask::SAME_TOPIC_MIN) {
                     continue;
                 }
             }

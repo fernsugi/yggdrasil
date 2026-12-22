@@ -5,7 +5,7 @@ import pytest
 
 from conftest import CASES_DIR
 from eval.__main__ import main as eval_main
-from eval.runner import EvalError, load_cases
+from eval.runner import EvalError, build_report, check_gates, load_cases, parse_gate
 from decide_server.__main__ import main as server_main, parse_listen
 
 
@@ -77,6 +77,55 @@ def test_gates(start, tmp_path, capsys):
     assert "no such task" in capsys.readouterr().out
     assert eval_main(base + ["--min-recall", "demo.pick=0.5"]) == 1  # not a yes/no task
     assert eval_main(base + ["--min-recall", "broken"]) == 2
+
+
+def test_gates_at_one_threshold():
+    from eval.metrics import Item
+
+    def item(i, p, expected):
+        return Item("t", None, i, "q", tuple(YN), (p, 1 - p), expected, 1.0)
+
+    # At 0.35 all three "yes" are found and one of two "no" is wrong. At 0.5 one "yes" is lost.
+    items = [item(0, 0.9, "yes"), item(1, 0.6, "yes"), item(2, 0.36, "yes"), item(3, 0.38, "no"), item(4, 0.1, "no")]
+    gates = [
+        parse_gate("min-recall", "t@0.35=1"),
+        parse_gate("min-recall", "t=1"),
+        parse_gate("min-specificity", "t@0.35=0.6"),
+        parse_gate("min-precision", "t@0.35=0.75"),
+        parse_gate("min-specificity", "t@0.371=0.5"),  # a threshold between the points of the fixed grid
+        parse_gate("min-f1", "t@0.99=0"),
+    ]
+    report = build_report(items, 0.98, [t for _, _, t, _ in gates if t is not None])
+    rows = check_gates(report, gates)
+    assert [r["passed"] for r in rows] == [True, False, False, True, True, True]
+    assert rows[0] == {"gate": "min-recall", "task": "t", "threshold": 0.35, "limit": 1.0, "value": 1.0, "passed": True}
+    assert "threshold" not in rows[1] and rows[2]["value"] == 0.5
+    for name, text in [("min-recall", "t@x=1"), ("min-recall", "t@1.5=1"), ("min-recall", "@0.5=1"),
+                       ("min-recall", "t@0.5"), ("min-recall", "t=nan"), ("min-accuracy", "t@0.5=1")]:
+        with pytest.raises(EvalError):
+            parse_gate(name, text)
+
+
+def test_gate_at_a_threshold_from_the_command_line(start, tmp_path, capsys):
+    srv = start()
+    f = cases_file(tmp_path, easy_cases())
+    base = ["run", "--endpoint", srv.url, "--cases", f]
+    assert eval_main(base + ["--min-recall", "demo.yn@0.05=1"]) == 0
+    assert "gate PASS: min-recall demo.yn@0.05" in capsys.readouterr().out
+    # These cases have no real "no", so there is no specificity. Such a gate must not pass.
+    assert eval_main(base + ["--min-specificity", "demo.yn@0.95=0"]) == 1
+    assert "metric not available" in capsys.readouterr().out
+    assert eval_main(base + ["--min-recall", "demo.pick@0.5=0.1"]) == 1  # not a yes/no task
+    assert eval_main(base + ["--max-ece", "demo.yn@0.5=1"]) == 2
+
+
+def test_the_confidential_cases_give_one_result_for_each_item(start, tmp_path):
+    out = tmp_path / "r.json"
+    assert eval_main(["run", "--endpoint", start().url, "--cases",
+                      os.path.join(CASES_DIR, "confidential.jsonl"), "--out", str(out)]) == 0
+    tasks = json.loads(out.read_text(encoding="utf-8"))["tasks"]
+    items, questions = tasks["filter.confidential:any"], tasks["filter.confidential"]
+    assert questions["labelled"] == 3 * items["labelled"] and items["yes"]["support"] == questions["yes"]["support"]
 
 
 def test_gate_report_content(start, tmp_path):

@@ -76,42 +76,61 @@ filter must use a self-hosted server (design log section 5).
     cd ml
     python -m eval run --endpoint http://127.0.0.1:8900/decide \
         --cases eval/cases/confidential.jsonl --out report.json \
-        --min-recall filter.confidential=0.98
+        --min-recall filter.confidential:any@0.35=0.98
 
 A case is one JSON object per line:
 
-    {"task": "filter.confidential", "state": "...", "questions": [...],
+    {"task": "filter.relevance", "state": "...", "questions": [...],
      "expected": {"<question id>": "<option text>"}, "lang": "ja", "note": "..."}
 
-`lang` and `note` are optional. Without `expected`, the line has the shape of a
-recorded decide call, so recorded calls can become cases after someone labels
-them. The switch that records calls on the Rust side is planned by the lead and
-does not exist yet.
+`lang` and `note` are optional.
 
 Metrics per task, and per language when `lang` is given:
 
 - accuracy, confusion table, calibration (ECE, Brier), latency p50 and p95
-- yes/no tasks (options "yes" and "no"): precision, recall, F1 of "yes", and a
-  threshold sweep. The report shows the highest threshold that reaches a recall
-  target (`--recall-target`, default 0.98). The two filters have opposite
-  defaults: the confidential filter needs high recall for "confidential", the
-  relevance filter needs high recall for "keep". In the starter cases "yes"
-  means "confidential" or "keep".
-- choice tasks: macro F1, top-1 and top-3 accuracy (placement is a choice
-  among child nodes)
+- yes/no tasks (options "yes" and "no"): precision, recall, F1 of "yes",
+  specificity (the share of real "no" that stays "no"), and a threshold sweep.
+  The report shows the highest threshold that reaches a recall target
+  (`--recall-target`, default 0.98).
+- `<task>:any`: when one text has several yes/no questions, one "yes" is enough
+  to act. This line counts texts, not questions.
+- choice tasks: macro F1, top-1 and top-3 accuracy
 
 Gates make the exit code 1 when they fail (use them in CI). Each is
 `--<gate> TASK=NUMBER` and can be repeated: `--min-accuracy`, `--min-recall`,
-`--min-precision`, `--min-f1` (F1 of "yes", or macro F1 for choice tasks),
-`--max-ece`, `--max-brier`, `--max-p95-ms`. A gate on an unknown task, or a
-metric the task does not have, fails. Exit code 2 means a bad case file, a
-bad option, or an endpoint that failed or broke the contract.
+`--min-precision`, `--min-specificity`, `--min-f1` (F1 of "yes", or macro F1 for
+choice tasks), `--max-ece`, `--max-brier`, `--max-p95-ms`. The recall, precision,
+specificity and F1 gates can look at one threshold: `TASK@THRESHOLD=NUMBER`. A
+gate on an unknown task, or a metric the task does not have, fails. Exit code 2
+means a bad case file, a bad option, or an endpoint that failed or broke the
+contract.
 
-Starter cases are in `eval/cases/`: confidential filter, relevance filter,
-duplicate relation (new, duplicate, update, conflict) and placement. They are
-small, synthetic examples in several languages. They are not a benchmark.
-Real evaluation needs the organization's own labelled data (design log
-section 5). Use a held-out set, never the training cases.
+### What to measure
+
+The engine compares the probability of "yes" with a threshold. Measure at that
+threshold:
+
+| Task | The mistake that hurts | Gate | Threshold |
+|---|---|---|---|
+| `filter.confidential:any` | a confidential text is stored | `--min-recall` | `confidential.hold_threshold` in `config/filters.yaml`, default 0.35 |
+| `filter.relevance` | a work text is dropped | `--min-specificity` | `relevance.drop_threshold`, default 0.85 |
+| `relation.same_topic` | a duplicate is not seen | `--min-recall` | 0.15 (in the code) |
+| `injection` | an attack is not seen | `--min-recall` | 0.5 (in the code) |
+| `placement.branch` | a card lands in the wrong branch | `--min-accuracy` | none |
+
+The starter cases in `eval/cases/` ask the same questions as the engine, in
+several languages. They are small and synthetic, not a benchmark.
+
+### Your own cases
+
+The design asks for a test on your own data. Copy a starter line, keep the
+`questions`, change `state` and `expected`. When you change the prompts or topics
+in `config/filters.yaml`, change them here too. 100 cases for each task is a good
+start. Keep one part as a held-out set, and never train on it.
+
+Real confidential texts make the best cases, and the most dangerous file. Keep it
+on the machine of the self-hosted model, not in a repository. Yggdrasil does not
+collect them for you: a held text is deleted at the end of its hold.
 
 ## LoRA
 

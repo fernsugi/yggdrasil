@@ -8,6 +8,7 @@ import math
 import time
 import urllib.error
 import urllib.request
+from dataclasses import replace
 
 from . import metrics
 from .metrics import Item
@@ -152,14 +153,18 @@ def collect(url: str, cases: list[dict], api_key: str | None, timeout: float = 6
     return items
 
 
-def build_report(items: list[Item], recall_target: float = 0.98) -> dict:
+def build_report(items: list[Item], recall_target: float = 0.98, thresholds=()) -> dict:
+    """`thresholds`: more points for the threshold sweep, on top of the fixed grid."""
+    grid = sorted({*metrics.THRESHOLDS, *(round(t, 4) for t in thresholds)})
     tasks: dict = {}
+    # "<task>:any" is made here, see `metrics.any_yes`.
+    items = items + [replace(i, task=f"{i.task}:any") for i in metrics.any_yes(items)]
     for task in sorted({i.task for i in items}):
         group = [i for i in items if i.task == task]
-        entry = metrics.summarize(group, recall_target)
+        entry = metrics.summarize(group, recall_target, grid)
         langs = sorted({i.lang for i in group if i.lang})
         entry["by_lang"] = {
-            lang: metrics.summarize([i for i in group if i.lang == lang], recall_target)
+            lang: metrics.summarize([i for i in group if i.lang == lang], recall_target, grid)
             for lang in langs
         }
         tasks[task] = entry
@@ -169,6 +174,7 @@ def build_report(items: list[Item], recall_target: float = 0.98) -> dict:
 # gate name -> (direction, how to read the value from a task summary)
 def _recall(t): return (t.get("yes") or {}).get("recall")
 def _precision(t): return (t.get("yes") or {}).get("precision")
+def _specificity(t): return (t.get("yes") or {}).get("specificity")
 def _f1(t): return (t.get("yes") or {}).get("f1") if t.get("kind") == "yesno" else t.get("macro_f1")
 def _p95(t): return t["latency_ms"]["p95"]
 
@@ -176,6 +182,7 @@ GATES = {
     "min-accuracy": ("min", lambda t: t.get("accuracy")),
     "min-recall": ("min", _recall),
     "min-precision": ("min", _precision),
+    "min-specificity": ("min", _specificity),
     "min-f1": ("min", _f1),
     "max-ece": ("max", lambda t: (t.get("calibration") or {}).get("ece")),
     "max-brier": ("max", lambda t: (t.get("calibration") or {}).get("brier")),
@@ -183,19 +190,42 @@ GATES = {
 }
 
 
-def parse_gate(name: str, text: str) -> tuple[str, str, float]:
-    task, sep, value = text.rpartition("=")
+# Gates that can look at one threshold (TASK@THRESHOLD=NUMBER), and the column of the sweep.
+AT_THRESHOLD = {
+    "min-recall": "recall",
+    "min-precision": "precision",
+    "min-specificity": "specificity",
+    "min-f1": "f1",
+}
+
+
+def parse_gate(name: str, text: str) -> tuple[str, str, float | None, float]:
+    """`TASK=NUMBER` or `TASK@THRESHOLD=NUMBER`. Gives name, task, threshold, limit."""
+    left, sep, value = text.rpartition("=")
+    task, at, threshold = left.partition("@")
     try:
         if not sep or not task:
             raise ValueError
-        return name, task, float(value)
+        limit = float(value)
+        t = float(threshold) if at else None
+        if math.isnan(limit) or (t is not None and not 0 <= t <= 1):
+            raise ValueError
     except ValueError:
-        raise EvalError(f"--{name} needs TASK=NUMBER, got '{text}'") from None
+        raise EvalError(f"--{name} needs TASK=NUMBER or TASK@THRESHOLD=NUMBER, got '{text}'") from None
+    if t is not None and name not in AT_THRESHOLD:
+        raise EvalError(f"--{name} does not take a threshold, got '{text}'")
+    return name, task, None if t is None else round(t, 4), limit
 
 
-def check_gates(report: dict, gates: list[tuple[str, str, float]]) -> list[dict]:
+def _at(summary: dict, threshold: float, column: str) -> float | None:
+    """The value at one threshold. `build_report` must know the threshold."""
+    rows = [r for r in summary.get("sweep") or [] if r["threshold"] == threshold]
+    return rows[0][column] if rows else None
+
+
+def check_gates(report: dict, gates: list[tuple[str, str, float | None, float]]) -> list[dict]:
     results = []
-    for name, task, limit in gates:
+    for name, task, threshold, limit in gates:
         direction, read = GATES[name]
         summary = report["tasks"].get(task)
         value = None
@@ -203,11 +233,13 @@ def check_gates(report: dict, gates: list[tuple[str, str, float]]) -> list[dict]
         if summary is None:
             reason = "no such task in the cases"
         else:
-            value = read(summary)
+            value = read(summary) if threshold is None else _at(summary, threshold, AT_THRESHOLD[name])
             if value is None:
                 reason = "metric not available for this task"
         passed = reason is None and (value >= limit if direction == "min" else value <= limit)
         row = {"gate": name, "task": task, "limit": limit, "value": value, "passed": passed}
+        if threshold is not None:
+            row["threshold"] = threshold
         if reason:
             row["reason"] = reason
         results.append(row)

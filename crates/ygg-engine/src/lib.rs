@@ -4,6 +4,7 @@
 
 pub mod actor;
 pub mod admin;
+mod ask;
 pub mod engine;
 pub mod find;
 pub mod pipeline;

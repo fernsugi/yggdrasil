@@ -33,7 +33,7 @@ def test_yes_no_precision_recall_f1():
     s = M.summarize(YES_ITEMS)
     assert s["kind"] == "yesno"
     assert s["accuracy"] == 0.5  # tp=1 fp=1 fn=1 tn=1
-    assert s["yes"] == {"precision": 0.5, "recall": 0.5, "f1": 0.5, "support": 2}
+    assert s["yes"] == {"precision": 0.5, "recall": 0.5, "f1": 0.5, "specificity": 0.5, "support": 2}
 
 
 def test_threshold_sweep_and_best_threshold():
@@ -44,7 +44,9 @@ def test_threshold_sweep_and_best_threshold():
     # t=0.5: says yes for 0.9, 0.6 -> tp=1 fp=1 fn=1
     assert sweep[0.5]["recall"] == 0.5 and sweep[0.5]["precision"] == 0.5
     # t=0.95: nobody
-    assert sweep[0.95] == {"threshold": 0.95, "precision": 0.0, "recall": 0.0, "f1": 0.0}
+    assert sweep[0.95] == {"threshold": 0.95, "precision": 0.0, "recall": 0.0, "f1": 0.0, "specificity": 1.0}
+    # specificity: of the two real "no" (0.6 and 0.1), how many stay "no"
+    assert [sweep[t]["specificity"] for t in (0.05, 0.1, 0.15, 0.6, 0.65)] == [0.0, 0.0, 0.5, 0.5, 1.0]
     rows = list(sweep.values())
     # recall 1.0 needs t <= 0.4; the highest such threshold is 0.4
     assert M.best_threshold_for_recall(rows, 1.0)["threshold"] == 0.4
@@ -108,6 +110,33 @@ def test_unlabelled_items_are_counted_but_not_scored():
 
 def test_argmax_ties_take_the_first():
     assert M.argmax([0.5, 0.5]) == 0
+
+
+def test_specificity_needs_a_real_no():
+    s = M.summarize([item(0, YN, (0.9, 0.1), "yes")])
+    assert s["yes"]["specificity"] is None and s["sweep"][0]["specificity"] is None
+
+
+def test_any_yes_joins_the_questions_of_one_case():
+    def q(case, qid, p, expected):
+        return Item("t", "en", case, qid, tuple(YN), (p, 1 - p), expected, 10.0)
+
+    items = [
+        q(0, "a", 0.2, "yes"), q(0, "b", 0.7, "no"),   # the wrong question finds it: still a hit
+        q(1, "a", 0.1, "no"), q(1, "b", 0.4, "no"),    # nothing to find, highest p(yes) 0.4
+        q(2, "a", 0.9, "yes"),                         # one question only: no joined item
+        q(3, "a", 0.9, "yes"), q(3, "b", 0.9, None),   # not fully labelled: no joined item
+    ]
+    got = M.any_yes(items)
+    assert [(i.case, i.qid, i.probs[0], i.expected) for i in got] == [(0, "any", 0.7, "yes"), (1, "any", 0.4, "no")]
+    from eval.runner import build_report
+
+    tasks = build_report(items)["tasks"]
+    assert set(tasks) == {"t", "t:any"}
+    assert tasks["t:any"]["accuracy"] == 1.0 and tasks["t:any"]["by_lang"]["en"]["labelled"] == 2
+    # A choice question in the case: nothing to join.
+    mixed = [q(0, "a", 0.2, "yes"), Item("t", None, 0, "b", ("x", "y"), (0.5, 0.5), "x", 1.0)]
+    assert M.any_yes(mixed) == []
 
 
 def test_ece_edge_cases():

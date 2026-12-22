@@ -26,7 +26,8 @@ def print_summary(report: dict, out=sys.stdout) -> None:
               f"  p50 {_fmt(t['latency_ms']['p50'])} ms  p95 {_fmt(t['latency_ms']['p95'])} ms", file=out)
         if t["kind"] == "yesno":
             y = t["yes"]
-            print(f"  yes: precision {_fmt(y['precision'])}  recall {_fmt(y['recall'])}  f1 {_fmt(y['f1'])}", file=out)
+            print(f"  yes: precision {_fmt(y['precision'])}  recall {_fmt(y['recall'])}  f1 {_fmt(y['f1'])}"
+                  f"  specificity {_fmt(y['specificity'])}", file=out)
             b = t["best_threshold_for_recall"]
             msg = f"threshold {b['threshold']} (precision {_fmt(b['precision'])})" if b else "none reaches it"
             print(f"  best threshold for recall >= {t['recall_target']}: {msg}", file=out)
@@ -45,7 +46,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     gates = [runner.parse_gate(name, text) for name in runner.GATES for text in getattr(args, name.replace("-", "_"))]
     cases = runner.load_cases(args.cases)
     items = runner.collect(args.endpoint, cases, key, args.timeout)
-    report = runner.build_report(items, args.recall_target)
+    report = runner.build_report(items, args.recall_target, [t for _, _, t, _ in gates if t is not None])
     report["endpoint"] = args.endpoint
     report["cases_file"] = os.path.basename(args.cases)
     report["gates"] = runner.check_gates(report, gates)
@@ -57,7 +58,8 @@ def cmd_run(args: argparse.Namespace) -> int:
     for g in report["gates"]:
         word = "PASS" if g["passed"] else "FAIL"
         extra = f" ({g['reason']})" if "reason" in g else ""
-        print(f"gate {word}: {g['gate']} {g['task']} limit {g['limit']} value {_fmt(g['value'])}{extra}")
+        at = f"@{g['threshold']}" if "threshold" in g else ""
+        print(f"gate {word}: {g['gate']} {g['task']}{at} limit {g['limit']} value {_fmt(g['value'])}{extra}")
     return 0 if report["passed"] else 1
 
 
@@ -73,7 +75,8 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--recall-target", type=float, default=0.98,
                    help="recall target for the threshold sweep")
     for name in runner.GATES:
-        r.add_argument(f"--{name}", action="append", default=[], metavar="TASK=VALUE",
+        spec = "TASK[@THRESHOLD]=VALUE" if name in runner.AT_THRESHOLD else "TASK=VALUE"
+        r.add_argument(f"--{name}", action="append", default=[], metavar=spec,
                        help="gate; the exit code is 1 when it fails")
     args = p.parse_args(argv)
     try:
