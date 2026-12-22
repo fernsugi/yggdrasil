@@ -360,7 +360,7 @@ fn value_tokens(text: &str) -> BTreeSet<String> {
 pub struct BaselineWriter;
 
 impl BaselineWriter {
-    fn draft_from_hints(event: &Event) -> Option<Draft> {
+    pub(crate) fn draft_from_hints(event: &Event) -> Option<Draft> {
         let h = event.hints.as_ref()?;
         let what = h.what.clone().or_else(|| Some(event.content.clone()))?;
         let title = h
