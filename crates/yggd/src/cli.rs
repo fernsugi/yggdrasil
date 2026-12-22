@@ -1,6 +1,7 @@
 //! The command line.
 
 use crate::config::{Config, DEFAULT_LISTEN, LogConfig, Mode, process_env};
+use crate::connector::{self, ConnectorCommand};
 use crate::run::{self, Job, WhenEmpty};
 use clap::{Parser, Subcommand, ValueEnum};
 use std::io::Read;
@@ -79,6 +80,9 @@ pub enum Command {
         #[arg(long)]
         config: PathBuf,
     },
+    /// Make, sign and check packages of WASM connectors.
+    #[command(subcommand)]
+    Connector(ConnectorCommand),
     /// Read a token on standard input and print its SHA-256 for auth.tokens.
     TokenHash,
     /// Check a config and print a summary (never a secret value).
@@ -119,7 +123,7 @@ impl From<JobArg> for Job {
 /// Run a parsed command line. Errors go to standard error, with exit code 1.
 pub fn run(cli: Cli) -> ExitCode {
     match execute(cli) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(e) => {
             eprintln!("yggd: {e}");
             ExitCode::FAILURE
@@ -146,22 +150,25 @@ fn load(path: &Path) -> Result<Config> {
     Ok(cfg)
 }
 
-fn execute(cli: Cli) -> Result<()> {
+fn execute(cli: Cli) -> Result<ExitCode> {
     ygg_http::install_crypto();
     let env = &process_env;
     match cli.command {
+        Command::Connector(command) => {
+            let done = block_on(connector::run(command))?;
+            print!("{}", done.text);
+            return Ok(done.code());
+        }
         Command::TokenHash => {
             let mut input = String::new();
             std::io::stdin()
                 .read_to_string(&mut input)
                 .map_err(|e| Error::invalid(format!("cannot read standard input: {e}")))?;
             println!("{}", token_hash_of(&input)?);
-            Ok(())
         }
         Command::Check { config } => {
             let cfg = Config::load(&config)?;
             println!("{}", run::check(&cfg, env)?);
-            Ok(())
         }
         Command::Dev {
             data_dir,
@@ -176,11 +183,11 @@ fn execute(cli: Cli) -> Result<()> {
                 Mode::Dev,
                 env,
                 &WhenEmpty::Initialize { organization },
-            ))
+            ))?;
         }
         Command::Serve { config } => {
             let cfg = load(&config)?;
-            block_on(run::serve(&cfg, Mode::Serve, env, &WhenEmpty::Refuse))
+            block_on(run::serve(&cfg, Mode::Serve, env, &WhenEmpty::Refuse))?;
         }
         Command::Stdio {
             config,
@@ -200,13 +207,12 @@ fn execute(cli: Cli) -> Result<()> {
                     )
                 }
             };
-            block_on(run::stdio(&cfg, &actor, env, &when_empty))
+            block_on(run::stdio(&cfg, &actor, env, &when_empty))?;
         }
         Command::Job { which, config } => {
             let cfg = load(&config)?;
             let report = block_on(run::job(&cfg, which.into(), env))?;
             println!("{}", serde_json::to_string_pretty(&report)?);
-            Ok(())
         }
         Command::Init {
             config,
@@ -225,9 +231,9 @@ fn execute(cli: Cli) -> Result<()> {
             };
             let commit = block_on(run::init(&cfg, &organization, seed, &policy, env))?;
             println!("Initialized the tree for {organization:?}: commit {commit}");
-            Ok(())
         }
     }
+    Ok(ExitCode::SUCCESS)
 }
 
 /// The hash for `auth.tokens` of a token read from input. The line break

@@ -49,5 +49,8 @@ uuid.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+wat.workspace = true
+wit-component.workspace = true
+wit-parser.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 rmcp = { version = "3.13", default-features = false, features = ["client", "transport-streamable-http-client-reqwest", "transport-child-process"] }

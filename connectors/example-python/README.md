@@ -36,36 +36,47 @@ componentize-py -d ../../crates/ygg-connect/wit -w connector bindings bindings
 ## Pack and sign
 
 A package is the component with the manifest inside. One sha256 pins both.
-The functions are in the crate `ygg-connect`, module `package`:
+The tools are in the server program `yggd`:
 
-1. `generate_key` makes the key pair of the publisher (once).
-2. `pack` puts `manifest.json` into `guest.wasm`.
-3. `digest` gives the sha256 of the package file, `sign` signs it.
+```sh
+# Once: the key pair of the publisher. Keep the file out of Git.
+yggd connector keygen --out publisher.key
 
-The test `crates/ygg-connect/tests/guests.rs` does all of these steps
-and runs the result.
+# For each version.
+yggd connector pack guest.wasm --manifest manifest.json --out example-python-0.1.0.wasm
+yggd connector sign example-python-0.1.0.wasm --key publisher.key > entry.yaml
+```
+
+`pack` also loads the package once. So you see at once when it does not fit
+the contract.
 
 ## Allow it
 
-Put the package file into the packages folder of the server. Then add an
-entry to `config/connectors.yaml` of the tree repository, with a pull
-request:
+Put the package file into the packages folder of the server. `entry.yaml` has
+the entry for `config/connectors.yaml` of the tree repository. Fill in
+`config`, look at the grant, and add the entry with a pull request:
 
 ```yaml
 connectors:
-  - name: example-python
-    version: 0.1.0
-    sha256: <sha256 of the package file>
-    publisher_key: <public key of the publisher>
-    signature: <signature of the sha256>
-    tier: community
-    # The grant. The connector can use nothing else, whatever its manifest says.
-    hosts: [api.example.com]
-    secrets: [EXAMPLE_API_TOKEN, EXAMPLE_WEBHOOK_SECRET]
-    poll_seconds: 300
-    config:
-      base_url: https://api.example.com
-      team: payments
+- name: example-python
+  version: 0.1.0
+  tier: community
+  sha256: <sha256 of the package file>
+  publisher_key: <public key of the publisher>
+  signature: <signature of the sha256>
+  # The grant. The connector can use nothing else, whatever its manifest says.
+  hosts: [api.example.com]
+  secrets: [EXAMPLE_API_TOKEN, EXAMPLE_WEBHOOK_SECRET]
+  poll_seconds: 300
+  config:
+    base_url: https://api.example.com
+    team: payments
+```
+
+An organization can check the packages before the pull request:
+
+```sh
+yggd connector verify --allowlist connectors.yaml --packages ./packages
 ```
 
 The secrets are on the server, by default in the environment variables

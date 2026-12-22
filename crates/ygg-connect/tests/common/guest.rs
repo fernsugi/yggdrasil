@@ -713,7 +713,8 @@ pub fn component(guest: &Guest) -> Vec<u8> {
     let mut module =
         wat::parse_str(&text).unwrap_or_else(|e| panic!("bad guest text: {e}\n{text}"));
     let mut resolve = Resolve::default();
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("wit");
+    // The tests of yggd use this file too.
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ygg-connect/wit");
     let (pkg, _) = resolve.push_dir(&dir).expect("the WIT contract parses");
     let wasi = matches!(
         guest,

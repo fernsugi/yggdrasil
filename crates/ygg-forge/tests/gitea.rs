@@ -1271,7 +1271,8 @@ async fn a_lost_answer_does_not_break_or_repeat_the_work() {
             .commit_to_pr(&p.id, &p.head_commit, vec![put("b", "2")], "second")
             .await
             .unwrap();
-        let commits = w.get(&format!("/pulls/{}/commits", p.id)).await;
+        // The list of the pull request follows a push with a delay.
+        let commits = w.get(&format!("/commits?sha={head}&not={base}")).await;
         assert_eq!(commits.as_array().unwrap().len(), 2);
         assert_eq!(commits[0]["sha"], head.as_str());
 
