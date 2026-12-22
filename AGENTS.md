@@ -25,7 +25,7 @@ through MCP. The design is the source of truth: `docs/design-log.md` and
 - Use neutral example names. No real company, product or person names.
 - `unsafe` is forbidden. Keep clippy clean. Add tests with every change.
 - A new store, queue or forge adapter must pass the `testkit::run_all` suite of its slot.
-- Permissive licenses only. TLS uses rustls with ring (no C toolchain needed).
+- Permissive licenses only. TLS uses rustls with ring (a C compiler is enough; no OpenSSL, no CMake).
 - Dependency APIs are newer than most training data. Read the crate source in
   `~/.cargo/registry/src/` before you use an API.
 - No language is hard-coded. No admin UI: administration is MCP tools and pull requests.
