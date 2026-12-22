@@ -1,0 +1,165 @@
+# Architecture
+
+This page says how the code works. The [design log](design-log.md) says why.
+
+## The parts
+
+```
+ people and AI tools                services (chat, meetings, code, tickets)
+        │ MCP                                │
+        ▼                                    ▼
+┌───────────────┐                  ┌───────────────────┐
+│ MCP gateway   │◄─────────────────│ connectors (WASM) │
+│ sign-in,      │     events       │ webhook, files    │
+│ limits, audit │                  └───────────────────┘
+└──┬─────────┬──┘
+   │ read    │ write (an event)
+   │         ▼
+   │   ┌───────────┐   ┌────────────────────────────┐   ┌────────────┐
+   │   │ queue     │──►│ pipeline                   │──►│ Git forge  │
+   │   └───────────┘   │ filter, extract, compare,  │   │ pull       │
+   │                   │ place, open a pull request │   │ requests   │
+   │                   └─────────────┬──────────────┘   └─────┬──────┘
+   │                                 │ text (staged)          │
+   ▼                                 ▼                        ▼
+┌─────────────────────────────────────────┐   merged   ┌────────────┐
+│ content store (the text, search index)  │◄───────────│ merge bot  │
+└─────────────────────────────────────────┘            └────────────┘
+```
+
+Everything runs in one program, `yggd`. You can start more than one: they share
+the work through the queue and through leases in the store.
+
+## What is stored where
+
+| Place | Holds | Why there |
+|---|---|---|
+| Git (the tree repository) | the tree, titles and short summaries of nodes, one small pointer for each card, the policy files | history, review, permissions |
+| Content store (PostgreSQL) | the text of cards and sources, the search index, holds, the audit log | fast search; text can really be deleted |
+| Queue (NATS JetStream) | events that are not processed yet | no event is lost in a crash |
+
+Git never holds the text of a card. A pointer holds the SHA-256 of the text. If
+someone changes the text in the store without a pull request, the hash does not
+match any more.
+
+The files in the tree repository:
+
+```
+ygg.yaml                              marker file
+config/levels.yaml                    who reviews what
+config/filters.yaml                   what is held and what is dropped
+config/settings.yaml                  batches, limits, tree shape, retention
+config/connectors.yaml                the allowed connectors
+tree/<top>/node.yaml                  a top-level node
+tree/<top>/<bucket>/<node>/node.yaml  every other node: title, summary, owner, parent
+tree/.../cards.jsonl                  the pointers of a leaf, one card per line
+```
+
+The folders do not follow the tree. A node keeps its folder when its parent
+changes, so a move is a small change. `<bucket>` is made from the node id and
+keeps folders small. [Policy](policy.md) describes the files under `config/`.
+
+## The write path
+
+An event comes in through a tool call, a connector, a webhook or a file. It goes
+on the queue. The pipeline takes a batch and processes it team by team:
+
+1. **Seen before?** The same source id again is skipped. The same text from
+   another tool only adds a source to the existing card.
+2. **Credentials.** Text that looks like a key or a password is held at once. No
+   model sees it.
+3. **Confidential?** The confidential model reads the text first. This model is
+   always self-hosted. If it is not sure, the item is held and the owner is asked.
+4. **About work?** Private talk is dropped. If the model is not sure, the text is
+   kept.
+5. **Extract.** The writer model makes zero, one or more draft cards.
+6. **Compare.** Similar cards are found by meaning and by words. The result is
+   new, duplicate, update or conflict. A duplicate adds a source to the existing
+   card. A conflict keeps both sides.
+7. **Place.** A decision model walks the tree from the top down to a leaf.
+8. **Stage.** The text goes to the store with the state `staged`. Nobody finds it yet.
+9. **Pull request.** One batch of one team becomes one pull request.
+
+An event is done only after its pull request exists. After a crash the event
+comes back, and step 1 makes the second try safe.
+
+## The merge bot
+
+For each open pull request the merge bot:
+
+1. reads the files that really changed. It never trusts the description.
+2. checks the structure. A broken change is closed.
+3. sets the level: the highest of the rules, the AI and the level so far. Rules
+   are code. The AI can raise a level and never lower it.
+4. asks the AI reviewers of that level. They compare each card with its source
+   text. A card that its source does not support is taken out and held.
+5. waits for people, if the level names a group.
+6. compares each new card once more with the cards that merged in the meantime.
+7. merges, and makes the text active in the store.
+
+If a reviewer says no, or nobody answers in time, the change moves one level up.
+At the top level a "no" closes it.
+
+After a merge a small random sample is checked again by an independent model.
+If that check fails, the card is hidden at once, a pull request puts it in
+quarantine, and the branch gets a stricter level for some days.
+
+A person can also merge or close a pull request in the forge. The store follows
+the main branch.
+
+## The read path
+
+`find` does three things at the same time and joins the results: a search by
+meaning, a search by words, and a walk through the tree. The answer has the
+cards, their place in the tree and their sources. It fits in a token budget.
+Decided cards come before proposed ones. Replaced cards lead to the new card.
+
+If a model does not answer in 3 seconds, `find` answers without it. The answer
+then names the missing part in `unavailable`.
+
+Reads never touch the queue or the forge.
+
+## Upkeep
+
+Jobs that run in the background. Each change they make is a pull request too.
+
+| Job | What it does |
+|---|---|
+| tree | splits a node with too many children, merges a node with too few, writes new summaries |
+| duplicates | finds cards that say the same thing and joins them |
+| proposed | marks proposed cards that nobody decided in time |
+| cleanup | deletes staged text and held items that ran out |
+| red team | runs known attack texts against the injection checks and counts what gets through |
+
+## The slots
+
+Every outside part sits behind a Rust trait in `crates/ygg-core/src/ports.rs`.
+You can replace each one.
+
+| Slot | Trait | Included |
+|---|---|---|
+| content store | `Store` | in memory, PostgreSQL |
+| queue | `Queue` | in a local file, NATS JetStream |
+| Git forge | `Forge` | a local Git repository, Gitea and Forgejo, GitHub |
+| choices | `Decider` | word overlap, any LLM, an HTTP decision server |
+| writing and review | `Writer` | word overlap, any LLM |
+| search vectors | `Embedder` | word hashes, an OpenAI-compatible server |
+| notices | `Notifier` | log, webhook |
+| time | `Clock` | the system clock |
+
+A new store, queue or forge must pass the test suite of its slot
+(`testkit::run_all`). The included ones run the same suite.
+
+## The crates
+
+| Crate | Content |
+|---|---|
+| `ygg-core` | types, policy, rules, tree and the slot traits. No I/O. |
+| `ygg-engine` | pipeline, merge bot, find, upkeep, admin operations |
+| `ygg-store`, `ygg-queue`, `ygg-forge`, `ygg-models` | the included parts for each slot |
+| `ygg-http` | the shared HTTP client: time limits, retries, error mapping |
+| `ygg-mcp` | the MCP gateway: tools, sign-in, limits, metrics |
+| `ygg-connect` | connectors: the WASM sandbox, webhooks, file drop |
+| `yggd` | the program: commands, config, workers |
+
+Python is used for machine learning only. It lives in [`ml/`](../ml/README.md).
