@@ -1,0 +1,238 @@
+# Connect a source system
+
+A connector brings events into Yggdrasil: meetings, chats, tickets, merged
+changes, documents. This page is for people who connect a system. The design
+is in [connectors.md](connectors.md).
+
+## Which way fits?
+
+| Your system | Use | You write |
+|---|---|---|
+| can send a signed HTTP request | [the webhook](#send-events-over-http) | a few lines in your system |
+| can only write files, or sends e-mail files | [a drop folder](#drop-files) | nothing |
+| has its own API or its own webhooks | [a WASM connector](#write-a-wasm-connector) | a small program in any language that compiles to a WebAssembly component |
+| is an AI tool with MCP | the MCP tool `log_decision` | nothing |
+
+All of them give events in one shape. All events take the same way through
+the pipeline: secrets are cut out, private and confidential parts are held
+back, duplicates are dropped. See [architecture.md](architecture.md).
+
+## The event
+
+```json
+{
+  "id": "T-17",
+  "type": "ticket",
+  "time": "2026-12-05T10:00:00Z",
+  "people": ["u-17"],
+  "team": "payments",
+  "lang": "en",
+  "title": "Timeouts of the card service",
+  "content": "We agreed to raise the timeout to 30 seconds, because ...",
+  "links": [{"kind": "url", "target": "https://tickets.example.com/T-17"}]
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `id` | The id of the item in your system, 1 to 256 characters. The same item must keep the same id: repeats are dropped by `source` and `id`. A changed item that must be read again needs a new id. |
+| `type` | `meeting`, `chat`, `code`, `doc`, `ticket`, `voice`, `email` or `note`. |
+| `time` | When it happened, in RFC 3339. A time without a zone is UTC. |
+| `people` | Who took part, as account names of your system. An admin maps them to person ids (tool `map_identity`). An unknown name becomes an opaque id, and the name is not stored on cards. |
+| `team` | The team that owns the item: a slug of `a-z`, `0-9`, `-`, `_`, `.`. Leave it out when you do not know it. |
+| `lang` | The language code of the text. Leave it out when you do not know it. |
+| `title` | A title. |
+| `content` | The text, up to 1,000,000 bytes. Send the words as they were said or written, not a summary, when you have them. |
+| `links` | Where it comes from and what belongs to it. The kinds `source` and `confirmed-by` belong to Yggdrasil. |
+
+You do not set the `source`. The server sets it: it is the name in the config
+or in the allowlist.
+
+Send only what can hold a decision. A chat bot that sends every message costs
+model calls and finds nothing.
+
+## Send events over HTTP
+
+The operator adds the source to the config of the server and gives you a
+secret:
+
+```yaml
+connect:
+  webhooks:
+    - source: acme-tickets
+      secret_env: [YGG_INGEST_ACME_TICKETS]
+      team: payments
+```
+
+Send `POST /ingest/acme-tickets` with one event or a list of events as JSON.
+Sign each request: `X-Ygg-Signature` is `v1=` and the hex HMAC-SHA256 of the
+timestamp, a dot and the body.
+
+```sh
+body='{"id":"T-17","type":"ticket","time":"2026-12-05T10:00:00Z","people":["u-17"],"content":"We agreed to raise the timeout to 30 seconds."}'
+time=$(date +%s)
+sign=$(printf '%s.%s' "$time" "$body" | openssl dgst -sha256 -hmac "$SECRET" | sed 's/^.* //')
+curl -X POST https://ygg.example.com/ingest/acme-tickets \
+  -H "X-Ygg-Timestamp: $time" -H "X-Ygg-Signature: v1=$sign" \
+  --data-binary "$body"
+```
+
+| Answer | Meaning | What to do |
+|---|---|---|
+| 202 | All events are in the queue. | Nothing. |
+| 400, 408 | The body was cut off or came too slowly. | Send it again. |
+| 401 | The signature is wrong, or your clock is more than 5 minutes off. | Look at the secret and the clock. |
+| 404 | There is no such source. | Look at the address. |
+| 413 | The body is too large (4 MiB) or has too many events (1000). | Send less at once. |
+| 422 | The body is not JSON, or one event is bad. The answer says which one and why. | Correct it. Nothing was taken, unless `accepted` names events. |
+| 503 | The server cannot take events now. | Send it again later. |
+
+Sending something twice does no harm.
+
+## Drop files
+
+The operator names a folder. Then each file that lands in it becomes events:
+
+| File | Becomes |
+|---|---|
+| `.json`, `.yaml`, `.yml` | One event or a list of events, in the shape above. |
+| `.jsonl` | One event for each line. |
+| `.eml` | One event of the type `email`. The people are the addresses in lower case. |
+| `.txt`, `.md` | One event. The title is the file name, the time is the time of the file. |
+
+A good file goes to `done/`. A bad file goes to `failed/`, with a text file
+next to it that says why. Write a file under a name that starts with a dot
+or ends with `.tmp`, and rename it when it is complete. Files that change are
+left alone until they rest for 5 seconds.
+
+## Write a WASM connector
+
+A connector is a WebAssembly component. It runs in a sandbox on the server.
+The contract is the WIT package in `crates/ygg-connect/wit/`. Start from one
+of the two examples:
+
+- `connectors/example-python`: Python, about 100 lines, poll and webhook.
+- `connectors/github-prs`: Rust, reads merged pull requests.
+
+### What you export
+
+`poll-events(cursor)` gives a batch of new items. The server calls it every
+`poll_seconds`.
+
+- `cursor` is what you returned last time, or nothing on the first call.
+  Put in it where the next call starts, for example the id or the time of the
+  last item. It can have 64 KiB.
+- Return `more: true` when more items wait. Then the server calls again at
+  once.
+- The server saves the cursor after it has the whole batch. After a crash you
+  get the old cursor again and give the same items again. That is fine,
+  because repeats are dropped by their id.
+- Return an error when something fails. The server keeps the cursor and tries
+  again at the next poll. After each further failure it waits longer, at most
+  one hour (`runner.max_backoff`).
+
+`webhook(request)` handles a call of your service to
+`POST /connectors/<name>/webhook`. **You must check its signature**: the route
+has no sign-in. Return the status and body that the service expects, and the
+events that the call carried.
+
+Every connector exports both. Return an error from the one that you do not
+serve, and set `poll` or `webhook` to `false` in the manifest.
+
+Each call is a fresh start. Nothing in memory stays from one call to the next.
+
+### What you can use
+
+| Function | What it does |
+|---|---|
+| `http-fetch` | Sends an HTTP request to a granted host. Only https. Redirects are not followed: you get the 3xx answer. |
+| `get-secret` | Reads a granted secret, for example an API token. |
+| `get-config` | Gives the `config` of your allowlist entry, as JSON. |
+| `log` | Writes a line to the log of the server. |
+
+There is nothing else: no files, no environment, no sockets. WASI is there for
+the clock and random numbers only.
+
+The server cuts the values of your secrets out of log lines and error texts.
+Do not put them there anyway.
+
+### Limits
+
+For one call, by default: 120 seconds, 256 MiB of memory, 20 billion
+instructions, 1000 events, 200 HTTP requests of 30 seconds each, 16 MiB for
+one answer. The operator can change them (`connect.limits`).
+
+A bad event (no text, a wrong time, an id that is too long) is skipped and
+counted, and the others go on. An event of a type that the manifest does not
+name fails the whole batch.
+
+### The manifest
+
+`manifest.json` says what the connector is and what it asks for:
+
+```json
+{
+  "name": "acme-wiki",
+  "version": "0.1.0",
+  "abi": "yggdrasil:connector@0.1.0",
+  "description": "Pages of the Acme wiki",
+  "publisher": "Acme",
+  "license": "Apache-2.0",
+  "data_types": ["doc"],
+  "languages": ["*"],
+  "hosts": ["wiki.example.com"],
+  "secrets": ["WIKI_TOKEN"],
+  "poll": true,
+  "webhook": false
+}
+```
+
+`hosts` and `secrets` are a request, not a right. The organization decides
+what it grants. A host without a port means port 443 only.
+
+### Pack, sign, allow
+
+```sh
+yggd connector keygen --out publisher.key          # once; keep it out of Git
+yggd connector pack wiki.wasm --manifest manifest.json --out acme-wiki-0.1.0.wasm
+yggd connector sign acme-wiki-0.1.0.wasm --key publisher.key > entry.yaml
+```
+
+The package is one file: the component with the manifest inside. The
+organization puts it into the packages folder of the server and adds
+`entry.yaml` to `config/connectors.yaml` of the tree repository, with a pull
+request. That pull request is the review of the connector. It pins the exact
+file by its sha256, so a new version is a new review.
+
+```sh
+yggd connector verify --allowlist connectors.yaml --packages ./packages
+```
+
+does the same checks as the server, before the pull request.
+
+The secrets are on the server, by default as environment variables with the
+prefix `YGG_SECRET_`: the secret `WIKI_TOKEN` is `YGG_SECRET_WIKI_TOKEN`.
+
+### Is it running?
+
+The tool `health` shows each source with its state, the last error and the
+number of events:
+
+| State | Meaning |
+|---|---|
+| `ok` | The last run worked. |
+| `error` | The last run failed. It is tried again. |
+| `refused` | The package did not pass the checks. `last_error` says why. |
+
+### Before you publish
+
+- The same item has the same id in every call, also after an edit that does
+  not matter.
+- A page of the API that is empty, or an item with a missing field, is not an
+  error.
+- `more` becomes `false` at the end. The server stops after 20 batches and
+  goes on in the next run.
+- Account names go into `people`, not only into the text.
+- The webhook refuses a wrong signature and an old timestamp.
+- Your test runs the packed component in the real sandbox.
+  `crates/ygg-connect/tests/guests.rs` shows how.

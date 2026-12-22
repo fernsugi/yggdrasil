@@ -1,0 +1,190 @@
+# Configuration
+
+`yggd` reads one YAML file. It says where things are: addresses, parts, models,
+sign-in. It does **not** hold the policy (levels, filters, limits). The policy is
+in the tree repository and changes through pull requests: [policy.md](policy.md).
+
+A complete example with comments is
+[`crates/yggd/config.example.yaml`](../crates/yggd/config.example.yaml).
+
+```sh
+yggd check --config config.yaml   # finds mistakes, calls nothing, shows no secret
+```
+
+## Rules
+
+- **Secrets are never in the file.** A field that ends in `_env` holds the *name*
+  of an environment variable. `yggd` reads it at the start, and stops when it is
+  missing or empty.
+- **An unknown field is an error.** So a typing mistake does not go unseen.
+- **A relative path** starts at the folder of the config file.
+- **A change needs a restart.**
+- Every section can be left out. Then its defaults count.
+
+## Top level
+
+| Field | Default | Meaning |
+|---|---|---|
+| `listen` | `127.0.0.1:7878` | Address and port of the gateway. |
+| `public_url` | | The address that clients use. It is in the sign-in metadata. |
+| `allowed_hosts` | this machine only | Host names that clients use. The gateway refuses other `Host` headers. A public `listen` address needs it. `*` turns the check off. |
+| `data_dir` | `.ygg` | Folder for local files. One process at a time can use it. It is not made when store, queue and forge are all servers. |
+
+## `store`
+
+| `kind` | For |
+|---|---|
+| `memory` | a trial on one machine |
+| `postgres` | real use |
+
+`memory`:
+
+| Field | Default | Meaning |
+|---|---|---|
+| `snapshot` | `store.json` | The file under `data_dir`. `null` keeps nothing after a stop. |
+
+`postgres`:
+
+| Field | Default | Meaning |
+|---|---|---|
+| `url_env` | | The variable with the address: `postgres://user:password@host:5432/name`. Add `?sslmode=verify-full` for a server on another machine. Write special characters of the password as `%XX`. |
+| `max_connections` | 10 | The most connections of this process. |
+| `schema` | the schema of the user | Where the tables are. It is made when it is missing. |
+| `word_search` | `auto` | `auto` takes PGroonga when the server has it, else pg_trgm. `pgroonga` and `trgm` insist on one. |
+
+## `queue`
+
+| `kind` | For |
+|---|---|
+| `embedded` | a trial on one machine |
+| `nats` | real use |
+
+`embedded`:
+
+| Field | Default | Meaning |
+|---|---|---|
+| `folder` | `queue` | The folder under `data_dir`. |
+| `visibility_seconds` | 300 | An event that a worker took and did not finish in this time is given out again. |
+
+`nats`:
+
+| Field | Default | Meaning |
+|---|---|---|
+| `url` | | `tls://host:4222`, or `nats://host:4222` on the same machine. Several servers: commas between them. |
+| `token_env` | | One way to log in: a token. |
+| `user_env`, `password_env` | | Another way: a user and a password. |
+| `creds_file` | | Another way: the path of a NATS credentials file. |
+| `stream` | `YGG_EVENTS` | The name of the stream. It is made when it is missing. |
+| `consumer` | `ygg-pipeline` | The same name for all processes. |
+| `visibility_seconds` | 300 | As above. It is also the longest wait for the events of a worker that was killed. |
+| `dedup_window_seconds` | 86400 | An event that is sent twice in this time counts once. |
+| `replicas` | 1 | Copies in a cluster. With 3, the queue survives the loss of one server. |
+
+## `forge`
+
+| `kind` | For |
+|---|---|
+| `local` | a trial on one machine |
+| `gitea` | Gitea and Forgejo |
+| `github` | GitHub and GitHub Enterprise Server |
+
+| Field | Kind | Default | Meaning |
+|---|---|---|---|
+| `folder` | local | `forge` | The folder under `data_dir`. |
+| `url` | gitea | | The address of the server, without `/api/v1`. |
+| `api_url` | github | `https://api.github.com` | For Enterprise Server: `https://<host>/api/v3`. |
+| `owner`, `repo` | gitea, github | | The repository. It must be empty for `yggd init`. |
+| `token_env` | gitea, github | | The variable with the access token. |
+| `branch` | gitea, github | `main` | The main branch. |
+
+## `models`
+
+Each slot has a `kind` and its own fields: [models.md](models.md).
+
+| Slot | Default |
+|---|---|
+| `decider`, `confidential`, `writer`, `embedder` | `{ kind: baseline }`, a stand-in that compares words |
+| `reviewers` | `main`, `judge` and `judge-2`, all `baseline`. The names are the ones in `config/levels.yaml`. |
+| `auditor` | none. Then nobody checks a sample of the merges again. |
+
+## `auth`
+
+| Field | Default | Meaning |
+|---|---|---|
+| `tokens` | none | Tokens for services. A list of `sha256` (from `yggd token-hash`), `id`, `groups` and `scopes` (`read`, `write`, `ingest`, `admin`, `emergency`). |
+| `oidc` | none | Single sign-on for people, see below. |
+| `dev_actor` | none | Everyone is this person with every permission. For a trial only. It is refused on a public address and together with the other two. |
+
+`oidc`:
+
+| Field | Default | Meaning |
+|---|---|---|
+| `issuer` | | The address of the identity provider. |
+| `audience` | | The value of `aud` that a token must have. |
+| `jwks_uri` | from the provider | Where the public keys are. |
+| `id_claim` | `sub` | The claim with the person id. |
+| `groups_claim` | `groups` | The claim with the groups. |
+| `admin_groups` | none | Groups with the permission `admin`. |
+| `emergency_groups` | none | Groups with the permission `emergency`. |
+| `ingest_ids` | none | Ids that may send events for a source. |
+
+## `notifier`
+
+`kind: log` writes notices to the log. `kind: webhook` sends them:
+
+| Field | Default | Meaning |
+|---|---|---|
+| `url` | | The receiver. `https`, or `http` on this machine. |
+| `secret_env` | | The variable with the signing secret. |
+| `timeout_seconds` | 10 | The longest time of one request. |
+| `queue_size` | 1000 | Notices that can wait. More are dropped, with a line in the log. |
+
+## `workers`
+
+An interval of 0 turns that worker off.
+
+| Field | Default | Meaning |
+|---|---|---|
+| `enabled` | `true` | `false` makes a gateway without workers. |
+| `pipeline_seconds` | from the policy | Time between two passes of the pipeline. Without it, `settings.batch.window_minutes` of the policy counts. |
+| `idle_seconds` | 5 | The same, when that policy value is 0. |
+| `review_seconds` | 30 | Time between two passes of the merge bot. A gateway looks for merged changes in this interval. |
+| `upkeep_seconds` | 3600 | Time between two upkeep runs. |
+| `redteam_seconds` | 604800 | Time between two runs of the red team (7 days). |
+| `flush_seconds` | 10 | Time between two writes of the memory store to its file. |
+| `shutdown_seconds` | 25 | The longest time of a stop. Your supervisor must wait longer than that. |
+
+## `connect`
+
+Sources that bring events in: [connector-sdk.md](connector-sdk.md). Which WASM
+connectors are allowed is policy (`config/connectors.yaml` in the tree repository).
+
+| Field | Default | Meaning |
+|---|---|---|
+| `packages` | `packages` | The folder with the package files (`*.wasm`). |
+| `secrets.env_prefix` | `YGG_SECRET_` | The secret `NAME` of a connector is in the variable `<prefix>NAME`. |
+| `secrets.dir` | none | A folder with one file for each secret. It is asked first. |
+| `webhooks` | none | Sources that send to `/ingest/<source>`: `source`, `secret_env` (a list of one or two), `team`, `kind`, `people`, `max_body_bytes`, `max_events`, `window_seconds`. |
+| `folders` | none | Drop folders: `source`, `path`, `kind`, `team`, `people`, `settle_seconds`, `poll_seconds`, `max_file_bytes`, `max_events`, `on_success`, `charset`. |
+| `limits` | see the example | Limits for one call into a WASM connector: `fuel`, `timeout`, `memory_bytes`, `max_events`, `max_requests` and more. |
+| `runner` | see the example | How the connectors run: `max_parallel`, `max_batches`, `max_backoff`, `webhook_per_minute` and more. |
+| `allow_http_loopback` | `false` | Lets connectors use plain HTTP to this machine. For tests only. |
+
+[`crates/ygg-connect/connect.example.yaml`](../crates/ygg-connect/connect.example.yaml)
+shows every field.
+
+## `log`
+
+| Field | Default | Meaning |
+|---|---|---|
+| `format` | `text` | `text` or `json`. |
+| `level` | `info` | A filter, for example `info,ygg_engine=debug`. The variable `RUST_LOG` wins. |
+
+## Environment variables
+
+Besides the names that you choose for your secrets:
+
+| Variable | Meaning |
+|---|---|
+| `RUST_LOG` | the log filter |
+| `SSL_CERT_FILE` | a file with the certificate authorities to trust, for example your own |

@@ -3,7 +3,10 @@
 **Open-source, self-hosted organizational memory.**
 Every work decision — from meetings, chat, hallway talk, code and infra changes — becomes a reviewed *decision card* in a tree that any AI harness (Claude Code, Codex, Antigravity, …) can search through MCP.
 
-> Status: **design phase**. No runnable code yet. See [`docs/design-log.md`](docs/design-log.md).
+> Status: **first implementation, no stable release yet.** It runs, and it is
+> tested with real PostgreSQL, NATS, Gitea and Forgejo servers. It has not been
+> used in a real organization, and it has not been measured with real models.
+> What is built, what is tested and what is missing: [Status](docs/status.md).
 
 ---
 
@@ -15,15 +18,28 @@ Yggdrasil keeps that memory:
 - **Code / infra changes** → a card stores the *why* and links to the source.
 - **Non-code decisions** (vendor, hiring, pricing, process) → the card *is* the official record.
 
+## Try it
+
+You need Rust 1.97 and a C compiler. Nothing else: no database, no Docker, no model.
+
+```bash
+cargo run --release -p yggd -- dev
+claude mcp add --transport http yggdrasil http://127.0.0.1:7878/mcp
+```
+
+Then tell your AI tool: *"Log a decision for the payments team: we set the payment API timeout to 10 seconds, because slow calls blocked the queue."* A few seconds later ask it: *"Why is the payment API timeout 10 seconds?"*
+
+The [quickstart](docs/quickstart.md) explains what happens, and starts the full stack with Docker Compose.
+
 ## How it works
 
 ```
-WRITE:  meeting / chat / IDE → connector → MCP → pub-sub (AI workers) → local (Git + DB)
-READ:   IDE / agent → MCP → local (Git + DB)
+WRITE:  meeting / chat / IDE → connector or MCP → queue → AI workers → pull request → Git + DB
+READ:   IDE / agent → MCP → Git + DB
 ```
 
-- **Connectors** turn any service (meetings, chat, code hosting, tickets, docs) into one standard event format.
-- **Pub-sub AI workers** filter, merge related entries, split mixed ones, move the text to the DB and open a **pull request**.
+- **Connectors** turn any service (meetings, chat, code hosting, tickets, docs) into one standard event format. Third-party connectors run in a WebAssembly sandbox. In-house systems send a signed HTTP request or drop a file.
+- **AI workers** filter, split and merge entries, find duplicates and conflicts, move the text to the DB and open a **pull request**.
 - **Git** holds the tree, pointers, PRs, permissions and history. **PostgreSQL** holds the text.
 - **Escalation levels** (configurable per organization) decide how each PR is merged: by default AI only, with stronger multi-model checks for riskier changes. Human approval is optional.
 - **The tree** has 4–16 children per node, self-balancing. Find = search + tree walk, target < 1 s.
@@ -41,12 +57,19 @@ READ:   IDE / agent → MCP → local (Git + DB)
 
 ## Docs
 
-- [Design log](docs/design-log.md) — all decisions so far (AGREED / PROPOSED / OPEN)
-- [Connectors and community](docs/connectors.md) — connector format, registry safety
+| To | Read |
+|---|---|
+| try it | [Quickstart](docs/quickstart.md) |
+| run it | [Operations](docs/operations.md), [Configuration](docs/configuration.md), [Models](docs/models.md), [Security](docs/security.md) |
+| set your own rules | [Policy](docs/policy.md) |
+| connect a system | [Connector guide](docs/connector-sdk.md) |
+| use it from an AI tool | [MCP tools](docs/mcp-tools.md) |
+| understand it | [Architecture](docs/architecture.md), [Design log](docs/design-log.md), [Connector design](docs/connectors.md) |
+| see what is missing | [Status](docs/status.md) |
 
 ## Contributing
 
-Yggdrasil is in the design phase. Issues and discussion on the design are welcome. Connector, filter, model-adapter and language contributions will open once the core interfaces exist.
+Issues, ideas and pull requests are welcome: [CONTRIBUTING.md](CONTRIBUTING.md). Connectors, filters, model adapters and test cases in your language help most. Report security problems as [SECURITY.md](SECURITY.md) says.
 
 ## License
 

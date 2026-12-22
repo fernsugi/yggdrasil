@@ -1,6 +1,7 @@
 # Yggdrasil — Connectors and Community
 
 Status: DRAFT (design phase). Part of the [design log](design-log.md).
+How to write one: [connector-sdk.md](connector-sdk.md).
 
 ## 1. Goal — AGREED
 Organizations and industries use different services. Yggdrasil works with all of them through **plug-in connectors**. Every connector is a swappable slot.
