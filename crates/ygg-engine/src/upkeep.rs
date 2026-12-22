@@ -5,10 +5,12 @@
 use crate::ask;
 use crate::engine::{Engine, ns};
 use crate::keep::Lease;
+use crate::off_record::MERGED_DUPLICATE;
 use chrono::Duration as ChronoDuration;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::BTreeSet;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet};
 use ygg_core::Result;
 use ygg_core::card::{CardRecord, CardStatus};
 use ygg_core::ids::{NodeId, sha256_hex};
@@ -119,11 +121,10 @@ impl Engine {
             if card.pointer.hash != pointer.hash {
                 continue;
             }
-            let mut texts = Vec::new();
-            for key in card.content.source_keys() {
-                if let Some(e) = self.store.get_source(key).await?.and_then(|d| d.event) {
-                    texts.push(e.content);
-                }
+            let texts = self.source_texts(card.content.source_keys()).await?;
+            if texts.is_empty() {
+                // Taken off the record since. There is nothing to check it with.
+                continue;
             }
             checked += 1;
             let verdict = auditor.writer.verify(&card.content, &texts).await?;
@@ -531,9 +532,14 @@ impl Engine {
             steps += 1;
         }
 
-        // Summaries of nodes whose content changed enough.
+        // Summaries of nodes whose content changed enough. The deepest first,
+        // because the summary of a node is made from those below it.
         let mut refreshed = 0usize;
-        for (key, count) in self.store.kv_list(ns::DIRTY).await? {
+        let mut renewed: BTreeMap<NodeId, NodeMeta> = BTreeMap::new();
+        let mut empty: BTreeSet<NodeId> = BTreeSet::new();
+        let mut dirty = self.store.kv_list(ns::DIRTY).await?;
+        dirty.sort_by_key(|(key, _)| Reverse(NodeId::parse(key).map_or(0, |id| l.tree.depth(&id))));
+        for (key, count) in dirty {
             if refreshed >= MAX_SUMMARY_STEPS {
                 break;
             }
@@ -571,12 +577,17 @@ impl Engine {
                 l.tree
                     .child_nodes(Some(&id))
                     .into_iter()
+                    .filter(|c| !empty.contains(&c.id))
+                    .map(|c| renewed.get(&c.id).unwrap_or(c))
                     .map(|c| Brief {
                         title: c.title.clone(),
                         summary: c.summary.clone(),
                     })
                     .collect()
             };
+            if briefs.is_empty() {
+                empty.insert(id.clone());
+            }
             let changes = count.as_u64().unwrap_or(0) as usize;
             if briefs.is_empty() || changes < (briefs.len() / 4).max(2) {
                 continue;
@@ -591,9 +602,9 @@ impl Engine {
                 let mut next = node.clone();
                 next.title = brief.title;
                 next.summary = brief.summary;
-                ops.push(Op::PutNode {
-                    node: next.normalized(t.summary_max_tokens)?,
-                });
+                let next = next.normalized(t.summary_max_tokens)?;
+                renewed.insert(id.clone(), next.clone());
+                ops.push(Op::PutNode { node: next });
                 notes.push(format!("Refreshed the summary of `{id}` ({}).", node.title));
                 refreshed += 1;
             }
@@ -840,7 +851,7 @@ impl Engine {
                     let mut p = dup.pointer.clone();
                     p.status = CardStatus::Superseded;
                     p.superseded_by = Some(keep.content.id.clone());
-                    p.note = Some("merged-duplicate".into());
+                    p.note = Some(MERGED_DUPLICATE.into());
                     ops.push(Op::PutCard {
                         node: dup.node.clone(),
                         pointer: p,

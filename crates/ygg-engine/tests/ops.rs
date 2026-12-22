@@ -828,53 +828,6 @@ async fn a_clash_that_stops_half_way_processes_its_events_again() {
 }
 
 #[tokio::test]
-async fn off_the_record_works_before_and_after_processing() {
-    let w = World::new().await;
-    // Before the pipeline ran: an admin marks it, the event is dropped.
-    w.say("google-meet", "rec-1", "payments", TIMEOUT).await;
-    assert!(matches!(
-        w.engine
-            .off_the_record(&reader(), "google-meet", "rec-1")
-            .await,
-        Err(Error::Denied(_))
-    ));
-    w.engine
-        .off_the_record(&World::admin(), "google-meet", "rec-1")
-        .await
-        .unwrap();
-    let (p, _) = w.cycle().await;
-    assert_eq!((p.dropped, p.carded), (1, 0));
-    assert!(
-        w.store
-            .get_source("google-meet:rec-1")
-            .await
-            .unwrap()
-            .unwrap()
-            .event
-            .is_none()
-    );
-
-    // After a card exists: a participant asks, the card gets a deletion request.
-    w.say(
-        "google-meet",
-        "rec-2",
-        "payments",
-        "We decided to use blue-green deploys for the API services.",
-    )
-    .await;
-    w.settle().await;
-    assert_eq!(w.store.card_count().await.unwrap(), 1);
-    let msg = w
-        .engine
-        .off_the_record(&Actor::member("emp-2"), "google-meet", "rec-2")
-        .await
-        .unwrap();
-    assert!(msg.contains("deletion pull requests"), "{msg}");
-    w.settle().await;
-    assert_eq!(w.store.card_count().await.unwrap(), 0);
-}
-
-#[tokio::test]
 async fn proposals_that_nobody_decides_expire() {
     let w = World::new().await;
     w.say(

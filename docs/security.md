@@ -73,16 +73,43 @@ self-hosted models sends nothing out.
 
 ## Deletion
 
-A deletion request opens a pull request. When it merges, Yggdrasil deletes:
+There are two ways to remove text.
 
-- the text of the card, in all versions
+**`request_deletion`** is for one card. The people on the card, its owner and the
+admins can ask. It opens a pull request. When it merges, Yggdrasil deletes:
+
+- the text of the card, in all versions, and of duplicates that were merged into it
 - the text of its source, if no other card needs it
 - the text in the old pull request descriptions
 
+**`off_the_record`** is for one event, for example a meeting or a thread. The
+people of the event and the admins can ask, also before the event arrives. Then
+it is as if the event never came:
+
+- An event that arrives later is dropped. Nothing of it is stored.
+- The text of an event that is on record is deleted at once. So is what is held.
+- Cards that came from it leave open pull requests.
+- Merged cards that came from it are deleted through a pull request. What another
+  event said about them gives a new card. A decision that such a card replaced
+  counts again.
+- A card that came from another event stays. It loses only the links and the
+  people that this event gave it.
+
+When a reviewer or a person refuses that pull request, the merged cards stay. The
+text of the event does not come back. Asking again opens a new pull request.
+
 The card id and a marker without text stay in Git, so the history is still complete.
 
-Two places can keep an old text, and you must clean them yourself: your backups,
-and the edit history of pull request descriptions (Gitea and GitHub keep one).
+Some places can keep an old text, and you must clean them yourself:
+
+- your backups
+- the edit history of pull request descriptions (Gitea and GitHub keep one)
+- comments on pull requests, and the audit log: a reviewer can quote a few words
+- the Git history of the tree nodes. A summary can name the topic of a card. The
+  next upkeep writes new summaries, but the history keeps the old ones.
+
+The same text can come from two tools, for example from a meeting tool and from a
+chat. These are two events. Take both off the record.
 
 ## Emergency stop
 

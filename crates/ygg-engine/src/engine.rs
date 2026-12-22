@@ -146,6 +146,8 @@ pub(crate) mod ns {
     pub const ASKED: &str = "asked";
     pub const AGAIN: &str = "again";
     pub const VOTES: &str = "votes";
+    pub const OTR_ASKED: &str = "otr.asked";
+    pub const OTR_TODO: &str = "otr.todo";
 }
 
 /// The default top level of a new tree. Organizations replace it.
@@ -505,6 +507,17 @@ impl Engine {
             .store
             .kv_put(ns::DIRTY, node.as_str(), json!(n + 1))
             .await;
+    }
+
+    /// The summaries of a node and of all nodes above it can tell about a card
+    /// that is deleted now. The next upkeep writes them again.
+    pub(crate) async fn renew_summaries(&self, node: &NodeId) -> Result<()> {
+        for above in self.loaded().tree.path(node) {
+            self.store
+                .kv_put(ns::DIRTY, above.id.as_str(), json!(u32::MAX))
+                .await?;
+        }
+        Ok(())
     }
 
     /// Rebuild the loaded tree from the store. Reads the policy from the

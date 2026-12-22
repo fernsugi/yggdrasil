@@ -6,48 +6,12 @@ mod common;
 use chrono::Duration as ChronoDuration;
 use common::*;
 use std::sync::atomic::Ordering;
+use ygg_core::Error;
 use ygg_core::card::CardStatus;
 use ygg_core::event::Event;
-use ygg_core::policy;
-use ygg_core::ports::{Forge, Merged, NewPr, PrState, Queue, SourceDoc, SourceOutcome, Store};
+use ygg_core::ports::{Forge, Merged, NewPr, PrState, Queue, SourceOutcome, Store};
 use ygg_core::repo::{CardsFile, FileChange};
-use ygg_core::{CardId, Error};
-use ygg_engine::{Actor, FindOptions};
-
-const TIMEOUT: &str = "We decided to set the payment API timeout to 10s because slow calls blocked the queue in the outage.";
-const NEWER: &str =
-    "We decided to change the payment API timeout to 15s because 10s broke large refunds.";
-const CANARY: &str =
-    "We decided to deploy the API gateway service with canary releases because of the outage.";
-
-fn reader() -> Actor {
-    Actor::member("emp-9")
-}
-fn lead() -> Actor {
-    Actor::member("emp-5").with_groups(["leads"])
-}
-
-/// Every change waits for a person.
-fn with_leads() -> Setup {
-    let levels = policy::default_file("levels").unwrap().replace(
-        "L0: { approve: ai }",
-        "L0: { approve: [\"ai:main\", \"human:leads\"] }",
-    );
-    Setup::default().levels(&levels)
-}
-
-async fn doc(w: &World, key: &str) -> SourceDoc {
-    let doc = w.store.get_source(key).await.unwrap();
-    doc.unwrap_or_else(|| panic!("{key} is not on record"))
-}
-
-/// The cards and the pull request of an event.
-async fn carded(w: &World, key: &str) -> (Vec<CardId>, Option<String>) {
-    match doc(w, key).await.outcome {
-        SourceOutcome::Carded { cards, pr } => (cards, pr),
-        other => panic!("{key}: {other:?}"),
-    }
-}
+use ygg_engine::FindOptions;
 
 /// The only card about this topic: its sources.
 async fn sources_of(w: &World, topic: &str) -> Vec<String> {
@@ -61,13 +25,6 @@ async fn sources_of(w: &World, topic: &str) -> Vec<String> {
         .collect();
     out.sort();
     out
-}
-
-/// The queue delivers a message again that was never acknowledged.
-async fn deliver_again(w: &World, event: &Event) {
-    let payload = serde_json::to_vec(event).unwrap();
-    let subject = format!("ygg.events.{}", event.team_or_default());
-    w.queue.publish(&subject, &payload, None).await.unwrap();
 }
 
 /// A person changes the only card of the main branch in the forge, so that a

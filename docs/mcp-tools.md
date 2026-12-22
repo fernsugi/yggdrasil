@@ -141,7 +141,7 @@ Add a comment to a pull request.
 
 ### `off_the_record`
 
-Take an event (a meeting, a thread) off the record. You must be a participant of it. Cards that came from it get a deletion request.
+Take an event (a meeting, a thread) that you were part of off the record. You can ask before it arrives, while it is processed and later. Its text is deleted at once. Merged cards that came from it are deleted through a pull request. A card that came from another source stays, without this one.
 
 | Argument | Type | Meaning |
 |---|---|---|

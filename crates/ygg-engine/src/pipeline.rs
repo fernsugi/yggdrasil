@@ -23,14 +23,14 @@ use ygg_core::card::{
 };
 use ygg_core::event::{Event, HintAction, Link};
 use ygg_core::ids::{CardId, ContentHash, NodeId, sha256_hex};
-use ygg_core::math::{cosine, line_diff};
+use ygg_core::math::cosine;
 use ygg_core::policy::AutoF32;
 use ygg_core::ports::{
     Delivery, Hold, HoldReason, NewPr, Notice, PrKind, PrRecord, PrState, Relation, SearchScope,
     SourceDoc, SourceOutcome,
 };
-use ygg_core::repo::{Op, Workspace};
-use ygg_core::text::{detect_lang, truncate_chars};
+use ygg_core::repo::{Op, PrDiff, Workspace};
+use ygg_core::text::detect_lang;
 use ygg_core::{Error, Result};
 
 /// Failures of an event itself, after which its owner gets it.
@@ -120,7 +120,6 @@ struct Plan {
     ops: Vec<Op>,
     staged: Vec<ContentHash>,
     planned: BTreeMap<CardId, Planned>,
-    sections: Vec<String>,
     cards: Vec<CardId>,
     new: usize,
     updated: usize,
@@ -133,7 +132,6 @@ impl Plan {
         self.ops.extend(other.ops);
         self.staged.extend(other.staged);
         self.planned.extend(other.planned);
-        self.sections.extend(other.sections);
         self.new += other.new;
         self.updated += other.updated;
         self.linked += other.linked;
@@ -165,6 +163,8 @@ enum Read {
     Later,
     /// The same event was here before.
     Seen,
+    /// This person took it off the record.
+    OffRecord(String),
     /// It is in this open pull request already, but not on record.
     Carried(Arc<PrRecord>),
     /// It must wait, and why.
@@ -206,6 +206,7 @@ impl Batch {
 
 enum Outcome {
     Skipped,
+    OffRecord(String),
     SameAs(String),
     Dropped(String),
     Held(String),
@@ -413,6 +414,9 @@ impl Engine {
     async fn read_event(&self, pass: &Pass, event: &Event) -> Result<Read> {
         let l = &pass.loaded;
         let key = event.key();
+        if let Some(by) = self.off_record(event).await? {
+            return Ok(Read::OffRecord(by));
+        }
 
         // Check 1: the same event again (a retry or a resent webhook).
         if let Some(doc) = self.store.get_source(&key).await?
@@ -422,9 +426,6 @@ impl Engine {
         }
         if let Some(record) = pass.carried.get(&key) {
             return Ok(Read::Carried(record.clone()));
-        }
-        if self.store.kv_get(ns::OTR, &key).await?.is_some() {
-            return Ok(Read::Drop("off the record".into()));
         }
 
         // Check 2: the same text from another tool.
@@ -540,11 +541,11 @@ impl Engine {
         event: &Event,
         read: Read,
     ) -> Result<(Outcome, Plan)> {
-        const SAME_TEXT: &str = "same text from another source";
         let mut plan = Plan::default();
         let outcome = match read {
             Read::Later => return Err(Error::internal("an event was not read")),
             Read::Seen => Outcome::Skipped,
+            Read::OffRecord(by) => Outcome::OffRecord(by),
             Read::Carried(record) => {
                 Outcome::Carried(record.id.clone(), self.cards_from(&record, event).await?)
             }
@@ -557,7 +558,7 @@ impl Engine {
             Read::Twin(key, cards) => {
                 for id in &cards {
                     if let Some(cur) = self.current(batch, &plan, id).await? {
-                        self.plan_link(&mut plan, &cur, event, SAME_TEXT).await?;
+                        self.plan_link(&mut plan, &cur, event).await?;
                     }
                 }
                 Outcome::SameAs(key)
@@ -566,7 +567,7 @@ impl Engine {
                 if let SourceOutcome::Carded { cards, pr } = &orig.outcome {
                     for id in cards {
                         if let Some(cur) = self.current(batch, &plan, id).await? {
-                            self.plan_link(&mut plan, &cur, event, SAME_TEXT).await?;
+                            self.plan_link(&mut plan, &cur, event).await?;
                         } else if let Some(pr) = pr
                             && self.is_open(pr).await?
                         {
@@ -587,8 +588,7 @@ impl Engine {
                     .current(batch, &plan, &id)
                     .await?
                     .ok_or_else(|| Error::not_found(format!("card {id}")))?;
-                self.plan_link(&mut plan, &cur, event, "confirmed by a participant")
-                    .await?;
+                self.plan_link(&mut plan, &cur, event).await?;
                 Outcome::Carded(vec![id])
             }
             Read::Drafts(drafts) if drafts.is_empty() => Outcome::Empty,
@@ -776,8 +776,14 @@ impl Engine {
         if waiting.is_empty() {
             return;
         }
-        // The emergency stop can come while the models read.
-        if self.flag("stop.ingest").await.unwrap_or(true) {
+        // The emergency stop can come while the models read. An event can also
+        // be taken off the record then: plan the others again without it.
+        if self.flag("stop.ingest").await.unwrap_or(true)
+            || self.any_off_record(&waiting).await.unwrap_or(true)
+        {
+            if let Err(e) = self.discard(&plan.staged, None).await {
+                self.note_error("pipeline.discard", &team, &e).await;
+            }
             report.deferred += waiting.len();
             for (item, _) in &waiting {
                 work.nack(&item.delivery, PUT_BACK).await;
@@ -798,11 +804,7 @@ impl Engine {
             "[{team}] {} new, {} updated, {} linked, {} in conflict",
             plan.new, plan.updated, plan.linked, plan.conflicts
         );
-        let body = format!(
-            "Batch of {} events for team `{team}`.\n\nGit shows only content hashes. The text below comes from the content store.\n\n{}",
-            keys.len(),
-            plan.sections.join("\n\n")
-        );
+        let about = format!("Batch of {} events for team `{team}`.", keys.len());
         let seed = format!("{team}\n{}", keys.join("\n"));
         let opened = self
             .open_change(
@@ -810,7 +812,7 @@ impl Engine {
                 Some(&team),
                 author.as_deref(),
                 title,
-                body,
+                about,
                 plan.ops,
                 plan.staged,
                 keys,
@@ -837,6 +839,15 @@ impl Engine {
         }
     }
 
+    async fn any_off_record(&self, waiting: &[(Item, Outcome)]) -> Result<bool> {
+        for (item, _) in waiting {
+            if self.off_record(&item.event).await?.is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Record what became of an event, then acknowledge it.
     async fn record(
         &self,
@@ -855,6 +866,16 @@ impl Engine {
             }
             Outcome::Deferred(_) => {
                 work.nack(&item.delivery, PUT_BACK).await;
+                return;
+            }
+            Outcome::OffRecord(by) => {
+                match self.take_off_record(&event.key(), &by, Some(event)).await {
+                    Ok(_) => {
+                        report.dropped += 1;
+                        work.ack(&item.delivery).await;
+                    }
+                    Err(e) => self.not_recorded(item, &e, work, report).await,
+                }
                 return;
             }
             Outcome::SameAs(key) => (&mut report.skipped, SourceOutcome::SameAs { key }, false),
@@ -889,18 +910,35 @@ impl Engine {
             outcome,
             at: self.now(),
         };
-        match self.store.put_source(doc).await {
+        let recorded = async {
+            self.store.put_source(doc).await?;
+            // The request to take it off the record can have come just now.
+            if let Some(by) = self.off_record(event).await? {
+                self.take_off_record(&event.key(), &by, Some(event)).await?;
+            }
+            Ok(())
+        };
+        match recorded.await {
             Ok(()) => {
                 *counter += 1;
                 work.ack(&item.delivery).await;
             }
-            Err(e) => {
-                report.failed += 1;
-                self.note_error("pipeline.record_source", &event.key(), &e)
-                    .await;
-                work.nack(&item.delivery, Duration::from_secs(15)).await;
-            }
+            Err(e) => self.not_recorded(item, &e, work, report).await,
         }
+    }
+
+    /// The store did not take the record of an event. It comes again soon.
+    async fn not_recorded(
+        &self,
+        item: &Item,
+        e: &Error,
+        work: &InWork,
+        report: &mut PipelineReport,
+    ) {
+        report.failed += 1;
+        self.note_error("pipeline.record_source", &item.event.key(), e)
+            .await;
+        work.nack(&item.delivery, Duration::from_secs(15)).await;
     }
 
     /// The confidential filter. Gives a detail text when the event must be held.
@@ -1004,13 +1042,7 @@ impl Engine {
     }
 
     /// Add the links and people of an event to an existing card (no new card).
-    async fn plan_link(
-        &self,
-        plan: &mut Plan,
-        cur: &Planned,
-        event: &Event,
-        why: &str,
-    ) -> Result<()> {
+    async fn plan_link(&self, plan: &mut Plan, cur: &Planned, event: &Event) -> Result<()> {
         let mut content = cur.content.clone();
         content.links.extend(event.links.iter().cloned());
         let confirm = event
@@ -1043,12 +1075,6 @@ impl Engine {
             .unwrap_or_default();
         let mut pointer = cur.pointer.clone();
         pointer.hash = self.stage(plan, &content, embedding).await?;
-        plan.sections.push(format!(
-            "### Linked: `{}` {}\nFrom `{}` ({why}).",
-            content.id,
-            content.title,
-            event.key()
-        ));
         plan.ops.push(Op::PutCard {
             node: cur.node.clone(),
             pointer: pointer.clone(),
@@ -1133,30 +1159,6 @@ impl Engine {
             event.time.date_naive()
                 + ChronoDuration::days(i64::from(l.policy.settings.proposed.review_days))
         });
-        let source_line = |c: &CardContent| {
-            c.links
-                .iter()
-                .map(|l| format!("{}: {}", l.kind, l.target))
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
-        let describe = |c: &CardContent, status: CardStatus| {
-            format!(
-                "- **what:** {}\n- **why:** {}\n- status: {} · kind: {} · owner: {} · lang: {}\n- sources: {}",
-                truncate_chars(&c.what, 1500),
-                if c.why.is_empty() {
-                    "(not given)".to_string()
-                } else {
-                    truncate_chars(&c.why, 800)
-                },
-                status.as_str(),
-                c.kind.as_str(),
-                c.owner,
-                c.lang,
-                source_line(c)
-            )
-        };
-
         match related {
             Related::Defer(why) => return Ok(Some(why)),
             Related::Duplicate(of) => {
@@ -1164,8 +1166,7 @@ impl Engine {
                     .current(batch, plan, &of)
                     .await?
                     .ok_or_else(|| Error::Conflict(format!("card {of} vanished")))?;
-                self.plan_link(plan, &cur, event, "the same decision again")
-                    .await?;
+                self.plan_link(plan, &cur, event).await?;
             }
             Related::New => {
                 let node = self.place(&l.tree, &content.search_text()).await?;
@@ -1177,13 +1178,6 @@ impl Engine {
                 let hash = self.stage(plan, &content, embedding).await?;
                 let mut pointer = Pointer::new(content.id.clone(), hash, status);
                 pointer.review_by = review_by;
-                let path = l.tree.path_titles(&node).join(" / ");
-                plan.sections.push(format!(
-                    "### New: {} (`{}`) → {path}\n{}",
-                    content.title,
-                    content.id,
-                    describe(&content, status)
-                ));
                 plan.ops.push(Op::PutCard {
                     node: node.clone(),
                     pointer: pointer.clone(),
@@ -1210,13 +1204,6 @@ impl Engine {
                     let mut pointer = Pointer::new(content.id.clone(), hash, CardStatus::Proposed);
                     pointer.review_by = review_by;
                     pointer.see_also = vec![of.clone()];
-                    plan.sections.push(format!(
-                        "### Proposed change: {} (`{}`) to `{of}` {}\n{}",
-                        content.title,
-                        content.id,
-                        cur.content.title,
-                        describe(&content, CardStatus::Proposed)
-                    ));
                     plan.ops.push(Op::PutCard {
                         node: cur.node.clone(),
                         pointer: pointer.clone(),
@@ -1236,13 +1223,6 @@ impl Engine {
                     let mut old = cur.pointer.clone();
                     old.status = CardStatus::Superseded;
                     old.superseded_by = Some(content.id.clone());
-                    plan.sections.push(format!(
-                        "### Update: {} (`{}`) supersedes `{of}`\n```diff\n{}```\n{}",
-                        content.title,
-                        content.id,
-                        line_diff(&cur.content.what, &content.what),
-                        describe(&content, CardStatus::Active)
-                    ));
                     plan.ops.push(Op::PutCard {
                         node: cur.node.clone(),
                         pointer: pointer.clone(),
@@ -1286,13 +1266,8 @@ impl Engine {
                 } else {
                     pointer.conflicts_with = with.clone();
                 }
-                let mut titles = Vec::new();
                 for other_id in &with {
-                    let Some(other) = self.current(batch, plan, other_id).await? else {
-                        continue;
-                    };
-                    titles.push(format!("`{other_id}` {}", other.content.title));
-                    if !proposed {
+                    if !proposed && let Some(other) = self.current(batch, plan, other_id).await? {
                         // Never pick a winner. Keep both sides and mark both.
                         let mut p = other.pointer.clone();
                         p.status = CardStatus::Conflict;
@@ -1313,13 +1288,6 @@ impl Engine {
                         );
                     }
                 }
-                plan.sections.push(format!(
-                    "### Conflict: {} (`{}`) disagrees with {}\nBoth sides are kept.\n{}",
-                    content.title,
-                    content.id,
-                    titles.join(", "),
-                    describe(&content, status)
-                ));
                 plan.ops.push(Op::PutCard {
                     node: node.clone(),
                     pointer: pointer.clone(),
@@ -1468,24 +1436,27 @@ impl Engine {
         }
     }
 
-    /// Open a pull request for a list of operations and record it.
+    /// Open a pull request for a list of operations and record it. `about`
+    /// starts its description; the text of the changed cards follows.
     pub(crate) async fn open_change(
         &self,
         kind: PrKind,
         team: Option<&str>,
         author: Option<&str>,
         title: String,
-        body: String,
+        about: String,
         ops: Vec<Op>,
         staged: Vec<ContentHash>,
-        sources: Vec<String>,
+        mut sources: Vec<String>,
         seed: &str,
         flags: BTreeSet<String>,
     ) -> Result<PrRecord> {
         let l = self.loaded();
         let mut ws = Workspace::new(l.tree.clone());
+        let mut before = BTreeMap::new();
         for path in Workspace::needed_paths(&l.tree, &ops) {
             let content = self.forge.read(&l.head, &path).await?;
+            before.extend(content.clone().map(|c| (path.clone(), c)));
             ws.load(path, content);
         }
         ws.apply_all(&ops)?;
@@ -1493,6 +1464,16 @@ impl Engine {
         if changes.is_empty() {
             return Err(Error::invalid("the change has no effect"));
         }
+        self.add_deleted_sources(&mut sources, &ops).await?;
+        let mut after = before.clone();
+        for change in &changes {
+            match &change.content {
+                Some(content) => after.insert(change.path.clone(), content.clone()),
+                None => after.remove(&change.path),
+            };
+        }
+        let diff = PrDiff::from_files(&before, &after);
+        let body = self.body(&about, ws.tree(), &diff).await?;
         let branch = branch_of(kind, seed);
         let new = |branch: String| NewPr {
             branch,

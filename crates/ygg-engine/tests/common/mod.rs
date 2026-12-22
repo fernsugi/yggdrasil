@@ -12,10 +12,12 @@ use std::time::Duration;
 use tokio::sync::Semaphore;
 use ygg_core::card::{CardContent, Draft};
 use ygg_core::event::{Event, EventKind, Hints};
-use ygg_core::ids::NodeId;
+use ygg_core::ids::{CardId, NodeId};
+use ygg_core::policy;
 use ygg_core::ports::{
     Answer, Brief, Comparison, Decider, Delivery, Embedder, Forge, ManualClock, Merged, NewPr,
-    Notice, Notifier, PrInfo, Question, Queue, Relation, Verdict, Writer,
+    Notice, Notifier, PrInfo, Question, Queue, Relation, SourceDoc, SourceOutcome, Store, Verdict,
+    Writer,
 };
 use ygg_core::repo::FileChange;
 use ygg_core::tree::NodeMeta;
@@ -25,6 +27,48 @@ use ygg_forge::LocalForge;
 use ygg_models::{BaselineDecider, BaselineWriter, HashEmbedder};
 use ygg_queue::EmbeddedQueue;
 use ygg_store::MemoryStore;
+
+pub const TIMEOUT: &str = "We decided to set the payment API timeout to 10s because slow calls blocked the queue in the outage.";
+pub const NEWER: &str =
+    "We decided to change the payment API timeout to 15s because 10s broke large refunds.";
+pub const CANARY: &str =
+    "We decided to deploy the API gateway service with canary releases because of the outage.";
+
+pub fn reader() -> Actor {
+    Actor::member("emp-9")
+}
+pub fn lead() -> Actor {
+    Actor::member("emp-5").with_groups(["leads"])
+}
+
+/// Every change waits for a person.
+pub fn with_leads() -> Setup {
+    let levels = policy::default_file("levels").unwrap().replace(
+        "L0: { approve: ai }",
+        "L0: { approve: [\"ai:main\", \"human:leads\"] }",
+    );
+    Setup::default().levels(&levels)
+}
+
+pub async fn doc(w: &World, key: &str) -> SourceDoc {
+    let doc = w.store.get_source(key).await.unwrap();
+    doc.unwrap_or_else(|| panic!("{key} is not on record"))
+}
+
+/// The cards and the pull request of an event.
+pub async fn carded(w: &World, key: &str) -> (Vec<CardId>, Option<String>) {
+    match doc(w, key).await.outcome {
+        SourceOutcome::Carded { cards, pr } => (cards, pr),
+        other => panic!("{key}: {other:?}"),
+    }
+}
+
+/// The queue delivers a message again that was never acknowledged.
+pub async fn deliver_again(w: &World, event: &Event) {
+    let payload = serde_json::to_vec(event).unwrap();
+    let subject = format!("ygg.events.{}", event.team_or_default());
+    w.queue.publish(&subject, &payload, None).await.unwrap();
+}
 
 /// Collects notices, so tests can check who was told what.
 #[derive(Default)]
@@ -436,7 +480,8 @@ impl World {
         let clock = Arc::new(ManualClock::new(
             Utc.with_ymd_and_hms(2026, 12, 10, 9, 0, 0).unwrap(),
         ));
-        let store = Arc::new(MemoryStore::new(clock.clone()));
+        let store = MemoryStore::open(dir.path().join("store.json"), clock.clone());
+        let store = Arc::new(store.unwrap());
         let queue = Arc::new(match setup.redelivery {
             Some(d) => EmbeddedQueue::open(dir.path().join("queue"), d).unwrap(),
             None => EmbeddedQueue::in_memory(),
@@ -602,6 +647,17 @@ impl World {
         panic!("the system did not settle in 12 rounds");
     }
 
+    /// Everything that the store and the pull requests hold now, as text.
+    pub async fn everything(&self) -> String {
+        self.store.flush().unwrap();
+        let mut out = std::fs::read_to_string(self._dir.path().join("store.json")).unwrap();
+        for record in self.store.list_prs(false).await.unwrap() {
+            out.push_str(&self.forge.body(&record.id).unwrap());
+            out.push_str(&self.forge.comments(&record.id).join("\n"));
+        }
+        out
+    }
+
     /// Let delayed queue messages become visible again.
     pub async fn redeliver(&self) {
         tokio::time::pause();
@@ -735,7 +791,13 @@ impl Writer for SlowWriter {
         children: &[Brief],
         max_tokens: usize,
     ) -> Result<Brief> {
-        BaselineWriter.summarize(title, children, max_tokens).await
+        // It tells everything that it reads.
+        let all = children.iter().map(|c| Brief {
+            title: format!("{} {}", c.title, c.summary),
+            summary: String::new(),
+        });
+        let all: Vec<Brief> = all.collect();
+        BaselineWriter.summarize(title, &all, max_tokens).await
     }
     async fn review_change(&self, _: &str) -> Result<Verdict> {
         Ok(Verdict::ok())

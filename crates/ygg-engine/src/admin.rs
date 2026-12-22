@@ -5,6 +5,7 @@
 
 use crate::actor::{Actor, Scope};
 use crate::engine::{Engine, ns};
+use crate::off_record::put_all;
 use crate::votes::add_votes;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -212,7 +213,6 @@ impl Engine {
                 let l = self.loaded();
                 let mut ops = Vec::new();
                 let mut staged = Vec::new();
-                let mut lines = Vec::new();
                 for content in &hold.cards {
                     let embedding = self
                         .models
@@ -232,21 +232,15 @@ impl Engine {
                         ),
                     });
                     staged.push(version.hash.clone());
-                    lines.push(format!(
-                        "### {} (`{}`)\n- **what:** {}\n- **why:** {}",
-                        content.title, content.id, content.what, content.why
-                    ));
                     self.store.put_version(version).await?;
                 }
                 let title = format!(
                     "Release {} cards that were held as not verified",
                     hold.cards.len()
                 );
-                let body = format!(
-                    "Released by `{}`: {reason}\n\nReviewer finding: {}\n\n{}",
-                    actor.id,
-                    hold.detail,
-                    lines.join("\n\n")
+                let about = format!(
+                    "Released by `{}`: {reason}\n\nReviewer finding: {}",
+                    actor.id, hold.detail
                 );
                 let pr = self
                     .open_change(
@@ -254,7 +248,7 @@ impl Engine {
                         Some(&hold.team),
                         Some(&actor.id),
                         title,
-                        body,
+                        about,
                         ops,
                         staged,
                         vec![],
@@ -463,54 +457,58 @@ impl Engine {
         Ok(pr.id)
     }
 
-    /// Change the state of cards through a pull request.
-    async fn propose_pointers(
+    /// Change the state of a card through a pull request.
+    async fn propose_state(
         &self,
         actor: &Actor,
-        kind: PrKind,
         title: String,
-        body: String,
-        changes: Vec<(CardId, Box<dyn Fn(&mut Pointer) + Send>)>,
+        about: String,
+        card: &CardId,
+        change: impl FnOnce(&mut Pointer),
     ) -> Result<String> {
-        let mut ops = Vec::new();
-        for (id, change) in changes {
-            let card = self
-                .store
-                .get_card(&id)
-                .await?
-                .ok_or_else(|| Error::not_found(format!("card {id}")))?;
-            let mut p = card.pointer.clone();
-            change(&mut p);
-            if p != card.pointer {
-                ops.push(Op::PutCard {
-                    node: card.node,
-                    pointer: p,
-                });
-            }
+        let card = self
+            .store
+            .get_card(card)
+            .await?
+            .ok_or_else(|| Error::not_found(format!("card {card}")))?;
+        let mut pointer = card.pointer.clone();
+        change(&mut pointer);
+        if pointer == card.pointer {
+            return Err(Error::invalid("the card already has this state"));
         }
-        if ops.is_empty() {
-            return Err(Error::invalid("the cards already have this state"));
-        }
+        let node = card.node;
+        self.propose_ops(actor, title, about, vec![Op::PutCard { node, pointer }])
+            .await
+    }
+
+    async fn propose_ops(
+        &self,
+        actor: &Actor,
+        title: String,
+        about: String,
+        ops: Vec<Op>,
+    ) -> Result<String> {
         let seed = format!("pointers:{}", sha256_hex(serde_json::to_vec(&ops)?));
-        Ok(self
+        let pr = self
             .open_change(
-                kind,
+                PrKind::Admin,
                 None,
                 Some(&actor.id),
                 title,
-                body,
+                about,
                 ops,
                 vec![],
                 vec![],
                 &seed,
                 BTreeSet::new(),
             )
-            .await?
-            .id)
+            .await?;
+        Ok(pr.id)
     }
 
     /// Ask for the deletion of a card (for example for a privacy request).
     /// The text is removed from the content store when the pull request merges.
+    /// Duplicates that were merged into the card go with it.
     pub async fn request_deletion(
         &self,
         actor: &Actor,
@@ -528,24 +526,17 @@ impl Engine {
             Self::owner_or_admin(actor, &record.content.owner)?;
         }
         let title = format!("Delete card `{card}`");
-        let body = format!(
+        let about = format!(
             "Deletion asked for by `{}`: {reason}\n\nWhen this merges, the content store deletes all text of the card. Git keeps only its id.",
             actor.id
         );
+        // A decision that this card replaced does not come back: it is old.
+        let tied = record.pointer.conflicts_with.iter().cloned().collect();
+        let mut cards = self.duplicates_in(&record).await?;
+        cards.push(record);
+        let pointers = self.deletions(&cards, tied, "deletion-request").await?;
         let pr = self
-            .propose_pointers(
-                actor,
-                PrKind::Admin,
-                title,
-                body,
-                vec![(
-                    card.clone(),
-                    Box::new(|p: &mut Pointer| {
-                        p.deleted = true;
-                        p.note = Some("deletion-request".into());
-                    }),
-                )],
-            )
+            .propose_ops(actor, title, about, put_all(pointers))
             .await?;
         self.audit(
             &actor.id,
@@ -564,24 +555,15 @@ impl Engine {
         }
         self.store.set_hidden(card, true).await?;
         let title = format!("Quarantine card `{card}`");
-        let body = format!(
+        let about = format!(
             "Quarantined by `{}`: {reason}\n\nThe card is already hidden from find.",
             actor.id
         );
         let pr = self
-            .propose_pointers(
-                actor,
-                PrKind::Admin,
-                title,
-                body,
-                vec![(
-                    card.clone(),
-                    Box::new(|p: &mut Pointer| {
-                        p.status = CardStatus::Quarantined;
-                        p.note = Some("quarantined".into());
-                    }),
-                )],
-            )
+            .propose_state(actor, title, about, card, |p| {
+                p.status = CardStatus::Quarantined;
+                p.note = Some("quarantined".into());
+            })
             .await?;
         self.audit(
             &actor.id,
@@ -608,21 +590,12 @@ impl Engine {
             .ok_or_else(|| Error::not_found(format!("card {card}")))?;
         Self::owner_or_admin(actor, &record.content.owner)?;
         let title = format!("Release card `{card}` from quarantine");
-        let body = format!("Checked and released by `{}`: {reason}", actor.id);
+        let about = format!("Checked and released by `{}`: {reason}", actor.id);
         let pr = self
-            .propose_pointers(
-                actor,
-                PrKind::Admin,
-                title,
-                body,
-                vec![(
-                    card.clone(),
-                    Box::new(|p: &mut Pointer| {
-                        p.status = CardStatus::Active;
-                        p.note = None;
-                    }),
-                )],
-            )
+            .propose_state(actor, title, about, card, |p| {
+                p.status = CardStatus::Active;
+                p.note = None;
+            })
             .await?;
         self.audit(
             &actor.id,
@@ -675,88 +648,6 @@ impl Engine {
             })
             .await;
         Ok(())
-    }
-
-    /// Take an event off the record. A participant can do this for an event
-    /// they were part of. Cards that came from it get a deletion request.
-    pub async fn off_the_record(&self, actor: &Actor, source: &str, id: &str) -> Result<String> {
-        actor.require(Scope::Write)?;
-        let key = format!("{source}:{id}");
-        let doc = self.store.get_source(&key).await?;
-        let holds: Vec<Hold> = self
-            .store
-            .list_holds()
-            .await?
-            .into_iter()
-            .filter(|h| h.event.as_ref().is_some_and(|e| e.key() == key))
-            .collect();
-        let event = doc
-            .as_ref()
-            .and_then(|d| d.event.as_ref())
-            .or_else(|| holds.iter().find_map(|h| h.event.as_ref()));
-        let involved = event.is_some_and(|e| {
-            e.people.contains(&actor.id) || e.submitted_by.as_deref() == Some(actor.id.as_str())
-        });
-        if !involved {
-            actor.require(Scope::Admin).map_err(|_| {
-                Error::Denied(
-                    "only a participant of the event or an admin can take it off the record".into(),
-                )
-            })?;
-        }
-        self.store
-            .kv_put(ns::OTR, &key, json!({ "by": actor.id, "at": self.now() }))
-            .await?;
-        for h in &holds {
-            self.store.remove_hold(&h.id).await?;
-        }
-        let mut prs = Vec::new();
-        if let Some(SourceDoc {
-            outcome: SourceOutcome::Carded { cards, .. },
-            ..
-        }) = &doc
-        {
-            for card in cards {
-                if self.store.get_card(card).await?.is_none() {
-                    continue;
-                }
-                let title = format!("Delete card `{card}` (source taken off the record)");
-                let body = format!("`{}` took the source `{key}` off the record.", actor.id);
-                let change: Box<dyn Fn(&mut Pointer) + Send> = Box::new(|p: &mut Pointer| {
-                    p.deleted = true;
-                    p.note = Some("off-the-record".into());
-                });
-                match self
-                    .propose_pointers(
-                        actor,
-                        PrKind::Admin,
-                        title,
-                        body,
-                        vec![(card.clone(), change)],
-                    )
-                    .await
-                {
-                    Ok(pr) => prs.push(pr),
-                    Err(Error::Invalid(_)) => {}
-                    Err(e) => return Err(e),
-                }
-            }
-        }
-        self.audit(
-            &actor.id,
-            "admin.off_the_record",
-            &key,
-            json!({ "holds_removed": holds.len(), "deletion_prs": prs }),
-        )
-        .await;
-        Ok(if prs.is_empty() {
-            format!("{key} is off the record")
-        } else {
-            format!(
-                "{key} is off the record; deletion pull requests: {}",
-                prs.join(", ")
-            )
-        })
     }
 
     /// Report a problem with a card. It shows up in the review queue.

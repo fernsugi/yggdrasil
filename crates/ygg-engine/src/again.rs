@@ -83,6 +83,21 @@ impl Engine {
         Ok(noted.len())
     }
 
+    /// A pull request deleted cards of another event. This event supported them
+    /// too: note that it must be processed again, so that it gives its own.
+    pub(crate) async fn again_after(&self, mut doc: SourceDoc, merged: &str) -> Result<()> {
+        if let SourceOutcome::Carded { pr, .. } = &mut doc.outcome {
+            *pr = Some(merged.to_string());
+        }
+        let key = doc.key.clone();
+        self.store.put_source(doc).await?;
+        let note = Again {
+            from: merged.to_string(),
+            sent: false,
+        };
+        self.store.kv_put(ns::AGAIN, &key, json!(note)).await
+    }
+
     /// Put the noted events on the queue. The merge bot also calls this at the
     /// start of a pass, for the notes of a pass that stopped half way.
     pub(crate) async fn send_again(&self) -> Result<()> {

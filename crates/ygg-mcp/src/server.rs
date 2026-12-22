@@ -196,7 +196,7 @@ fn tool_defs() -> Vec<ToolDef> {
             "off_the_record",
             Scope::Write,
             false,
-            "Take an event (a meeting, a thread) off the record. You must be a participant of it. Cards that came from it get a deletion request.",
+            "Take an event (a meeting, a thread) that you were part of off the record. You can ask before it arrives, while it is processed and later. Its text is deleted at once. Merged cards that came from it are deleted through a pull request. A card that came from another source stays, without this one.",
             object(
                 json!({ "source": string("Source system, for example google-meet"), "id": string("Id of the event in that system") }),
                 &["source", "id"],
