@@ -4,10 +4,11 @@ A working file for the AI or person that continues the implementation.
 Keep it current: update it each time you stop. Remove it (or move what is
 still useful into `docs/`) before the implementation pull request is merged.
 
-- Last update: 2026-12-12 (second session)
+- Last update: 2026-12-22 (third session)
 - Branch: `feat/implementation`, made from `main` at `a52ad0e`
-- Start state: `cargo test --workspace` gives 112 passed, 0 failed.
-  `cargo clippy --workspace --all-targets` gives no warnings. `cargo fmt --all` is applied.
+- State of the branch: `cargo test --workspace` gives 179 passed, 0 failed.
+  `python3 -m pytest ml/tests -q` gives 82 passed. Clippy gives no warnings.
+  `cargo fmt --all` is applied. `cargo deny check licenses bans sources` is ok.
 
 ## 1. The job
 
@@ -47,50 +48,48 @@ How this is read (the owner agreed):
 |---|---|---|---|
 | Domain types, ids, events, cards, tree, repo layout, ops, truth-from-diff, policy, rule language, scanner, slot traits | `crates/ygg-core` | done | 48 |
 | Baseline models (word overlap; for dev mode and tests) | `crates/ygg-models` | done | 8 |
+| Real model clients: OpenAI-compatible, Anthropic, HTTP decide; config types; `check_confidential` | `crates/ygg-models` | built, review running, not wired into `yggd` yet | 32 |
 | Store conformance suite + memory store with snapshot file | `crates/ygg-store` | done | 3 |
 | Queue conformance suite + embedded queue (append-only log) | `crates/ygg-queue` | done | 4 |
 | Forge conformance suite + local forge (real bare Git repo) | `crates/ygg-forge` | done | 3 |
 | Engine: pipeline, 4 duplicate checks, placement, merge bot, find, upkeep, admin tools, red team | `crates/ygg-engine` | done | 40 |
 | Shared HTTP client: TLS setup, timeouts, retries, error mapping | `crates/ygg-http` | done | 1 |
 | MCP gateway: 28 tools, sign-in (static tokens, OIDC), HTTP routes, stdio | `crates/ygg-mcp` | done | 5 |
-| Server binary and CLI | `crates/yggd` | **next** (only `fn main() {}`) | - |
-| Production adapters | store, queue, forge, models crates | not started | - |
-| Connectors: webhook, file drop, WASM host, guests | `crates/ygg-connect` | not started (empty) | - |
-| ML tools, deploy files, CI, docs | `ml/`, `deploy/`, `.github/`, `docs/` | not started | - |
+| Server binary and CLI: `dev`, `init`, `serve`, `stdio`, `job`, `check`, `token-hash` | `crates/yggd` | built, review running | 35 |
+| Production adapters: `PgStore`, `NatsQueue`, `GiteaForge`, `GitHubForge` | store, queue, forge crates | in work (see below) | - |
+| Connectors: webhook, file drop, WASM host, guests | `crates/ygg-connect` | in work (see below) | - |
+| ML tools: decide server, evaluation harness, LoRA template | `ml/` | done and reviewed (LoRA training and the transformers backend were never run) | 82 (pytest) |
+| CI: fmt, clippy, tests, ML tests; `deny.toml` | `.github/`, `deny.toml` | first version, green | - |
+| Deploy files, integration jobs in CI, docs | `deploy/`, `.github/`, `docs/` | not started | - |
 | Full verification, audit, the pull request | - | not started | - |
 
-Commits on the branch: `0494071` (workspace, core, baseline parts),
-`bba2e11` (engine), then the gateway commit and this file.
+`git log --oneline main..feat/implementation` lists the commits, one per part.
 
-### Work in progress (second session, 2026-12-12)
+### Work in progress (third session, 2026-12-22)
 
-The second session builds steps A and B with one agent per part. Each part
-has its own git worktree and local branch, and the agent commits as it goes:
+Each open part is built by one agent in its own git worktree, on a local
+branch, with commits as it goes:
 
 | Part | Worktree | Local branch |
 |---|---|---|
-| `yggd` (step A) | `.claude/worktrees/yggd` | `wip/yggd` |
-| Model clients | `.claude/worktrees/models` | `wip/models` |
+| Review of the model clients and `yggd`; wire the model clients into the `yggd` config | `.claude/worktrees/yggd` | `wip/yggd` |
 | `PgStore` | `.claude/worktrees/pgstore` | `wip/pgstore` |
 | `NatsQueue` | `.claude/worktrees/nats` | `wip/nats` |
 | `GiteaForge` + `GitHubForge` | `.claude/worktrees/forges` | `wip/forges` |
+| Connectors | `.claude/worktrees/connect` | `wip/connect` |
 
 - A second agent reviews each part as an attacker and fixes what it can prove.
 - The lead then squashes each `wip/*` branch into one commit on
   `feat/implementation` and pushes. Only `feat/implementation` is pushed.
 - The `wip/*` branches are local. They are lost when the cloud machine is
   reclaimed. What is not on `feat/implementation` on GitHub does not exist:
-  if the table in this section 3 still says "next" or "not started" for a
-  part, build that part again from section 5.
+  if the table above still says "in work" for a part and there is no
+  worktree, build that part again from section 5.
 - Each adapter owns its config type (`PgConfig`, `NatsConfig`, `GiteaConfig`,
   `GitHubConfig`, `ygg_models::config`). After the merge, `yggd` gets one new
   enum variant per adapter in its config.
 - The account has a usage limit that can stop all agents at once. Keep each
   step small, commit often, push after each finished part.
-
-CI: `.github/workflows/ci.yml` runs fmt, clippy (`-D warnings`) and the tests
-on every push to this branch. It is green at `b68e024`. Pushing workflow
-files works with the session token.
 
 ## 4. Code map
 
@@ -130,7 +129,7 @@ files works with the session token.
 
 ## 5. Next steps, in order
 
-### A. `yggd` binary (finishes "MCP gateway + yggd")
+### A. `yggd` binary (finishes "MCP gateway + yggd") - built
 
 - CLI with clap:
   - `yggd dev`: zero setup. Data in `./.ygg`. Memory store with snapshot file,
