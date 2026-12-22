@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::AtomicI64;
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 use ygg_core::card::{CardStatus, Pointer};
 use ygg_core::ids::{CardId, NodeId};
 use ygg_core::policy::{POLICY_FILES, Policy, default_file};
@@ -315,6 +316,23 @@ impl Engine {
             self.reload(&head, true).await
         } else {
             self.sync().await.map(|_| ())
+        }
+    }
+
+    /// Give back the leases of the passes ([`Engine::run_review`],
+    /// [`Engine::run_upkeep`]), so that the next process does not wait until
+    /// they run out. Call it when no pass runs any more. A lease that another
+    /// process holds stays as it is.
+    pub async fn release_leases(&self) {
+        for name in ["review", "upkeep"] {
+            // The holder renews its lease for no time at all.
+            if let Err(e) = self
+                .store
+                .try_lease(name, &self.instance, Duration::ZERO)
+                .await
+            {
+                tracing::warn!(error = %e, lease = name, "cannot give back a lease");
+            }
         }
     }
 

@@ -2,12 +2,16 @@
 
 use rmcp::ServiceExt;
 use rmcp::model::{CallToolRequestParams, ClientConfig};
-use rmcp::transport::TokioChildProcess;
-use serde_json::Value;
+use rmcp::service::{RoleClient, RunningService};
+use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+use rmcp::transport::{StreamableHttpClientTransport, TokioChildProcess};
+use serde_json::{Value, json};
 use std::io::Write;
+use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::Child;
 
 const BIN: &str = env!("CARGO_BIN_EXE_yggd");
 
@@ -26,14 +30,6 @@ fn run_with_stdin(args: &[&str], input: &str) -> Output {
         .write_all(input.as_bytes())
         .unwrap();
     child.wait_with_output().unwrap()
-}
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 #[test]
@@ -77,12 +73,12 @@ fn check_names_a_missing_secret_and_never_prints_a_value() {
 }
 
 #[test]
-fn init_then_serve_refuses_a_second_init_and_dev_actor_on_a_public_address() {
+fn init_then_a_job_and_the_refusals() {
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("config.yaml");
     std::fs::write(
         &config,
-        "listen: 0.0.0.0:7878\nallowed_hosts: [ygg.example.com]\nauth: { dev_actor: dev }\n",
+        "listen: 0.0.0.0:7878\nallowed_hosts: [ygg.example.com]\nauth: { dev_actor: dev }\nlog: { format: json }\n",
     )
     .unwrap();
     let init = |org: &str| {
@@ -107,6 +103,33 @@ fn init_then_serve_refuses_a_second_init_and_dev_actor_on_a_public_address() {
     let out = init("Acme");
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("not empty"));
+
+    // One job: only its report is on standard output.
+    let job = |which: &str| {
+        Command::new(BIN)
+            .args(["job", which, "--config", config.to_str().unwrap()])
+            .env_remove("RUST_LOG")
+            .output()
+            .unwrap()
+    };
+    let out = job("pipeline");
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["events"], 0, "{report}");
+    // `log.format: json`: one JSON object per line on standard error.
+    let logs = String::from_utf8(out.stderr).unwrap();
+    assert!(!logs.is_empty());
+    for line in logs.lines() {
+        let v: Value = serde_json::from_str(line).unwrap_or_else(|e| panic!("{e}: {line}"));
+        assert!(v["level"].is_string(), "{line}");
+    }
+    // A job that cannot run gives exit code 1 and no report.
+    let forge = dir.path().join(".ygg/forge");
+    std::fs::rename(&forge, dir.path().join("moved")).unwrap();
+    let out = job("sync");
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(out.stdout.is_empty(), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("yggd init"));
     let out = Command::new(BIN)
         .args(["serve", "--config", config.to_str().unwrap()])
         .output()
@@ -118,63 +141,119 @@ fn init_then_serve_refuses_a_second_init_and_dev_actor_on_a_public_address() {
     );
 }
 
-#[test]
-fn dev_mode_starts_and_stops_cleanly_on_sigterm() {
-    let dir = tempfile::tempdir().unwrap();
-    let data = dir.path().join("data");
-    let listen = format!("127.0.0.1:{}", free_port());
-    let mut child = Command::new(BIN)
-        .args([
-            "dev",
-            "--data-dir",
-            data.to_str().unwrap(),
-            "--listen",
-            &listen,
-        ])
+/// Start `yggd dev` on a free port. The child is killed when the test ends early.
+fn spawn_dev(data: &Path) -> Child {
+    tokio::process::Command::new(BIN)
+        .args(["dev", "--data-dir", data.to_str().unwrap()])
+        .args(["--listen", "127.0.0.1:0"])
+        .env_remove("RUST_LOG")
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
         .spawn()
-        .unwrap();
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let healthy = rt.block_on(async {
-        let http = ygg_http::client(Duration::from_secs(2));
-        let deadline = Instant::now() + Duration::from_secs(60);
-        while Instant::now() < deadline {
-            if let Ok(r) = http.get(format!("http://{listen}/healthz")).send().await
-                && let Ok(v) = r.json::<Value>().await
-                && v["status"] == "ok"
-            {
-                return true;
+        .unwrap()
+}
+
+/// Read lines until one holds `mark`. Gives the text after it.
+async fn after<R: tokio::io::AsyncRead + Unpin>(
+    lines: &mut tokio::io::Lines<BufReader<R>>,
+    mark: &str,
+) -> String {
+    let read = async {
+        while let Some(line) = lines.next_line().await.unwrap() {
+            if let Some((_, rest)) = line.split_once(mark) {
+                return rest.trim().to_string();
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        false
-    });
-    if !healthy {
-        let _ = child.kill();
-        panic!("yggd dev did not become healthy");
-    }
+        panic!("the output ended without {mark:?}");
+    };
+    tokio::time::timeout(Duration::from_secs(60), read)
+        .await
+        .unwrap_or_else(|_| panic!("no line with {mark:?} in time"))
+}
+
+async fn healthy(base: &str) {
+    // A program that listens and answers: no wait is needed, the port is open
+    // before the address is printed.
+    let http = ygg_http::client(Duration::from_secs(10));
+    let answer = http.get(format!("{base}/healthz")).send().await.unwrap();
+    let health: Value = answer.json().await.unwrap();
+    assert_eq!(health["status"], "ok");
+}
+
+/// Send a signal with the `kill` command and give the exit code.
+async fn stop(child: &mut Child, signal: &str) -> Option<i32> {
     let status = Command::new("kill")
-        .args(["-TERM", &child.id().to_string()])
+        .args([signal, &child.id().unwrap().to_string()])
         .status()
         .unwrap();
     assert!(status.success());
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let exit = loop {
-        if let Some(s) = child.try_wait().unwrap() {
-            break s;
+    tokio::time::timeout(Duration::from_secs(20), child.wait())
+        .await
+        .unwrap_or_else(|_| panic!("yggd did not stop after {signal}"))
+        .unwrap()
+        .code()
+}
+
+#[tokio::test]
+async fn dev_mode_starts_and_stops_cleanly_on_sigterm_and_sigint() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    for signal in ["-TERM", "-INT"] {
+        let mut child = spawn_dev(&data);
+        let mut out = BufReader::new(child.stdout.take().unwrap()).lines();
+        let mut err = BufReader::new(child.stderr.take().unwrap()).lines();
+        let url = after(&mut out, "MCP endpoint:").await;
+        let base = url.strip_suffix("/mcp").expect("the MCP URL").to_string();
+        healthy(&base).await;
+        assert_eq!(stop(&mut child, signal).await, Some(0), "{signal}");
+        assert!(data.join("store.json").is_file(), "the store was flushed");
+        // Logs in a file or a pipe have no colour codes.
+        while let Some(line) = err.next_line().await.unwrap() {
+            assert!(!line.contains('\u{1b}'), "{line:?}");
         }
-        if Instant::now() > deadline {
-            let _ = child.kill();
-            panic!("yggd dev did not stop after SIGTERM");
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    };
-    assert_eq!(exit.code(), Some(0));
-    let mut out = String::new();
-    std::io::Read::read_to_string(&mut child.stdout.take().unwrap(), &mut out).unwrap();
-    assert!(out.contains(&format!("http://{listen}/mcp")), "{out}");
-    assert!(data.join("store.json").is_file(), "the store was flushed");
+    }
+}
+
+#[tokio::test]
+async fn a_closed_standard_output_does_not_stop_the_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut child = spawn_dev(&dir.path().join("data"));
+    // Nobody reads what yggd prints, as in `yggd dev | head -1`.
+    drop(child.stdout.take());
+    let mut err = BufReader::new(child.stderr.take().unwrap()).lines();
+    let addr = after(&mut err, "the gateway is listening addr=").await;
+    healthy(&format!("http://{addr}")).await;
+    assert_eq!(stop(&mut child, "-TERM").await, Some(0));
+}
+
+#[tokio::test]
+async fn stdio_stops_on_sigterm_while_standard_input_is_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut child = tokio::process::Command::new(BIN)
+        .args(["stdio", "--as", "emp-123", "--data-dir"])
+        .arg(dir.path().join("data"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut out = BufReader::new(child.stdout.take().unwrap()).lines();
+    for msg in [
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}"#,
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#,
+    ] {
+        stdin.write_all(msg.as_bytes()).await.unwrap();
+        stdin.write_all(b"\n").await.unwrap();
+    }
+    after(&mut out, r#""id":2"#).await;
+    // yggd waits for the next message now. That read cannot be cancelled.
+    assert_eq!(stop(&mut child, "-TERM").await, Some(0));
+    assert!(dir.path().join("data/store.json").is_file());
+    drop(stdin);
 }
 
 #[tokio::test]
@@ -263,4 +342,86 @@ async fn stdio_keeps_stdout_for_mcp_and_ends_when_stdin_closes() {
         .unwrap();
     assert_eq!(status.code(), Some(0));
     assert!(dir.path().join("data/store.json").is_file());
+}
+
+type HttpClient = RunningService<RoleClient, ClientConfig>;
+
+async fn call(client: &HttpClient, tool: &str, args: Value) -> Value {
+    let params = CallToolRequestParams::new(tool.to_string())
+        .with_arguments(args.as_object().cloned().unwrap());
+    let result = client.call_tool(params).await.expect("the call works");
+    assert_ne!(result.is_error, Some(true), "{tool}: {:?}", result.content);
+    result.structured_content.unwrap()
+}
+
+/// Start `yggd serve` and connect a client.
+async fn serve(config: &Path) -> (Child, HttpClient) {
+    let mut child = tokio::process::Command::new(BIN)
+        .args(["serve", "--config", config.to_str().unwrap()])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut out = BufReader::new(child.stdout.take().unwrap()).lines();
+    let url = after(&mut out, "MCP endpoint:").await;
+    ygg_http::install_crypto();
+    let transport = StreamableHttpClientTransport::from_config(
+        StreamableHttpClientTransportConfig::with_uri(url),
+    );
+    let client = ClientConfig::default().serve(transport).await.unwrap();
+    (child, client)
+}
+
+async fn wait_for_a_card(client: &HttpClient) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let health = call(client, "health", json!({})).await;
+        if health["cards"] == 1 {
+            return health;
+        }
+        assert!(Instant::now() < deadline, "no card: {health}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_hard_kill_after_a_merge_loses_no_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.yaml");
+    // The periodic write of the store never comes in this test.
+    std::fs::write(
+        &config,
+        "listen: 127.0.0.1:0\nauth: { dev_actor: emp-123 }\nworkers: { pipeline_seconds: 1, review_seconds: 1, flush_seconds: 3600 }\n",
+    )
+    .unwrap();
+    let init = Command::new(BIN)
+        .args(["init", "--organization", "Acme", "--config"])
+        .arg(&config)
+        .output()
+        .unwrap();
+    assert!(init.status.success(), "{init:?}");
+    let (mut child, client) = serve(&config).await;
+    let what = "The payment API timeout is now 10s.";
+    call(
+        &client,
+        "log_decision",
+        json!({ "title": "Payment API timeout", "what": what, "team": "payments", "id": "log-1" }),
+    )
+    .await;
+    wait_for_a_card(&client).await;
+    // SIGKILL: no shutdown code runs.
+    child.kill().await.unwrap();
+    drop(client);
+
+    // The merge is in the Git tree. The text must be in the store.
+    let (mut child, client) = serve(&config).await;
+    let health = wait_for_a_card(&client).await;
+    assert_eq!(health["recent_errors"], json!([]), "{health}");
+    let found = call(&client, "find", json!({ "query": "payment API timeout" })).await;
+    let id = found["results"][0]["id"].clone();
+    let card = call(&client, "get_card", json!({ "id": id })).await;
+    assert_eq!(card["what"], what);
+    client.cancel().await.unwrap();
+    assert_eq!(stop(&mut child, "-TERM").await, Some(0));
 }

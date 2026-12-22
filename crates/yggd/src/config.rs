@@ -6,10 +6,15 @@
 
 use serde::Deserialize;
 use std::collections::BTreeMap;
-use std::net::{SocketAddr, ToSocketAddrs};
-use std::path::{Path, PathBuf};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
+use tracing_subscriber::EnvFilter;
+use tracing_subscriber::filter::LevelFilter;
 use ygg_core::{Error, Result};
-use ygg_mcp::AuthConfig;
+use ygg_mcp::{Auth, AuthConfig};
+use ygg_models::config::check_confidential;
+pub use ygg_models::config::{DeciderConfig, EmbedderConfig, WriterConfig};
 
 /// Reads an environment variable. Tests pass their own lookup, so that no
 /// test changes the process environment.
@@ -155,56 +160,34 @@ impl Default for ForgeConfig {
     }
 }
 
-/// A decision model.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
-pub enum DeciderConfig {
-    /// The offline word-overlap stand-in. For dev mode and tests.
-    Baseline {},
-}
-
-/// A writer model.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
-pub enum WriterConfig {
-    /// The offline stand-in writer. For dev mode and tests.
-    Baseline {},
-}
-
-/// An embedding model.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
-pub enum EmbedderConfig {
-    /// The offline hashing embedder. For dev mode and tests.
-    Baseline {},
-}
-
 /// One AI reviewer.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReviewerConfig {
     /// Vendor label. Reviewers of one level should come from different vendors.
     pub vendor: String,
     /// The model that reviews.
-    #[serde(default)]
+    #[serde(default = "baseline_writer")]
     pub writer: WriterConfig,
 }
 
-/// The model slots.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+/// The model slots. The kinds and their settings are in [`ygg_models::config`].
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelsConfig {
     /// Decision model for choices.
-    #[serde(default)]
+    #[serde(default = "baseline_decider")]
     pub decider: DeciderConfig,
-    /// Decision model for the confidential filter. Must be self-hosted.
-    #[serde(default)]
+    /// Decision model for the confidential filter. It reads raw text before
+    /// any filter has passed, so it must be self-hosted
+    /// ([`ygg_models::config::check_confidential`]).
+    #[serde(default = "baseline_decider")]
     pub confidential: DeciderConfig,
     /// Writer for extraction, comparison and summaries.
-    #[serde(default)]
+    #[serde(default = "baseline_writer")]
     pub writer: WriterConfig,
     /// Embedding model.
-    #[serde(default)]
+    #[serde(default = "baseline_embedder")]
     pub embedder: EmbedderConfig,
     /// AI reviewers by the name that `levels.yaml` uses. Default: `main`,
     /// `judge` and `judge-2`, the names of the default levels.
@@ -215,6 +198,16 @@ pub struct ModelsConfig {
     pub auditor: Option<ReviewerConfig>,
 }
 
+fn baseline_decider() -> DeciderConfig {
+    DeciderConfig::Baseline {}
+}
+fn baseline_writer() -> WriterConfig {
+    WriterConfig::Baseline {}
+}
+fn baseline_embedder() -> EmbedderConfig {
+    EmbedderConfig::Baseline {}
+}
+
 fn default_reviewers() -> BTreeMap<String, ReviewerConfig> {
     ["main", "judge", "judge-2"]
         .into_iter()
@@ -223,7 +216,7 @@ fn default_reviewers() -> BTreeMap<String, ReviewerConfig> {
                 n.to_string(),
                 ReviewerConfig {
                     vendor: "baseline".into(),
-                    writer: WriterConfig::Baseline {},
+                    writer: baseline_writer(),
                 },
             )
         })
@@ -233,13 +226,54 @@ fn default_reviewers() -> BTreeMap<String, ReviewerConfig> {
 impl Default for ModelsConfig {
     fn default() -> Self {
         Self {
-            decider: DeciderConfig::default(),
-            confidential: DeciderConfig::default(),
-            writer: WriterConfig::default(),
-            embedder: EmbedderConfig::default(),
+            decider: baseline_decider(),
+            confidential: baseline_decider(),
+            writer: baseline_writer(),
+            embedder: baseline_embedder(),
             reviewers: default_reviewers(),
             auditor: None,
         }
+    }
+}
+
+impl ModelsConfig {
+    /// The API keys that the models need: (config field, variable name).
+    fn key_envs(&self) -> Vec<(String, String)> {
+        fn decider(c: &DeciderConfig) -> Option<&str> {
+            match c {
+                DeciderConfig::Baseline {} => None,
+                DeciderConfig::OpenaiCompatible(c) => c.api_key_env.as_deref(),
+                DeciderConfig::Anthropic(c) => Some(&c.api_key_env),
+                DeciderConfig::HttpDecide(c) => c.api_key_env.as_deref(),
+            }
+        }
+        fn writer(c: &WriterConfig) -> Option<&str> {
+            match c {
+                WriterConfig::Baseline {} => None,
+                WriterConfig::OpenaiCompatible(c) => c.api_key_env.as_deref(),
+                WriterConfig::Anthropic(c) => Some(&c.api_key_env),
+            }
+        }
+        let embedder = match &self.embedder {
+            EmbedderConfig::Baseline {} => None,
+            EmbedderConfig::OpenaiCompatible(c) => c.api_key_env.as_deref(),
+        };
+        let mut slots = vec![
+            ("decider".to_string(), decider(&self.decider)),
+            ("confidential".to_string(), decider(&self.confidential)),
+            ("writer".to_string(), writer(&self.writer)),
+            ("embedder".to_string(), embedder),
+        ];
+        for (name, r) in &self.reviewers {
+            slots.push((format!("reviewers.{name}.writer"), writer(&r.writer)));
+        }
+        if let Some(r) = &self.auditor {
+            slots.push(("auditor.writer".to_string(), writer(&r.writer)));
+        }
+        slots
+            .into_iter()
+            .filter_map(|(slot, name)| Some((format!("models.{slot}.api_key_env"), name?.into())))
+            .collect()
     }
 }
 
@@ -275,7 +309,8 @@ fn default_webhook_queue() -> usize {
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkersConfig {
-    /// False gives a gateway-only process.
+    /// False gives a gateway-only process: no pipeline, review, upkeep or red
+    /// team. The memory store is still written every `flush_seconds`.
     #[serde(default = "yes")]
     pub enabled: bool,
     /// Seconds between pipeline passes. Default: follow the policy value
@@ -298,7 +333,8 @@ pub struct WorkersConfig {
     /// Seconds between writes of the memory store's snapshot file.
     #[serde(default = "default_flush")]
     pub flush_seconds: u64,
-    /// Longest wait for the workers at shutdown.
+    /// Longest wait for the workers and the waiting notices at shutdown.
+    /// Must be above 0.
     #[serde(default = "default_shutdown")]
     pub shutdown_seconds: u64,
 }
@@ -322,7 +358,8 @@ fn default_flush() -> u64 {
     10
 }
 fn default_shutdown() -> u64 {
-    30
+    // Supervisors often kill a process 30 seconds after the stop signal.
+    25
 }
 
 impl Default for WorkersConfig {
@@ -378,7 +415,7 @@ pub enum LogFormat {
 
 /// The `kind` name of a tagged config section, as written in the file.
 pub trait Kind {
-    /// The kind, for example `memory` or `baseline`.
+    /// The kind, for example `memory` or `webhook`.
     fn kind(&self) -> &'static str;
 }
 
@@ -400,27 +437,6 @@ impl Kind for ForgeConfig {
     fn kind(&self) -> &'static str {
         match self {
             Self::Local { .. } => "local",
-        }
-    }
-}
-impl Kind for DeciderConfig {
-    fn kind(&self) -> &'static str {
-        match self {
-            Self::Baseline {} => "baseline",
-        }
-    }
-}
-impl Kind for WriterConfig {
-    fn kind(&self) -> &'static str {
-        match self {
-            Self::Baseline {} => "baseline",
-        }
-    }
-}
-impl Kind for EmbedderConfig {
-    fn kind(&self) -> &'static str {
-        match self {
-            Self::Baseline {} => "baseline",
         }
     }
 }
@@ -506,10 +522,27 @@ impl Config {
     }
 
     /// The environment variables that hold secrets: (config field, variable name).
-    pub fn secret_envs(&self) -> Vec<(&'static str, String)> {
-        let mut out = Vec::new();
+    pub fn secret_envs(&self) -> Vec<(String, String)> {
+        let mut out = self.models.key_envs();
         if let NotifierConfig::Webhook { secret_env, .. } = &self.notifier {
-            out.push(("notifier.secret_env", secret_env.clone()));
+            out.push(("notifier.secret_env".into(), secret_env.clone()));
+        }
+        out
+    }
+
+    /// The files and folders under `data_dir` that the parts use: (config field, path).
+    fn local_paths(&self) -> Vec<(&'static str, &Path)> {
+        let mut out = Vec::new();
+        match &self.store {
+            StoreConfig::Memory { snapshot } => {
+                out.extend(snapshot.as_deref().map(|p| ("store.snapshot", p)));
+            }
+        }
+        match &self.queue {
+            QueueConfig::Embedded { folder, .. } => out.push(("queue.folder", folder)),
+        }
+        match &self.forge {
+            ForgeConfig::Local { folder } => out.push(("forge.folder", folder)),
         }
         out
     }
@@ -517,65 +550,189 @@ impl Config {
     /// True when a part keeps its data in local files under `data_dir`.
     /// Such a process locks the folder.
     pub fn uses_local_files(&self) -> bool {
-        let store = match &self.store {
-            StoreConfig::Memory { snapshot } => snapshot.is_some(),
-        };
-        let queue = match &self.queue {
-            QueueConfig::Embedded { .. } => true,
-        };
-        let forge = match &self.forge {
-            ForgeConfig::Local { .. } => true,
-        };
-        store || queue || forge
+        !self.local_paths().is_empty()
     }
 
     /// Check the config before a start. Each problem gives a message that
     /// says what to change.
     pub fn validate(&self, mode: Mode, env: Env<'_>) -> Result<()> {
+        // First: this problem must not hide behind a missing key.
+        check_confidential(&self.models.confidential)
+            .map_err(|e| in_field("models.confidential", e))?;
         for (field, name) in self.secret_envs() {
-            resolve_secret(env, field, &name)?;
+            resolve_secret(env, &field, &name)?;
         }
-        if let NotifierConfig::Webhook {
-            url,
-            timeout_seconds,
-            queue_size,
-            ..
-        } = &self.notifier
-        {
-            crate::notify::check_url(url)?;
-            if *timeout_seconds == 0 || *queue_size == 0 {
-                return Err(Error::invalid(
-                    "notifier: timeout_seconds and queue_size must be above 0",
-                ));
-            }
-        }
-        if let QueueConfig::Embedded {
-            visibility_seconds: 0,
-            ..
-        } = &self.queue
-        {
-            return Err(Error::invalid("queue.visibility_seconds must be above 0"));
-        }
+        // Building the clients checks their URLs, limits and keys. It opens no connection.
+        crate::slots::models(self, env)?;
+        self.check_local_files()?;
+        self.check_notifier()?;
+        self.check_times()?;
         for name in self.models.reviewers.keys() {
             if name.trim().is_empty() {
                 return Err(Error::invalid("models.reviewers: a reviewer needs a name"));
             }
         }
-        let auth = &self.auth;
-        if mode == Mode::Stdio && (!auth.tokens.is_empty() || auth.oidc.is_some()) {
+        check_level(&self.log.level)?;
+        self.check_auth()?;
+        for host in &self.allowed_hosts {
+            check_host(host)?;
+        }
+        if let Some(url) = &self.public_url {
+            check_web_url("public_url", url)?;
+        }
+        if mode == Mode::Stdio && (!self.auth.tokens.is_empty() || self.auth.oidc.is_some()) {
             return Err(Error::invalid(
                 "yggd stdio has no sign-in, so it runs only in dev mode: remove auth.tokens and auth.oidc from this config, or use yggd serve",
             ));
         }
-        if !mode.listens() {
-            return Ok(());
+        if mode.listens() {
+            self.check_listener(mode)?;
         }
+        Ok(())
+    }
+
+    /// Paths must stay under `data_dir`: only that folder is locked.
+    fn check_local_files(&self) -> Result<()> {
+        for (field, path) in self.local_paths() {
+            let mut names = 0;
+            let inside = path.components().all(|c| match c {
+                Component::Normal(_) => {
+                    names += 1;
+                    true
+                }
+                Component::CurDir => true,
+                _ => false,
+            });
+            if !inside || names == 0 {
+                return Err(Error::invalid(format!(
+                    "{field} must be a relative path under data_dir, without `..`; it is {path:?}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_notifier(&self) -> Result<()> {
+        if let NotifierConfig::Webhook {
+            url, queue_size, ..
+        } = &self.notifier
+        {
+            crate::notify::check_url(url)?;
+            if !(1..=MAX_QUEUE).contains(queue_size) {
+                return Err(Error::invalid(format!(
+                    "notifier.queue_size must be between 1 and {MAX_QUEUE}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Times that are too long make the clock arithmetic fail later.
+    fn check_times(&self) -> Result<()> {
+        let w = &self.workers;
+        // (field, value, 0 is allowed)
+        let mut times = vec![
+            (
+                "workers.pipeline_seconds",
+                w.pipeline_seconds.unwrap_or(0),
+                true,
+            ),
+            ("workers.idle_seconds", w.idle_seconds, true),
+            ("workers.review_seconds", w.review_seconds, true),
+            ("workers.upkeep_seconds", w.upkeep_seconds, true),
+            ("workers.redteam_seconds", w.redteam_seconds, true),
+            ("workers.flush_seconds", w.flush_seconds, true),
+            ("workers.shutdown_seconds", w.shutdown_seconds, false),
+        ];
+        match &self.queue {
+            QueueConfig::Embedded {
+                visibility_seconds, ..
+            } => times.push(("queue.visibility_seconds", *visibility_seconds, false)),
+        }
+        if let NotifierConfig::Webhook {
+            timeout_seconds, ..
+        } = &self.notifier
+        {
+            times.push(("notifier.timeout_seconds", *timeout_seconds, false));
+        }
+        for (field, value, zero) in times {
+            if value == 0 && !zero {
+                return Err(Error::invalid(format!("{field} must be above 0")));
+            }
+            if value > MAX_SECONDS {
+                return Err(Error::invalid(format!(
+                    "{field} is {value} seconds; the most is {MAX_SECONDS} (ten years)"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// The sign-in section by itself.
+    fn check_auth(&self) -> Result<()> {
+        let auth = &self.auth;
+        // The gateway's own checks, so that `yggd check` and `yggd serve` agree.
+        Auth::new(auth.clone(), ygg_http::client(Duration::from_secs(10)))?;
+        let mut seen: BTreeMap<String, &str> = BTreeMap::new();
+        for t in &auth.tokens {
+            if let Some(other) = seen.insert(t.sha256.to_ascii_lowercase(), &t.id) {
+                return Err(Error::invalid(format!(
+                    "auth.tokens: {other} and {} have the same sha256; each identity needs its own token",
+                    t.id
+                )));
+            }
+        }
+        if let Some(oidc) = &auth.oidc {
+            check_web_url("auth.oidc.issuer", &oidc.issuer)?;
+            if let Some(uri) = &oidc.jwks_uri {
+                check_web_url("auth.oidc.jwks_uri", uri)?;
+            }
+            if oidc.audience.trim().is_empty() {
+                return Err(Error::invalid(
+                    "auth.oidc.audience is empty: it must be the audience of the tokens for Yggdrasil",
+                ));
+            }
+        }
+        if auth.dev_actor.as_ref().is_some_and(|a| a.trim().is_empty()) {
+            return Err(Error::invalid("auth.dev_actor needs an identity"));
+        }
+        Ok(())
+    }
+
+    /// Who can reach the gateway, and who gets in.
+    fn check_listener(&self, mode: Mode) -> Result<()> {
+        let auth = &self.auth;
         let loopback = listen_is_loopback(&self.listen)?;
-        if auth.dev_actor.is_some() && !loopback {
-            return Err(Error::invalid(format!(
-                "auth.dev_actor lets every request in without sign-in, so it works only on a loopback address (127.0.0.1 or ::1); listen is {:?}. Remove dev_actor and configure auth.tokens or auth.oidc",
-                self.listen
-            )));
+        if auth.dev_actor.is_some() {
+            const OPEN: &str = "auth.dev_actor lets every request in without sign-in";
+            if !loopback {
+                return Err(Error::invalid(format!(
+                    "{OPEN}, so it works only on a loopback address (127.0.0.1 or ::1); listen is {:?}. Remove dev_actor and configure auth.tokens or auth.oidc",
+                    self.listen
+                )));
+            }
+            if !auth.tokens.is_empty() || auth.oidc.is_some() {
+                return Err(Error::invalid(format!(
+                    "{OPEN}, so auth.tokens and auth.oidc would protect nothing. Remove dev_actor, or remove the other two"
+                )));
+            }
+            // A public name in front of a loopback address: a proxy passes
+            // requests on. `*`: any web page can reach the gateway through a
+            // name that it points to this machine (DNS rebinding).
+            if let Some(host) = self.allowed_hosts.iter().find(|h| !is_local_host(h)) {
+                return Err(Error::invalid(format!(
+                    "{OPEN}, so allowed_hosts can hold only local names (localhost, 127.0.0.1, ::1), not {host:?}. Remove dev_actor and configure auth.tokens or auth.oidc"
+                )));
+            }
+            if let Some(url) = &self.public_url
+                && !check_web_url("public_url", url)?
+                    .host_str()
+                    .is_some_and(is_local_host)
+            {
+                return Err(Error::invalid(format!(
+                    "{OPEN}, so public_url cannot be a public address. Remove dev_actor and configure auth.tokens or auth.oidc"
+                )));
+            }
         }
         if mode == Mode::Serve
             && auth.dev_actor.is_none()
@@ -596,20 +753,96 @@ impl Config {
     }
 }
 
-/// Read a secret from the environment. A missing or empty variable is an
+/// Put the name of the config field in front of a message about its value.
+pub(crate) fn in_field(field: &str, e: Error) -> Error {
+    match e {
+        Error::Invalid(why) => Error::Invalid(format!("{field}: {why}")),
+        other => other,
+    }
+}
+
+/// The longest time in the config: ten years, in seconds.
+const MAX_SECONDS: u64 = 10 * 366 * 24 * 3600;
+
+/// The most notices that can wait in memory.
+const MAX_QUEUE: usize = 1_000_000;
+
+/// Read a secret from the environment. A missing or blank variable is an
 /// error that names the variable (never a value).
 pub fn resolve_secret(env: Env<'_>, field: &str, name: &str) -> Result<String> {
-    if name.trim().is_empty() {
+    // The secret itself, written here by mistake, must not reach the logs.
+    let plain = !name.is_empty()
+        && !name.starts_with(|c: char| c.is_ascii_digit())
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if !plain {
         return Err(Error::invalid(format!(
-            "{field} must name an environment variable"
+            "{field} must be the name of an environment variable (letters, digits and _), never the secret itself"
         )));
     }
     match env(name) {
-        Some(v) if !v.is_empty() => Ok(v),
+        Some(v) if !v.trim().is_empty() => Ok(v),
         _ => Err(Error::invalid(format!(
-            "the environment variable {name} (from {field}) is not set"
+            "the environment variable {name} (from {field}) is not set or empty"
         ))),
     }
+}
+
+/// Check that a value is an absolute http or https URL.
+fn check_web_url(field: &str, value: &str) -> Result<url::Url> {
+    match url::Url::parse(value) {
+        Ok(u) if matches!(u.scheme(), "http" | "https") && u.host_str().is_some() => Ok(u),
+        _ => Err(Error::invalid(format!(
+            "{field} must be an http or https URL, for example https://ygg.example.com"
+        ))),
+    }
+}
+
+/// Check an entry of `allowed_hosts`: `*`, or a host name with an optional port.
+fn check_host(entry: &str) -> Result<()> {
+    let bare = entry == "*"
+        || (!entry.is_empty()
+            && !entry.contains(|c: char| c == '/' || c == '@' || c.is_whitespace()));
+    if bare {
+        return Ok(());
+    }
+    Err(Error::invalid(format!(
+        "allowed_hosts: {entry:?} is not a host name; write only the name that clients use, for example ygg.example.com"
+    )))
+}
+
+/// True for a host (with an optional port) that only this machine can mean.
+fn is_local_host(entry: &str) -> bool {
+    let host = match entry.parse::<IpAddr>() {
+        // An IPv6 address without a port and without brackets.
+        Ok(ip) => return ip.is_loopback(),
+        Err(_) => match entry.rsplit_once(':') {
+            Some((host, port)) if port.bytes().all(|b| b.is_ascii_digit()) => host,
+            _ => entry,
+        },
+    };
+    let host = host.trim_matches(['[', ']']);
+    host.eq_ignore_ascii_case("localhost")
+        || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Check the log filter. The filter syntax takes any word as a module name,
+/// so `warning` would hide every line without an error.
+fn check_level(level: &str) -> Result<()> {
+    let wrong = |what: &str| {
+        Error::invalid(format!(
+            "log.level: {what}; use error, warn, info, debug, trace or off, and module=level for single parts"
+        ))
+    };
+    if level.trim().is_empty() {
+        return Err(wrong("it is empty"));
+    }
+    EnvFilter::try_new(level).map_err(|e| wrong(&e.to_string()))?;
+    for part in level.split(',').map(str::trim) {
+        if !part.is_empty() && !part.contains(['=', '[']) && part.parse::<LevelFilter>().is_err() {
+            return Err(wrong(&format!("{part:?} is not a level")));
+        }
+    }
+    Ok(())
 }
 
 /// True when every address that `listen` resolves to is a loopback address.
@@ -628,24 +861,6 @@ pub fn listen_is_loopback(listen: &str) -> Result<bool> {
         )));
     }
     Ok(addrs.iter().all(|a| a.ip().is_loopback()))
-}
-
-impl Default for DeciderConfig {
-    fn default() -> Self {
-        Self::Baseline {}
-    }
-}
-
-impl Default for WriterConfig {
-    fn default() -> Self {
-        Self::Baseline {}
-    }
-}
-
-impl Default for EmbedderConfig {
-    fn default() -> Self {
-        Self::Baseline {}
-    }
 }
 
 impl Default for NotifierConfig {
@@ -683,7 +898,10 @@ mod tests {
         // The secret is named, not given. With the variable set, every check passes.
         assert_eq!(
             cfg.secret_envs(),
-            vec![("notifier.secret_env", "YGG_WEBHOOK_SECRET".to_string())]
+            vec![(
+                "notifier.secret_env".to_string(),
+                "YGG_WEBHOOK_SECRET".to_string()
+            )]
         );
         let env = |n: &str| (n == "YGG_WEBHOOK_SECRET").then(|| "s".repeat(32));
         cfg.validate(Mode::Serve, &env).unwrap();
@@ -870,5 +1088,435 @@ mod tests {
         )
         .unwrap();
         assert!(cfg.validate(Mode::Job, &env).is_err());
+    }
+
+    /// Validate for `yggd serve`, with a sign-in that works, and give the error.
+    fn serve_error(yaml: &str) -> String {
+        let signed_in = format!(
+            "{yaml}\n{}",
+            if yaml.contains("auth:") {
+                String::new()
+            } else {
+                format!(
+                    "auth: {{ tokens: [ {{ sha256: '{}', id: svc, scopes: [read] }} ] }}",
+                    "ab".repeat(32)
+                )
+            }
+        );
+        let env = |_: &str| Some("x".repeat(40));
+        match parse(&signed_in).and_then(|cfg| cfg.validate(Mode::Serve, &env)) {
+            Ok(()) => "accepted".into(),
+            Err(e) => e.to_string(),
+        }
+    }
+
+    #[test]
+    fn folders_stay_under_the_data_directory() {
+        // The lock covers only data_dir: files outside of it could be shared
+        // by two processes.
+        for yaml in [
+            "queue: { kind: embedded, folder: /srv/shared/queue }",
+            "queue: { kind: embedded, folder: ../queue }",
+            "queue: { kind: embedded, folder: '' }",
+            "forge: { kind: local, folder: a/../../forge }",
+            "forge: { kind: local, folder: '.' }",
+            "store: { kind: memory, snapshot: /srv/shared/store.json }",
+            "store: { kind: memory, snapshot: ../store.json }",
+        ] {
+            let err = serve_error(yaml);
+            assert!(err.contains("data_dir"), "{yaml}: {err}");
+        }
+        for yaml in [
+            "queue: { kind: embedded, folder: a/queue }",
+            "forge: { kind: local, folder: ./forge }",
+            "store: { kind: memory, snapshot: null }",
+        ] {
+            assert_eq!(serve_error(yaml), "accepted", "{yaml}");
+        }
+    }
+
+    #[test]
+    fn a_secret_in_the_wrong_place_is_not_repeated() {
+        let secret = ["hush", "hush", "42"].join("-");
+        // The secret itself instead of the name of a variable.
+        let err = serve_error(&format!(
+            "notifier: {{ kind: webhook, url: 'https://hooks.example.com', secret_env: '{secret}' }}"
+        ));
+        assert!(err.contains("notifier.secret_env"), "{err}");
+        assert!(!err.contains(&secret), "{err}");
+        // A password in the URL.
+        for url in [
+            format!("https://user:{secret}@hooks.example.com/x"),
+            format!("https://{secret}@hooks.example.com/x"),
+            format!("http://hooks.example.com/{secret}"),
+            format!("https//broken/{secret}"),
+        ] {
+            let err = serve_error(&format!(
+                "notifier: {{ kind: webhook, url: '{url}', secret_env: S }}"
+            ));
+            assert!(err.contains("notifier.url"), "{err}");
+            assert!(!err.contains(&secret), "{err}");
+        }
+        // A blank secret counts as missing.
+        let cfg =
+            parse("notifier: { kind: webhook, url: 'https://hooks.example.com', secret_env: S }")
+                .unwrap();
+        assert!(
+            cfg.validate(Mode::Job, &|_: &str| Some(" \n".into()))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn the_open_identity_goes_with_nothing_that_is_public() {
+        for (yaml, why) in [
+            // Sign-in is configured, but nobody would need it.
+            (
+                format!(
+                    "auth: {{ dev_actor: dev, tokens: [ {{ sha256: '{}', id: svc, scopes: [read] }} ] }}",
+                    "ab".repeat(32)
+                ),
+                "auth.tokens",
+            ),
+            (
+                "auth: { dev_actor: dev, oidc: { issuer: 'https://id.example.com', audience: ygg } }"
+                    .into(),
+                "auth.oidc",
+            ),
+            // A proxy in front of the loopback address.
+            (
+                "allowed_hosts: [ygg.example.com]\nauth: { dev_actor: dev }".into(),
+                "allowed_hosts",
+            ),
+            // No host check: a web page could reach the gateway (DNS rebinding).
+            (
+                "allowed_hosts: ['*']\nauth: { dev_actor: dev }".into(),
+                "allowed_hosts",
+            ),
+            (
+                "public_url: https://ygg.example.com\nauth: { dev_actor: dev }".into(),
+                "public_url",
+            ),
+            ("auth: { dev_actor: ' ' }".into(), "dev_actor"),
+        ] {
+            let err = serve_error(&yaml);
+            assert!(err.contains(why) && err.contains("dev_actor"), "{yaml}: {err}");
+        }
+        for yaml in [
+            "auth: { dev_actor: dev }",
+            "allowed_hosts: [localhost, '127.0.0.1:7878', '[::1]:7878', '::1']\nauth: { dev_actor: dev }",
+            "public_url: http://localhost:7878\nauth: { dev_actor: dev }",
+        ] {
+            assert_eq!(serve_error(yaml), "accepted", "{yaml}");
+        }
+    }
+
+    #[test]
+    fn values_that_would_fail_later_are_refused_now() {
+        for (yaml, why) in [
+            // Without this check `yggd check` says "valid" and `yggd serve` fails.
+            (
+                "auth: { tokens: [ { sha256: abc, id: svc, scopes: [read] } ] }",
+                "auth.tokens",
+            ),
+            (
+                "auth: { oidc: { issuer: id.example.com, audience: ygg } }",
+                "auth.oidc.issuer",
+            ),
+            (
+                "auth: { oidc: { issuer: 'https://id.example.com', audience: '' } }",
+                "auth.oidc.audience",
+            ),
+            // `warning` is not a level. The filter reads it as a module name
+            // and then hides every log line.
+            ("log: { level: warning }", "log.level"),
+            ("log: { level: '' }", "log.level"),
+            ("log: { level: 'info,ygg_engine=loud' }", "log.level"),
+            ("public_url: ygg.example.com", "public_url"),
+            // Entries that no Host header can match.
+            (
+                "allowed_hosts: ['https://ygg.example.com']",
+                "allowed_hosts",
+            ),
+            ("allowed_hosts: ['ygg.example.com/mcp']", "allowed_hosts"),
+            ("allowed_hosts: ['']", "allowed_hosts"),
+            (
+                "workers: { shutdown_seconds: 0 }",
+                "workers.shutdown_seconds",
+            ),
+        ] {
+            let err = serve_error(yaml);
+            assert!(err.contains(why), "{yaml}: {err}");
+        }
+        for yaml in [
+            "log: { level: 'warn,ygg_engine=debug' }",
+            "log: { level: 'off' }",
+            "allowed_hosts: ['ygg.example.com:8443', 'YGG.example.com', '*']",
+        ] {
+            assert_eq!(serve_error(yaml), "accepted", "{yaml}");
+        }
+    }
+
+    #[test]
+    fn two_tokens_cannot_have_the_same_hash() {
+        let hash = "ab".repeat(32);
+        let err = serve_error(&format!(
+            "auth: {{ tokens: [ {{ sha256: '{hash}', id: reader, scopes: [read] }}, {{ sha256: '{}', id: ops, scopes: [admin] }} ] }}",
+            hash.to_uppercase()
+        ));
+        assert!(err.contains("reader") && err.contains("ops"), "{err}");
+    }
+
+    #[test]
+    fn times_that_no_clock_can_hold_are_refused() {
+        let huge = u64::MAX;
+        for (yaml, why) in [
+            (
+                format!("queue: {{ kind: embedded, visibility_seconds: {huge} }}"),
+                "queue.visibility_seconds",
+            ),
+            (
+                format!("workers: {{ shutdown_seconds: {huge} }}"),
+                "workers.shutdown_seconds",
+            ),
+            (
+                format!("workers: {{ upkeep_seconds: {huge} }}"),
+                "workers.upkeep_seconds",
+            ),
+            (
+                format!("workers: {{ pipeline_seconds: {huge} }}"),
+                "workers.pipeline_seconds",
+            ),
+            (
+                format!(
+                    "notifier: {{ kind: webhook, url: 'https://example.com', secret_env: S, timeout_seconds: {huge} }}"
+                ),
+                "notifier.timeout_seconds",
+            ),
+            (
+                format!(
+                    "notifier: {{ kind: webhook, url: 'https://example.com', secret_env: S, queue_size: {huge} }}"
+                ),
+                "notifier.queue_size",
+            ),
+        ] {
+            let err = serve_error(&yaml);
+            assert!(err.contains(why), "{yaml}: {err}");
+        }
+    }
+
+    #[test]
+    fn the_example_token_hash_belongs_to_no_known_token() {
+        // Someone will run a copy of the example without a change.
+        let cfg = parse(include_str!("../config.example.yaml")).unwrap();
+        for t in &cfg.auth.tokens {
+            for word in [
+                "", "foo", "bar", "test", "token", "secret", "changeme", "password",
+            ] {
+                assert_ne!(t.sha256, ygg_mcp::token_hash(word), "{word:?} signs in");
+            }
+            assert_eq!(
+                t.sha256,
+                "0".repeat(64),
+                "a value that is clearly a gap to fill"
+            );
+        }
+    }
+
+    /// The commented model examples of the example file: (title, their YAML).
+    fn model_examples() -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = Vec::new();
+        let mut open = false;
+        for line in include_str!("../config.example.yaml").lines() {
+            if let Some(title) = line.strip_prefix("# --- example: ") {
+                out.push((title.into(), String::new()));
+                open = true;
+            } else if line == "# --- end" {
+                open = false;
+            } else if open {
+                let (_, text) = out.last_mut().unwrap();
+                let line = line.strip_prefix("# ").expect("a commented line");
+                text.push_str(line);
+                text.push('\n');
+            }
+        }
+        assert!(!open, "an example has no end line");
+        out
+    }
+
+    /// The example file with the model section of one commented example.
+    fn with_models(models: &str) -> Config {
+        let file = include_str!("../config.example.yaml");
+        let mut whole: serde_yaml_ng::Mapping = serde_yaml_ng::from_str(file).unwrap();
+        let section: serde_yaml_ng::Mapping = serde_yaml_ng::from_str(models).unwrap();
+        assert_eq!(section.len(), 1, "an example is one models section");
+        whole.extend(section);
+        parse(&serde_yaml_ng::to_string(&whole).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn the_commented_model_examples_work() {
+        let examples = model_examples();
+        assert_eq!(examples.len(), 2);
+        let any = |_: &str| Some("x".repeat(40));
+        let mut kinds = std::collections::BTreeSet::new();
+        for (title, models) in &examples {
+            let cfg = with_models(models);
+            cfg.validate(Mode::Serve, &any)
+                .unwrap_or_else(|e| panic!("{title}: {e}"));
+            assert_eq!(cfg.models.reviewers.len(), 3, "{title}");
+            assert!(cfg.models.auditor.is_some(), "{title}");
+            let built = crate::slots::models(&cfg, &any).unwrap();
+            assert!(built.decider.semantic(), "{title}");
+            for line in models.lines() {
+                if let Some((_, rest)) = line.split_once("kind: ") {
+                    let word = rest.split([' ', ',']).next().unwrap();
+                    kinds.insert(word.to_string());
+                }
+            }
+            // Each key is needed: without it, the error names the variable and the field.
+            let secrets = cfg.secret_envs();
+            assert!(secrets.len() > 1, "{title}");
+            for (_, missing) in &secrets {
+                let env = |n: &str| (n != missing).then(|| "x".repeat(40));
+                let err = cfg.validate(Mode::Serve, &env).unwrap_err().to_string();
+                assert!(err.contains(missing), "{title}: {err}");
+                let fields = secrets.iter().filter(|(_, n)| n == missing);
+                assert!(
+                    fields.clone().any(|(f, _)| err.contains(f)),
+                    "{title}: {err}"
+                );
+            }
+        }
+        // With the baseline of the active section, every kind has an example.
+        assert_eq!(
+            kinds.into_iter().collect::<Vec<_>>(),
+            ["anthropic", "http-decide", "openai-compatible"]
+        );
+    }
+
+    const OPENAI: &str = "{ kind: openai-compatible, base_url: 'http://models.internal:8000/v1', model: m, self_hosted: true }";
+    const ANTHROPIC: &str = "{ kind: anthropic }";
+    const HTTP_DECIDE: &str =
+        "{ kind: http-decide, url: 'http://decider.internal/decide', self_hosted: true }";
+    const EMBED: &str =
+        "{ kind: openai-compatible, base_url: 'http://models.internal:8001/v1', model: e, dim: 8 }";
+
+    #[test]
+    fn every_kind_works_in_every_slot_that_allows_it() {
+        let deciders = ["{ kind: baseline }", OPENAI, ANTHROPIC, HTTP_DECIDE];
+        let writers = ["{ kind: baseline }", OPENAI, ANTHROPIC];
+        let mut good = Vec::new();
+        good.extend(deciders.map(|d| format!("decider: {d}")));
+        good.extend(
+            ["{ kind: baseline }", OPENAI, HTTP_DECIDE].map(|d| format!("confidential: {d}")),
+        );
+        good.extend(writers.map(|w| format!("writer: {w}")));
+        good.extend(["{ kind: baseline }", EMBED].map(|e| format!("embedder: {e}")));
+        good.extend(
+            writers.map(|w| format!("reviewers: {{ judge: {{ vendor: v, writer: {w} }} }}")),
+        );
+        good.extend(writers.map(|w| format!("auditor: {{ vendor: v, writer: {w} }}")));
+        for slot in good {
+            assert_eq!(
+                serve_error(&format!("models: {{ {slot} }}")),
+                "accepted",
+                "{slot}"
+            );
+        }
+        // Kinds that make no sense in a slot.
+        for slot in [
+            format!("writer: {HTTP_DECIDE}"),
+            format!("embedder: {ANTHROPIC}"),
+            format!("embedder: {HTTP_DECIDE}"),
+            format!("reviewers: {{ judge: {{ vendor: v, writer: {HTTP_DECIDE} }} }}"),
+        ] {
+            let err = serve_error(&format!("models: {{ {slot} }}"));
+            assert!(err.contains("unknown variant"), "{slot}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_wrong_model_setting_names_its_slot() {
+        for (slot, why) in [
+            (
+                "decider: { kind: http-decide, url: 'decider.internal' }",
+                "models.decider:",
+            ),
+            (
+                "writer: { kind: openai-compatible, base_url: 'http://m.internal/v1', model: '' }",
+                "models.writer:",
+            ),
+            (
+                "embedder: { kind: openai-compatible, base_url: 'http://m.internal/v1', model: e, dim: 0 }",
+                "models.embedder:",
+            ),
+            (
+                "reviewers: { judge: { vendor: v, writer: { kind: anthropic, timeout_secs: 0 } } }",
+                "models.reviewers.judge.writer:",
+            ),
+            (
+                "auditor: { vendor: v, writer: { kind: anthropic, base_url: 'ftp://x' } }",
+                "models.auditor.writer:",
+            ),
+        ] {
+            let err = serve_error(&format!("models: {{ {slot} }}"));
+            assert!(err.contains(why), "{slot}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_missing_model_key_is_named_with_its_field() {
+        let cfg = parse(
+            "models: { reviewers: { judge: { vendor: v, writer: { kind: anthropic, api_key_env: ACME_KEY } } } }",
+        )
+        .unwrap();
+        let err = cfg.validate(Mode::Job, &no_env).unwrap_err().to_string();
+        assert!(
+            err.contains("ACME_KEY") && err.contains("models.reviewers.judge.writer.api_key_env"),
+            "{err}"
+        );
+        // The key itself in the place of the name is not repeated.
+        let key = ["key", "with", "dashes"].join("-");
+        let cfg = parse(&format!(
+            "models: {{ writer: {{ kind: anthropic, api_key_env: {key} }} }}"
+        ))
+        .unwrap();
+        let err = cfg.validate(Mode::Job, &no_env).unwrap_err().to_string();
+        assert!(
+            err.contains("models.writer.api_key_env") && !err.contains(&key),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn the_confidential_slot_refuses_hosted_models() {
+        for (slot, why) in [
+            (ANTHROPIC, "hosted API"),
+            // No statement of the operator.
+            (
+                "{ kind: http-decide, url: 'http://decider.internal/decide' }",
+                "self_hosted: true",
+            ),
+            (
+                "{ kind: openai-compatible, base_url: 'http://models.internal/v1', model: m }",
+                "self_hosted: true",
+            ),
+            // A statement that is not true.
+            (
+                "{ kind: openai-compatible, base_url: 'https://api.openai.com/v1', model: m, api_key_env: K, self_hosted: true }",
+                "hosted API host",
+            ),
+        ] {
+            let cfg = parse(&format!("models: {{ confidential: {slot} }}")).unwrap();
+            // In every mode, and also when the key is missing: the slot is the problem.
+            for mode in [Mode::Dev, Mode::Serve, Mode::Stdio, Mode::Job, Mode::Init] {
+                let err = cfg.validate(mode, &no_env).unwrap_err().to_string();
+                assert!(
+                    err.contains("models.confidential:") && err.contains(why),
+                    "{slot}: {err}"
+                );
+            }
+        }
     }
 }

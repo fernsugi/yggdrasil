@@ -1,11 +1,13 @@
 //! The scheduler: background tasks that call the engine's passes.
 //!
 //! Each worker waits, runs one pass, logs an error if there is one, and
-//! waits again. An error never stops a worker. At shutdown a worker ends
-//! its wait at once, but it always finishes a pass that has started.
+//! waits again. An error never stops a worker, and a panic in a pass ends
+//! only that pass. At shutdown a worker ends its wait at once, but it always
+//! finishes a pass that has started.
 
 use crate::config::WorkersConfig;
 use crate::slots::Slots;
+use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde_json::json;
 use std::future::Future;
@@ -13,15 +15,18 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::AbortOnDropHandle;
 use ygg_core::Result;
 use ygg_core::policy::Settings;
+use ygg_core::ports::Clock;
 use ygg_engine::Engine;
 
 /// Key-value namespace in the store for the scheduler's own state.
 pub const KV_NS: &str = "yggd.workers";
 
-/// How long a worker waits when it has nothing to do right now, before it
-/// looks again (for example, when the pipeline window is turned off).
+/// The longest wait of a worker that follows the clock or the policy. After
+/// it the worker looks again, so that a changed policy or a moved clock is
+/// noticed within this time.
 const RECHECK: Duration = Duration::from_secs(60);
 
 /// The pipeline interval for the current policy. `None` means the
@@ -45,49 +50,83 @@ pub fn took_full_batch(events: usize, settings: &Settings) -> bool {
     events > 0 && events >= settings.batch.max_events
 }
 
-/// True when a due-based job should run: it never ran, or its interval has
-/// passed since its last start.
-pub fn is_due(last: Option<DateTime<Utc>>, interval: Duration, now: DateTime<Utc>) -> bool {
-    match last {
-        None => true,
-        Some(last) => match chrono::Duration::from_std(interval) {
-            Ok(i) => last + i <= now,
-            Err(_) => false,
-        },
-    }
-}
-
-/// How long to wait before a due-based job is due. Zero when it is due.
-/// The wait is at most `cap`, so that a moved clock is noticed.
+/// How long to wait before a job is due: it never ran, or its interval has
+/// passed since `last`. Zero when it is due. The wait is at most `cap`.
+///
+/// A `last` that lies more than one interval in the future comes from a
+/// clock that was wrong. It does not count: the job is due.
 pub fn until_due(
     last: Option<DateTime<Utc>>,
     interval: Duration,
     now: DateTime<Utc>,
     cap: Duration,
 ) -> Duration {
-    if is_due(last, interval, now) {
+    let Some(last) = last else {
+        return Duration::ZERO;
+    };
+    // An interval that is too long for the calendar never ends.
+    let Ok(interval) = chrono::Duration::from_std(interval) else {
+        return cap;
+    };
+    let Some(due) = last.checked_add_signed(interval) else {
+        return cap;
+    };
+    if due <= now || last - now > interval {
         return Duration::ZERO;
     }
-    let last = last.expect("not due means it ran before");
-    let due = last + chrono::Duration::from_std(interval).unwrap_or(chrono::Duration::MAX);
     (due - now).to_std().unwrap_or(Duration::ZERO).min(cap)
 }
 
-/// The last start of a due-based job, from the store.
-pub async fn last_start(engine: &Engine, job: &str) -> Option<DateTime<Utc>> {
-    let v = engine.store.kv_get(KV_NS, job).await.ok().flatten()?;
-    serde_json::from_value(v.get("started")?.clone()).ok()
+/// The last start of a job, from the time in the store and the time that
+/// this process remembers. The store can know a later one (`yggd job`, or
+/// another process). A time in the future does not count.
+fn latest_start(
+    stored: Option<DateTime<Utc>>,
+    here: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> Option<DateTime<Utc>> {
+    match (stored, here) {
+        (Some(s), Some(h)) if s > h && s <= now => Some(s),
+        (_, Some(h)) => Some(h),
+        (s, None) => s,
+    }
 }
 
-/// Record the start of a due-based job in the store, so that a restart does
-/// not run it again too early.
+/// Where the start times of the jobs are kept, so that a restart does not
+/// reset them.
+#[async_trait]
+trait Starts: Send + Sync {
+    async fn last(&self, job: &str) -> Result<Option<DateTime<Utc>>>;
+    async fn record(&self, job: &str, at: DateTime<Utc>) -> Result<()>;
+}
+
+#[async_trait]
+impl Starts for Engine {
+    async fn last(&self, job: &str) -> Result<Option<DateTime<Utc>>> {
+        last_start(self, job).await
+    }
+
+    async fn record(&self, job: &str, at: DateTime<Utc>) -> Result<()> {
+        self.store
+            .kv_put(KV_NS, job, json!({ "started": at }))
+            .await
+    }
+}
+
+/// The last start of a job, from the store. `None` when it never ran.
+pub async fn last_start(engine: &Engine, job: &str) -> Result<Option<DateTime<Utc>>> {
+    let v = engine.store.kv_get(KV_NS, job).await?;
+    Ok(v.and_then(|v| serde_json::from_value(v.get("started")?.clone()).ok()))
+}
+
+/// Record the start of a job in the store, so that a restart does not run it
+/// again too early.
 pub async fn record_start(engine: &Engine, job: &str) {
-    let now = engine.now();
-    if let Err(e) = engine
-        .store
-        .kv_put(KV_NS, job, json!({ "started": now }))
-        .await
-    {
+    record(engine, job, engine.now()).await;
+}
+
+async fn record(starts: &dyn Starts, job: &str, at: DateTime<Utc>) {
+    if let Err(e) = starts.record(job, at).await {
         tracing::warn!(job, error = %e, "cannot record the start of a job");
     }
 }
@@ -100,164 +139,230 @@ async fn wait(cancel: &CancellationToken, d: Duration) -> bool {
     }
 }
 
-fn log_result<T: std::fmt::Debug>(worker: &str, result: Result<T>) -> Option<T> {
-    match result {
-        Ok(report) => {
+/// Run one pass and log how it ended. The pass runs in its own task, so that
+/// a panic in it does not end the worker. When the worker is aborted (the
+/// hard limit at shutdown), its pass is aborted too.
+async fn run_pass<T, Fut>(worker: &str, pass: Fut) -> Option<T>
+where
+    T: std::fmt::Debug + Send + 'static,
+    Fut: Future<Output = Result<T>> + Send + 'static,
+{
+    match AbortOnDropHandle::new(tokio::spawn(pass)).await {
+        Ok(Ok(report)) => {
             tracing::debug!(worker, ?report, "pass done");
             Some(report)
         }
-        Err(e) => {
+        Ok(Err(e)) => {
             tracing::error!(worker, error = %e, "pass failed; the worker goes on");
+            None
+        }
+        Err(e) => {
+            tracing::error!(worker, error = %e, "pass crashed; the worker goes on");
             None
         }
     }
 }
 
+/// What a worker needs to plan its passes.
+#[derive(Clone)]
+struct Plan {
+    clock: Arc<dyn Clock>,
+    starts: Arc<dyn Starts>,
+    cancel: CancellationToken,
+}
+
 /// Start the workers. They stop when `cancel` fires; wait for the returned
-/// set to let them finish their current pass.
+/// set to let them finish their current pass. With `workers.enabled: false`
+/// only the flush of the memory store runs.
 pub fn spawn(slots: &Slots, cfg: &WorkersConfig, cancel: &CancellationToken) -> JoinSet<()> {
     let mut set = JoinSet::new();
+    // Not a pass: a gateway changes the store too, so it saves in every case.
+    if cfg.flush_seconds > 0
+        && let Some(memory) = slots.memory.clone()
+    {
+        let every = Duration::from_secs(cfg.flush_seconds);
+        set.spawn(every_interval(every, cancel.clone(), move || {
+            let memory = memory.clone();
+            async move {
+                run_pass("flush", async move {
+                    tokio::task::spawn_blocking(move || memory.flush())
+                        .await
+                        .unwrap_or_else(|e| Err(ygg_core::Error::internal(e)))
+                })
+                .await;
+            }
+        }));
+    }
     if !cfg.enabled {
         tracing::info!("workers are turned off: gateway only");
         return set;
     }
     let engine = slots.engine.clone();
+    let plan = Plan {
+        clock: engine.clock.clone(),
+        starts: engine.clone(),
+        cancel: cancel.clone(),
+    };
     if cfg.pipeline_seconds != Some(0) {
-        set.spawn(pipeline(engine.clone(), cfg.clone(), cancel.clone()));
+        let settings = {
+            let e = engine.clone();
+            move || e.loaded().policy.settings.clone()
+        };
+        let e = engine.clone();
+        set.spawn(pipeline(plan.clone(), cfg.clone(), settings, move || {
+            let e = e.clone();
+            async move {
+                run_pass("pipeline", async move { e.run_pipeline().await })
+                    .await
+                    .map(|report| report.events)
+            }
+        }));
     }
     if cfg.review_seconds > 0 {
         let every = Duration::from_secs(cfg.review_seconds);
         let e = engine.clone();
-        set.spawn(every_interval("review", every, cancel.clone(), move || {
+        set.spawn(every_interval(every, cancel.clone(), move || {
             let e = e.clone();
-            async move { log_result("review", e.run_review().await).map(|_| ()) }
+            async move {
+                run_pass("review", async move { e.run_review().await }).await;
+            }
         }));
     }
     if cfg.upkeep_seconds > 0 {
+        let every = Duration::from_secs(cfg.upkeep_seconds);
         let e = engine.clone();
-        set.spawn(due_based(
-            engine.clone(),
-            "upkeep",
-            Duration::from_secs(cfg.upkeep_seconds),
-            cancel.clone(),
-            move || {
-                let e = e.clone();
-                async move { log_result("upkeep", e.run_upkeep().await).map(|_| ()) }
-            },
-        ));
+        set.spawn(due_based(plan.clone(), "upkeep", every, move || {
+            let e = e.clone();
+            async move {
+                run_pass("upkeep", async move { e.run_upkeep().await }).await;
+            }
+        }));
     }
     if cfg.redteam_seconds > 0 {
+        let every = Duration::from_secs(cfg.redteam_seconds);
         let e = engine.clone();
-        set.spawn(due_based(
-            engine.clone(),
-            "redteam",
-            Duration::from_secs(cfg.redteam_seconds),
-            cancel.clone(),
-            move || {
-                let e = e.clone();
-                async move {
-                    let report = log_result("redteam", e.run_redteam().await)?;
-                    if !report.missed.is_empty() || !report.false_alarms.is_empty() {
-                        tracing::warn!(
-                            missed = report.missed.len(),
-                            false_alarms = report.false_alarms.len(),
-                            "the red team found gaps in the filters"
-                        );
-                    }
-                    Some(())
-                }
-            },
-        ));
-    }
-    if cfg.flush_seconds > 0
-        && let Some(memory) = slots.memory.clone()
-    {
-        let every = Duration::from_secs(cfg.flush_seconds);
-        set.spawn(every_interval("flush", every, cancel.clone(), move || {
-            let memory = memory.clone();
+        set.spawn(due_based(plan, "redteam", every, move || {
+            let e = e.clone();
             async move {
-                let result = tokio::task::spawn_blocking(move || memory.flush())
-                    .await
-                    .unwrap_or_else(|e| Err(ygg_core::Error::internal(e)));
-                log_result("flush", result)
+                let report = run_pass("redteam", async move { e.run_redteam().await }).await;
+                if let Some(report) = report
+                    && !(report.missed.is_empty() && report.false_alarms.is_empty())
+                {
+                    tracing::warn!(
+                        missed = report.missed.len(),
+                        false_alarms = report.false_alarms.len(),
+                        "the red team found gaps in the filters"
+                    );
+                }
             }
         }));
     }
     set
 }
 
-async fn pipeline(engine: Arc<Engine>, cfg: WorkersConfig, cancel: CancellationToken) {
+/// The pipeline worker: one pass per window. `pass` gives the number of
+/// events it took, or `None` when it failed.
+///
+/// The interval counts from the end of the last pass. A long window also
+/// counts across a restart, through the start time in the store.
+async fn pipeline<S, F, Fut>(plan: Plan, cfg: WorkersConfig, settings: S, pass: F)
+where
+    S: Fn() -> Settings,
+    F: Fn() -> Fut,
+    Fut: Future<Output = Option<usize>>,
+{
+    const JOB: &str = "pipeline";
+    let mut last = plan.starts.last(JOB).await.unwrap_or_else(|e| {
+        tracing::warn!(job = JOB, error = %e, "cannot read the last start of a job");
+        None
+    });
     let mut again_now = false;
     loop {
         // Read the policy on every cycle: a merge can change it.
-        let settings = engine.loaded().policy.settings.clone();
-        if !again_now {
-            let Some(every) = pipeline_interval(&cfg, &settings) else {
-                if wait(&cancel, RECHECK).await {
-                    return;
-                }
-                continue;
-            };
-            if wait(&cancel, every).await {
+        let settings = settings();
+        let interval = pipeline_interval(&cfg, &settings);
+        let d = match interval {
+            None => RECHECK,
+            Some(_) if again_now => Duration::ZERO,
+            Some(every) => until_due(last, every, plan.clock.now(), RECHECK),
+        };
+        if !d.is_zero() {
+            if wait(&plan.cancel, d).await {
                 return;
             }
-        } else if cancel.is_cancelled() {
+            continue;
+        }
+        if plan.cancel.is_cancelled() {
             return;
         }
-        let report = log_result("pipeline", engine.run_pipeline().await);
-        again_now = report.is_some_and(|r| took_full_batch(r.events, &settings));
+        if interval.is_some_and(|i| i >= RECHECK) {
+            record(&*plan.starts, JOB, plan.clock.now()).await;
+        }
+        let events = pass().await;
+        again_now = events.is_some_and(|n| took_full_batch(n, &settings));
+        last = Some(plan.clock.now());
     }
 }
 
-async fn every_interval<F, Fut>(
-    name: &'static str,
-    every: Duration,
-    cancel: CancellationToken,
-    pass: F,
-) where
+/// A worker with a fixed pause between its passes.
+async fn every_interval<F, Fut>(every: Duration, cancel: CancellationToken, pass: F)
+where
     F: Fn() -> Fut,
-    Fut: Future<Output = Option<()>>,
+    Fut: Future<Output = ()>,
 {
-    loop {
-        if wait(&cancel, every).await {
-            tracing::debug!(worker = name, "stopped");
-            return;
-        }
+    while !wait(&cancel, every).await {
         pass().await;
     }
 }
 
-async fn due_based<F, Fut>(
-    engine: Arc<Engine>,
-    job: &'static str,
-    interval: Duration,
-    cancel: CancellationToken,
-    pass: F,
-) where
+/// A worker with a long interval that counts from its last start, also
+/// across restarts.
+async fn due_based<F, Fut>(plan: Plan, job: &'static str, interval: Duration, pass: F)
+where
     F: Fn() -> Fut,
-    Fut: Future<Output = Option<()>>,
+    Fut: Future<Output = ()>,
 {
+    // Kept here too: when the store cannot take the time, the job must not
+    // run again and again.
+    let mut started_here = None;
     loop {
-        let last = last_start(&engine, job).await;
-        let d = until_due(last, interval, engine.now(), RECHECK);
-        if d.is_zero() {
-            if cancel.is_cancelled() {
+        let now = plan.clock.now();
+        let d = match plan.starts.last(job).await {
+            Ok(stored) => until_due(
+                latest_start(stored, started_here, now),
+                interval,
+                now,
+                RECHECK,
+            ),
+            Err(e) => {
+                // Not known is not the same as "never ran": look again later.
+                tracing::error!(job, error = %e, "cannot read the last start of a job; trying again");
+                RECHECK
+            }
+        };
+        if !d.is_zero() {
+            if wait(&plan.cancel, d).await {
                 return;
             }
-            record_start(&engine, job).await;
-            pass().await;
             continue;
         }
-        if wait(&cancel, d).await {
+        if plan.cancel.is_cancelled() {
             return;
         }
+        started_here = Some(now);
+        record(&*plan.starts, job, now).await;
+        pass().await;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ygg_core::ports::{Clock, ManualClock};
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+    use ygg_core::Error;
+    use ygg_core::ports::ManualClock;
 
     fn settings(window: u32, max: usize) -> Settings {
         let mut s = Settings::default();
@@ -306,67 +411,331 @@ mod tests {
         assert!(!took_full_batch(0, &settings(60, 200)));
     }
 
+    fn at(text: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(text)
+            .unwrap()
+            .with_timezone(&Utc)
+    }
+
     #[test]
     fn due_based_jobs_count_from_their_last_start() {
-        let clock = ManualClock::new(
-            DateTime::parse_from_rfc3339("2026-12-10T00:00:00Z")
-                .unwrap()
-                .with_timezone(&Utc),
-        );
+        let clock = ManualClock::new(at("2026-12-10T00:00:00Z"));
         let hour = Duration::from_secs(3600);
         let cap = Duration::from_secs(60);
         // Never ran: due now.
-        assert!(is_due(None, hour, clock.now()));
         assert_eq!(until_due(None, hour, clock.now(), cap), Duration::ZERO);
         let last = clock.now();
-        assert!(!is_due(Some(last), hour, clock.now()));
         assert_eq!(until_due(Some(last), hour, clock.now(), cap), cap);
         clock.advance(chrono::Duration::minutes(59) + chrono::Duration::seconds(30));
-        assert!(!is_due(Some(last), hour, clock.now()));
         assert_eq!(
             until_due(Some(last), hour, clock.now(), cap),
             Duration::from_secs(30)
         );
         clock.advance(chrono::Duration::seconds(30));
-        assert!(
-            is_due(Some(last), hour, clock.now()),
+        assert_eq!(
+            until_due(Some(last), hour, clock.now(), cap),
+            Duration::ZERO,
             "exactly at the interval"
         );
         clock.advance(chrono::Duration::days(3));
-        assert!(is_due(Some(last), hour, clock.now()), "a long stop");
-        // A last start in the future (a clock moved back) waits, capped.
         assert_eq!(
-            until_due(
-                Some(clock.now() + chrono::Duration::days(1)),
-                hour,
-                clock.now(),
-                cap
-            ),
-            cap
+            until_due(Some(last), hour, clock.now(), cap),
+            Duration::ZERO,
+            "a long stop"
         );
+    }
+
+    #[test]
+    fn a_wrong_clock_or_a_huge_interval_does_not_break_the_schedule() {
+        let now = at("2026-12-10T00:00:00Z");
+        let hour = Duration::from_secs(3600);
+        let cap = Duration::from_secs(60);
+        // The clock moved back a little: wait, at most one more interval.
+        let ahead = now + chrono::Duration::minutes(5);
+        assert_eq!(until_due(Some(ahead), hour, now, cap), cap);
+        // The stored time comes from a clock that was years ahead: run now,
+        // do not wait for years.
+        let far = now + chrono::Duration::days(3650);
+        assert_eq!(until_due(Some(far), hour, now, cap), Duration::ZERO);
+        // Intervals that no calendar can hold: never due, and no panic.
+        for seconds in [u64::MAX, i64::MAX as u64 / 1000, 1 << 50] {
+            let d = until_due(Some(now), Duration::from_secs(seconds), now, cap);
+            assert_eq!(d, cap, "{seconds}");
+        }
+    }
+
+    #[test]
+    fn the_later_known_start_counts() {
+        let now = at("2026-12-10T12:00:00Z");
+        let early = now - chrono::Duration::hours(5);
+        let late = now - chrono::Duration::hours(1);
+        let future = now + chrono::Duration::hours(9);
+        assert_eq!(latest_start(None, None, now), None);
+        assert_eq!(latest_start(Some(early), None, now), Some(early));
+        assert_eq!(latest_start(None, Some(early), now), Some(early));
+        // Another process ran the job later.
+        assert_eq!(latest_start(Some(late), Some(early), now), Some(late));
+        // The store could not take the last start.
+        assert_eq!(latest_start(Some(early), Some(late), now), Some(late));
+        assert_eq!(latest_start(Some(future), Some(early), now), Some(early));
+    }
+
+    /// A clock that follows Tokio's time, which the tests pause: waiting
+    /// takes no real time, and `sleep` moves this clock.
+    struct TestClock {
+        start: DateTime<Utc>,
+        since: tokio::time::Instant,
+    }
+
+    impl Clock for TestClock {
+        fn now(&self) -> DateTime<Utc> {
+            self.start + chrono::Duration::from_std(self.since.elapsed()).unwrap()
+        }
+    }
+
+    /// Start times in memory, with switches that make reads or writes fail.
+    #[derive(Default)]
+    struct TestStarts {
+        times: Mutex<BTreeMap<String, DateTime<Utc>>>,
+        broken_read: AtomicBool,
+        broken_write: AtomicBool,
+    }
+
+    #[async_trait]
+    impl Starts for TestStarts {
+        async fn last(&self, job: &str) -> Result<Option<DateTime<Utc>>> {
+            if self.broken_read.load(Ordering::SeqCst) {
+                return Err(Error::external("the store is down"));
+            }
+            Ok(self.times.lock().unwrap().get(job).copied())
+        }
+        async fn record(&self, job: &str, at: DateTime<Utc>) -> Result<()> {
+            if self.broken_write.load(Ordering::SeqCst) {
+                return Err(Error::external("the store is down"));
+            }
+            self.times.lock().unwrap().insert(job.into(), at);
+            Ok(())
+        }
+    }
+
+    fn plan(starts: &Arc<TestStarts>) -> Plan {
+        Plan {
+            clock: Arc::new(TestClock {
+                start: at("2026-12-10T08:00:00Z"),
+                since: tokio::time::Instant::now(),
+            }),
+            starts: starts.clone(),
+            cancel: CancellationToken::new(),
+        }
+    }
+
+    /// Start a due-based worker that counts its passes.
+    fn count_due(plan: &Plan, every: Duration) -> (Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let r = runs.clone();
+        let task = tokio::spawn(due_based(plan.clone(), "upkeep", every, move || {
+            r.fetch_add(1, Ordering::SeqCst);
+            async {}
+        }));
+        (runs, task)
+    }
+
+    const HOUR: Duration = Duration::from_secs(3600);
+
+    #[tokio::test(start_paused = true)]
+    async fn a_restart_does_not_reset_a_due_based_job() {
+        let starts = Arc::new(TestStarts::default());
+        let first = plan(&starts);
+        let (runs, task) = count_due(&first, HOUR);
+        tokio::time::sleep(Duration::from_secs(40 * 60)).await;
+        assert_eq!(runs.load(Ordering::SeqCst), 1, "it never ran: at once");
+        first.cancel.cancel();
+        task.await.unwrap();
+        // The new process waits only for the rest of the hour.
+        let second = Plan {
+            cancel: CancellationToken::new(),
+            ..first
+        };
+        let (runs, task) = count_due(&second, HOUR);
+        tokio::time::sleep(Duration::from_secs(19 * 60)).await;
+        assert_eq!(runs.load(Ordering::SeqCst), 0, "59 minutes: not due");
+        tokio::time::sleep(Duration::from_secs(2 * 60)).await;
+        assert_eq!(runs.load(Ordering::SeqCst), 1, "61 minutes: it ran");
+        second.cancel.cancel();
+        task.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_store_that_is_down_does_not_make_a_job_run_again_and_again() {
+        let starts = Arc::new(TestStarts::default());
+        // The start cannot be written: this process remembers it.
+        starts.broken_write.store(true, Ordering::SeqCst);
+        let p = plan(&starts);
+        let (runs, task) = count_due(&p, HOUR);
+        tokio::time::sleep(HOUR / 2).await;
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        // The last start cannot be read: that does not mean "never ran".
+        starts.broken_read.store(true, Ordering::SeqCst);
+        tokio::time::sleep(HOUR * 3).await;
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        // The store is back: the job runs again, once.
+        starts.broken_read.store(false, Ordering::SeqCst);
+        starts.broken_write.store(false, Ordering::SeqCst);
+        tokio::time::sleep(HOUR / 2).await;
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+        p.cancel.cancel();
+        task.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_pipeline_notices_a_new_window_and_drains_a_full_queue() {
+        let starts = Arc::new(TestStarts::default());
+        let p = plan(&starts);
+        let window = Arc::new(AtomicU32::new(24 * 60));
+        let waiting = Arc::new(AtomicUsize::new(0));
+        let runs = Arc::new(AtomicUsize::new(0));
+        let (w, q, r) = (window.clone(), waiting.clone(), runs.clone());
+        let task = tokio::spawn(pipeline(
+            p.clone(),
+            WorkersConfig::default(),
+            move || settings(w.load(Ordering::SeqCst), 10),
+            move || {
+                r.fetch_add(1, Ordering::SeqCst);
+                let left = q.load(Ordering::SeqCst);
+                let taken = left.min(10);
+                q.store(left - taken, Ordering::SeqCst);
+                async move { Some(taken) }
+            },
+        ));
+        tokio::time::sleep(HOUR).await;
+        assert_eq!(runs.load(Ordering::SeqCst), 1, "one pass per window");
+        assert!(starts.times.lock().unwrap().contains_key("pipeline"));
+        // A merge changes the window from a day to an hour. The worker does
+        // not sleep through the old window.
+        window.store(60, Ordering::SeqCst);
+        waiting.store(35, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_secs(120)).await;
+        assert_eq!(waiting.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            runs.load(Ordering::SeqCst),
+            1 + 4,
+            "three full batches run again at once, the fourth is not full"
+        );
+        // A window of 0: every idle_seconds.
+        window.store(0, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_secs(60 + 50)).await;
+        assert!(runs.load(Ordering::SeqCst) >= 5 + 10);
+        p.cancel.cancel();
+        task.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_restart_does_not_reset_the_pipeline_window() {
+        let starts = Arc::new(TestStarts::default());
+        let p = plan(&starts);
+        starts
+            .record("pipeline", p.clock.now() - chrono::Duration::minutes(50))
+            .await
+            .unwrap();
+        let runs = Arc::new(AtomicUsize::new(0));
+        let r = runs.clone();
+        let task = tokio::spawn(pipeline(
+            p.clone(),
+            WorkersConfig::default(),
+            || settings(60, 10),
+            move || {
+                r.fetch_add(1, Ordering::SeqCst);
+                async { Some(0) }
+            },
+        ));
+        tokio::time::sleep(Duration::from_secs(9 * 60)).await;
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
+        tokio::time::sleep(Duration::from_secs(2 * 60)).await;
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        p.cancel.cancel();
+        task.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_error_or_a_panic_in_a_pass_does_not_stop_a_worker() {
+        let cancel = CancellationToken::new();
+        let runs = Arc::new(AtomicUsize::new(0));
+        let good = Arc::new(AtomicUsize::new(0));
+        let (r, g) = (runs.clone(), good.clone());
+        let task = tokio::spawn(every_interval(
+            Duration::from_secs(1),
+            cancel.clone(),
+            move || {
+                let n = r.fetch_add(1, Ordering::SeqCst);
+                let g = g.clone();
+                async move {
+                    let done = run_pass("test", async move {
+                        match n {
+                            0 => Err(Error::external("the model server is down")),
+                            1 => panic!("a bug in a pass"),
+                            _ => Ok(n),
+                        }
+                    })
+                    .await;
+                    if done.is_some() {
+                        g.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+            },
+        ));
+        tokio::time::sleep(Duration::from_millis(4500)).await;
+        assert_eq!(runs.load(Ordering::SeqCst), 4);
+        assert_eq!(good.load(Ordering::SeqCst), 2);
+        cancel.cancel();
+        task.await.expect("the worker ends without a panic");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancel_ends_a_wait_but_not_a_pass() {
+        let cancel = CancellationToken::new();
+        let finished = Arc::new(AtomicUsize::new(0));
+        let f = finished.clone();
+        let task = tokio::spawn(every_interval(
+            Duration::from_secs(1),
+            cancel.clone(),
+            move || {
+                let f = f.clone();
+                async move {
+                    run_pass("test", async move {
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                        f.fetch_add(1, Ordering::SeqCst);
+                        Ok(())
+                    })
+                    .await;
+                }
+            },
+        ));
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        cancel.cancel();
+        task.await.unwrap();
+        assert_eq!(finished.load(Ordering::SeqCst), 1, "the pass was finished");
     }
 
     #[tokio::test]
     async fn the_last_start_survives_in_the_store() {
         use ygg_core::ports::LogNotifier;
-        let clock = Arc::new(ManualClock::new(
-            DateTime::parse_from_rfc3339("2026-12-10T08:00:00Z")
-                .unwrap()
-                .with_timezone(&Utc),
-        ));
+        let clock = Arc::new(ManualClock::new(at("2026-12-10T08:00:00Z")));
         let dir = tempfile::tempdir().unwrap();
         let cfg = crate::config::Config::dev(dir.path(), "127.0.0.1:0", "dev");
         let engine = Engine::new(
             Arc::new(ygg_store::MemoryStore::new(clock.clone())),
             Arc::new(ygg_queue::EmbeddedQueue::in_memory()),
             Arc::new(ygg_forge::LocalForge::open(dir.path()).unwrap()),
-            crate::slots::models(&cfg),
+            crate::slots::models(&cfg, &|_: &str| None).unwrap(),
             Arc::new(LogNotifier),
             clock.clone(),
         );
-        assert_eq!(last_start(&engine, "upkeep").await, None);
+        assert_eq!(last_start(&engine, "upkeep").await.unwrap(), None);
         record_start(&engine, "upkeep").await;
-        assert_eq!(last_start(&engine, "upkeep").await, Some(clock.now()));
-        assert_eq!(last_start(&engine, "redteam").await, None);
+        assert_eq!(
+            last_start(&engine, "upkeep").await.unwrap(),
+            Some(clock.now())
+        );
+        assert_eq!(last_start(&engine, "redteam").await.unwrap(), None);
     }
 }

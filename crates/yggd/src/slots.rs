@@ -1,21 +1,24 @@
 //! Build the slots (store, queue, forge, models, notifier) from the config.
 
 use crate::config::{
-    Config, DeciderConfig, EmbedderConfig, Env, ForgeConfig, NotifierConfig, QueueConfig,
-    ReviewerConfig, StoreConfig, WriterConfig, resolve_secret,
+    Config, Env, ForgeConfig, NotifierConfig, QueueConfig, ReviewerConfig, StoreConfig, in_field,
+    resolve_secret,
 };
 use crate::notify::{WebhookNotifier, WebhookSettings};
+use async_trait::async_trait;
+use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use ygg_core::ports::{
-    Clock, Decider, Embedder, Forge, LogNotifier, Notifier, Queue, Store, Writer,
+    Clock, Delivery, Forge, LogNotifier, Merged, NewPr, Notifier, PrInfo, Queue, Store,
 };
+use ygg_core::repo::FileChange;
 use ygg_core::{Error, Result};
 use ygg_engine::{Engine, Models, Reviewer};
 use ygg_forge::LocalForge;
-use ygg_models::{BaselineDecider, BaselineWriter, HashEmbedder};
+use ygg_models::config::{build_decider, build_embedder, build_writer};
 use ygg_queue::EmbeddedQueue;
 use ygg_store::MemoryStore;
 
@@ -34,7 +37,7 @@ pub struct DataLock {
 impl DataLock {
     /// Take the lock, or fail when another process holds it.
     pub fn acquire(dir: &Path) -> Result<Self> {
-        std::fs::create_dir_all(dir).map_err(|e| {
+        create_private(dir).map_err(|e| {
             Error::external(format!(
                 "cannot create the data directory {}: {e}",
                 dir.display()
@@ -64,6 +67,16 @@ impl DataLock {
     pub fn path(&self) -> &Path {
         &self.path
     }
+}
+
+/// Make a folder that only this user can read: the local files hold raw
+/// events and held items. A folder that exists stays as it is.
+fn create_private(dir: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(dir)
 }
 
 /// The notifier, with a handle to drain it at shutdown.
@@ -105,59 +118,157 @@ pub struct Slots {
 }
 
 impl Slots {
-    /// Write the memory store's snapshot file. Blocking file I/O runs on a
-    /// blocking thread. Does nothing for other stores.
+    /// Write the memory store's snapshot file. Does nothing for other stores.
     pub async fn flush(&self) -> Result<()> {
-        let Some(memory) = self.memory.clone() else {
-            return Ok(());
-        };
-        tokio::task::spawn_blocking(move || memory.flush())
-            .await
-            .map_err(|e| Error::internal(format!("flush task: {e}")))?
+        match &self.memory {
+            Some(memory) => flush(memory).await,
+            None => Ok(()),
+        }
     }
 }
 
-fn decider(cfg: &DeciderConfig) -> Arc<dyn Decider> {
-    match cfg {
-        DeciderConfig::Baseline {} => Arc::new(BaselineDecider),
+/// Write the snapshot file on a blocking thread.
+async fn flush(memory: &Arc<MemoryStore>) -> Result<()> {
+    let memory = memory.clone();
+    tokio::task::spawn_blocking(move || memory.flush())
+        .await
+        .map_err(|e| Error::internal(format!("flush task: {e}")))?
+}
+
+/// A queue next to a memory store. An acknowledged event is gone for good,
+/// but the memory store is written only from time to time. So this queue
+/// writes the store first: after a crash, an event is still in the queue or
+/// its result is in the store file. When the store cannot be written, the
+/// event stays in the queue.
+struct SaveBeforeAck {
+    queue: Arc<dyn Queue>,
+    memory: Arc<MemoryStore>,
+}
+
+/// A forge next to a memory store. A merge or a closed pull request stays in
+/// the forge for good. So this forge writes the store first: after a crash,
+/// the store file knows the pull request and holds the text of its cards.
+struct SaveBeforeMerge {
+    forge: Arc<dyn Forge>,
+    memory: Arc<MemoryStore>,
+}
+
+#[async_trait]
+impl Forge for SaveBeforeMerge {
+    async fn head(&self) -> Result<Option<String>> {
+        self.forge.head().await
+    }
+    async fn init(&self, files: Vec<FileChange>, message: &str) -> Result<String> {
+        self.forge.init(files, message).await
+    }
+    async fn read(&self, rev: &str, path: &str) -> Result<Option<Vec<u8>>> {
+        self.forge.read(rev, path).await
+    }
+    async fn list(&self, rev: &str) -> Result<Vec<(String, String)>> {
+        self.forge.list(rev).await
+    }
+    async fn open_pr(&self, new: NewPr) -> Result<PrInfo> {
+        // The text of the change is staged now. Save it with the pull request.
+        flush(&self.memory).await?;
+        self.forge.open_pr(new).await
+    }
+    async fn find_pr(&self, branch: &str) -> Result<Option<PrInfo>> {
+        self.forge.find_pr(branch).await
+    }
+    async fn get_pr(&self, id: &str) -> Result<PrInfo> {
+        self.forge.get_pr(id).await
+    }
+    async fn open_prs(&self) -> Result<Vec<PrInfo>> {
+        self.forge.open_prs().await
+    }
+    async fn pr_paths(&self, id: &str) -> Result<Vec<String>> {
+        self.forge.pr_paths(id).await
+    }
+    async fn commit_to_pr(
+        &self,
+        id: &str,
+        changes: Vec<FileChange>,
+        message: &str,
+    ) -> Result<String> {
+        self.forge.commit_to_pr(id, changes, message).await
+    }
+    async fn set_body(&self, id: &str, body: &str) -> Result<()> {
+        self.forge.set_body(id, body).await
+    }
+    async fn comment(&self, id: &str, text: &str) -> Result<()> {
+        self.forge.comment(id, text).await
+    }
+    async fn merge(&self, id: &str, message: &str) -> Result<Merged> {
+        flush(&self.memory).await?;
+        self.forge.merge(id, message).await
+    }
+    async fn close(&self, id: &str) -> Result<()> {
+        flush(&self.memory).await?;
+        self.forge.close(id).await
     }
 }
 
-fn writer(cfg: &WriterConfig) -> Arc<dyn Writer> {
-    match cfg {
-        WriterConfig::Baseline {} => Arc::new(BaselineWriter),
+#[async_trait]
+impl Queue for SaveBeforeAck {
+    async fn publish(&self, subject: &str, payload: &[u8], dedup_id: Option<&str>) -> Result<()> {
+        self.queue.publish(subject, payload, dedup_id).await
+    }
+    async fn pull(&self, max: usize, wait: Duration) -> Result<Vec<Delivery>> {
+        self.queue.pull(max, wait).await
+    }
+    async fn ack(&self, delivery: &Delivery) -> Result<()> {
+        if let Err(e) = flush(&self.memory).await {
+            tracing::error!(error = %e, "cannot write the store: the event stays in the queue");
+            return Err(e);
+        }
+        self.queue.ack(delivery).await
+    }
+    async fn nack(&self, delivery: &Delivery, delay: Duration) -> Result<()> {
+        self.queue.nack(delivery, delay).await
+    }
+    async fn extend(&self, delivery: &Delivery) -> Result<()> {
+        self.queue.extend(delivery).await
+    }
+    fn redelivery(&self) -> Duration {
+        self.queue.redelivery()
+    }
+    async fn depth(&self) -> Result<u64> {
+        self.queue.depth().await
     }
 }
 
-fn embedder(cfg: &EmbedderConfig) -> Arc<dyn Embedder> {
-    match cfg {
-        EmbedderConfig::Baseline {} => Arc::new(HashEmbedder),
-    }
-}
-
-fn reviewer(name: &str, cfg: &ReviewerConfig) -> Reviewer {
-    Reviewer {
+fn reviewer(field: &str, name: &str, cfg: &ReviewerConfig, env: Env<'_>) -> Result<Reviewer> {
+    let writer = build_writer(&cfg.writer, env)
+        .map_err(|e| in_field(&format!("models.{field}.writer"), e))?;
+    Ok(Reviewer {
         name: name.to_string(),
         vendor: cfg.vendor.clone(),
-        writer: writer(&cfg.writer),
-    }
+        writer,
+    })
 }
 
-/// Build the model slots.
-pub fn models(cfg: &Config) -> Models {
+/// Build the model slots. Reads the API keys from `env`. An error names the
+/// config field that is wrong.
+pub fn models(cfg: &Config, env: Env<'_>) -> Result<Models> {
     let m = &cfg.models;
-    Models {
-        decider: decider(&m.decider),
-        confidential: decider(&m.confidential),
-        writer: writer(&m.writer),
-        embedder: embedder(&m.embedder),
-        reviewers: m
-            .reviewers
-            .iter()
-            .map(|(name, r)| (name.clone(), reviewer(name, r)))
-            .collect(),
-        auditor: m.auditor.as_ref().map(|r| reviewer("auditor", r)),
+    let mut reviewers = BTreeMap::new();
+    for (name, r) in &m.reviewers {
+        let built = reviewer(&format!("reviewers.{name}"), name, r, env)?;
+        reviewers.insert(name.clone(), built);
     }
+    Ok(Models {
+        decider: build_decider(&m.decider, env).map_err(|e| in_field("models.decider", e))?,
+        confidential: build_decider(&m.confidential, env)
+            .map_err(|e| in_field("models.confidential", e))?,
+        writer: build_writer(&m.writer, env).map_err(|e| in_field("models.writer", e))?,
+        embedder: build_embedder(&m.embedder, env).map_err(|e| in_field("models.embedder", e))?,
+        reviewers,
+        auditor: m
+            .auditor
+            .as_ref()
+            .map(|r| reviewer("auditor", "auditor", r, env))
+            .transpose()?,
+    })
 }
 
 /// Build every slot and the engine. Reads the secrets from `env`. Needs a
@@ -186,6 +297,19 @@ pub fn build(cfg: &Config, env: Env<'_>, clock: Arc<dyn Clock>) -> Result<Slots>
     let forge: Arc<dyn Forge> = match &cfg.forge {
         ForgeConfig::Local { folder } => Arc::new(LocalForge::open(data.join(folder))?),
     };
+    let (queue, forge): (Arc<dyn Queue>, Arc<dyn Forge>) = match &memory {
+        Some(memory) => (
+            Arc::new(SaveBeforeAck {
+                queue,
+                memory: memory.clone(),
+            }),
+            Arc::new(SaveBeforeMerge {
+                forge,
+                memory: memory.clone(),
+            }),
+        ),
+        None => (queue, forge),
+    };
     let notifier = match &cfg.notifier {
         NotifierConfig::Log {} => NotifierHandle::Log,
         NotifierConfig::Webhook {
@@ -210,7 +334,7 @@ pub fn build(cfg: &Config, env: Env<'_>, clock: Arc<dyn Clock>) -> Result<Slots>
         store,
         queue,
         forge,
-        models(cfg),
+        models(cfg, env)?,
         notifier.notifier(),
         clock,
     ));
@@ -241,10 +365,112 @@ mod tests {
         let _again = DataLock::acquire(dir.path()).unwrap();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_new_data_directory_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        // The local files hold raw events and held items.
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("a/data");
+        let _lock = DataLock::acquire(&data).unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&data), 0o700);
+        // A folder that exists keeps the permissions that the operator gave it.
+        let shared = dir.path().join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        std::fs::set_permissions(&shared, PermissionsExt::from_mode(0o750)).unwrap();
+        let _other = DataLock::acquire(&shared).unwrap();
+        assert_eq!(mode(&shared), 0o750);
+    }
+
+    #[tokio::test]
+    async fn an_event_stays_in_the_queue_until_the_store_is_on_disk() {
+        use ygg_core::ports::SystemClock;
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("store");
+        let clock = Arc::new(SystemClock);
+        let memory = Arc::new(MemoryStore::open(folder.join("store.json"), clock.clone()).unwrap());
+        let queue = SaveBeforeAck {
+            queue: Arc::new(
+                EmbeddedQueue::open(dir.path().join("queue"), Duration::from_secs(60)).unwrap(),
+            ),
+            memory: memory.clone(),
+        };
+        queue.publish("events", b"one", Some("1")).await.unwrap();
+        let got = queue.pull(1, Duration::ZERO).await.unwrap();
+        memory
+            .kv_put("test", "result", serde_json::json!("done"))
+            .await
+            .unwrap();
+        // A file is in the place of the folder: the store cannot be written.
+        std::fs::remove_dir_all(&folder).ok();
+        std::fs::write(&folder, b"").unwrap();
+        assert!(queue.ack(&got[0]).await.is_err());
+        assert_eq!(queue.depth().await.unwrap(), 1);
+        std::fs::remove_file(&folder).unwrap();
+        queue.ack(&got[0]).await.unwrap();
+        assert_eq!(queue.depth().await.unwrap(), 0);
+        let saved = MemoryStore::open(folder.join("store.json"), clock).unwrap();
+        assert_eq!(
+            saved.kv_get("test", "result").await.unwrap(),
+            Some(serde_json::json!("done"))
+        );
+    }
+
+    #[tokio::test]
+    async fn nothing_merges_or_closes_until_the_store_is_on_disk() {
+        use ygg_core::ports::{PrState, SystemClock};
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("store");
+        let clock = Arc::new(SystemClock);
+        let memory = Arc::new(MemoryStore::open(folder.join("store.json"), clock.clone()).unwrap());
+        let forge = SaveBeforeMerge {
+            forge: Arc::new(LocalForge::open(dir.path().join("forge")).unwrap()),
+            memory: memory.clone(),
+        };
+        let file = |path: &str| FileChange {
+            path: path.into(),
+            content: Some(b"text".to_vec()),
+        };
+        let base = forge.init(vec![file("a")], "init").await.unwrap();
+        let new = |branch: &str| NewPr {
+            branch: branch.into(),
+            base: base.clone(),
+            title: "t".into(),
+            body: String::new(),
+            message: "m".into(),
+            author: None,
+            changes: vec![file(branch)],
+        };
+        let one = forge.open_pr(new("one")).await.unwrap().id;
+        let two = forge.open_pr(new("two")).await.unwrap().id;
+        let put = |value: &'static str| memory.kv_put("test", "pr", value.into());
+        put("known").await.unwrap();
+        // A file is in the place of the folder: the store cannot be written.
+        std::fs::remove_dir_all(&folder).ok();
+        std::fs::write(&folder, b"").unwrap();
+        assert!(forge.merge(&one, "m").await.is_err());
+        assert!(forge.close(&two).await.is_err());
+        assert!(forge.open_pr(new("three")).await.is_err());
+        for id in [&one, &two] {
+            assert_eq!(forge.get_pr(id).await.unwrap().state, PrState::Open);
+        }
+        std::fs::remove_file(&folder).unwrap();
+        let saved = async || {
+            let store = MemoryStore::open(folder.join("store.json"), clock.clone()).unwrap();
+            store.kv_get("test", "pr").await.unwrap()
+        };
+        forge.merge(&one, "m").await.unwrap();
+        assert_eq!(saved().await, Some("known".into()));
+        put("newer").await.unwrap();
+        forge.close(&two).await.unwrap();
+        assert_eq!(saved().await, Some("newer".into()));
+    }
+
     #[test]
     fn the_models_follow_the_config() {
         let cfg = Config::dev("/tmp/x", "127.0.0.1:0", "dev");
-        let m = models(&cfg);
+        let m = models(&cfg, &|_: &str| None).unwrap();
         assert_eq!(
             m.reviewers.keys().collect::<Vec<_>>(),
             ["judge", "judge-2", "main"]

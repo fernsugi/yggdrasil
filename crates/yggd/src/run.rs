@@ -5,6 +5,7 @@ use crate::slots::{self, DataLock, Slots};
 use crate::workers;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::io::{IsTerminal, Write};
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
@@ -24,11 +25,17 @@ use ygg_mcp::{Auth, HttpConfig};
 /// `RUST_LOG` wins over the configured level. A second call does nothing.
 pub fn init_logging(cfg: &LogConfig) {
     use tracing_subscriber::EnvFilter;
-    let filter = EnvFilter::try_from_default_env()
-        .or_else(|_| EnvFilter::try_new(&cfg.level))
-        .unwrap_or_else(|_| EnvFilter::new("info"));
+    // An empty RUST_LOG counts as not set. Read as a filter it hides almost all lines.
+    let filter = std::env::var(EnvFilter::DEFAULT_ENV)
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .and_then(|v| EnvFilter::try_new(v).ok())
+        .or_else(|| EnvFilter::try_new(&cfg.level).ok())
+        .unwrap_or_else(|| EnvFilter::new("info"));
     let builder = tracing_subscriber::fmt()
         .with_env_filter(filter)
+        // Colour codes only for a person at a terminal, not in log files.
+        .with_ansi(std::io::stderr().is_terminal())
         .with_writer(std::io::stderr);
     let _ = match cfg.format {
         LogFormat::Text => builder.try_init(),
@@ -78,7 +85,37 @@ async fn prepare(
         }
     }
     slots.engine.start().await?;
+    if let Some(old) = changed_embedder(&slots.engine).await? {
+        tracing::warn!(
+            old = %old,
+            new = %embedder_name(&slots.engine),
+            "the embedding model changed: cards that the old model embedded are found by words only"
+        );
+    }
     Ok((slots, lock))
+}
+
+/// The embedding model and its vector length.
+fn embedder_name(engine: &Engine) -> String {
+    let e = &engine.models.embedder;
+    format!("{} (dim {})", e.id(), e.dim())
+}
+
+/// The vectors of two embedding models do not fit together. Remember the
+/// first one in the store, and give its name when another one is in use now.
+async fn changed_embedder(engine: &Engine) -> Result<Option<String>> {
+    const NS: &str = "yggd";
+    let now = embedder_name(engine);
+    match engine.store.kv_get(NS, "embedder").await? {
+        Some(first) => Ok(first
+            .as_str()
+            .filter(|first| *first != now)
+            .map(str::to_string)),
+        None => {
+            engine.store.kv_put(NS, "embedder", json!(now)).await?;
+            Ok(None)
+        }
+    }
 }
 
 /// A running gateway with its workers.
@@ -88,6 +125,7 @@ pub struct Running {
     pub addr: SocketAddr,
     /// The engine.
     pub engine: Arc<Engine>,
+    mcp_url: String,
     cancel: CancellationToken,
     server: Option<JoinHandle<std::io::Result<()>>>,
     workers: JoinSet<()>,
@@ -116,12 +154,18 @@ pub async fn start(
         .await
         .map_err(|e| Error::external(format!("cannot listen on {}: {e}", cfg.listen)))?;
     let addr = listener.local_addr()?;
+    check_bound(auth.is_open(), addr)?;
+    let mut allowed_hosts = cfg.allowed_hosts.clone();
+    if allowed_hosts.is_empty() {
+        // The config checks allow this only for a loopback address.
+        allowed_hosts = local_hosts(&cfg.listen, addr);
+    }
     let cancel = CancellationToken::new();
     let app = ygg_mcp::router(
         slots.engine.clone(),
         auth,
         HttpConfig {
-            allowed_hosts: cfg.allowed_hosts.clone(),
+            allowed_hosts,
             public_url: cfg.public_url.clone(),
         },
         cancel.child_token(),
@@ -134,9 +178,14 @@ pub async fn start(
     });
     let workers = workers::spawn(&slots, &cfg.workers, &cancel);
     tracing::info!(%addr, "the gateway is listening");
+    let base = match &cfg.public_url {
+        Some(url) => url.trim_end_matches('/').to_string(),
+        None => format!("http://{addr}"),
+    };
     Ok(Running {
         addr,
         engine: slots.engine.clone(),
+        mcp_url: format!("{base}/mcp"),
         cancel,
         server: Some(server),
         workers,
@@ -146,18 +195,43 @@ pub async fn start(
     })
 }
 
+/// The open dev identity must never answer on a public address. The config
+/// check looks a host name up before the listener opens, and the name can
+/// change in between: look at the address that is really in use.
+fn check_bound(open: bool, addr: SocketAddr) -> Result<()> {
+    if open && !addr.ip().is_loopback() {
+        return Err(Error::invalid(format!(
+            "auth.dev_actor works only on a loopback address, but the gateway got {addr}"
+        )));
+    }
+    Ok(())
+}
+
+/// The host names that a client on this machine can use for a loopback
+/// address: the usual ones, the address itself, and the name in the config.
+fn local_hosts(listen: &str, addr: SocketAddr) -> Vec<String> {
+    let mut hosts: Vec<String> = ["localhost", "127.0.0.1", "::1"].map(String::from).into();
+    hosts.push(addr.ip().to_string());
+    if let Some((host, _)) = listen.rsplit_once(':') {
+        hosts.push(host.trim_matches(['[', ']']).to_string());
+    }
+    hosts.retain(|h| !h.is_empty());
+    hosts
+}
+
 impl Running {
-    /// The MCP endpoint.
-    pub fn mcp_url(&self) -> String {
-        format!("http://{}/mcp", self.addr)
+    /// The MCP endpoint, as clients reach it: under `public_url` when it is
+    /// set, else at the listen address.
+    pub fn mcp_url(&self) -> &str {
+        &self.mcp_url
     }
 
-    /// Run until SIGINT or SIGTERM (Ctrl-C on other systems), then shut down.
-    /// Fails when the server stops by itself.
-    pub async fn run_until_signal(mut self) -> Result<()> {
+    /// Run until a stop signal, then shut down. Fails when the server stops
+    /// by itself.
+    pub async fn run_until(mut self, stop: &mut StopSignal) -> Result<()> {
         let mut server = self.server.take().expect("the server runs");
         let early = tokio::select! {
-            r = shutdown_signal() => { r?; None }
+            () = stop.recv() => None,
             r = &mut server => Some(r),
         };
         match early {
@@ -184,13 +258,14 @@ impl Running {
     pub async fn shutdown(mut self) -> Result<()> {
         let deadline = Instant::now() + self.limit;
         self.cancel.cancel();
-        if let Some(server) = self.server.take() {
-            match tokio::time::timeout_at(deadline, server).await {
+        if let Some(mut server) = self.server.take() {
+            match tokio::time::timeout_at(deadline, &mut server).await {
                 Ok(Ok(Ok(()))) => {}
                 Ok(Ok(Err(e))) => tracing::warn!(error = %e, "the server ended with an error"),
                 Ok(Err(e)) => tracing::warn!(error = %e, "the server task failed"),
                 Err(_) => {
-                    tracing::warn!("open connections did not close before the shutdown limit")
+                    tracing::warn!("open connections did not close before the shutdown limit");
+                    server.abort();
                 }
             }
         }
@@ -214,6 +289,15 @@ async fn finish(mut workers: JoinSet<()>, slots: &Slots, deadline: Instant) -> R
             "workers did not finish their pass before the shutdown limit; stopping them"
         );
         workers.abort_all();
+        // An aborted task ends at its next wait. Give it a moment.
+        let ended = async { while workers.join_next().await.is_some() {} };
+        let _ = tokio::time::timeout(Duration::from_millis(500), ended).await;
+    }
+    slots.engine.release_leases().await;
+    // Save first: whoever stops this process can end it hard while the
+    // notifier still waits for a receiver that does not answer.
+    if let Err(e) = slots.flush().await {
+        tracing::warn!(error = %e, "cannot write the snapshot; trying again after the notices");
     }
     let left = deadline.saturating_duration_since(Instant::now());
     slots
@@ -225,40 +309,84 @@ async fn finish(mut workers: JoinSet<()>, slots: &Slots, deadline: Instant) -> R
     Ok(())
 }
 
-/// Wait for SIGINT or SIGTERM (Ctrl-C on systems without Unix signals).
-pub async fn shutdown_signal() -> Result<()> {
+/// The signals that stop the process: SIGINT and SIGTERM (Ctrl-C on systems
+/// without Unix signals).
+pub struct StopSignal {
     #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        let mut term = signal(SignalKind::terminate())
-            .map_err(|e| Error::internal(format!("cannot watch SIGTERM: {e}")))?;
-        let mut int = signal(SignalKind::interrupt())
-            .map_err(|e| Error::internal(format!("cannot watch SIGINT: {e}")))?;
-        tokio::select! {
-            _ = term.recv() => {}
-            _ = int.recv() => {}
+    term: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    int: tokio::signal::unix::Signal,
+}
+
+impl StopSignal {
+    /// Start to watch. From now on the signals do not end the process by
+    /// themselves, so call this before there is something to save.
+    pub fn watch() -> Result<Self> {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            Ok(Self {
+                term: signal(SignalKind::terminate())
+                    .map_err(|e| Error::internal(format!("cannot watch SIGTERM: {e}")))?,
+                int: signal(SignalKind::interrupt())
+                    .map_err(|e| Error::internal(format!("cannot watch SIGINT: {e}")))?,
+            })
         }
-        Ok(())
+        #[cfg(not(unix))]
+        Ok(Self {})
     }
-    #[cfg(not(unix))]
-    {
-        tokio::signal::ctrl_c()
-            .await
-            .map_err(|e| Error::internal(format!("cannot watch Ctrl-C: {e}")))
+
+    /// Wait for a stop signal. Also sees one that came after [`Self::watch`].
+    pub async fn recv(&mut self) {
+        #[cfg(unix)]
+        tokio::select! {
+            _ = self.term.recv() => {}
+            _ = self.int.recv() => {}
+        }
+        #[cfg(not(unix))]
+        if let Err(e) = tokio::signal::ctrl_c().await {
+            tracing::error!(error = %e, "cannot watch Ctrl-C");
+            std::future::pending::<()>().await;
+        }
     }
+}
+
+/// Print lines for the person who started the process. A closed standard
+/// output (`yggd dev | head -1`) must not stop the server, so errors do not matter.
+fn say(lines: &[String]) {
+    let mut out = std::io::stdout().lock();
+    for line in lines {
+        let _ = writeln!(out, "{line}");
+    }
+    let _ = out.flush();
 }
 
 /// `yggd dev` and `yggd serve`: start, print how to connect, run until a signal.
 pub async fn serve(cfg: &Config, mode: Mode, env: Env<'_>, when_empty: &WhenEmpty) -> Result<()> {
-    let running = start(cfg, mode, env, when_empty).await?;
-    println!("Yggdrasil is running.");
-    println!("  MCP endpoint: {}", running.mcp_url());
+    let mut stop = StopSignal::watch()?;
+    let running = tokio::select! {
+        r = start(cfg, mode, env, when_empty) => r?,
+        () = stop.recv() => {
+            tracing::info!("stopped during the start");
+            return Ok(());
+        }
+    };
+    let mut lines = vec![
+        "Yggdrasil is running.".to_string(),
+        format!("  MCP endpoint: {}", running.mcp_url()),
+    ];
     if let Some(actor) = &cfg.auth.dev_actor {
-        println!("  Sign-in: none (dev mode); every request acts as {actor:?}");
+        lines.push(format!(
+            "  Sign-in: none (dev mode); every request acts as {actor:?}"
+        ));
     }
-    println!("  Data: {}", cfg.data_dir.display());
-    println!("Add the MCP endpoint to your AI tool as a streamable HTTP server. Stop with Ctrl-C.");
-    running.run_until_signal().await
+    lines.push(format!("  Data: {}", cfg.data_dir.display()));
+    lines.push(
+        "Add the MCP endpoint to your AI tool as a streamable HTTP server. Stop with Ctrl-C."
+            .to_string(),
+    );
+    say(&lines);
+    running.run_until(&mut stop).await
 }
 
 /// `yggd stdio`: MCP over standard input and output as one identity, with
@@ -267,13 +395,17 @@ pub async fn stdio(cfg: &Config, actor: &str, env: Env<'_>, when_empty: &WhenEmp
     if actor.trim().is_empty() {
         return Err(Error::invalid("--as needs an identity"));
     }
-    let (slots, _lock) = prepare(cfg, Mode::Stdio, env, when_empty).await?;
+    let mut stop = StopSignal::watch()?;
+    let (slots, _lock) = tokio::select! {
+        r = prepare(cfg, Mode::Stdio, env, when_empty) => r?,
+        () = stop.recv() => return Ok(()),
+    };
     let cancel = CancellationToken::new();
     let workers = workers::spawn(&slots, &cfg.workers, &cancel);
     tracing::info!(actor, "serving MCP on standard input and output");
     let served = tokio::select! {
         r = ygg_mcp::serve_stdio(slots.engine.clone(), Actor::system(actor)) => r,
-        r = shutdown_signal() => r,
+        () = stop.recv() => Ok(()),
     };
     cancel.cancel();
     let deadline = Instant::now() + Duration::from_secs(cfg.workers.shutdown_seconds);
@@ -329,17 +461,22 @@ fn to_json<T: serde::Serialize>(report: T) -> Result<Value> {
     Ok(serde_json::to_value(report)?)
 }
 
-/// Read a seed file: a YAML list of nodes (the fixed top levels).
+/// Read a seed file: a YAML list of nodes. They are the top levels that the
+/// organization fixes, so every node gets `fixed: true`, also when the file
+/// leaves it out: else upkeep would remove a top level that is still empty.
 pub fn load_seed(path: &Path) -> Result<Vec<NodeMeta>> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| Error::invalid(format!("cannot read the seed {}: {e}", path.display())))?;
-    let nodes: Vec<NodeMeta> = serde_yaml_ng::from_str(&text)
+    let mut nodes: Vec<NodeMeta> = serde_yaml_ng::from_str(&text)
         .map_err(|e| Error::invalid(format!("seed {}: {e}", path.display())))?;
     if nodes.is_empty() {
         return Err(Error::invalid(format!(
             "seed {}: the list of nodes is empty",
             path.display()
         )));
+    }
+    for node in &mut nodes {
+        node.fixed = true;
     }
     Ok(nodes)
 }
@@ -418,6 +555,7 @@ pub async fn init(
 /// The summary never holds a secret value.
 pub fn check(cfg: &Config, env: Env<'_>) -> Result<String> {
     cfg.validate(Mode::Serve, env)?;
+    let models = slots::models(cfg, env)?;
     let mut lines = vec![
         "The config is valid.".to_string(),
         format!("listen: {}", cfg.listen),
@@ -430,29 +568,26 @@ pub fn check(cfg: &Config, env: Env<'_>) -> Result<String> {
         format!("store: {}", kind(&cfg.store)),
         format!("queue: {}", kind(&cfg.queue)),
         format!("forge: {}", kind(&cfg.forge)),
-        format!(
-            "models: decider {}, confidential {}, writer {}, embedder {}",
-            kind(&cfg.models.decider),
-            kind(&cfg.models.confidential),
-            kind(&cfg.models.writer),
-            kind(&cfg.models.embedder)
-        ),
+        format!("decider: {}", models.decider.id()),
+        format!("confidential filter: {}", models.confidential.id()),
+        format!("writer: {}", models.writer.id()),
+        format!("embedder: {}", models.embedder.id()),
         format!(
             "reviewers: {}",
             list(
-                &cfg.models
+                &models
                     .reviewers
-                    .iter()
-                    .map(|(n, r)| format!("{n} ({}, {})", r.vendor, kind(&r.writer)))
+                    .values()
+                    .map(|r| format!("{} ({}, {})", r.name, r.vendor, r.writer.id()))
                     .collect::<Vec<_>>()
             )
         ),
         format!(
             "auditor: {}",
-            cfg.models
+            models
                 .auditor
                 .as_ref()
-                .map(|r| format!("{} ({})", r.vendor, kind(&r.writer)))
+                .map(|r| format!("{} ({})", r.vendor, r.writer.id()))
                 .unwrap_or_else(|| "off".into())
         ),
     ];
@@ -469,9 +604,13 @@ pub fn check(cfg: &Config, env: Env<'_>) -> Result<String> {
     lines.push(format!("auth: {}", list(&auth)));
     lines.push(match &cfg.notifier {
         NotifierConfig::Log {} => "notifier: log".to_string(),
-        NotifierConfig::Webhook {
-            url, secret_env, ..
-        } => format!("notifier: webhook {url} (secret from ${secret_env}, set)"),
+        // Only the host: the rest of the URL can hold a token.
+        NotifierConfig::Webhook { url, .. } => format!(
+            "notifier: webhook to {}",
+            crate::notify::check_url(url)?
+                .host_str()
+                .unwrap_or_default()
+        ),
     });
     let w = &cfg.workers;
     lines.push(if w.enabled {
@@ -488,6 +627,12 @@ pub fn check(cfg: &Config, env: Env<'_>) -> Result<String> {
     } else {
         "workers: off (gateway only)".to_string()
     });
+    let secrets: Vec<String> = cfg
+        .secret_envs()
+        .into_iter()
+        .map(|(field, name)| format!("{name} ({field})"))
+        .collect();
+    lines.push(format!("secrets, all set: {}", list(&secrets)));
     Ok(lines.join("\n"))
 }
 
@@ -507,6 +652,27 @@ fn kind(v: &impl Kind) -> &'static str {
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_address_in_use_decides_about_the_open_identity() {
+        let addr = |s: &str| s.parse::<SocketAddr>().unwrap();
+        for ok in ["127.0.0.1:1", "127.0.1.1:1", "[::1]:1"] {
+            check_bound(true, addr(ok)).unwrap();
+        }
+        for public in ["0.0.0.0:1", "10.0.0.5:1", "[::]:1", "[2001:db8::1]:1"] {
+            let err = check_bound(true, addr(public)).unwrap_err().to_string();
+            assert!(err.contains("dev_actor"), "{err}");
+            check_bound(false, addr(public)).unwrap();
+        }
+    }
+
+    #[test]
+    fn local_hosts_hold_the_address_and_the_name_in_the_config() {
+        let hosts = |listen: &str, addr: &str| local_hosts(listen, addr.parse().unwrap());
+        assert!(hosts("127.0.0.2:0", "127.0.0.2:9").contains(&"127.0.0.2".to_string()));
+        assert!(hosts("devbox:7878", "127.0.1.1:7878").contains(&"devbox".to_string()));
+        assert!(hosts("[::1]:7878", "[::1]:7878").contains(&"::1".to_string()));
+    }
+
     fn no_env(_: &str) -> Option<String> {
         None
     }
@@ -522,9 +688,31 @@ mod tests {
         assert!(summary.contains("YGG_WEBHOOK_SECRET"), "{summary}");
         assert!(summary.contains("1 static tokens"), "{summary}");
         assert!(!summary.contains(&value), "{summary}");
-        assert!(!summary.contains("2c26b46b"), "no token hashes either");
+        assert!(!summary.contains(&"0".repeat(16)), "no token hashes either");
         let err = check(&cfg, &no_env).unwrap_err().to_string();
         assert!(err.contains("YGG_WEBHOOK_SECRET"), "{err}");
+    }
+
+    #[test]
+    fn check_lists_model_ids_and_no_key() {
+        let cfg = Config::parse(
+            "auth: { dev_actor: dev }\nmodels: { writer: { kind: anthropic, model: example-model, api_key_env: ACME_KEY }, confidential: { kind: http-decide, url: 'http://decider.internal/decide', model: local-filter, self_hosted: true } }",
+            Path::new("/srv"),
+        )
+        .unwrap();
+        let value = ["very", "secret", "value"].join("-");
+        let summary = check(&cfg, &|n: &str| (n == "ACME_KEY").then(|| value.clone())).unwrap();
+        for part in [
+            "writer: anthropic/example-model",
+            "confidential filter: http-decide/local-filter",
+            "embedder: baseline/hash-embedder",
+            "ACME_KEY (models.writer.api_key_env)",
+        ] {
+            assert!(summary.contains(part), "{part}: {summary}");
+        }
+        assert!(!summary.contains(&value), "{summary}");
+        let err = check(&cfg, &no_env).unwrap_err().to_string();
+        assert!(err.contains("ACME_KEY"), "{err}");
     }
 
     #[test]
@@ -555,6 +743,8 @@ mod tests {
         let nodes = load_seed(&file).unwrap();
         assert_eq!(nodes.len(), 2);
         assert_eq!(nodes[0].id.as_str(), "sales");
+        // `fixed` was left out for the second one. The seed is the fixed top level.
+        assert!(nodes.iter().all(|n| n.fixed));
         std::fs::write(&file, "[]").unwrap();
         assert!(load_seed(&file).is_err());
         std::fs::write(&file, "- { id: x, titel: y }").unwrap();
@@ -586,6 +776,31 @@ mod tests {
             slots.engine.loaded().policy.settings.batch.window_minutes,
             0
         );
+    }
+
+    #[tokio::test]
+    async fn a_new_embedding_model_is_noticed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::dev(dir.path(), "127.0.0.1:0", "dev");
+        let acme = WhenEmpty::Initialize {
+            organization: "Acme".into(),
+        };
+        for (models, changed) in [
+            ("{}", false),
+            ("{}", false),
+            (
+                "{ embedder: { kind: openai-compatible, base_url: 'http://127.0.0.1:9/v1', model: m, dim: 8 } }",
+                true,
+            ),
+        ] {
+            let text = format!("models: {models}");
+            cfg.models = Config::parse(&text, dir.path()).unwrap().models;
+            let (slots, _lock) = prepare(&cfg, Mode::Dev, &no_env, &acme).await.unwrap();
+            let old = changed_embedder(&slots.engine).await.unwrap();
+            assert_eq!(old.is_some(), changed, "{models}: {old:?}");
+            assert!(old.is_none_or(|o| o.contains("baseline/hash-embedder")));
+            slots.flush().await.unwrap();
+        }
     }
 
     #[tokio::test]

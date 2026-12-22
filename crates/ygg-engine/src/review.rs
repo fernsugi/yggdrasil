@@ -173,6 +173,14 @@ impl Engine {
                 self.finish_merge(&mut record).await?;
                 report.merged.push(record.id.clone());
             }
+            // A rebuild that stopped half way: this one only has to close.
+            _ if record.replaced_by.is_some() => {
+                if info.state == PrState::Open {
+                    self.forge.close(&record.id).await?;
+                }
+                record.state = PrState::Closed;
+                self.store.put_pr(&record).await?;
+            }
             PrState::Closed => {
                 self.on_closed(&mut record, "closed in the forge").await?;
                 report.rejected.push(record.id.clone());
@@ -1482,10 +1490,18 @@ impl Engine {
             ),
             (None, None) => "The main branch already holds everything in this change.".to_string(),
         };
+        // First on record, then closed in the forge: when the work stops in
+        // between, a closed pull request must not look like a rejection.
+        let requeue = clash.is_some() && record.kind == PrKind::Ingest;
+        if replacement.is_some() {
+            record.replaced_by = replacement.clone();
+            self.store.put_pr(&record).await?;
+        } else if requeue {
+            self.requeue_sources(&record.sources, None).await?;
+        }
         self.forge.comment(&record.id, &note).await?;
         self.forge.close(&record.id).await?;
         record.state = PrState::Closed;
-        record.replaced_by = replacement.clone();
         self.audit(
             "merge-bot",
             "pr.rebuild",
@@ -1500,13 +1516,8 @@ impl Engine {
                 report.rebuilt.push((record.id, new));
             }
             None => {
-                let requeue = clash.is_some() && record.kind == PrKind::Ingest;
-                let keys = record.sources.clone();
                 self.on_closed_inner(&mut record, "replaced", !requeue)
                     .await?;
-                if requeue {
-                    self.requeue_sources(&keys, None).await?;
-                }
                 report.rejected.push(record.id);
             }
         }
@@ -1650,7 +1661,12 @@ impl Engine {
         mark_sources: bool,
     ) -> Result<()> {
         for hash in &record.staged {
-            self.store.discard_version(hash).await?;
+            // The same text can belong to another pull request by now.
+            let version = self.store.get_version(hash).await?;
+            let owner = version.and_then(|v| v.pr);
+            if owner.is_none_or(|pr| pr == record.id) {
+                self.store.discard_version(hash).await?;
+            }
         }
         if mark_sources {
             for key in &record.sources {

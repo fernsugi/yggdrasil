@@ -76,3 +76,46 @@ async fn counters_and_leases_expire() {
         "the lease is over"
     );
 }
+
+#[tokio::test]
+async fn a_failed_flush_is_tried_again() {
+    let dir = tempfile::tempdir().unwrap();
+    // A file stands where the folder of the snapshot must be, so writing fails.
+    let blocked = dir.path().join("data");
+    std::fs::write(&blocked, "in the way").unwrap();
+    let file = blocked.join("store.json");
+    let store = MemoryStore::open(&file, Arc::new(ygg_core::ports::SystemClock)).unwrap();
+    store
+        .kv_put("test", "k", serde_json::json!(1))
+        .await
+        .unwrap();
+    assert!(store.flush().is_err());
+    // The problem is gone. Nothing changed since, but the data is still not on disk.
+    std::fs::remove_file(&blocked).unwrap();
+    store.flush().unwrap();
+    let again = MemoryStore::open(&file, Arc::new(ygg_core::ports::SystemClock)).unwrap();
+    assert_eq!(
+        again.kv_get("test", "k").await.unwrap(),
+        Some(serde_json::json!(1))
+    );
+}
+
+#[tokio::test]
+async fn a_lease_does_not_outlive_its_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("store.json");
+    let open = || MemoryStore::open(&file, Arc::new(ygg_core::ports::SystemClock)).unwrap();
+    let hour = Duration::from_secs(3600);
+    let store = open();
+    assert!(store.try_lease("review", "first", hour).await.unwrap());
+    assert!(!store.try_lease("review", "second", hour).await.unwrap());
+    store
+        .kv_put("test", "k", serde_json::json!(1))
+        .await
+        .unwrap();
+    store.flush().unwrap();
+    drop(store);
+    // One process at a time has the file, so the holder is gone. A new process
+    // must not wait until the lease runs out.
+    assert!(open().try_lease("review", "second", hour).await.unwrap());
+}

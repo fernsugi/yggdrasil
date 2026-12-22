@@ -6,6 +6,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Duration;
 use ygg_core::{Error, Result};
 use ygg_engine::default_seed;
 
@@ -126,11 +127,17 @@ pub fn run(cli: Cli) -> ExitCode {
     }
 }
 
-fn runtime() -> Result<tokio::runtime::Runtime> {
-    tokio::runtime::Builder::new_multi_thread()
+/// Run a future to its end on a new runtime.
+fn block_on<T>(work: impl Future<Output = Result<T>>) -> Result<T> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
-        .map_err(|e| Error::internal(format!("cannot start the async runtime: {e}")))
+        .map_err(|e| Error::internal(format!("cannot start the async runtime: {e}")))?;
+    let out = runtime.block_on(work);
+    // Everything that must end has ended. What is left can wait for ever: a
+    // read of standard input cannot be cancelled. Do not wait for it.
+    runtime.shutdown_timeout(Duration::from_millis(200));
+    out
 }
 
 fn load(path: &Path) -> Result<Config> {
@@ -164,7 +171,7 @@ fn execute(cli: Cli) -> Result<()> {
         } => {
             run::init_logging(&LogConfig::default());
             let cfg = Config::dev(data_dir, listen, &actor);
-            runtime()?.block_on(run::serve(
+            block_on(run::serve(
                 &cfg,
                 Mode::Dev,
                 env,
@@ -173,7 +180,7 @@ fn execute(cli: Cli) -> Result<()> {
         }
         Command::Serve { config } => {
             let cfg = load(&config)?;
-            runtime()?.block_on(run::serve(&cfg, Mode::Serve, env, &WhenEmpty::Refuse))
+            block_on(run::serve(&cfg, Mode::Serve, env, &WhenEmpty::Refuse))
         }
         Command::Stdio {
             config,
@@ -193,11 +200,11 @@ fn execute(cli: Cli) -> Result<()> {
                     )
                 }
             };
-            runtime()?.block_on(run::stdio(&cfg, &actor, env, &when_empty))
+            block_on(run::stdio(&cfg, &actor, env, &when_empty))
         }
         Command::Job { which, config } => {
             let cfg = load(&config)?;
-            let report = runtime()?.block_on(run::job(&cfg, which.into(), env))?;
+            let report = block_on(run::job(&cfg, which.into(), env))?;
             println!("{}", serde_json::to_string_pretty(&report)?);
             Ok(())
         }
@@ -216,7 +223,7 @@ fn execute(cli: Cli) -> Result<()> {
                 Some(dir) => run::load_policy_dir(&dir)?,
                 None => Default::default(),
             };
-            let commit = runtime()?.block_on(run::init(&cfg, &organization, seed, &policy, env))?;
+            let commit = block_on(run::init(&cfg, &organization, seed, &policy, env))?;
             println!("Initialized the tree for {organization:?}: commit {commit}");
             Ok(())
         }

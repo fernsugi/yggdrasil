@@ -224,8 +224,7 @@ impl Queue for FlakyQueue {
         self.inner.pull(max, wait).await
     }
     async fn ack(&self, delivery: &Delivery) -> Result<()> {
-        if self.fail_acks.load(Ordering::SeqCst) > 0 {
-            self.fail_acks.fetch_sub(1, Ordering::SeqCst);
+        if take(&self.fail_acks) {
             return Err(ygg_core::Error::external("connection lost"));
         }
         self.inner.ack(delivery).await
@@ -251,8 +250,19 @@ pub struct FlakyForge {
     pub lose_open_answers: AtomicUsize,
     /// Refuse to open the next pull requests.
     pub fail_opens: AtomicUsize,
+    /// Close the next pull requests, but lose the answer.
+    pub lose_close_answers: AtomicUsize,
+    /// Refuse to close the next pull requests.
+    pub fail_closes: AtomicUsize,
     /// The server does not answer at all.
     pub down: AtomicBool,
+}
+
+/// Take one from a counter. False when it is empty.
+fn take(counter: &AtomicUsize) -> bool {
+    counter
+        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+        .is_ok()
 }
 
 #[async_trait]
@@ -273,13 +283,11 @@ impl Forge for FlakyForge {
         self.inner.list(rev).await
     }
     async fn open_pr(&self, new: NewPr) -> Result<PrInfo> {
-        if self.fail_opens.load(Ordering::SeqCst) > 0 {
-            self.fail_opens.fetch_sub(1, Ordering::SeqCst);
+        if take(&self.fail_opens) {
             return Err(ygg_core::Error::external("the forge is busy"));
         }
         let info = self.inner.open_pr(new).await?;
-        if self.lose_open_answers.load(Ordering::SeqCst) > 0 {
-            self.lose_open_answers.fetch_sub(1, Ordering::SeqCst);
+        if take(&self.lose_open_answers) {
             return Err(ygg_core::Error::external("the answer was lost"));
         }
         Ok(info)
@@ -314,7 +322,14 @@ impl Forge for FlakyForge {
         self.inner.merge(id, message).await
     }
     async fn close(&self, id: &str) -> Result<()> {
-        self.inner.close(id).await
+        if take(&self.fail_closes) {
+            return Err(ygg_core::Error::external("the forge is away"));
+        }
+        self.inner.close(id).await?;
+        if take(&self.lose_close_answers) {
+            return Err(ygg_core::Error::external("the answer was lost"));
+        }
+        Ok(())
     }
 }
 
@@ -453,6 +468,8 @@ impl World {
             inner: forge.clone(),
             lose_open_answers: AtomicUsize::new(0),
             fail_opens: AtomicUsize::new(0),
+            lose_close_answers: AtomicUsize::new(0),
+            fail_closes: AtomicUsize::new(0),
             down: AtomicBool::new(false),
         });
         let engine = Arc::new(Engine::new(

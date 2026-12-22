@@ -10,9 +10,9 @@ use ygg_core::card::{CardStatus, CardVersion};
 use ygg_core::event::{HintAction, Hints};
 use ygg_core::ids::NodeId;
 use ygg_core::ports::{
-    Forge, Merged, PrKind, PrState, Queue, Relation, SourceOutcome, Store, Writer,
+    Forge, Merged, NewPr, PrKind, PrState, Queue, Relation, SourceOutcome, Store, Writer,
 };
-use ygg_core::repo::CardsFile;
+use ygg_core::repo::{CardsFile, FileChange};
 use ygg_core::tree::{NodeMeta, cards_file};
 use ygg_core::{Error, policy};
 use ygg_engine::{Actor, Engine, FindOptions, Models, Reviewer};
@@ -709,6 +709,121 @@ async fn a_lost_answer_from_the_forge_does_not_make_a_second_pull_request() {
     w.settle().await;
     assert_eq!(w.store.card_count().await.unwrap(), 1);
     assert_eq!(w.store.list_prs(false).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_rebuild_that_stops_half_way_loses_no_card() {
+    // The old pull request is closed in the forge, or not yet, when the
+    // merge bot stops. In both cases the new one goes on.
+    for closed in [true, false] {
+        let w = World::new().await;
+        // Two teams, the same leaf, the same base: the second is rebuilt.
+        w.say("slack", "t-1", "payments", TIMEOUT).await;
+        w.say(
+            "slack",
+            "t-2",
+            "platform",
+            "We decided to deploy the API gateway service with canary releases because of the outage.",
+        )
+        .await;
+        assert_eq!(w.engine.run_pipeline().await.unwrap().prs.len(), 2);
+        let counter = match closed {
+            true => &w.flaky_forge.lose_close_answers,
+            false => &w.flaky_forge.fail_closes,
+        };
+        counter.store(1, Ordering::SeqCst);
+        let r = w.engine.run_review().await.unwrap();
+        assert_eq!((r.merged.len(), r.rebuilt.len()), (1, 0), "it stopped");
+        w.settle().await;
+        assert_eq!(w.store.card_count().await.unwrap(), 2, "closed: {closed}");
+        assert_eq!(w.forge.open_prs().await.unwrap().len(), 0);
+        assert_eq!(w.store.list_prs(true).await.unwrap().len(), 0);
+        for id in ["t-1", "t-2"] {
+            let doc = w
+                .store
+                .get_source(&format!("slack:{id}"))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                matches!(doc.outcome, SourceOutcome::Carded { .. }),
+                "closed: {closed}: {:?}",
+                doc.outcome
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_clash_that_stops_half_way_processes_its_events_again() {
+    let w = World::new().await;
+    w.say("slack", "t-1", "payments", TIMEOUT).await;
+    w.settle().await;
+    // A newer decision wants to replace the card.
+    w.say(
+        "slack",
+        "t-2",
+        "payments",
+        "We decided to change the payment API timeout to 15s because 10s broke large refunds.",
+    )
+    .await;
+    let waiting = w.engine.run_pipeline().await.unwrap().prs;
+    assert_eq!(waiting.len(), 1);
+    // A person sets another status of the same card in the forge first.
+    let head = w.forge.head().await.unwrap().unwrap();
+    let mut by_hand = None;
+    for (path, _) in w.forge.list(&head).await.unwrap() {
+        if path.ends_with("cards.jsonl") {
+            let mut file =
+                CardsFile::parse(&w.forge.read(&head, &path).await.unwrap().unwrap()).unwrap();
+            let first = file.iter().next().cloned();
+            if let Some(mut pointer) = first {
+                pointer.status = CardStatus::Conflict;
+                file.put(pointer);
+                by_hand = Some(FileChange {
+                    path,
+                    content: Some(file.to_bytes()),
+                });
+            }
+        }
+    }
+    let pr = w
+        .forge
+        .open_pr(NewPr {
+            branch: "by-hand/status".into(),
+            base: head,
+            title: "Status".into(),
+            body: String::new(),
+            message: "Status".into(),
+            author: None,
+            changes: vec![by_hand.expect("the card is in the tree")],
+        })
+        .await
+        .unwrap();
+    let merged = w.forge.merge(&pr.id, "Status").await.unwrap();
+    assert!(matches!(merged, Merged::Done(_)), "{merged:?}");
+
+    // The waiting change does not fit any more. The merge bot closes it in
+    // the forge and stops right after that.
+    w.flaky_forge.lose_close_answers.store(1, Ordering::SeqCst);
+    let r = w.engine.run_review().await.unwrap();
+    assert!(r.merged.is_empty() && r.rejected.is_empty(), "it stopped");
+    let state = w.forge.get_pr(&waiting[0]).await.unwrap().state;
+    assert_eq!(state, PrState::Closed);
+    w.redeliver().await;
+    w.settle().await;
+    let doc = w.store.get_source("slack:t-2").await.unwrap();
+    let outcome = doc.expect("the event was processed again").outcome;
+    assert!(
+        matches!(outcome, SourceOutcome::Carded { .. }),
+        "{outcome:?}"
+    );
+    let found = w
+        .engine
+        .find(&reader(), "payment API timeout", &FindOptions::default())
+        .await
+        .unwrap();
+    assert!(found.results.iter().any(|c| c.what.contains("15s")));
 }
 
 #[tokio::test]

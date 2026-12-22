@@ -41,7 +41,7 @@ serde_json.workspace = true
 serde_yaml_ng.workspace = true
 sha2.workspace = true
 tokio.workspace = true
-tokio-util.workspace = true
+tokio-util = { workspace = true, features = ["rt"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 url.workspace = true
@@ -49,5 +49,5 @@ uuid.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 rmcp = { version = "3.13", default-features = false, features = ["client", "transport-streamable-http-client-reqwest", "transport-child-process"] }

@@ -8,6 +8,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -102,7 +103,13 @@ pub struct MemoryStore {
     state: Mutex<State>,
     clock: Arc<dyn Clock>,
     file: Option<PathBuf>,
+    /// True when the state has changes that are not in the file. Set and
+    /// cleared while `state` is locked, so that no change is missed. A failed
+    /// write sets it again.
     dirty: AtomicBool,
+    /// Held while the file is written: one writer at a time, and a second
+    /// flush returns only when the first one is on disk.
+    writing: Mutex<()>,
 }
 
 impl Default for MemoryStore {
@@ -119,6 +126,7 @@ impl MemoryStore {
             clock,
             file: None,
             dirty: AtomicBool::new(false),
+            writing: Mutex::new(()),
         }
     }
 
@@ -134,25 +142,43 @@ impl MemoryStore {
             for v in &versions {
                 state.index_version(v);
             }
+            // Only one process uses the file, so whoever held a lease is gone.
+            state.leases.clear();
         }
         Ok(Self {
             state: Mutex::new(state),
             clock,
             file: Some(file),
             dirty: AtomicBool::new(false),
+            writing: Mutex::new(()),
         })
     }
 
     /// Write the snapshot file when something changed since the last write.
+    /// After a failure the changes still count as not written, so the next
+    /// call tries again.
     pub fn flush(&self) -> Result<()> {
         let Some(file) = &self.file else {
             return Ok(());
         };
-        if !self.dirty.swap(false, Ordering::SeqCst) {
-            return Ok(());
+        let _writing = self
+            .writing
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let bytes = {
+            let state = self.lock();
+            if !self.dirty.swap(false, Ordering::SeqCst) {
+                return Ok(());
+            }
+            serde_json::to_vec(&*state)
+        };
+        let written = bytes
+            .map_err(Error::from)
+            .and_then(|bytes| write_atomic(file, &bytes));
+        if written.is_err() {
+            self.dirty.store(true, Ordering::SeqCst);
         }
-        let bytes = serde_json::to_vec(&*self.lock())?;
-        write_atomic(file, &bytes)
+        written
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -162,8 +188,9 @@ impl MemoryStore {
     }
 
     fn write(&self) -> MutexGuard<'_, State> {
+        let state = self.lock();
         self.dirty.store(true, Ordering::SeqCst);
-        self.lock()
+        state
     }
 }
 
@@ -172,7 +199,12 @@ fn write_atomic(file: &Path, bytes: &[u8]) -> Result<()> {
         std::fs::create_dir_all(dir)?;
     }
     let tmp = file.with_extension("tmp");
-    std::fs::write(&tmp, bytes)?;
+    {
+        // On disk before the rename: a power loss must not leave an empty snapshot.
+        let mut out = std::fs::File::create(&tmp)?;
+        out.write_all(bytes)?;
+        out.sync_all()?;
+    }
     std::fs::rename(&tmp, file)?;
     Ok(())
 }

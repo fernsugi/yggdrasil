@@ -40,11 +40,20 @@ forge:
 
 # Model slots. `baseline` models are offline word-overlap stand-ins: good
 # for trying Yggdrasil, not for real quality.
+#
+# The kinds:
+#   decider       baseline, openai-compatible, anthropic, http-decide
+#   confidential  baseline, or a self-hosted openai-compatible or http-decide
+#   writer        baseline, openai-compatible, anthropic
+#   embedder      baseline, openai-compatible
+# Two complete examples with real models are below.
 models:
   decider: { kind: baseline }
   # The confidential filter reads raw text first. It must be self-hosted.
   confidential: { kind: baseline }
   writer: { kind: baseline }
+  # Choose the embedder before the first real card. Vectors of two models do
+  # not fit together: after a change, old cards are found by words only.
   embedder: { kind: baseline }
   # AI reviewers by the names that config/levels.yaml uses.
   reviewers:
@@ -55,11 +64,106 @@ models:
   # Leave it out to turn the check off.
   auditor: { vendor: baseline, writer: { kind: baseline } }
 
+# To use one of the two examples: take the "# " away and remove the `models`
+# section above. The host names and the model names are made up.
+
+# --- example: every model on your own machines
+# models:
+#   # A dedicated decision model behind the HTTP decide contract (ml/ has a
+#   # reference server).
+#   decider:
+#     kind: http-decide
+#     url: http://decider.internal:9000/decide
+#     model: decide-small          # a name for logs; default: the host
+#     timeout_secs: 120
+#   # `self_hosted: true` is your statement that this server runs inside the
+#   # organization. The confidential filter does not start without it.
+#   confidential:
+#     kind: http-decide
+#     url: http://decider.internal:9000/decide
+#     api_key_env: YGG_DECIDER_KEY   # only when the server wants a key
+#     self_hosted: true
+#   # Any server with an OpenAI-compatible API: vLLM, llama.cpp, Ollama.
+#   writer:
+#     kind: openai-compatible
+#     base_url: http://models.internal:8000/v1
+#     model: example-writer
+#     json_mode: json_schema       # or json_object, or none
+#     max_tokens: 4000
+#     timeout_secs: 300
+#   embedder:
+#     kind: openai-compatible
+#     base_url: http://models.internal:8001/v1
+#     model: example-embedder
+#     dim: 1024                    # the vector length of this model
+#     batch_size: 64
+#     max_input_chars: 8000
+#     duplicate_threshold: 0.88    # measure both on your own cards
+#     relevance_floor: 0.35
+#   # Reviewers of one level should be different models.
+#   reviewers:
+#     main:
+#       vendor: team-a
+#       writer: { kind: openai-compatible, base_url: "http://models.internal:8000/v1", model: example-writer }
+#     judge:
+#       vendor: team-b
+#       writer: { kind: openai-compatible, base_url: "http://judge.internal:8000/v1", model: example-judge, json_mode: json_object }
+#     judge-2:
+#       vendor: team-c
+#       writer: { kind: openai-compatible, base_url: "http://judge2.internal:8000/v1", model: example-judge-2, json_mode: none }
+#   auditor:
+#     vendor: team-b
+#     writer: { kind: openai-compatible, base_url: "http://judge.internal:8000/v1", model: example-judge }
+# --- end
+
+# --- example: API keys, and only the confidential filter on your own machines
+# models:
+#   decider:
+#     kind: openai-compatible
+#     base_url: https://api.example.com/v1
+#     model: example-small
+#     api_key_env: EXAMPLE_API_KEY
+#   # Raw text never leaves the organization before this filter has read it.
+#   confidential:
+#     kind: openai-compatible
+#     base_url: http://models.internal:8000/v1
+#     model: example-small-local
+#     self_hosted: true
+#   writer:
+#     kind: anthropic
+#     api_key_env: ANTHROPIC_API_KEY
+#     effort: high                 # low, medium, high, xhigh, max
+#     fallbacks: default           # or off
+#     max_tokens: 16000
+#   embedder:
+#     kind: openai-compatible
+#     base_url: https://api.example.com/v1
+#     model: example-embedder
+#     api_key_env: EXAMPLE_API_KEY
+#     dim: 1024
+#     send_dimensions: true        # for models that can shorten their vectors
+#   reviewers:
+#     main:
+#       vendor: anthropic
+#       writer: { kind: anthropic, api_key_env: ANTHROPIC_API_KEY }
+#     judge:
+#       vendor: example
+#       writer: { kind: openai-compatible, base_url: "https://api.example.com/v1", model: example-large, api_key_env: EXAMPLE_API_KEY }
+#     judge-2:
+#       vendor: example-2
+#       writer: { kind: openai-compatible, base_url: "https://api.example.org/v1", model: example-judge, api_key_env: SECOND_API_KEY }
+#   auditor:
+#     vendor: example-2
+#     writer: { kind: openai-compatible, base_url: "https://api.example.org/v1", model: example-judge, api_key_env: SECOND_API_KEY }
+# --- end
+
 # Sign-in. Use `tokens` for services and `oidc` for people.
 auth:
   tokens:
-    # Make the hash with: printf '%s' "$TOKEN" | yggd token-hash
-    - sha256: 2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae
+    # Make a long random token: openssl rand -hex 32
+    # Make its hash with: printf '%s' "$TOKEN" | yggd token-hash
+    # The zeros are a gap to fill. No token has this hash.
+    - sha256: "0000000000000000000000000000000000000000000000000000000000000000"
       id: connector-github
       scopes: [ingest]
   oidc:
@@ -67,7 +171,8 @@ auth:
     audience: yggdrasil
     admin_groups: [ygg-admins]
     emergency_groups: [ygg-oncall]
-  # dev_actor: dev   # dev mode only; refused on a public address
+  # dev_actor: dev   # dev mode only: no sign-in at all. Refused on a public
+  #                  # address and together with tokens, oidc or public names.
 
 # Where notices go: `log`, or `webhook` (signed JSON POST).
 notifier:
@@ -79,6 +184,7 @@ notifier:
 
 # Background workers. An interval of 0 turns that worker off.
 workers:
+  # false: a gateway only. It still writes the memory store to its file.
   enabled: true
   # Leave pipeline_seconds out to follow the policy value
   # settings.batch.window_minutes (every idle_seconds when it is 0).
@@ -87,7 +193,9 @@ workers:
   upkeep_seconds: 3600
   redteam_seconds: 604800
   flush_seconds: 10
-  shutdown_seconds: 30
+  # The longest wait at shutdown. Keep it below the limit of your supervisor
+  # (for example terminationGracePeriodSeconds, or TimeoutStopSec).
+  shutdown_seconds: 25
 
 # Logs always go to standard error. RUST_LOG overrides the level.
 log:
