@@ -10,8 +10,8 @@
 
 use crate::local::check_path;
 use crate::remote::{
-    self, Api, Entry, MERGE_PATIENCE, Trees, author_of, by_path, check_branch, check_names,
-    identity, is_commit_id, is_status, number, split_message,
+    self, Api, Entry, MERGE_LIMIT, MERGE_PATIENCE, Seen, Trees, author_of, by_path, check_branch,
+    check_names, identity, is_commit_id, is_status, number, split_message,
 };
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -44,6 +44,11 @@ const TEXT_LIMIT: usize = 65_536;
 const TITLE_LIMIT: usize = 256;
 /// How many comparisons to remember.
 const MEMORY: usize = 2_000;
+/// How many bytes of files to remember.
+const FILE_MEMORY: usize = 32 << 20;
+/// Right after a commit is made, GitHub can say that a file is not there.
+/// After this time, the answer is taken as final.
+const SETTLED: Duration = Duration::from_secs(60);
 /// The Git data API refuses to work in an empty repository. So the first
 /// commit is made in two steps: a commit with this message and file, then the
 /// real first commit in its place.
@@ -85,6 +90,61 @@ pub struct GitHubForge {
     started: AtomicBool,
     /// The newest comparison for each head commit.
     compared: Mutex<HashMap<String, Arc<Comparison>>>,
+    /// Files by commit and path. See [`FileMemory`].
+    files: Mutex<FileMemory>,
+    seen: Seen,
+}
+
+/// Files that were read, by commit id and path. A commit never changes, so
+/// they never get old. The merge bot reads the files of each open pull
+/// request again and again, and GitHub allows about 5000 requests an hour.
+#[derive(Default)]
+struct FileMemory {
+    files: HashMap<(String, String), Known>,
+    bytes: usize,
+}
+
+struct Known {
+    data: Option<Vec<u8>>,
+    /// When the first answer came.
+    first: Instant,
+    /// False when GitHub said "no such file" and that can still be wrong.
+    sure: bool,
+}
+
+impl Known {
+    fn size(&self) -> usize {
+        self.data.as_ref().map_or(0, Vec::len) + 200
+    }
+}
+
+impl FileMemory {
+    /// The outer `None`: not known, ask GitHub.
+    fn get(&self, commit: &str, path: &str) -> Option<Option<Vec<u8>>> {
+        let known = self.files.get(&(commit.to_string(), path.to_string()))?;
+        known.sure.then(|| known.data.clone())
+    }
+
+    fn put(&mut self, commit: &str, path: &str, data: Option<Vec<u8>>, now: Instant) {
+        let key = (commit.to_string(), path.to_string());
+        let old = self.files.remove(&key);
+        self.bytes -= old.as_ref().map_or(0, Known::size);
+        let first = old.map_or(now, |k| k.first);
+        let known = Known {
+            sure: data.is_some() || now.duration_since(first) >= SETTLED,
+            data,
+            first,
+        };
+        let size = known.size();
+        if size > FILE_MEMORY / 8 {
+            return;
+        }
+        if self.bytes + size > FILE_MEMORY {
+            *self = Self::default();
+        }
+        self.bytes += size;
+        self.files.insert(key, known);
+    }
 }
 
 /// What changed on a branch since it left the main branch.
@@ -180,6 +240,8 @@ struct Compared {
 #[derive(Deserialize)]
 struct ComparedFile {
     filename: String,
+    #[serde(default)]
+    status: String,
     previous_filename: Option<String>,
 }
 
@@ -256,6 +318,8 @@ impl GitHubForge {
             config,
             started: AtomicBool::new(false),
             compared: Mutex::new(HashMap::new()),
+            files: Mutex::default(),
+            seen: Seen::default(),
         })
     }
 
@@ -347,12 +411,48 @@ impl GitHubForge {
             Ok(v) => Ok(Some(serde_json::from_value(v).map_err(|e| {
                 Error::external(format!("read a file: the answer is not as expected: {e}"))
             })?)),
+            // A part of GitHub can be a moment behind and not know a new
+            // commit. That must not look like a deleted file.
+            Err(Error::NotFound(m)) if m.contains("No commit found") => {
+                Err(Error::not_found(format!("revision {commit}")))
+            }
             Err(Error::NotFound(_)) => {
                 self.commit(commit).await?;
                 Ok(None)
             }
             Err(e) => Err(e),
         }
+    }
+
+    /// The content of a file, from GitHub.
+    async fn fetch(&self, commit: &str, path: &str) -> Result<Option<Vec<u8>>> {
+        let Some(c) = self.content(commit, path).await? else {
+            return Ok(None);
+        };
+        if c.kind != "file" {
+            return Ok(None);
+        }
+        let text = match (c.encoding.as_deref(), c.content) {
+            (Some("base64"), Some(text)) => text,
+            // GitHub leaves out the content of a file above 1 MB.
+            _ => {
+                let url = self.url(&["git", "blobs", &c.sha], &[]);
+                let blob: Blob = self.get("read a big file", url).await?;
+                if blob.encoding != "base64" {
+                    return Err(Error::external(format!(
+                        "read a big file: unknown encoding {}",
+                        blob.encoding
+                    )));
+                }
+                blob.content
+            }
+        };
+        // The text has line breaks.
+        let text: String = text.split_ascii_whitespace().collect();
+        BASE64
+            .decode(text)
+            .map(Some)
+            .map_err(|e| Error::external(format!("read a file: {e}")))
     }
 
     async fn tree(&self, id: &str, recursive: bool) -> Result<TreeAnswer> {
@@ -573,8 +673,12 @@ impl GitHubForge {
             let mut paths: Vec<String> = got
                 .files
                 .into_iter()
-                // A renamed file is one entry. It changes two paths.
-                .flat_map(|f| [Some(f.filename), f.previous_filename])
+                // A renamed file is one entry. It changes two paths. The
+                // source of a copy stays as it is.
+                .flat_map(|f| {
+                    let old = f.previous_filename.filter(|_| f.status != "copied");
+                    [Some(f.filename), old]
+                })
                 .flatten()
                 .collect();
             paths.sort();
@@ -637,8 +741,15 @@ impl GitHubForge {
 
     async fn full_info(&self, mut pull: Pull) -> Result<PrInfo> {
         self.refresh(&mut pull).await?;
-        let base = self.compare_pull(&pull).await?.merge_base.clone();
-        Ok(self.info(pull, &base))
+        let base = match self.compare_pull(&pull).await {
+            Ok(c) => c.merge_base.clone(),
+            // It has no commit in common with the main branch. That is an
+            // error for open ones only: the end of the others must be seen.
+            Err(Error::NotFound(_)) if pull.state() == PrState::Closed => pull.base.sha.clone(),
+            Err(Error::NotFound(m)) => return Err(Error::Invalid(m)),
+            Err(e) => return Err(e),
+        };
+        Ok(self.seen.show(self.info(pull, &base)))
     }
 
     /// The newest pull request of a branch in our repository.
@@ -680,10 +791,14 @@ impl GitHubForge {
     }
 }
 
-/// GitHub says "forbidden" when the account made too many requests.
+/// GitHub says "forbidden" when the account made too many requests. Older
+/// versions of GitHub Enterprise Server call it abuse.
 fn rate_limit(e: Error) -> Error {
-    let limited = (is_status(&e, 403) || is_status(&e, 429))
-        && e.to_string().to_lowercase().contains("rate limit");
+    let limited = is_status(&e, 429)
+        || is_status(&e, 403) && {
+            let text = e.to_string().to_lowercase();
+            text.contains("rate limit") || text.contains("abuse detection")
+        };
     if limited {
         tracing::warn!(error = %e, "GitHub rate limit");
         return Error::RateLimited {
@@ -845,33 +960,13 @@ impl Forge for GitHubForge {
         if check_path(path).is_err() {
             return Ok(None);
         }
-        let Some(c) = self.content(&commit, path).await? else {
-            return Ok(None);
-        };
-        if c.kind != "file" {
-            return Ok(None);
+        let memory = || self.files.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(known) = memory().get(&commit, path) {
+            return Ok(known);
         }
-        let text = match (c.encoding.as_deref(), c.content) {
-            (Some("base64"), Some(text)) => text,
-            // GitHub leaves out the content of a file above 1 MB.
-            _ => {
-                let url = self.url(&["git", "blobs", &c.sha], &[]);
-                let blob: Blob = self.get("read a big file", url).await?;
-                if blob.encoding != "base64" {
-                    return Err(Error::external(format!(
-                        "read a big file: unknown encoding {}",
-                        blob.encoding
-                    )));
-                }
-                blob.content
-            }
-        };
-        // The text has line breaks.
-        let text: String = text.split_ascii_whitespace().collect();
-        BASE64
-            .decode(text)
-            .map(Some)
-            .map_err(|e| Error::external(format!("read a file: {e}")))
+        let data = self.fetch(&commit, path).await?;
+        memory().put(&commit, path, data.clone(), Instant::now());
+        Ok(data)
     }
 
     async fn list(&self, rev: &str) -> Result<Vec<(String, String)>> {
@@ -939,7 +1034,7 @@ impl Forge for GitHubForge {
                 }
             },
         };
-        Ok(self.info(pull, &base))
+        Ok(self.seen.show(self.info(pull, &base)))
     }
 
     async fn find_pr(&self, branch: &str) -> Result<Option<PrInfo>> {
@@ -968,11 +1063,21 @@ impl Forge for GitHubForge {
         for pull in self.pulls(&query).await? {
             // An older comparison is good enough for a list. It saves one
             // request for each pull request after each merge.
-            let c = match self.remembered(&pull.head.sha) {
-                Some(c) => c,
-                None => self.compare_pull(&pull).await?,
+            let base = match self.remembered(&pull.head.sha) {
+                Some(c) => c.merge_base.clone(),
+                None => match self.compare_pull(&pull).await {
+                    Ok(c) => c.merge_base.clone(),
+                    Err(e @ Error::RateLimited { .. }) => return Err(e),
+                    // For example: the owner of a fork replaced the branch
+                    // with another history. One such pull request must not
+                    // stop the work on all others. `get_pr` gives the error.
+                    Err(e) => {
+                        tracing::warn!(id = pull.number, error = %e, "a pull request cannot be compared");
+                        pull.base.sha.clone()
+                    }
+                },
             };
-            out.push(self.info(pull, &c.merge_base));
+            out.push(self.info(pull, &base));
         }
         Ok(out)
     }
@@ -980,7 +1085,12 @@ impl Forge for GitHubForge {
     async fn pr_paths(&self, id: &str) -> Result<Vec<String>> {
         let mut pull = self.pull(id).await?;
         self.refresh(&mut pull).await?;
-        let c = self.compare_pull(&pull).await?;
+        // The files of an open pull request belong to the base commit that
+        // the last look at it gave.
+        let c = match self.remembered(&pull.head.sha) {
+            Some(c) if pull.state() == PrState::Open => c,
+            _ => self.compare_pull(&pull).await?,
+        };
         match &c.paths {
             Some(paths) => Ok(paths.clone()),
             None => {
@@ -1003,6 +1113,8 @@ impl Forge for GitHubForge {
                 "the branch of pull request {id} is in a fork"
             )));
         }
+        let id = pull.number.to_string();
+        self.seen.check(&id, &pull.head.sha)?;
         let parent = pull.head.sha;
         let old = self.commit(&parent).await?.tree.sha;
         let Some(tree) = self.make_tree(Some((&parent, &old)), changes).await? else {
@@ -1015,6 +1127,7 @@ impl Forge for GitHubForge {
             .await?;
         // Without force: a commit that someone pushed now is not lost.
         self.move_branch(&pull.head.branch, &head, false).await?;
+        self.seen.set(&id, &head);
         Ok(head)
     }
 
@@ -1034,6 +1147,7 @@ impl Forge for GitHubForge {
 
     async fn merge(&self, id: &str, message: &str) -> Result<Merged> {
         let pull = self.open_pull(id).await?;
+        self.seen.check(&pull.number.to_string(), &pull.head.sha)?;
         let (title, text) = split_message(message);
         let body = json!({
             "merge_method": "merge",
@@ -1043,7 +1157,8 @@ impl Forge for GitHubForge {
             "sha": pull.head.sha,
         });
         let url = self.url(&["pulls", &pull.number.to_string(), "merge"], &[]);
-        let deadline = Instant::now() + MERGE_PATIENCE;
+        let limit = Instant::now() + MERGE_LIMIT;
+        let mut deadline = limit;
         let mut wait = Duration::from_millis(200);
         let mut checked = String::new();
         let commit = loop {
@@ -1061,6 +1176,7 @@ impl Forge for GitHubForge {
                     return Ok(Merged::Conflict);
                 }
                 checked = main;
+                deadline = limit.min(Instant::now() + MERGE_PATIENCE);
             }
             let e = match self
                 .write::<MergeAnswer>("merge a pull request", Method::PUT, url.clone(), &body)
@@ -1092,13 +1208,12 @@ impl Forge for GitHubForge {
                     true
                 }
                 () if is_status(&e, 409) => return Ok(Merged::Conflict),
-                () if is_status(&e, 405) && text.contains("not mergeable") => {
-                    if now.mergeable == Some(false) {
-                        return Ok(Merged::Conflict);
-                    }
-                    // `null`: GitHub still checks for conflicts.
-                    true
+                // `false` is only for conflicts, not for rules.
+                () if is_status(&e, 405) && now.mergeable == Some(false) => {
+                    return Ok(Merged::Conflict);
                 }
+                // `null`: GitHub still checks for conflicts.
+                () if is_status(&e, 405) && text.contains("not mergeable") => true,
                 // A rule of the repository, for example a missing review.
                 () if is_status(&e, 405) => return Err(Error::Denied(text)),
                 () => false,
@@ -1116,6 +1231,7 @@ impl Forge for GitHubForge {
         if pull.own_branch() {
             self.drop_branch(&pull.head.branch).await;
         }
+        self.seen.forget(&pull.number.to_string());
         Ok(Merged::Done(commit))
     }
 
@@ -1127,6 +1243,7 @@ impl Forge for GitHubForge {
                 self.drop_branch(&pull.head.branch).await;
             }
         }
+        self.seen.forget(&pull.number.to_string());
         Ok(())
     }
 }
@@ -1152,7 +1269,46 @@ mod tests {
     }
 
     #[test]
+    fn files_are_remembered_within_a_limit() {
+        let mut m = FileMemory::default();
+        let start = Instant::now();
+        let later = |s| start + Duration::from_secs(s);
+        assert!(m.get("c1", "a").is_none());
+        m.put("c1", "a", Some(b"1".to_vec()), start);
+        assert_eq!(m.get("c1", "a"), Some(Some(b"1".to_vec())));
+        assert!(m.get("c2", "a").is_none(), "another commit");
+
+        // "Not there" counts when GitHub still says so a minute later.
+        m.put("c1", "b", None, start);
+        assert!(m.get("c1", "b").is_none());
+        m.put("c1", "b", None, later(30));
+        assert!(m.get("c1", "b").is_none());
+        m.put("c1", "b", None, later(61));
+        assert_eq!(m.get("c1", "b"), Some(None));
+        // The first answer was too early: the file is there.
+        m.put("c1", "c", None, start);
+        m.put("c1", "c", Some(vec![]), later(1));
+        assert_eq!(m.get("c1", "c"), Some(Some(vec![])));
+
+        // Big files do not fill the memory.
+        m.put("c1", "big", Some(vec![0; FILE_MEMORY]), start);
+        assert!(m.get("c1", "big").is_none());
+        for i in 0..100 {
+            m.put("c3", &i.to_string(), Some(vec![0; 1 << 20]), start);
+            assert!(m.bytes <= FILE_MEMORY);
+        }
+        assert_eq!(m.bytes, m.files.values().map(Known::size).sum::<usize>());
+        assert!(m.get("c3", "99").is_some());
+    }
+
+    #[test]
     fn rate_limits_are_seen() {
+        let e = rate_limit(Error::Denied(
+            "x: HTTP 403 Forbidden: You have triggered an abuse detection mechanism.".into(),
+        ));
+        assert!(matches!(e, Error::RateLimited { .. }));
+        let e = rate_limit(Error::External("x: HTTP 429 Too Many Requests: ".into()));
+        assert!(matches!(e, Error::RateLimited { .. }));
         let e = rate_limit(Error::Denied(
             "x: HTTP 403 Forbidden: You have exceeded a secondary rate limit".into(),
         ));

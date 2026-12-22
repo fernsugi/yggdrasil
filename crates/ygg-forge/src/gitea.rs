@@ -6,8 +6,8 @@
 
 use crate::local::check_path;
 use crate::remote::{
-    self, Api, Entry, MERGE_PATIENCE, Trees, author_of, by_path, check_branch, check_names,
-    identity, is_commit_id, is_status, number, split_message,
+    self, Api, Entry, MERGE_LIMIT, MERGE_PATIENCE, Seen, Trees, author_of, by_path, check_branch,
+    check_names, escape, identity, is_commit_id, is_status, number, split_message,
 };
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -31,6 +31,9 @@ const MANY_FILES: usize = 24;
 
 /// Extra time for each file of a commit. A busy server needs about 20 ms.
 const TIME_PER_FILE: Duration = Duration::from_millis(100);
+
+/// What Git says when two pushes change one branch at the same time.
+const LOCKED: &str = "cannot lock ref";
 
 /// Where the tree repository is, on a Gitea or Forgejo server.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,6 +60,7 @@ fn default_branch() -> String {
 pub struct GiteaForge {
     api: Api,
     config: GiteaConfig,
+    seen: Seen,
 }
 
 #[derive(Deserialize)]
@@ -108,7 +112,13 @@ struct Sha {
 
 #[derive(Deserialize)]
 struct Changed {
-    commit: Sha,
+    commit: NewCommit,
+}
+
+#[derive(Deserialize)]
+struct NewCommit {
+    sha: String,
+    parents: Option<Vec<Sha>>,
 }
 
 #[derive(Deserialize)]
@@ -157,8 +167,11 @@ struct Pull {
 
 #[derive(Deserialize)]
 struct Side {
-    // The branch name. `ref` changes when the branch is deleted.
+    /// The branch name. `git_ref` changes when the branch is deleted.
+    /// Empty when there never was a branch: see [`Pull::own_branch`].
     label: String,
+    #[serde(rename = "ref", default)]
+    git_ref: String,
     sha: String,
     repo_id: i64,
     repo: Option<SideRepo>,
@@ -170,13 +183,29 @@ struct SideRepo {
 }
 
 impl Pull {
-    /// True when the branch is in our own repository, not in a fork.
+    /// True when the pull request has a branch in our own repository.
+    /// False for a fork, and for a pull request that was made by a push to
+    /// `refs/for/<main branch>`: that one has no branch. Everyone who can
+    /// read the repository can make one, and a commit without a branch name
+    /// would go to the main branch.
     fn own_branch(&self) -> bool {
-        self.head.repo_id == self.base.repo_id
+        self.head.repo_id == self.base.repo_id && !self.head.label.is_empty()
     }
 
     fn is_open(&self) -> bool {
         self.state == "open" && !self.merged
+    }
+
+    /// An error when the branch has no commit in common with the main
+    /// branch, because someone replaced its history.
+    fn check_history(&self) -> Result<()> {
+        if self.is_open() && self.merge_base.is_empty() {
+            return Err(Error::invalid(format!(
+                "pull request {} has no commit in common with the main branch",
+                self.number
+            )));
+        }
+        Ok(())
     }
 
     fn info(self) -> PrInfo {
@@ -185,7 +214,12 @@ impl Pull {
         } else {
             // A branch of a fork can have the same name as one of ours.
             let repo = self.head.repo.map(|r| r.full_name).unwrap_or_default();
-            format!("{repo}:{}", self.head.label)
+            let name = if self.head.label.is_empty() {
+                self.head.git_ref
+            } else {
+                self.head.label
+            };
+            format!("{repo}:{name}")
         };
         PrInfo {
             id: self.number.to_string(),
@@ -220,7 +254,8 @@ impl GiteaForge {
             env,
             vec![("accept", "application/json")],
         )?;
-        Ok(Self { api, config })
+        let seen = Seen::default();
+        Ok(Self { api, config, seen })
     }
 
     /// Check that the repository exists and that the token can write to it.
@@ -245,6 +280,14 @@ impl GiteaForge {
         ygg_http::send_json(what, || self.api.request(Method::GET, url.clone())).await
     }
 
+    async fn post<T: DeserializeOwned>(&self, what: &str, url: Url, body: &Value) -> Result<T> {
+        ygg_http::send_json(what, || {
+            self.api.request(Method::POST, url.clone()).json(body)
+        })
+        .await
+    }
+
+    /// Send something. The answer is not needed.
     async fn write(&self, what: &str, method: Method, url: Url, body: &Value) -> Result<Vec<u8>> {
         ygg_http::send(what, || {
             self.api.request(method.clone(), url.clone()).json(body)
@@ -357,11 +400,11 @@ impl GiteaForge {
 
     async fn open_pull(&self, id: &str) -> Result<Pull> {
         let pull = self.pull(id).await?;
-        if pull.is_open() {
-            Ok(pull)
-        } else {
-            Err(Error::Conflict(format!("pull request {id} is not open")))
+        if !pull.is_open() {
+            return Err(Error::Conflict(format!("pull request {id} is not open")));
         }
+        pull.check_history()?;
+        Ok(pull)
     }
 
     async fn edit(&self, id: &str, body: Value) -> Result<()> {
@@ -370,6 +413,17 @@ impl GiteaForge {
         self.write("change a pull request", Method::PATCH, url, &body)
             .await?;
         Ok(())
+    }
+
+    /// Delete a branch that [`GiteaForge::open_pr`] made and that did not
+    /// become a pull request. When it holds a commit that is not ours,
+    /// someone else uses it, and it stays.
+    async fn undo_branch(&self, branch: &str, ours: &[&str]) {
+        match self.tip(branch).await {
+            Ok(Some(tip)) if ours.contains(&tip.as_str()) => self.drop_branch(branch).await,
+            Ok(_) => {}
+            Err(e) => tracing::warn!(branch, error = %e, "an unused branch was not deleted"),
+        }
     }
 
     /// Delete the branch of a finished pull request. A failure only leaves
@@ -449,12 +503,23 @@ impl GiteaForge {
         let url = self.url(&["contents"], &[]);
         // The server starts a few Git programs for each file.
         let time = remote::TIMEOUT + TIME_PER_FILE * files;
-        let sent = ygg_http::send("write files", || {
+        let sent = ygg_http::send_json::<Changed>("write files", || {
             let r = self.api.request(Method::POST, url.clone());
             r.timeout(time).json(&body)
         })
         .await
-        .and_then(|b| Ok(serde_json::from_slice::<Changed>(&b)?.commit.sha));
+        .and_then(|c| match c.commit.parents {
+            // The server adds the commit to what is there now.
+            Some(p) if !p.iter().map(|p| p.sha.as_str()).eq(parent) => Err(Error::Conflict(
+                format!("write files: someone else changed the branch {branch} at the same time"),
+            )),
+            _ => Ok(c.commit.sha),
+        })
+        // The server calls it "forbidden" when another push was faster.
+        .map_err(|e| match e {
+            Error::Denied(m) if m.contains(LOCKED) => Error::Conflict(m),
+            e => e,
+        });
         match sent {
             Err(e) if e.is_retryable() => match self.landed(branch, parent, message).await {
                 Ok(Some(sha)) => Ok(sha),
@@ -513,26 +578,8 @@ impl GiteaForge {
         Ok(author)
     }
 
-    async fn commit_and_open(
-        &self,
-        new: &NewPr,
-        base: &str,
-        operations: Vec<Value>,
-    ) -> Result<Pull> {
-        let head = self
-            .commit_files(
-                &new.branch,
-                Some(base),
-                operations,
-                &new.message,
-                new.author.as_deref(),
-            )
-            .await
-            .map_err(|e| match e {
-                // The branch is new, so this is not about a parallel change.
-                Error::Conflict(m) => Error::Invalid(m),
-                e => e,
-            })?;
+    /// Make a pull request from a branch with the newest commit `head`.
+    async fn open_from(&self, new: &NewPr, head: &str) -> Result<Pull> {
         let body = json!({
             "base": self.config.branch,
             "head": new.branch,
@@ -540,18 +587,14 @@ impl GiteaForge {
             "body": new.body,
         });
         let url = self.url(&["pulls"], &[]);
-        let sent = self
-            .write("open a pull request", Method::POST, url, &body)
-            .await
-            .and_then(|b| Ok(serde_json::from_slice::<Pull>(&b)?));
+        let sent = self.post::<Pull>("open a pull request", url, &body).await;
         let mut pull = match sent {
             Ok(pull) => pull,
-            Err(e @ Error::Conflict(_)) => match self.pull_of(&new.branch).await? {
-                // The answer to an earlier try got lost.
-                Some(p) if p.is_open() && p.head.sha == head => p,
+            Err(e) => match self.pull_of(&new.branch).await {
+                // The answer got lost.
+                Ok(Some(p)) if p.is_open() && p.head.sha == head => p,
                 _ => return Err(e),
             },
-            Err(e) => return Err(e),
         };
         if pull.draft {
             // The title starts with a mark such as "WIP:", which would block
@@ -569,23 +612,26 @@ impl GiteaForge {
     /// The pull request of a branch in our repository. An open one wins.
     async fn pull_of(&self, branch: &str) -> Result<Option<Pull>> {
         let mut url = self.url(&["pulls"], &[]);
-        if let Ok(mut path) = url.path_segments_mut() {
-            // The main branch must be one segment, also when it has a slash.
-            path.push(&self.config.branch).extend(branch.split('/'));
+        // The main branch must be one segment, also when it has a slash.
+        let mut path = format!("{}/{}", url.path(), escape(&self.config.branch));
+        for segment in branch.split('/') {
+            path.push('/');
+            path.push_str(&escape(segment));
         }
+        url.set_path(&path);
+        let ours = |p: &Pull| p.own_branch() && p.head.label == branch;
         let Some(pull) = found(self.get::<Pull>("find a pull request", url).await)? else {
             return Ok(None);
         };
-        if pull.is_open() {
+        if ours(&pull) && pull.is_open() {
             return Ok(Some(pull));
         }
         // The server gives any of them when people used the name again.
-        let open = self.open_pulls().await?;
-        Ok(Some(
-            open.into_values()
-                .find(|p| p.own_branch() && p.head.label == branch)
-                .unwrap_or(pull),
-        ))
+        match self.open_pulls().await?.into_values().find(ours) {
+            // In a list, the head commit can be a moment behind.
+            Some(open) => self.pull(&open.number.to_string()).await.map(Some),
+            None => Ok(Some(pull).filter(ours)),
+        }
     }
 
     async fn open_pulls(&self) -> Result<BTreeMap<u64, Pull>> {
@@ -616,11 +662,29 @@ impl GiteaForge {
         Ok(all)
     }
 
+    /// The facts about a pull request. The server copies the head commit of a
+    /// branch in the background. When the branch is gone after a merge, an
+    /// old copy can stay for ever. The merge commit knows the right one.
+    async fn info(&self, mut pull: Pull) -> Result<PrInfo> {
+        pull.check_history()?;
+        if pull.merged
+            && let Some(merge) = pull.merge_commit_sha.as_deref()
+            && merge != pull.head.sha
+            && let Some(commit) = self.commit(merge).await?
+            && let [_, head] = &commit.parents[..]
+        {
+            pull.head.sha = head.sha.clone();
+        }
+        Ok(pull.info())
+    }
+
     /// The merge commit. The server writes it a moment after the merge.
     async fn merged(&self, id: &str) -> Result<Merged> {
         let deadline = Instant::now() + MERGE_PATIENCE;
         loop {
-            if let Some(commit) = self.pull(id).await?.info().merged_commit {
+            let info = self.pull(id).await?.info();
+            if let Some(commit) = info.merged_commit {
+                self.seen.forget(&info.id);
                 return Ok(Merged::Done(commit));
             }
             if Instant::now() >= deadline {
@@ -763,17 +827,38 @@ impl Forge for GiteaForge {
         }
         let body = json!({ "new_branch_name": new.branch, "old_ref_name": base });
         let url = self.url(&["branches"], &[]);
-        self.write("make a branch", Method::POST, url, &body)
+        // Only one process can make the branch. The others stop here. When
+        // the answer to our own first try got lost, we stop too: an empty
+        // branch does not show who made it, and two processes on one branch
+        // would open two pull requests.
+        match self.write("make a branch", Method::POST, url, &body).await {
+            Ok(_) => {}
+            Err(e) if is_status(&e, 409) => return Err(taken()),
+            // Not a name that Git can use.
+            Err(Error::Conflict(m)) => return Err(Error::Invalid(m)),
+            Err(e) => return Err(e),
+        }
+        // The branch is new, so a conflict is not about a parallel change.
+        let clear = |e| match e {
+            Error::Conflict(m) => Error::Invalid(m),
+            e => e,
+        };
+        let author = new.author.as_deref();
+        let head = match self
+            .commit_files(&new.branch, Some(&base), operations, &new.message, author)
             .await
-            .map_err(|e| match e {
-                Error::Conflict(_) => taken(),
-                e => e,
-            })?;
-        match self.commit_and_open(&new, &base, operations).await {
-            Ok(pull) => Ok(pull.info()),
+        {
+            Ok(head) => head,
             Err(e) => {
-                self.drop_branch(&new.branch).await;
-                Err(e)
+                self.undo_branch(&new.branch, &[&base]).await;
+                return Err(clear(e));
+            }
+        };
+        match self.open_from(&new, &head).await {
+            Ok(pull) => Ok(self.seen.show(pull.info())),
+            Err(e) => {
+                self.undo_branch(&new.branch, &[&head]).await;
+                Err(clear(e))
             }
         }
     }
@@ -782,11 +867,15 @@ impl Forge for GiteaForge {
         if check_branch(branch).is_err() {
             return Ok(None);
         }
-        Ok(self.pull_of(branch).await?.map(Pull::info))
+        match self.pull_of(branch).await? {
+            Some(pull) => Ok(Some(self.seen.show(self.info(pull).await?))),
+            None => Ok(None),
+        }
     }
 
     async fn get_pr(&self, id: &str) -> Result<PrInfo> {
-        Ok(self.pull(id).await?.info())
+        let pull = self.pull(id).await?;
+        Ok(self.seen.show(self.info(pull).await?))
     }
 
     async fn open_prs(&self) -> Result<Vec<PrInfo>> {
@@ -799,7 +888,8 @@ impl Forge for GiteaForge {
     }
 
     async fn pr_paths(&self, id: &str) -> Result<Vec<String>> {
-        let info = self.get_pr(id).await?;
+        let pull = self.pull(id).await?;
+        let info = self.info(pull).await?;
         let changed = remote::diff(self, &info.base_commit, &info.head_commit).await?;
         Ok(changed.into_keys().collect())
     }
@@ -814,23 +904,27 @@ impl Forge for GiteaForge {
         let pull = self.open_pull(id).await?;
         if !pull.own_branch() {
             return Err(Error::Denied(format!(
-                "the branch of pull request {id} is in a fork"
+                "pull request {id} has no branch in this repository"
             )));
         }
+        self.seen.check(&pull.number.to_string(), &pull.head.sha)?;
         let operations = self.operations(&pull.head.sha, changes).await?;
         if operations.is_empty() {
             // Only files to delete, and they are gone already.
             return Ok(pull.head.sha);
         }
         let author = self.author(pull.number).await?;
-        self.commit_files(
-            &pull.head.label,
-            Some(&pull.head.sha),
-            operations,
-            message,
-            author.as_deref(),
-        )
-        .await
+        let head = self
+            .commit_files(
+                &pull.head.label,
+                Some(&pull.head.sha),
+                operations,
+                message,
+                author.as_deref(),
+            )
+            .await?;
+        self.seen.set(&pull.number.to_string(), &head);
+        Ok(head)
     }
 
     async fn set_body(&self, id: &str, body: &str) -> Result<()> {
@@ -848,6 +942,7 @@ impl Forge for GiteaForge {
 
     async fn merge(&self, id: &str, message: &str) -> Result<Merged> {
         let pull = self.open_pull(id).await?;
+        self.seen.check(&pull.number.to_string(), &pull.head.sha)?;
         let (title, text) = split_message(message);
         let body = json!({
             "Do": "merge",
@@ -858,7 +953,8 @@ impl Forge for GiteaForge {
             "delete_branch_after_merge": pull.own_branch(),
         });
         let url = self.url(&["pulls", &pull.number.to_string(), "merge"], &[]);
-        let deadline = Instant::now() + MERGE_PATIENCE;
+        let limit = Instant::now() + MERGE_LIMIT;
+        let mut deadline = limit;
         let mut wait = Duration::from_millis(100);
         let mut checked = String::new();
         loop {
@@ -871,6 +967,7 @@ impl Forge for GiteaForge {
                     return Ok(Merged::Conflict);
                 }
                 checked = main;
+                deadline = limit.min(Instant::now() + MERGE_PATIENCE);
             }
             let Err(e) = self
                 .write("merge a pull request", Method::POST, url.clone(), &body)
@@ -892,6 +989,10 @@ impl Forge for GiteaForge {
             let busy = match () {
                 // The main branch moved during the merge.
                 () if is_status(&e, 409) && text.contains("out of date") => true,
+                // Another push to the main branch was a little faster, or is
+                // still at work.
+                () if is_status(&e, 409) && text.contains(LOCKED) => true,
+                // A rule or a hook of the repository.
                 () if is_status(&e, 409) && text.contains("PushRejected") => {
                     return Err(Error::Denied(text));
                 }
@@ -922,6 +1023,7 @@ impl Forge for GiteaForge {
                 self.drop_branch(&pull.head.label).await;
             }
         }
+        self.seen.forget(&pull.number.to_string());
         Ok(())
     }
 }

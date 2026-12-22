@@ -161,6 +161,7 @@ async fn commits_carry_the_identity_and_the_message() {
         Some("https://github.example.com/acme/tree/pull/1")
     );
     hub.with(|r| r.person_commits("ygg/who", "b.txt", "by hand\n"));
+    f.get_pr(&p.id).await.unwrap();
     let head = f
         .commit_to_pr(&p.id, vec![put("a.txt", "2\n")], "fix it")
         .await
@@ -308,6 +309,9 @@ async fn every_path_and_every_byte_survives() {
         ("tree/%2e%2e/%41.txt", b"escaped".to_vec()),
         ("empty", vec![]),
         ("no-line-end\\back", b"a\r\nb".to_vec()),
+        ("ab", b"plain".to_vec()),
+        ("a\tb", b"with a tab".to_vec()),
+        ("a\nb", b"with a line break".to_vec()),
         ("bytes.bin", all),
         ("nul.txt", b"a\0b".to_vec()),
         // Above 1 MB, GitHub does not send the content with the file.
@@ -329,7 +333,7 @@ async fn every_path_and_every_byte_survives() {
     names.sort();
     assert_eq!(f.pr_paths(&p.id).await.unwrap(), names);
     assert_eq!(f.list("ygg/odd").await.unwrap().len(), files.len() + 1);
-    for bad in ["../x", "/abs", "a//b", "a/.git/config", "", "a/./b"] {
+    for bad in ["../x", "/abs", "a//b", "a/.git/config", "", "a/./b", "a\0b"] {
         assert!(f.read("main", bad).await.unwrap().is_none(), "{bad:?}");
         assert!(matches!(
             f.commit_to_pr(&p.id, vec![put(bad, "x")], "bad").await,
@@ -418,6 +422,40 @@ async fn a_pull_request_from_a_fork_never_touches_our_branches() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn one_strange_pull_request_does_not_hide_the_others() {
+    let (hub, f, base) = started().await;
+    let one = open(&f, &base, "one", vec![put("a", "1")]).await;
+    // The owner of a fork replaces the branch with another history. Then
+    // GitHub cannot compare it with the main branch.
+    let odd = hub.with(|r| {
+        let n = r.fork_pull("odd", "b");
+        r.replace_history(n);
+        n.to_string()
+    });
+    let two = open(&f, &base, "two", vec![put("c", "1")]).await;
+    let f = connect(&hub, config(&hub));
+    let list = f.open_prs().await.unwrap();
+    let ids: Vec<&str> = list.iter().map(|p| p.id.as_str()).collect();
+    assert_eq!(ids, [one.id.as_str(), &odd, &two.id]);
+    assert_eq!(list[0].base_commit, base);
+    // Alone, it is an error, and never an empty change.
+    assert!(f.get_pr(&odd).await.is_err());
+    assert!(f.pr_paths(&odd).await.is_err());
+    assert!(f.merge(&odd, "odd").await.is_err());
+    f.close(&odd).await.unwrap();
+    assert_eq!(f.get_pr(&odd).await.unwrap().state, PrState::Closed);
+    // A limit is about all of them.
+    let f = connect(&hub, config(&hub));
+    hub.refuse(
+        Method::GET,
+        &format!("{base}...{}", one.head_commit),
+        403,
+        "API rate limit exceeded for user ID 1.",
+    );
+    assert!(matches!(f.open_prs().await, Err(Error::RateLimited { .. })));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_lost_answer_does_not_break_or_repeat_the_work() {
     let (hub, f) = empty().await;
     hub.lose(Method::PUT, "/contents/.yggdrasil");
@@ -445,6 +483,29 @@ async fn a_lost_answer_does_not_break_or_repeat_the_work() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_commit_that_the_caller_has_not_seen_does_not_merge() {
+    let (hub, f, base) = started().await;
+    let p = open(&f, &base, "one", vec![put("a", "1")]).await;
+    f.get_pr(&p.id).await.unwrap();
+    // Someone pushes while the change is in review.
+    hub.with(|r| r.person_commits("ygg/one", "sneaky", "x"));
+    assert_eq!(f.pr_paths(&p.id).await.unwrap(), ["a", "sneaky"]);
+    assert!(matches!(
+        f.merge(&p.id, "one").await,
+        Err(Error::Conflict(_))
+    ));
+    let fix = || vec![put("a", "2")];
+    assert!(matches!(
+        f.commit_to_pr(&p.id, fix(), "fix").await,
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(f.head().await.unwrap(), Some(base));
+    assert_ne!(f.get_pr(&p.id).await.unwrap().head_commit, p.head_commit);
+    f.commit_to_pr(&p.id, fix(), "fix").await.unwrap();
+    done(f.merge(&p.id, "one").await.unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn changes_during_the_work_are_seen() {
     let (hub, f, base) = started().await;
     // Someone pushes to the branch after our last look at it.
@@ -462,6 +523,7 @@ async fn changes_during_the_work_are_seen() {
         "nothing is merged"
     );
     // The same while we add a commit: theirs is not lost.
+    f.get_pr(&one.id).await.unwrap();
     hub.before(Method::PATCH, "/git/refs/heads/ygg/one", |r| {
         r.person_commits("ygg/one", "again", "x");
     });
@@ -560,7 +622,51 @@ async fn a_waiting_pull_request_costs_few_requests() {
     f.get_pr(&p.id).await.unwrap();
     f.pr_paths(&p.id).await.unwrap();
     let log = hub.take_log();
-    assert_eq!(log.len(), 6, "{log:?}");
+    assert_eq!(log.len(), 5, "{log:?}");
+    // A commit never changes: each file is read once.
+    for _ in 0..3 {
+        for path in ["ygg.yaml", "a"] {
+            assert!(f.read(&p.head_commit, path).await.unwrap().is_some());
+        }
+    }
+    let log = hub.take_log();
+    assert_eq!(log.len(), 2, "{log:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_that_github_does_not_know_yet_is_not_an_empty_one() {
+    let (hub, f, base) = started().await;
+    let late = "No commit found for the ref";
+    hub.refuse(Method::GET, "/contents/ygg.yaml", 404, late);
+    assert!(matches!(
+        f.read(&base, "ygg.yaml").await,
+        Err(Error::NotFound(_))
+    ));
+    assert!(f.read(&base, "ygg.yaml").await.unwrap().is_some());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_conflict_counts_also_with_another_text() {
+    let (hub, f, base) = started().await;
+    let p = open(&f, &base, "one", vec![put("a", "1")]).await;
+    hub.with(|r| r.unmergeable = true);
+    hub.refuse(
+        Method::PUT,
+        "/merge",
+        405,
+        "Pull Request has merge conflicts",
+    );
+    assert_eq!(f.merge(&p.id, "one").await.unwrap(), Merged::Conflict);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_main_branch_can_have_another_name() {
+    let hub = Hub::start().await;
+    hub.with(|r| r.default_branch = "release/1".into());
+    let mut c = config(&hub);
+    c.branch = "release/1".into();
+    testkit::run_all(connect(&hub, c), "t1").await;
+    assert_eq!(hub.with(|r| r.branches()), ["release/1"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]

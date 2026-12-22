@@ -60,6 +60,8 @@ pub struct Repo {
     pub checking: usize,
     /// So many answers still show the old head commit of a pull request.
     pub stale_heads: usize,
+    /// Every open pull request has a conflict.
+    pub unmergeable: bool,
 }
 
 /// A pull request in the mock.
@@ -290,6 +292,19 @@ impl Repo {
         self.add_pull("someone/tree", branch, head, "main", "from a fork", "")
     }
 
+    /// The branch of a pull request gets a history that has nothing in
+    /// common with the main branch.
+    pub fn replace_history(&mut self, n: usize) {
+        let tree = self.write_tree(None, &[]).unwrap();
+        let who = [
+            "A Person",
+            "person@example.com",
+            "A Person",
+            "person@example.com",
+        ];
+        self.pulls[n - 1].head = self.write_commit(&tree, &[], "other", who);
+    }
+
     fn add_pull(
         &mut self,
         repo: &str,
@@ -316,6 +331,9 @@ impl Repo {
     }
 
     fn mergeable(&self, p: &PullRequest) -> Option<String> {
+        if self.unmergeable {
+            return None;
+        }
         let main = self.tip(&p.base)?;
         let out = self
             .try_git(&["merge-tree", "--write-tree", &main, &p.head], b"")
@@ -860,6 +878,7 @@ impl Hub {
             tree_limit: 100_000,
             checking: 0,
             stale_heads: 0,
+            unmergeable: false,
         };
         let made = Command::new("git")
             .args(["init", "-q", "--bare", "-b", "main"])

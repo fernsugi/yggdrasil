@@ -133,6 +133,7 @@ fn tree_id_of(repo: &gix::Repository, commit: ObjectId) -> Result<ObjectId> {
 pub(crate) fn check_path(path: &str) -> Result<()> {
     let ok = !path.is_empty()
         && !path.starts_with('/')
+        && !path.contains('\0')
         && path
             .split('/')
             .all(|part| !part.is_empty() && part != "." && part != ".." && part != ".git");

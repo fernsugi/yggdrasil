@@ -163,6 +163,49 @@ impl World {
     }
 }
 
+/// A person with a copy of the repository and the `git` program.
+struct Person {
+    dir: tempfile::TempDir,
+    url: String,
+}
+
+impl Person {
+    async fn start(w: &World) -> Self {
+        let s = &w.server;
+        let (scheme, host) = s.url.split_once("://").unwrap();
+        let (login, token, owner, repo) = (s.login().await, &s.token, &s.owner, &w.repo);
+        let p = Self {
+            dir: tempfile::tempdir().unwrap(),
+            url: format!("{scheme}://{login}:{token}@{host}/{owner}/{repo}.git"),
+        };
+        p.run(&["init", "-q"]);
+        p
+    }
+
+    fn run(&self, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(self.dir.path())
+            .args(["-c", "user.name=A Person"])
+            .args(["-c", "user.email=person@example.com"])
+            .args(["-c", "credential.helper="])
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .unwrap();
+        // The arguments and the output can show the token.
+        assert!(out.status.success(), "git {} failed", args[0]);
+    }
+
+    /// Add a commit with one new file.
+    fn commit(&self, path: &str) {
+        std::fs::write(self.dir.path().join(path), "1\n").unwrap();
+        self.run(&["add", "-A"]);
+        self.run(&["commit", "-q", "-m", "by hand"]);
+    }
+}
+
 fn unique(what: &str) -> String {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let now = std::time::SystemTime::now()
@@ -263,6 +306,17 @@ async fn gitea_passes_the_forge_suite() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn the_main_branch_can_have_another_name() {
+    in_repo("trunk", |w| async move {
+        let mut config = w.server.config(&w.repo);
+        config.branch = "release/1".into();
+        testkit::run_all(Arc::new(w.server.forge(config)), "t1").await;
+        assert_eq!(w.branches().await, ["release/1"]);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn commits_carry_the_identity_and_the_message() {
     in_repo("identity", |w| async move {
         let f = w.forge();
@@ -280,6 +334,7 @@ async fn commits_carry_the_identity_and_the_message() {
 
         // A person adds a commit. The next one of ours is again for emp-123.
         w.person_commits("ygg/who", "b.txt", "by hand\n").await;
+        f.get_pr(&p.id).await.unwrap();
         let head = f
             .commit_to_pr(&p.id, vec![put("a.txt", "2\n")], "fix it")
             .await
@@ -491,6 +546,9 @@ async fn every_path_and_every_byte_survives() {
             ("tree/بيانات.txt", "نص".into()),
             ("empty", vec![]),
             ("no-line-end\\back", b"a\r\nb".to_vec()),
+            ("ab", b"plain".to_vec()),
+            ("a\tb", b"with a tab".to_vec()),
+            ("a\nb", b"with a line break".to_vec()),
             ("bytes.bin", all),
             ("big.bin", big),
         ];
@@ -523,7 +581,7 @@ async fn every_path_and_every_byte_survives() {
             let expected = (bytes.len() >= 5).then(|| b"new".to_vec());
             assert_eq!(f.read(&head, path).await.unwrap(), expected, "{path}");
         }
-        for bad in ["../x", "/abs", "a//b", "a/.git/config", "", "a/./b"] {
+        for bad in ["../x", "/abs", "a//b", "a/.git/config", "", "a/./b", "a\0b"] {
             assert!(f.read(&head, bad).await.unwrap().is_none(), "{bad:?}");
             assert!(matches!(
                 f.commit_to_pr(&p.id, vec![put(bad, "x")], "bad").await,
@@ -583,6 +641,7 @@ async fn long_lists_are_complete() {
         for i in 0..3 {
             w.person_commits("ygg/p-0", &format!("g-{i}"), "x").await;
         }
+        f.get_pr(&ids[0]).await.unwrap();
         let head = f
             .commit_to_pr(&ids[0], vec![put("f-0", "y")], "fix")
             .await
@@ -688,6 +747,263 @@ async fn a_pull_request_from_a_fork_never_touches_our_branches() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_pull_request_without_a_branch_never_touches_main() {
+    in_repo("agit", |w| async move {
+        let f = w.forge();
+        let base = start(&f).await;
+        // Everyone who can read the repository can push to `refs/for/main`.
+        // The server makes a pull request from it, without a branch.
+        let git = Person::start(&w).await;
+        git.run(&["fetch", "-q", &git.url, "main"]);
+        git.run(&["checkout", "-q", "FETCH_HEAD"]);
+        git.commit("theirs");
+        git.run(&["push", "-q", &git.url, "HEAD:refs/for/main/topic"]);
+
+        let open = f.open_prs().await.unwrap();
+        assert_eq!(open.len(), 1);
+        let id = open[0].id.clone();
+        let info = f.get_pr(&id).await.unwrap();
+        assert_eq!(
+            info.branch,
+            format!("{}/{}:refs/pull/{id}/head", w.server.owner, w.repo)
+        );
+        assert_eq!(info.base_commit, base);
+        assert_eq!(f.pr_paths(&id).await.unwrap(), ["theirs"]);
+        let named = format!("{}/topic", w.server.login().await.to_lowercase());
+        assert!(f.find_pr(&named).await.unwrap().is_none());
+        // There is no branch to add a commit to. It must not go to main.
+        assert!(matches!(
+            f.commit_to_pr(&id, vec![put("ours", "2")], "fix").await,
+            Err(Error::Denied(_))
+        ));
+        assert_eq!(f.head().await.unwrap(), Some(base));
+        let merged = done(f.merge(&id, "no branch").await.unwrap());
+        assert!(f.read(&merged, "theirs").await.unwrap().is_some());
+        assert_eq!(w.branches().await, ["main"]);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn work_at_the_same_time_loses_nothing() {
+    in_repo("parallel", |w| async move {
+        let f = w.forge();
+        // Several processes make the first commit.
+        let work: Vec<_> = (0..4)
+            .map(|i| {
+                let f = w.forge();
+                let files = vec![put("ygg.yaml", "format: 1\n")];
+                tokio::spawn(async move { f.init(files, &format!("init {}", i % 2)).await })
+            })
+            .collect();
+        let mut made = Vec::new();
+        for r in work {
+            match r.await.unwrap() {
+                Ok(commit) => made.push(commit),
+                Err(Error::Conflict(_)) => {}
+                Err(e) => panic!("{e:?}"),
+            }
+        }
+        let base = f.head().await.unwrap().unwrap();
+        assert!(!made.is_empty());
+        assert!(made.iter().all(|c| c == &base), "{made:?} {base}");
+        // Two processes open the same change: one wins.
+        let same = || {
+            let (f, new) = (w.forge(), pr(&base, "same", vec![put("same", "1")]));
+            async move { f.open_pr(new).await }
+        };
+        let (a, b) = tokio::join!(tokio::spawn(same()), tokio::spawn(same()));
+        let (a, b) = (a.unwrap(), b.unwrap());
+        let (won, lost) = if a.is_ok() { (a, b) } else { (b, a) };
+        let first = won.unwrap().id;
+        assert!(matches!(lost, Err(Error::Conflict(_))), "{lost:?}");
+        assert_eq!(f.open_prs().await.unwrap().len(), 1);
+        assert_eq!(f.pr_paths(&first).await.unwrap(), ["same"]);
+
+        // Several processes merge at the same time.
+        let mut all = vec![first];
+        for i in 0..2 {
+            let change = vec![put(&format!("f{i}"), "x")];
+            let p = f.open_pr(pr(&base, &format!("p{i}"), change)).await;
+            all.push(p.unwrap().id);
+        }
+        let work: Vec<_> = all
+            .into_iter()
+            .map(|id| {
+                let f = w.forge();
+                tokio::spawn(async move { f.merge(&id, "together").await })
+            })
+            .collect();
+        let mut commits = Vec::new();
+        for r in work {
+            commits.push(done(r.await.unwrap().unwrap()));
+        }
+        commits.sort();
+        commits.dedup();
+        assert_eq!(commits.len(), 3, "each merge is a commit of its own");
+        assert_eq!(f.list("main").await.unwrap().len(), 4);
+        assert_eq!(w.branches().await, ["main"]);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_strange_pull_request_does_not_hide_the_others() {
+    in_repo("history", |w| async move {
+        let f = w.forge();
+        let base = start(&f).await;
+        let odd = f
+            .open_pr(pr(&base, "odd", vec![put("a", "1")]))
+            .await
+            .unwrap();
+        let two = f
+            .open_pr(pr(&base, "two", vec![put("b", "1")]))
+            .await
+            .unwrap();
+        // A person replaces the branch with another history. The server
+        // finds out in the background. Then there is no merge base.
+        let git = Person::start(&w).await;
+        git.commit("other");
+        git.run(&["push", "-q", "-f", &git.url, "HEAD:refs/heads/ygg/odd"]);
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while f.get_pr(&odd.id).await.is_ok() {
+            assert!(std::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        // An error, and never an empty change.
+        for r in [
+            f.get_pr(&odd.id).await.map(|_| ()),
+            f.pr_paths(&odd.id).await.map(|_| ()),
+            f.merge(&odd.id, "odd").await.map(|_| ()),
+        ] {
+            assert!(matches!(r, Err(Error::Invalid(_))), "{r:?}");
+        }
+        let ids: Vec<String> = f
+            .open_prs()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|p| p.id)
+            .collect();
+        assert_eq!(ids, [odd.id.clone(), two.id]);
+        f.close(&odd.id).await.unwrap();
+        assert_eq!(f.get_pr(&odd.id).await.unwrap().state, PrState::Closed);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_branch_with_the_work_of_someone_else_stays() {
+    in_repo("taken", |w| async move {
+        let f = w.forge();
+        let base = start(&f).await;
+        let make = |name: &str| {
+            let (w, body) = (
+                w.clone(),
+                json!({ "new_branch_name": name, "old_ref_name": base }),
+            );
+            async move { w.server.ok(Method::POST, &w.path("/branches"), body).await }
+        };
+        // Also a branch without a commit of its own: someone may work on it.
+        make("ygg/new").await;
+        make("ygg/theirs").await;
+        w.person_commits("ygg/theirs", "b", "2").await;
+        for name in ["new", "theirs", "theirs/more"] {
+            assert!(matches!(
+                f.open_pr(pr(&base, name, vec![put("a", "1")])).await,
+                Err(Error::Conflict(_))
+            ));
+        }
+        // Not possible names, and an empty title: trying again cannot help.
+        for name in ["a..b", "a b", "x.lock"] {
+            let r = f.open_pr(pr(&base, name, vec![put("a", "1")])).await;
+            assert!(matches!(r, Err(Error::Invalid(_))), "{name}: {r:?}");
+        }
+        let mut new = pr(&base, "untitled", vec![put("a", "1")]);
+        new.title = String::new();
+        assert!(matches!(f.open_pr(new).await, Err(Error::Invalid(_))));
+
+        // Someone else commits to the new branch before we do.
+        let w2 = w.clone();
+        let push: Hook = Arc::new(move || {
+            let w = w2.clone();
+            Box::pin(async move { w.person_commits("ygg/race", "a", "theirs").await })
+        });
+        let f = proxy(&w, "POST", "/contents", false, Some(push)).await;
+        let r = f.open_pr(pr(&base, "race", vec![put("a", "ours")])).await;
+        assert!(matches!(r, Err(Error::Invalid(_))), "{r:?}");
+        assert_eq!(
+            f.read("ygg/race", "a").await.unwrap().as_deref(),
+            Some(b"theirs".as_slice())
+        );
+        assert_eq!(
+            w.branches().await,
+            ["main", "ygg/new", "ygg/race", "ygg/theirs"]
+        );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_old_head_commit_after_the_merge_hides_no_file() {
+    in_repo("old", |w| async move {
+        let f = w.forge();
+        let base = start(&f).await;
+        let p = f
+            .open_pr(pr(&base, "one", vec![put("a", "1")]))
+            .await
+            .unwrap();
+        let head = f
+            .commit_to_pr(&p.id, vec![put("b", "2")], "more")
+            .await
+            .unwrap();
+        done(f.merge(&p.id, "one").await.unwrap());
+        // The server copies the head commit in the background. When the
+        // branch is gone before that, it shows the old one.
+        let (new, old) = (head.clone(), p.head_commit.clone());
+        let edit: Edit = Arc::new(move |path, body| {
+            if path.contains("/pulls/") {
+                String::from_utf8(body).unwrap().replace(&new, &old).into()
+            } else {
+                body
+            }
+        });
+        let f = proxy_with(&w, "", "", false, None, Some(edit)).await;
+        assert_eq!(f.get_pr(&p.id).await.unwrap().head_commit, head);
+        assert_eq!(f.pr_paths(&p.id).await.unwrap(), ["a", "b"]);
+        let found = f.find_pr("ygg/one").await.unwrap().unwrap();
+        assert_eq!((found.head_commit, found.state), (head, PrState::Merged));
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_that_is_not_from_the_forge_is_a_remote_error() {
+    in_repo("strange", |w| async move {
+        let f = w.forge();
+        let base = start(&f).await;
+        let page: Edit = Arc::new(|_, _| b"<html>Please log in</html>".to_vec());
+        let strange = proxy_with(&w, "", "", false, None, Some(page)).await;
+        assert!(matches!(strange.head().await, Err(Error::External(_))));
+        // Only the answer to the commit is strange. The work is done.
+        let page: Edit = Arc::new(|path, body| {
+            if path.ends_with("/contents") {
+                b"<html></html>".to_vec()
+            } else {
+                body
+            }
+        });
+        let strange = proxy_with(&w, "", "", false, None, Some(page)).await;
+        let p = strange
+            .open_pr(pr(&base, "one", vec![put("a", "1")]))
+            .await
+            .unwrap();
+        assert_eq!(f.pr_paths(&p.id).await.unwrap(), ["a"]);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn wrong_settings_and_unknown_things_give_clear_errors() {
     in_repo("errors", |w| async move {
         let f = w.forge();
@@ -748,15 +1064,30 @@ async fn wrong_settings_and_unknown_things_give_clear_errors() {
 
 type Hook = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
+/// Changes an answer: gets the path of the request and the body.
+type Edit = Arc<dyn Fn(&str, Vec<u8>) -> Vec<u8> + Send + Sync>;
+
+async fn proxy(w: &World, method: &str, end: &str, lose: bool, before: Option<Hook>) -> GiteaForge {
+    proxy_with(w, method, end, lose, before, None).await
+}
+
 /// A proxy in front of the server. For the first request that matches
 /// `method` and the end of the path it runs `before`, and when `lose` is
 /// set, it forwards the request but answers "bad gateway". It also makes the
-/// pages of all lists small.
-async fn proxy(w: &World, method: &str, end: &str, lose: bool, before: Option<Hook>) -> GiteaForge {
+/// pages of all lists small. `edit` changes all answers.
+async fn proxy_with(
+    w: &World,
+    method: &str,
+    end: &str,
+    lose: bool,
+    before: Option<Hook>,
+    edit: Option<Edit>,
+) -> GiteaForge {
     let (server, method, end) = (w.server.clone(), method.to_string(), end.to_string());
     let hits = Arc::new(AtomicUsize::new(0));
     let app = axum::Router::new().fallback(move |request: Request| {
         let (server, before, hits) = (server.clone(), before.clone(), hits.clone());
+        let edit = edit.clone();
         let hit = request.method().as_str() == method && request.uri().path().ends_with(&end);
         async move {
             let first = hit && hits.fetch_add(1, Ordering::SeqCst) == 0;
@@ -784,9 +1115,13 @@ async fn proxy(w: &World, method: &str, end: &str, lose: bool, before: Option<Ho
             } else {
                 answer.status()
             };
+            let mut body = answer.bytes().await.unwrap().to_vec();
+            if let Some(edit) = edit {
+                body = edit(parts.uri.path(), body);
+            }
             Response::builder()
                 .status(status)
-                .body(Body::from(answer.bytes().await.unwrap()))
+                .body(Body::from(body))
                 .unwrap()
         }
     });
@@ -804,6 +1139,12 @@ async fn a_lost_answer_does_not_break_or_repeat_the_work() {
         let f = proxy(&w, "POST", "/contents", true, None).await;
         let base = start(&f).await;
         assert_eq!(f.head().await.unwrap().as_ref(), Some(&base));
+
+        // An empty branch does not show who made it: another name is needed.
+        let f = proxy(&w, "POST", "/branches", true, None).await;
+        let r = f.open_pr(pr(&base, "zero", vec![put("z", "0")])).await;
+        assert!(matches!(r, Err(Error::Conflict(_))), "{r:?}");
+        assert!(f.find_pr("ygg/zero").await.unwrap().is_none());
 
         let f = proxy(&w, "POST", "/contents", true, None).await;
         let p: PrInfo = f
@@ -830,6 +1171,57 @@ async fn a_lost_answer_does_not_break_or_repeat_the_work() {
         let merged = done(f.merge(&p.id, "one").await.unwrap());
         assert_eq!(f.head().await.unwrap(), Some(merged));
         done(f.merge(&q.id, "two").await.unwrap());
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_that_the_caller_has_not_seen_does_not_merge() {
+    in_repo("unseen", |w| async move {
+        let f = w.forge();
+        let base = start(&f).await;
+        let p = f
+            .open_pr(pr(&base, "one", vec![put("a", "1")]))
+            .await
+            .unwrap();
+        f.get_pr(&p.id).await.unwrap();
+        // Someone pushes while the change is in review.
+        w.person_commits("ygg/one", "sneaky", "x").await;
+        assert_eq!(f.pr_paths(&p.id).await.unwrap(), ["a", "sneaky"]);
+        assert!(matches!(
+            f.merge(&p.id, "one").await,
+            Err(Error::Conflict(_))
+        ));
+        let fix = || vec![put("b", "2")];
+        assert!(matches!(
+            f.commit_to_pr(&p.id, fix(), "fix").await,
+            Err(Error::Conflict(_))
+        ));
+        assert_eq!(f.head().await.unwrap().as_ref(), Some(&base));
+        assert_ne!(f.get_pr(&p.id).await.unwrap().head_commit, p.head_commit);
+        f.commit_to_pr(&p.id, fix(), "fix").await.unwrap();
+
+        // Someone pushes right before our commit. Both commits are there,
+        // but the caller must look again.
+        let w2 = w.clone();
+        let push: Hook = Arc::new(move || {
+            let w = w2.clone();
+            Box::pin(async move { w.person_commits("ygg/one", "late", "x").await })
+        });
+        let f = proxy(&w, "POST", "/contents", false, Some(push)).await;
+        f.get_pr(&p.id).await.unwrap();
+        assert!(matches!(
+            f.commit_to_pr(&p.id, vec![put("c", "3")], "more").await,
+            Err(Error::Conflict(_))
+        ));
+        assert!(matches!(
+            f.merge(&p.id, "one").await,
+            Err(Error::Conflict(_))
+        ));
+        f.get_pr(&p.id).await.unwrap();
+        let paths = f.pr_paths(&p.id).await.unwrap();
+        assert_eq!(paths, ["a", "b", "c", "late", "sneaky"]);
+        done(f.merge(&p.id, "one").await.unwrap());
     })
     .await;
 }

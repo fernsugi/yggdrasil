@@ -3,8 +3,10 @@
 
 use crate::local::check_path;
 use async_trait::async_trait;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
+use ygg_core::ports::{PrInfo, PrState};
 use ygg_core::repo::FileChange;
 use ygg_core::{Error, Result};
 use ygg_http::reqwest::header::HeaderValue;
@@ -12,8 +14,11 @@ use ygg_http::reqwest::{Client, Method, RequestBuilder, Url};
 
 /// How long one request may take. A merge of a big repository is slow.
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(60);
-/// How long a merge waits while the forge still checks for conflicts.
+/// How long a merge waits while the forge still checks for conflicts. The
+/// forge starts again each time the main branch moves.
 pub(crate) const MERGE_PATIENCE: Duration = Duration::from_secs(30);
+/// How long a merge waits when the main branch moves again and again.
+pub(crate) const MERGE_LIMIT: Duration = Duration::from_secs(120);
 /// The name on commits that nobody asked for by name.
 pub(crate) const SERVICE: &str = "yggdrasil";
 /// The mail domain of all commits. It can never receive mail (RFC 2606).
@@ -51,6 +56,11 @@ impl Api {
                 "the forge address must not hold a password: use token_env",
             ));
         }
+        if root.query().is_some() || root.fragment().is_some() {
+            return Err(Error::invalid(
+                "the forge address must not have a part after ? or #",
+            ));
+        }
         let token = env(token_env)
             .map(|t| t.trim().to_string())
             .filter(|t| !t.is_empty())
@@ -76,12 +86,14 @@ impl Api {
     /// when it is a file path or branch name: a `/` inside stays a separator.
     pub(crate) fn url(&self, parts: &[&str], query: &[(&str, &str)]) -> Url {
         let mut url = self.root.clone();
-        if let Ok(mut path) = url.path_segments_mut() {
-            path.pop_if_empty();
-            for part in parts {
-                path.extend(part.split('/'));
+        let mut path = url.path().trim_end_matches('/').to_string();
+        for part in parts {
+            for segment in part.split('/') {
+                path.push('/');
+                path.push_str(&escape(segment));
             }
         }
+        url.set_path(&path);
         if !query.is_empty() {
             url.query_pairs_mut().extend_pairs(query);
         }
@@ -98,6 +110,67 @@ impl Api {
             r = r.header(*name, *value);
         }
         r
+    }
+}
+
+/// One path segment with every special byte written as `%XX`. The `Url` type
+/// has a function for this, but it drops tabs and line breaks. Then a file
+/// with such a name would show the content of another file.
+pub(crate) fn escape(segment: &str) -> String {
+    let mut out = String::with_capacity(segment.len());
+    for b in segment.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+            out.push(b.into());
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// The head commit of each open pull request that the caller has seen.
+///
+/// The merge bot reads a pull request, reviews it, and merges it or adds a
+/// commit. A review takes a while. Someone can push to the branch in this
+/// time, and nobody has reviewed that. So a merge and a new commit are only
+/// for the head commit that the caller knows. A pull request that this
+/// process has never read has no such limit.
+#[derive(Default)]
+pub(crate) struct Seen(Mutex<HashMap<String, String>>);
+
+impl Seen {
+    fn lock(&self) -> MutexGuard<'_, HashMap<String, String>> {
+        self.0.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The caller gets this pull request. Gives it back.
+    pub(crate) fn show(&self, info: PrInfo) -> PrInfo {
+        if info.state == PrState::Open {
+            self.set(&info.id, &info.head_commit);
+        } else {
+            self.forget(&info.id);
+        }
+        info
+    }
+
+    /// The pull request is finished.
+    pub(crate) fn forget(&self, id: &str) {
+        self.lock().remove(id);
+    }
+
+    /// The caller knows this head commit, because it is our own.
+    pub(crate) fn set(&self, id: &str, head: &str) {
+        self.lock().insert(id.to_string(), head.to_string());
+    }
+
+    /// An error when the head commit is not the one that the caller knows.
+    pub(crate) fn check(&self, id: &str, head: &str) -> Result<()> {
+        match self.lock().get(id) {
+            Some(known) if known != head => Err(Error::Conflict(format!(
+                "pull request {id} has new commits since the last look at it"
+            ))),
+            _ => Ok(()),
+        }
     }
 }
 
@@ -128,9 +201,12 @@ pub(crate) fn number(id: &str) -> Result<u64> {
         .map_err(|_| Error::not_found(format!("pull request {id}")))
 }
 
-/// True when an error of `ygg_http` came from this HTTP status.
+/// True when an error of `ygg_http` came from this HTTP status. The text of
+/// the server follows after the status, so only the first one counts.
 pub(crate) fn is_status(e: &Error, status: u16) -> bool {
-    e.to_string().contains(&format!("HTTP {status} "))
+    e.to_string()
+        .split_once("HTTP ")
+        .is_some_and(|(_, rest)| rest.starts_with(&format!("{status} ")))
 }
 
 /// The changes by path. When a path is there twice, the last one counts.
@@ -348,7 +424,30 @@ mod tests {
     }
 
     #[test]
+    fn names_with_control_characters_stay_different() {
+        let a = api("https://git.example.com/api", Some("t")).unwrap();
+        let of = |path: &str| a.url(&["contents", path], &[]).to_string();
+        assert_eq!(
+            of("a\tb\n/\r"),
+            "https://git.example.com/api/contents/a%09b%0A/%0D"
+        );
+        assert_ne!(of("a\tb"), of("ab"));
+    }
+
+    #[test]
+    fn only_the_first_status_counts() {
+        let e = Error::Conflict(
+            "merge: HTTP 409 Conflict: the hook said HTTP 405 Method Not Allowed".into(),
+        );
+        assert!(is_status(&e, 409));
+        assert!(!is_status(&e, 405) && !is_status(&e, 40));
+        assert!(!is_status(&Error::external("merge: connection reset"), 409));
+    }
+
+    #[test]
     fn bad_settings_are_refused_without_showing_the_token() {
+        assert!(api("https://git.example.com/?a=b", Some("t")).is_err());
+        assert!(api("https://git.example.com/#x", Some("t")).is_err());
         assert!(api("https://git.example.com", None).is_err());
         assert!(api("https://git.example.com", Some("  ")).is_err());
         assert!(api("ftp://git.example.com", Some("t")).is_err());

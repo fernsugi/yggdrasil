@@ -68,7 +68,7 @@ async fn state_survives_a_restart_and_git_can_read_it() {
 async fn bad_paths_are_refused() {
     let dir = tempfile::tempdir().unwrap();
     let f = LocalForge::open(dir.path()).unwrap();
-    for bad in ["../x", "/abs", "a//b", "a/.git/config", ""] {
+    for bad in ["../x", "/abs", "a//b", "a/.git/config", "", "a\0b"] {
         let r = f
             .init(
                 vec![FileChange {
