@@ -33,3 +33,6 @@ target/
 # Python
 .pytest_cache/
 *.egg-info/
+
+# Local files of the compose stack (deploy/bootstrap.sh makes them)
+/deploy/local/

@@ -1,0 +1,58 @@
+# yggd config for the compose stack. ./bootstrap.sh copies this file to
+# local/config.yaml and fills in the @@...@@ values. Change the copy.
+# Every field is explained in crates/yggd/config.example.yaml.
+listen: 0.0.0.0:7878
+public_url: http://127.0.0.1:__PORT__
+# Add the host name that your clients use. No port means every port.
+allowed_hosts: [127.0.0.1, localhost]
+data_dir: /data
+
+store:
+  kind: postgres
+  url_env: YGG_POSTGRES_URL
+  max_connections: 10
+  word_search: auto
+
+queue:
+  kind: nats
+  url: nats://nats:4222
+  token_env: YGG_NATS_TOKEN
+
+forge:
+  kind: gitea
+  url: http://gitea:3000
+  owner: yggdrasil
+  repo: memory
+  token_env: YGG_GITEA_TOKEN
+
+# Stand-ins that compare words. They let you try the stack without a model
+# server. Replace them before real use: see docs/models.md.
+models:
+  decider: { kind: baseline }
+  confidential: { kind: baseline }
+  writer: { kind: baseline }
+  embedder: { kind: baseline }
+  reviewers:
+    main: { vendor: baseline, writer: { kind: baseline } }
+    judge: { vendor: baseline, writer: { kind: baseline } }
+    judge-2: { vendor: baseline, writer: { kind: baseline } }
+
+auth:
+  tokens:
+    # The token itself is YGG_ADMIN_TOKEN in the file .env.
+    - sha256: __ADMIN_TOKEN_SHA256__
+      id: admin
+      scopes: [read, write, ingest, admin, emergency]
+
+notifier:
+  kind: log
+
+workers:
+  # How often new events become pull requests. Without this line yggd follows
+  # the policy value settings.batch.window_minutes (default: once an hour).
+  pipeline_seconds: __PIPELINE_SECONDS__
+  review_seconds: 15
+
+log:
+  format: json
+  level: info

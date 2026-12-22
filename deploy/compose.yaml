@@ -1,0 +1,93 @@
+# A complete self-hosted stack on one machine: PostgreSQL (pgvector and
+# PGroonga), NATS JetStream, Gitea and yggd. No license cost.
+#
+# Do not start it by hand the first time: ./bootstrap.sh makes the secrets,
+# the Git repository and the first commit. After that, `docker compose up -d`
+# is enough.
+#
+# Gitea is the default forge because its license is MIT. Forgejo has the same
+# API; its license is GPL-3.0 since version 9.
+name: yggdrasil
+
+services:
+  postgres:
+    build:
+      context: ./postgres
+    environment:
+      POSTGRES_DB: yggdrasil
+      POSTGRES_USER: yggdrasil
+      POSTGRES_PASSWORD: ${YGG_POSTGRES_PASSWORD:?run ./bootstrap.sh first}
+    volumes:
+      - postgres:/var/lib/postgresql/data
+    healthcheck:
+      # -h: wait for the real server, not for the one that only runs the setup.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U yggdrasil -d yggdrasil"]
+      interval: 3s
+      timeout: 3s
+      retries: 40
+    restart: unless-stopped
+
+  nats:
+    image: nats:2-alpine
+    command: ["--config", "/etc/nats/nats.conf"]
+    environment:
+      YGG_NATS_TOKEN: ${YGG_NATS_TOKEN:?run ./bootstrap.sh first}
+    volumes:
+      - ./nats/nats.conf:/etc/nats/nats.conf:ro
+      - nats:/data
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8222/healthz"]
+      interval: 3s
+      timeout: 3s
+      retries: 40
+    restart: unless-stopped
+
+  gitea:
+    image: gitea/gitea:1.27.3-rootless
+    environment:
+      GITEA__security__INSTALL_LOCK: "true"
+      GITEA__service__DISABLE_REGISTRATION: "true"
+      GITEA__service__REQUIRE_SIGNIN_VIEW: "true"
+      GITEA__database__DB_TYPE: sqlite3
+      GITEA__server__ROOT_URL: ${YGG_GITEA_ROOT_URL:-http://127.0.0.1:3000/}
+      GITEA__repository__DEFAULT_BRANCH: main
+      GITEA__repository__DEFAULT_PRIVATE: private
+      GITEA__actions__ENABLED: "false"
+    volumes:
+      - gitea-data:/var/lib/gitea
+      - gitea-config:/etc/gitea
+    ports:
+      - "127.0.0.1:${YGG_GITEA_PORT:-3000}:3000"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:3000/api/healthz >/dev/null"]
+      interval: 3s
+      timeout: 3s
+      retries: 60
+    restart: unless-stopped
+
+  yggd:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    image: yggd:local
+    depends_on:
+      postgres: { condition: service_healthy }
+      nats: { condition: service_healthy }
+      gitea: { condition: service_healthy }
+    environment:
+      YGG_POSTGRES_URL: postgres://yggdrasil:${YGG_POSTGRES_PASSWORD}@postgres:5432/yggdrasil
+      YGG_NATS_TOKEN: ${YGG_NATS_TOKEN}
+      YGG_GITEA_TOKEN: ${YGG_GITEA_TOKEN:-}
+    volumes:
+      - ./local/config.yaml:/etc/yggd/config.yaml:ro
+      - yggd:/data
+    ports:
+      - "127.0.0.1:${YGG_PORT:-7878}:7878"
+    restart: unless-stopped
+
+volumes:
+  postgres:
+  nats:
+  gitea-data:
+  gitea-config:
+  yggd:

@@ -53,3 +53,30 @@ jobs:
       - run: pip install pytest
       - run: python -m compileall -q ml
       - run: python -m pytest ml/tests -q
+
+  images:
+    name: container images
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - uses: docker/setup-buildx-action@v3
+      - name: Build the yggd image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/Dockerfile
+          tags: yggd:local
+          load: true
+          cache-from: type=gha,scope=yggd
+          cache-to: type=gha,scope=yggd,mode=max
+      - name: Build the PostgreSQL image
+        run: docker build -t yggdrasil-postgres deploy/postgres
+      - name: The images work
+        run: |
+          printf 'test' | docker run --rm -i yggd:local token-hash
+          docker run --rm yggd:local --version
+          docker run --rm yggdrasil-postgres sh -c 'ls /usr/share/postgresql/*/extension/ | grep -E "^(vector|pgroonga|pg_trgm)\.control$"'
+          docker image inspect yggd:local --format 'size {{.Size}}'
+          docker run --rm nats:2-alpine --version
+          docker run --rm --entrypoint gitea gitea/gitea:1.27.3-rootless --version
