@@ -4,11 +4,10 @@ A working file for the AI or person that continues the implementation.
 Keep it current: update it each time you stop. Remove it (or move what is
 still useful into `docs/`) before the implementation pull request is merged.
 
-- Last update: 2026-12-22 (third session)
+- Last update: 2026-12-22 (fourth session)
 - Branch: `feat/implementation`, made from `main` at `a52ad0e`
-- State of the branch: `cargo test --workspace` gives 179 passed, 0 failed.
-  `python3 -m pytest ml/tests -q` gives 82 passed. Clippy gives no warnings.
-  `cargo fmt --all` is applied. `cargo deny check licenses bans sources` is ok.
+- State of the branch: all eight CI jobs are green. 576 Rust tests and 87 Python
+  tests pass, and the adapter tests pass against real servers.
 
 ## 1. The job
 
@@ -44,250 +43,181 @@ How this is read (the owner agreed):
 
 ## 3. State
 
-| Part | Where | State | Tests |
-|---|---|---|---|
-| Domain types, ids, events, cards, tree, repo layout, ops, truth-from-diff, policy, rule language, scanner, slot traits | `crates/ygg-core` | done | 48 |
-| Baseline models (word overlap; for dev mode and tests) | `crates/ygg-models` | done | 8 |
-| Real model clients: OpenAI-compatible, Anthropic, HTTP decide; config types; `check_confidential` | `crates/ygg-models` | built, review running, not wired into `yggd` yet | 32 |
-| Store conformance suite + memory store with snapshot file | `crates/ygg-store` | done | 3 |
-| Queue conformance suite + embedded queue (append-only log) | `crates/ygg-queue` | done | 4 |
-| Forge conformance suite + local forge (real bare Git repo) | `crates/ygg-forge` | done | 3 |
-| Engine: pipeline, 4 duplicate checks, placement, merge bot, find, upkeep, admin tools, red team | `crates/ygg-engine` | done | 40 |
-| Shared HTTP client: TLS setup, timeouts, retries, error mapping | `crates/ygg-http` | done | 1 |
-| MCP gateway: 28 tools, sign-in (static tokens, OIDC), HTTP routes, stdio | `crates/ygg-mcp` | done | 5 |
-| Server binary and CLI: `dev`, `init`, `serve`, `stdio`, `job`, `check`, `token-hash` | `crates/yggd` | built, review running | 35 |
-| Production adapters: `PgStore`, `NatsQueue`, `GiteaForge`, `GitHubForge` | store, queue, forge crates | in work (see below) | - |
-| Connectors: webhook, file drop, WASM host, guests | `crates/ygg-connect` | in work (see below) | - |
-| ML tools: decide server, evaluation harness, LoRA template | `ml/` | done and reviewed (LoRA training and the transformers backend were never run) | 82 (pytest) |
-| CI: fmt, clippy, tests, ML tests; `deny.toml` | `.github/`, `deny.toml` | first version, green | - |
-| Deploy files, integration jobs in CI, docs | `deploy/`, `.github/`, `docs/` | not started | - |
-| Full verification, audit, the pull request | - | not started | - |
+`docs/status.md` says for each part how it is tested and what is missing.
 
-`git log --oneline main..feat/implementation` lists the commits, one per part.
-
-### Work in progress (third session, 2026-12-22)
-
-Each open part is built by one agent in its own git worktree, on a local
-branch, with commits as it goes:
-
-| Part | Worktree | Local branch |
+| Part | Where | State |
 |---|---|---|
-| Review of the model clients and `yggd`; wire the model clients into the `yggd` config | `.claude/worktrees/yggd` | `wip/yggd` |
-| `PgStore` | `.claude/worktrees/pgstore` | `wip/pgstore` |
-| `NatsQueue` | `.claude/worktrees/nats` | `wip/nats` |
-| `GiteaForge` + `GitHubForge` | `.claude/worktrees/forges` | `wip/forges` |
-| Connectors | `.claude/worktrees/connect` | `wip/connect` |
+| Domain types, policy, rule language, scanner, slot traits | `crates/ygg-core` | done |
+| Model clients and baseline models | `crates/ygg-models` | done |
+| Memory store, PostgreSQL store, conformance suite | `crates/ygg-store` | done |
+| Embedded queue, NATS queue, conformance suite | `crates/ygg-queue` | done |
+| Local, Gitea/Forgejo and GitHub forges, conformance suite | `crates/ygg-forge` | done |
+| Engine | `crates/ygg-engine` | done; a second review runs |
+| MCP gateway | `crates/ygg-mcp` | done |
+| Connectors: WASM sandbox, packages, webhooks, drop folders | `crates/ygg-connect`, `connectors/` | done, not yet part of `yggd serve` |
+| Server binary | `crates/yggd` | done for the local parts and models |
+| ML tools | `ml/` | done |
+| Deploy files, CI, docs | `deploy/`, `.github/`, `docs/` | done; the compose stack was never started as a whole |
 
-- A second agent reviews each part as an attacker and fixes what it can prove.
-- The lead then squashes each `wip/*` branch into one commit on
-  `feat/implementation` and pushes. Only `feat/implementation` is pushed.
-- The `wip/*` branches are local. They are lost when the cloud machine is
-  reclaimed. What is not on `feat/implementation` on GitHub does not exist:
-  if the table above still says "in work" for a part and there is no
-  worktree, build that part again from section 5.
-- Each adapter owns its config type (`PgConfig`, `NatsConfig`, `GiteaConfig`,
-  `GitHubConfig`, `ygg_models::config`). After the merge, `yggd` gets one new
-  enum variant per adapter in its config.
-- The account has a usage limit that can stop all agents at once. Keep each
-  step small, commit often, push after each finished part.
+### Work in progress
+
+Built by agents in local git worktrees. Only `feat/implementation` is pushed.
+What is not on that branch on GitHub does not exist: when a row below is
+still here and the worktree is gone, build that part again.
+
+| Part | Worktree and branch |
+|---|---|
+| PostgreSQL, NATS, Gitea and GitHub as kinds in the `yggd` config; several processes; `yggd ask` for the evaluation; tests with real servers and `kill -9` | `.claude/worktrees/wire`, `wip/wire` |
+| Existing MCP servers as sources (`connect.mcp`) | `.claude/worktrees/mcpsrc`, `wip/mcpsrc` |
+| Second review of the engine: crashes, privacy, merge rules, graph state. Its tests come as `crates/ygg-engine/tests/{crash,privacy,rules,graph}.rs` | `.claude/worktrees/review`, `wip/review` |
+| Read-only comparison of the design with the code, for `docs/status.md` | no worktree |
+
+How a part is landed: a second agent reviews it as an attacker and fixes what
+it can prove. Then the lead brings the diff to `feat/implementation` as one
+commit, runs all checks, audits and pushes.
+
+The account has a usage limit that can stop all agents at once. Keep each
+step small, commit often, push after each finished part.
 
 ## 4. Code map
 
-- `ygg-core/src/ports.rs`: the slot traits. `Clock`, `Decider` (chooses: gives
-  probabilities), `Writer` (writes and cross-checks), `Embedder`, `Store`
-  (about 35 methods), `Queue`, `Forge`, `Notifier`.
+`docs/architecture.md` explains the parts and the flow. In short:
+
+- `ygg-core/src/ports.rs`: the slot traits (`Decider`, `Writer`, `Embedder`,
+  `Store`, `Queue`, `Forge`, `Notifier`, `Clock`).
 - `ygg-core/src/repo.rs`: `Op`, `Workspace` (ops to file changes), `PrDiff`
   (the merge bot reads what a pull request really changes from its files; it
   never trusts the description).
 - `ygg-core/src/policy.rs` + `defaults/*.yaml`: levels, filters, settings,
   connectors. `rules.rs`: the rule language of the levels file.
-- `ygg-core/src/tree.rs`: tree layout in Git:
+- `ygg-core/src/tree.rs`: the tree in Git:
   `tree/<top>/<2-hex bucket>/<node-id>/{node.yaml,cards.jsonl}`. Nodes have a
   fixed id and a `parent` pointer, so a move is a one-line change.
-- `ygg-engine/src/`: `engine.rs` (`Engine`, `Models`, `Reviewer`,
-  `default_seed`), `pipeline.rs` (`submit`, `run_pipeline`), `review.rs`
-  (`run_review`, the merge bot), `walk.rs` (tree walk), `find.rs`,
-  `upkeep.rs` (`run_upkeep`, `run_redteam`), `admin.rs` (admin tools,
-  `health`), `actor.rs` (`Actor`, `Scope`).
-- `ygg-engine/tests/`: `common/mod.rs` (test world with fake slots that fail
-  on purpose), `flow.rs`, `guards.rs`, `ops.rs`.
+- `ygg-engine/src/`: `engine.rs`, `pipeline.rs` (`submit`, `run_pipeline`),
+  `review.rs` (the merge bot), `off_record.rs`, `describe.rs` (one renderer for
+  all pull request texts), `walk.rs`, `find.rs`, `upkeep.rs`, `admin.rs`.
 - `<slot crate>/src/testkit.rs`: the conformance suite of that slot. Every new
   adapter must pass it (`testkit::run_all`).
-- `ygg-mcp/src/server.rs`: the tool table (`tool_defs`) and dispatch. Read
-  results are wrapped as `<yggdrasil-data note="...">` with `<` escaped, so
-  stored text cannot act as an instruction. Engine errors come back as tool
-  results with `isError` and a code prefix (`not_found:`, `denied:` ...).
-- `ygg-mcp/src/http.rs`: `router(engine, auth, HttpConfig, cancel)`:
-  `/mcp` (stateless, JSON answers), `/healthz`, `/metrics` (admin only),
-  `/.well-known/oauth-protected-resource`.
-- `ygg-mcp/src/auth.rs`: `AuthConfig { dev_actor, tokens, oidc }`. Static
-  tokens are stored as sha256 (`token_hash`). OIDC: JWKS with refresh,
-  RS*/PS*/ES256/ES384/EdDSA only (never HS*), `exp`, `iss`, `aud` required.
-- `ygg-mcp/src/lib.rs`: `serve_stdio(engine, actor)`.
-- `ygg-http/src/lib.rs`: `install_crypto()`, `client(timeout)`,
-  `send_json`, `send`.
+- `ygg-mcp/src/server.rs`: the tool table and dispatch. `auth.rs`: sign-in.
+- `ygg-connect/src/`: `config.rs` (`ConnectConfig`, `start`), `sandbox.rs`,
+  `runner.rs`, `receiver.rs`, `folder.rs`, `ingest.rs`, `package.rs`.
+- `yggd/src/`: `config.rs`, `slots.rs`, `workers.rs`, `run.rs`, `notify.rs`,
+  `connector.rs`.
 
 ## 5. Next steps, in order
 
-### A. `yggd` binary (finishes "MCP gateway + yggd") - built
+1. Land the rows of "Work in progress".
+2. Let `yggd` run the connectors: config field `connect` (`ConnectConfig`), the
+   webhook routes outside the sign-in, `yggd job connect`, a clean stop.
+3. Small points that are known:
+   - `audit_log` answers with a JSON list as structured content. The MCP
+     specification wants an object.
+   - Errors from adapters name their kind twice ("external: external: ...").
+   - The MCP library writes three log lines for each call.
+   - Admins get no notice when a worker fails again and again.
+4. CI: start the compose stack with `deploy/bootstrap.sh` and run
+   `deploy/smoke_test.py` against it.
+5. Check the docs against the final code. Write `CHANGELOG.md`.
+6. Verify everything once more: all tests with real servers, clippy, fmt,
+   `cargo deny check`, the official Python MCP client, answer time and size
+   (target: less than 1 s, less than 2,000 tokens), the audit of section 9.
+7. ONE pull request from `feat/implementation` to `main` with an honest summary:
+   built, verified, not verified, different from the design. **Do not merge.**
 
-- CLI with clap:
-  - `yggd dev`: zero setup. Data in `./.ygg`. Memory store with snapshot file,
-    embedded queue, local forge, baseline models, `dev_actor`, listen on
-    127.0.0.1 only. Initialize the tree on the first run (`default_seed()`).
-  - `yggd init --config <file>`: first commit (`Engine::init_repo_with`).
-  - `yggd serve --config <file>`: HTTP gateway and workers.
-  - `yggd stdio --config <file> --as <person-id>`: MCP over stdio (dev mode only).
-  - `yggd job <pipeline|review|upkeep|redteam|sync> --config <file>`: one pass.
-  - `yggd token-hash`: read a token on stdin, print its sha256 for the config.
-- Deployment config (YAML). Policy is not here: policy lives in the tree
-  repository. Fields: `listen`, `public_url`, `allowed_hosts`, `data_dir`,
-  `store` (memory | postgres), `queue` (embedded | nats), `forge`
-  (local | gitea | github), `models` (decider, confidential, writer,
-  embedder, reviewers by name, auditor; each baseline | openai-compatible |
-  anthropic | http-decide), `auth`, `notifier` (log | webhook), `workers`
-  (intervals). Secrets only as names of environment variables (`*_env`),
-  never as values in the file.
-- Refuse `dev_actor` when the listen address is not loopback.
-- Call `ygg_http::install_crypto()` first.
-- Workers (tokio tasks): pipeline (the engine does not read
-  `settings.batch.window_minutes`; the scheduler calls `run_pipeline` once per
-  window, and every few seconds when the window is 0), review, upkeep, red
-  team, memory store flush. Log each error and go on.
-- Shutdown on SIGINT/SIGTERM: cancel the MCP service, finish the current pass,
-  flush the memory store.
-- Webhook notifier (`Notifier` trait): POST JSON with an HMAC-SHA256 signature header.
-- Tests: config parsing, dev mode start in-process, refusal of `dev_actor`
-  on a public address, one job run.
+## 6. To state in the pull request
 
-### B. Production adapters
-
-- `PgStore` (sqlx 0.9): embedded migrations; pgvector (`vector(dim)`, HNSW,
-  cosine); word search with PGroonga when the extension exists, else
-  `pg_trgm`/ILIKE. Pass `ygg_store::testkit::run_all`. Local test: try
-  `pip install pgserver` (Postgres + pgvector); else CI service container.
-- `NatsQueue` (async-nats 0.53, JetStream work queue, `Nats-Msg-Id` for
-  dedup). Pass `ygg_queue::testkit::run_all` in CI (NATS container with `-js`).
-- `GiteaForge` (also Forgejo) and `GitHubForge` (REST). Branch from a given
-  base commit, multi-file commits, pull request calls. A merge conflict maps to
-  `Merged::Conflict`. Pass `ygg_forge::testkit::run_all`: Forgejo in a CI
-  container, GitHub against a mock server.
-- Models: OpenAI-compatible chat + embeddings client (also vLLM, llama.cpp,
-  Ollama); Anthropic Messages client (check model ids and API on
-  docs.claude.com first); `LlmWriter` (JSON output, schema check, one retry,
-  source text wrapped as data); `LlmDecider`; `HttpDecider` (generic contract:
-  POST `{state, questions}` gives `{answers}`); `Usage` metering. Test
-  against mock servers.
-
-### C. Connectors (`ygg-connect`)
-
-- Native webhook receiver (HMAC check, secret from env), file-drop folder.
-- WASM component host: wasmtime 51 + wasmtime-wasi p2, a WIT world for
-  connectors, deny-all WASI, an `http-fetch` host call limited to the hosts in
-  the manifest, declared secrets only, fuel/epoch and memory limits.
-- Manifest, ed25519 signature, sha256 pin, allowlist from `config/connectors.yaml`.
-- Guests: Rust `github-prs` (build in CI with `wasm32-wasip2`), a Python guest
-  with componentize-py as a local proof.
-- Use identity mapping (`Engine::resolve_people`).
-- Stretch: SCIM; wrapping existing MCP servers.
-
-### D. ML tools, deploy, CI, docs
-
-- `ml/`: reference decide server, eval harness (labelled cases, precision and
-  recall for filters, duplicates, placement), LoRA template (mark it untested).
-- `deploy/`: Dockerfile, docker-compose (Postgres + pgvector + PGroonga, NATS,
-  Forgejo, yggd), bootstrap script, example config.
-- `.github/workflows/ci.yml`: fmt, clippy `-D warnings`, tests, integration
-  jobs with service containers, cargo-deny, image build, wasm guest build.
-  Add `deny.toml` (permissive license allowlist).
-- Docs: README (it still says "design phase"), architecture, quickstart,
-  configuration, MCP tools, models, security (`ygg-http` points to
-  `docs/security.md` for the ring/aws-lc-rs note), connector SDK, operations.
-  Add "implementation status and deviations" to the design log.
-  CONTRIBUTING, SECURITY, CHANGELOG.
-
-### E. Verify
-
-- Full tests, clippy, fmt. MCP interop with the Python `mcp` SDK client.
-- Measure find latency and answer size against the target (< 1 s, < 2k tokens).
-- License audit. Secrets and private-names audit (section 9).
-- Push. Check GitHub Actions (`gh api repos/fernsugi/yggdrasil/actions/runs`). Fix what fails.
-
-### F. The pull request
-
-- ONE pull request from `feat/implementation` to `main`. Honest summary: built,
-  verified, not verified, deviations (section 6). **Do not merge.**
-
-## 6. Decisions to state in the pull request
-
-- The baseline models are word-overlap stand-ins for dev mode and tests. Real
+- The baseline models compare words. They are for dev mode and tests. Real
   quality needs real models. With a baseline decider the engine skips the
   judgments that need meaning (`Decider::semantic() == false`) and `health` warns.
 - The default top-level summaries (`default_seed`) are long word lists, so the
   baseline can place cards. Real embedders do not need that.
-- No Kafka adapter (the `Queue` trait allows one).
+- Not proven: real model APIs, real GitHub, more than 30,000 cards, LoRA
+  training, the transformers backend, tuned thresholds. See `docs/status.md`.
+- Not built: Kafka, Qdrant, Milvus, GitLab, S3 for files, SCIM, one repository
+  per top-level branch. The slots are there. Pull request ids are strings, so
+  sharding stays possible.
 - No adapter for the "Jev" decision model: its API is not known. Use the
   generic HTTP decide contract or an OpenAI-compatible decider.
-- SCIM and sharding (one repository per top-level branch) are stretch goals.
-  Pull request ids are strings, so sharding stays possible.
 - Moving a node to another top-level branch is not supported.
-- TLS uses rustls with ring (pure Rust build, no C toolchain). ring has no
-  post-quantum key exchange; a move to aws-lc-rs can come later.
+- "Off the record" means: as if the event never came. A deletion does not bring
+  an older decision back.
+- TLS uses rustls with ring: a C compiler is enough. ring has no post-quantum key
+  exchange; a move to aws-lc-rs can come later.
+- Two advisories are recorded in `deny.toml` with reasons.
+- PGroonga's Groonga library is LGPL-2.1. It runs only inside the database
+  server and is optional. Gitea (MIT) is the default forge of the compose file,
+  because Forgejo is GPL-3.0.
+- `SECURITY.md` points to private vulnerability reporting. It must be turned on
+  in the settings of the repository.
 
 ## 7. Environment facts
 
 The cloud sandbox differs between sessions. Check first (`nproc`, `free -g`,
-`which go docker psql`), then plan.
+`df -h`, `which go psql`), then plan. This session: 4 cores, 15 GB RAM, no GPU,
+no Docker daemon.
 
-First session: 2 CPU cores, about 7 GB RAM, no GPU, no Docker daemon.
-Second session: 4 cores, 15 GB RAM, no GPU, no Docker daemon, but
-PostgreSQL 16 and Go are installed.
-
-- Rust 1.97 (edition 2024). Cold build of all dependencies: about 3 minutes.
-- Network: crates.io, PyPI, npm, the Go module proxy (`proxy.golang.org`) and
-  the Ubuntu package archive work. GitHub works only for this repository.
-  `static.rust-lang.org`, docs.rs and Docker registries are blocked, so
-  `rustup target add wasm32-wasip2` fails here: build Rust WASM guests in CI.
+- Rust 1.97 is here. CI uses the newest stable (1.100) with `-D warnings`, so
+  avoid functions that are newly deprecated.
+- Two or three building agents at once are the practical limit. A target folder
+  takes 10 to 25 GB: look at the free disk before you add a worktree.
+- Network: crates.io, PyPI, npm, the Go module proxy and the Ubuntu archive
+  work. GitHub works only for this repository. Docker registries are blocked.
+- `rustup target add wasm32-wasip2` works now, so the Rust guest builds here.
+  `pip install componentize-py` works for the Python guest.
 - The dependency versions are newer than most model training data. Read the
   crate source in `~/.cargo/registry/src/*/<crate>-<version>/` before you use an API.
-- Do not download binaries from unknown places. Build from the official
-  source instead. This works without Docker:
+- Do not download binaries from unknown places. Build from the official source.
+  This works without Docker:
   - PostgreSQL with pgvector: `apt-get install postgresql-16-pgvector`, then
     `initdb` and `pg_ctl` as the `postgres` user (the server refuses to run as root).
-    PGroonga is not in the Ubuntu archive: test that path in CI.
-  - NATS: `go install github.com/nats-io/nats-server/v2@latest`
-    (binary in `~/go/bin`). Start it with `nats-server -js -sd <dir>`.
+    PGroonga is not in the Ubuntu archive: CI tests that path.
+  - NATS: `go install github.com/nats-io/nats-server/v2@latest`.
   - Gitea: `go mod download code.gitea.io/gitea@<version>` gives the source
     through the Go proxy. Copy it out of the module cache, then
     `go build -tags 'sqlite sqlite_unlock_notify'`. No frontend build is
     needed for the API: set `STATIC_ROOT_PATH` to the source folder. Gitea
-    refuses to run as root: use a system user. Make an admin with
-    `gitea admin user create` and a token with
-    `gitea admin user generate-access-token --scopes all --raw`.
-- Python: `pip install componentize-py` works (for the Python WASM guest).
+    refuses to run as root: use a system user.
+  - Forgejo: CI only.
+
+### Tests with real servers
+
+A missing server skips its tests. `YGG_REQUIRE_INTEGRATION=1` makes that a failure.
+
+| Variable | Meaning |
+|---|---|
+| `YGG_TEST_POSTGRES_URL` | `postgres://postgres@127.0.0.1:5432/ygg_test` |
+| `YGG_TEST_NATS_SERVER` | path of the `nats-server` program; the tests start it themselves |
+| `YGG_TEST_GITEA_URL`, `_TOKEN`, `_OWNER` | a Gitea or Forgejo server |
+| `YGG_TEST_GUEST_GITHUB_PRS` | path of the built `github_prs.wasm` |
+
+`scripts/test-servers.sh start` starts all of them with Docker (this is what CI does).
 
 ## 8. Library facts that cost time to find
 
 - rmcp 3.13 (official Rust MCP SDK). Server: implement `ServerHandler`
-  (`get_info`, `list_tools`, `call_tool`) by hand. `ServerConfig::new(caps)
-  .with_server_info(..).with_instructions(..)`. HTTP:
+  (`get_info`, `list_tools`, `call_tool`) by hand. HTTP:
   `StreamableHttpService::new(factory, Arc<LocalSessionManager>, config)`;
-  the config defaults to legacy sessions on and SSE answers; we use
-  `with_legacy_session_mode(false)` and `with_json_response(true)`. Allowed
-  hosts default to localhost only: set `with_allowed_hosts` for a public
-  deployment. The request's `http::request::Parts` are in the tool context
-  extensions; the auth middleware puts the `Actor` there. Client (tests):
-  `StreamableHttpClientTransportConfig::with_uri(url).auth_header(token)`
-  (raw token, it adds `Bearer`); `peer_info().server_info` is an `Option`.
+  we use `with_legacy_session_mode(false)` and `with_json_response(true)`. Allowed
+  hosts default to localhost only. The request's `http::request::Parts` are in
+  the tool context extensions; the auth middleware puts the `Actor` there.
+  Client (tests): `StreamableHttpClientTransportConfig::with_uri(url).auth_header(token)`
+  (raw token, it adds `Bearer`).
+- Every HTTP client needs `ygg_http::install_crypto()` first (rustls without a
+  default provider).
 - jsonwebtoken 12 (feature `rust_crypto`): `DecodingKey::from_jwk`,
-  `EncodingKey::from_ed_der` (tests build Ed25519 PKCS#8 DER by hand, see
-  `ygg-mcp/tests/gateway.rs`).
-- reqwest 0.13: features `rustls-no-provider`, `json`, `http2`, `charset`;
-  install the ring provider once (`ygg_http::install_crypto`).
+  `EncodingKey::from_ed_der`.
 - rustls 0.23: `crypto::ring::default_provider` is marked deprecated (no
   post-quantum); it is allowed on purpose with a comment.
 - gix 0.91 needs the `parallel` feature, else `ThreadSafeRepository` is not `Sync`.
-- Not read yet: sqlx 0.9, async-nats 0.53, wasmtime 51 (read the sources first).
+- serde: an internally tagged enum with `deny_unknown_fields` needs empty struct
+  variants (`Baseline {}`), else an unknown field is accepted.
+- serde_yaml_ng limits aliases only to 100 times the events: `ygg_core::yaml`
+  has the stricter check. Use it for every YAML text from outside.
+- chrono: `DateTime::<Utc>::from(SystemTime)` panics outside its range.
+- wasmtime 51: a guest that computes without end holds its thread. The epoch makes
+  it yield, so that the tokio timeout can end the call. Fuel limits the work.
+- Gitea answers with an old merge base for a moment after a merge. Forgejo
+  updates the commit list of a pull request in the background.
 
 ## 9. Audit before every push
 
@@ -308,4 +238,5 @@ cargo build --workspace --all-targets
 cargo test --workspace
 cargo clippy --workspace --all-targets
 cargo fmt --all
+python3 -m pytest ml/tests -q
 ```
