@@ -188,12 +188,7 @@ impl Engine {
         };
         // Someone merged in the forge, or pushed: bring the store in line first.
         let head = self.forge.head().await?;
-        let synced = self
-            .store
-            .kv_get(ns::SYNC, "main")
-            .await?
-            .and_then(|v| v.as_str().map(str::to_string));
-        if head.is_some() && head != synced {
+        if head.is_some() && head != self.synced().await? {
             self.sync().await?;
         }
         self.adopt_unknown().await?;
@@ -1654,11 +1649,14 @@ impl Engine {
             .merged_commit
             .clone()
             .ok_or_else(|| Error::internal("merged without a commit"))?;
-        let paths = self.forge.pr_paths(&record.id).await?;
-        self.apply_paths(&commit, &paths).await?;
-        if self.forge.head().await?.as_deref() == Some(commit.as_str()) {
-            self.store.kv_put(ns::SYNC, "main", json!(commit)).await?;
+        if self.forge.head().await?.as_deref() != Some(commit.as_str()) {
+            // Something came after it and can hide what this merge brought.
+            let paths = self.forge.pr_paths(&record.id).await?;
+            self.apply_paths(&commit, &paths).await?;
         }
+        // Not only the files of this pull request: a person can have merged
+        // something else since the last look at the main branch.
+        self.sync().await?;
         for hash in &record.staged {
             // Staged text that did not make it into the merge.
             self.store.discard_version(hash).await?;

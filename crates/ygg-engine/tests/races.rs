@@ -63,6 +63,45 @@ async fn change_by_hand(w: &World, status: CardStatus) {
 }
 
 #[tokio::test]
+async fn what_someone_else_merges_during_a_pass_reaches_the_store() {
+    let w = World::new().await;
+    let head = w.forge.head().await.unwrap().unwrap();
+    *w.flaky_forge.merged_before.lock().unwrap() = Some(NewPr {
+        branch: "by-hand/settings".into(),
+        base: head,
+        title: "Settings".into(),
+        body: String::new(),
+        message: "Settings".into(),
+        author: None,
+        changes: vec![FileChange {
+            path: ygg_core::tree::config_file("settings"),
+            content: Some(b"find: { results: 2 }\n".to_vec()),
+        }],
+    });
+    w.say("slack", "t-1", "payments", TIMEOUT).await;
+    let (p, r) = w.cycle().await;
+    assert_eq!(p.prs, r.merged);
+    // The merge bot saw only its own merge. The main branch has both.
+    assert_eq!(w.engine.loaded().policy.settings.find.results, 2);
+    assert_eq!(w.store.card_count().await.unwrap(), 1);
+    assert!(w.engine.run_review().await.unwrap().merged.is_empty());
+}
+
+#[tokio::test]
+async fn a_merged_card_arrives_when_the_forge_shows_no_files() {
+    let w = World::new().await;
+    w.flaky_forge
+        .hide_merged_paths
+        .store(true, Ordering::SeqCst);
+    w.say("slack", "t-1", "payments", TIMEOUT).await;
+    w.settle().await;
+    let (cards, _) = carded(&w, "slack:t-1").await;
+    let card = w.store.get_card(&cards[0]).await.unwrap().unwrap();
+    assert!(card.content.what.contains("10s"), "its text is still there");
+    assert_eq!(w.notices.count("missing_content"), 0);
+}
+
+#[tokio::test]
 async fn an_event_is_not_lost_when_the_queue_is_away_during_a_clash() {
     let w = World::new().await;
     w.say("slack", "t-1", "payments", TIMEOUT).await;

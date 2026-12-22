@@ -15,7 +15,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::{Duration, Instant};
 use ygg_core::ports::{Forge, Merged, NewPr, PrInfo, PrState};
 use ygg_core::repo::FileChange;
@@ -669,11 +669,79 @@ impl GiteaForge {
             && let Some(merge) = pull.merge_commit_sha.as_deref()
             && merge != pull.head.sha
             && let Some(commit) = self.commit(merge).await?
-            && let [_, head] = &commit.parents[..]
+            && let [main, head] = &commit.parents[..]
         {
             pull.head.sha = head.sha.clone();
+            pull.merge_base = self
+                .merge_base(pull.merge_base, &main.sha, &head.sha)
+                .await?;
         }
         Ok(pull.info())
+    }
+
+    /// The commit where a merged pull request began. `main` is the main
+    /// branch right before the merge.
+    ///
+    /// The server looks for this commit in the background. When it looks
+    /// during the merge, the main branch has the commits of the pull request
+    /// already. So it finds one of them, and changed files would be missing.
+    async fn merge_base(&self, shown: String, main: &str, head: &str) -> Result<String> {
+        if !shown.is_empty() && self.is_part_of(&shown, main).await? {
+            return Ok(shown);
+        }
+        let mut own = BTreeSet::new();
+        let mut parents = BTreeSet::new();
+        for page in 1u64.. {
+            let commits = self.commits_without(head, main, page, PAGE).await?;
+            if commits.is_empty() {
+                break;
+            }
+            for c in commits {
+                own.insert(c.sha);
+                parents.extend(c.parents.into_iter().map(|p| p.sha));
+            }
+        }
+        // There are several when the branch took in the main branch. Then
+        // the newest one counts.
+        let mut found: Option<String> = None;
+        for p in parents.difference(&own) {
+            let older = match &found {
+                Some(f) => self.is_part_of(p, f).await?,
+                None => false,
+            };
+            if !older {
+                found = Some(p.clone());
+            }
+        }
+        Ok(found.unwrap_or_else(|| head.to_string()))
+    }
+
+    /// True when `commit` is in the history of `tip`.
+    async fn is_part_of(&self, commit: &str, tip: &str) -> Result<bool> {
+        let more = self.commits_without(commit, tip, 1, "1").await?;
+        Ok(more.is_empty())
+    }
+
+    /// Commits in the history of `tip` that are not in the history of `base`.
+    async fn commits_without(
+        &self,
+        tip: &str,
+        base: &str,
+        page: u64,
+        limit: &str,
+    ) -> Result<Vec<Commit>> {
+        let page = page.to_string();
+        let query = [
+            ("sha", tip),
+            ("not", base),
+            ("page", page.as_str()),
+            ("limit", limit),
+            ("stat", "false"),
+            ("verification", "false"),
+            ("files", "false"),
+        ];
+        self.get("list commits", self.url(&["commits"], &query))
+            .await
     }
 
     /// The merge commit. The server writes it a moment after the merge.

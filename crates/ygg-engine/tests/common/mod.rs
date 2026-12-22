@@ -16,8 +16,8 @@ use ygg_core::ids::{CardId, NodeId};
 use ygg_core::policy;
 use ygg_core::ports::{
     Answer, Brief, Comparison, Decider, Delivery, Embedder, Forge, ManualClock, Merged, NewPr,
-    Notice, Notifier, PrInfo, Question, Queue, Relation, SourceDoc, SourceOutcome, Store, Verdict,
-    Writer,
+    Notice, Notifier, PrInfo, PrState, Question, Queue, Relation, SourceDoc, SourceOutcome, Store,
+    Verdict, Writer,
 };
 use ygg_core::repo::FileChange;
 use ygg_core::tree::NodeMeta;
@@ -307,6 +307,10 @@ pub struct FlakyForge {
     pub fail_closes: AtomicUsize,
     /// Someone pushes these files to the branch right before the next merge.
     pub push_at_merge: Mutex<Vec<FileChange>>,
+    /// Someone merges this change right before the next merge.
+    pub merged_before: Mutex<Option<NewPr>>,
+    /// The list of files of a merged pull request is empty.
+    pub hide_merged_paths: AtomicBool,
     /// The server does not answer at all.
     pub down: AtomicBool,
 }
@@ -360,6 +364,11 @@ impl Forge for FlakyForge {
         self.inner.open_prs().await
     }
     async fn pr_paths(&self, id: &str) -> Result<Vec<String>> {
+        if self.hide_merged_paths.load(Ordering::SeqCst)
+            && self.inner.get_pr(id).await?.state == PrState::Merged
+        {
+            return Ok(vec![]);
+        }
         self.inner.pr_paths(id).await
     }
     async fn commit_to_pr(
@@ -382,6 +391,11 @@ impl Forge for FlakyForge {
         if !pushed.is_empty() {
             let now = self.inner.get_pr(id).await?.head_commit;
             self.inner.commit_to_pr(id, &now, pushed, "quick").await?;
+        }
+        let other = self.merged_before.lock().unwrap().take();
+        if let Some(other) = other {
+            let pr = self.inner.open_pr(other).await?;
+            self.inner.merge(&pr.id, &pr.head_commit, "quick").await?;
         }
         self.inner.merge(id, head, message).await
     }
@@ -537,6 +551,8 @@ impl World {
             lose_close_answers: AtomicUsize::new(0),
             fail_closes: AtomicUsize::new(0),
             push_at_merge: Mutex::default(),
+            merged_before: Mutex::default(),
+            hide_merged_paths: AtomicBool::new(false),
             down: AtomicBool::new(false),
         });
         let engine = Arc::new(Engine::new(

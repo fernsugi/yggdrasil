@@ -323,16 +323,17 @@ impl Engine {
             self.forge.head().await?.ok_or_else(|| {
                 Error::invalid("the tree repository is empty; initialize it first")
             })?;
-        let synced = self
-            .store
-            .kv_get(ns::SYNC, "main")
-            .await?
-            .and_then(|v| v.as_str().map(str::to_string));
-        if synced.as_deref() == Some(head.as_str()) {
+        if self.synced().await?.as_deref() == Some(head.as_str()) {
             self.reload(&head, true).await
         } else {
             self.sync().await.map(|_| ())
         }
+    }
+
+    /// The commit of the main branch that the store was last in line with.
+    pub(crate) async fn synced(&self) -> Result<Option<String>> {
+        let commit = self.store.kv_get(ns::SYNC, "main").await?;
+        Ok(commit.and_then(|v| v.as_str().map(str::to_string)))
     }
 
     /// Give back the leases of the passes ([`Engine::run_review`],
@@ -353,8 +354,11 @@ impl Engine {
     }
 
     /// Bring the store in line with the main branch: apply every file whose
-    /// blob changed since the last full pass. Safe to run at any time.
+    /// blob changed since the last call. Safe to run at any time.
     pub async fn sync(&self) -> Result<ApplyReport> {
+        // Another process can have brought in a policy that this one does not
+        // have yet. Its files do not count as changed any more.
+        let behind = self.synced().await?.as_deref() != Some(self.loaded().head.as_str());
         let head = self
             .forge
             .head()
@@ -389,7 +393,9 @@ impl Engine {
             }
         }
         self.store.kv_put(ns::SYNC, "main", json!(head)).await?;
-        self.reload(&head, true).await?;
+        if behind {
+            self.reload(&head, true).await?;
+        }
         if !paths.is_empty() {
             tracing::info!(head = %head, files = paths.len(), applied = report.applied, "synced the store with the main branch");
         }

@@ -1027,6 +1027,72 @@ async fn an_old_head_commit_after_the_merge_hides_no_file() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_wrong_merge_base_hides_no_file() {
+    in_repo("late", |w| async move {
+        let f = w.forge();
+        let base = start(&f).await;
+        let p = f
+            .open_pr(pr(&base, "one", vec![put("a", "1")]))
+            .await
+            .unwrap();
+        let q = f
+            .open_pr(pr(&base, "two", vec![put("z", "1")]))
+            .await
+            .unwrap();
+        let mut heads = vec![p.head_commit.clone()];
+        for (path, text) in [("b", "2"), ("c", "3")] {
+            let last = heads.last().unwrap();
+            let next = f.commit_to_pr(&p.id, last, vec![put(path, text)], "more");
+            heads.push(next.await.unwrap());
+        }
+        let main = done(f.merge(&q.id, &q.head_commit, "two").await.unwrap());
+        // The "update branch" button brings the main branch in.
+        let path = w.path(&format!("/pulls/{}/update", p.id));
+        w.server.ok(Method::POST, &path, Value::Null).await;
+        heads.push(f.get_pr(&p.id).await.unwrap().head_commit);
+        let next = f.commit_to_pr(&p.id, &heads[3], vec![put("d", "4")], "last");
+        heads.push(next.await.unwrap());
+        done(f.merge(&p.id, &heads[4], "one").await.unwrap());
+
+        // The server looked for the merge base when the main branch had the
+        // commits of the pull request already, or it has none.
+        for wrong in heads.iter().map(String::as_str).chain([""]) {
+            let wrong = json!(wrong);
+            let edit: Edit = Arc::new(move |path, body| {
+                let Ok(mut v) = serde_json::from_slice::<Value>(&body) else {
+                    return body;
+                };
+                if path.contains("/pulls/") {
+                    v["merge_base"] = wrong.clone();
+                }
+                serde_json::to_vec(&v).unwrap()
+            });
+            let f = proxy_with(&w, "", "", false, None, Some(edit)).await;
+            let info = f.get_pr(&p.id).await.unwrap();
+            assert_eq!(
+                (info.base_commit, info.head_commit),
+                (main.clone(), heads[4].clone())
+            );
+            assert_eq!(f.pr_paths(&p.id).await.unwrap(), ["a", "b", "c", "d"]);
+        }
+        // An older one is not wrong: the list can only get longer.
+        let edit: Edit = Arc::new(move |path, body| {
+            if path.contains("/pulls/") {
+                String::from_utf8(body)
+                    .unwrap()
+                    .replace(&main, &base)
+                    .into()
+            } else {
+                body
+            }
+        });
+        let f = proxy_with(&w, "", "", false, None, Some(edit)).await;
+        assert_eq!(f.pr_paths(&p.id).await.unwrap(), ["a", "b", "c", "d", "z"]);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn an_answer_that_is_not_from_the_forge_is_a_remote_error() {
     in_repo("strange", |w| async move {
         let f = w.forge();
