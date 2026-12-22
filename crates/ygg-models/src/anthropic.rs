@@ -1,5 +1,5 @@
 //! A client for the Anthropic Messages API (`POST {base_url}/messages`),
-//! with raw HTTP: Rust has no official SDK.
+//! with raw HTTP, so it shares the HTTP and TLS code of the other clients.
 //!
 //! What the client sends, on purpose:
 //!
@@ -11,11 +11,10 @@
 //! * The server-side refusal fallback (`fallbacks: "default"` with its beta
 //!   header) for the models that support it, unless it is turned off.
 
-use crate::chat::{ChatModel, ChatRequest, Secret, UsageMeter, head};
-use crate::config::{AnthropicConfig, Fallbacks, check_url};
+use crate::chat::{ChatModel, ChatRequest, Secret, UsageMeter, head, http_client};
+use crate::config::{AnthropicConfig, Fallbacks, check_base_url};
 use async_trait::async_trait;
 use serde_json::{Value, json};
-use std::time::Duration;
 use ygg_core::ports::Usage;
 use ygg_core::{Error, Result};
 
@@ -23,6 +22,9 @@ use ygg_core::{Error, Result};
 pub const ANTHROPIC_VERSION: &str = "2026-10-21";
 /// The beta header value that turns on the server-side refusal fallback.
 pub const FALLBACK_BETA: &str = "server-side-fallback-2026-07-01";
+
+/// The stop reason for output that never matched the JSON schema.
+const SCHEMA_FAILED: &str = "schema_enforcement_failed";
 
 /// A chat client for the Anthropic Messages API.
 #[derive(Debug)]
@@ -36,14 +38,14 @@ pub struct AnthropicChat {
 impl AnthropicChat {
     /// Make a client with its API key.
     pub fn new(config: AnthropicConfig, key: Secret) -> Result<Self> {
-        check_url("base_url", &config.base_url)?;
+        check_base_url(&config.base_url)?;
         if config.model.trim().is_empty() {
             return Err(Error::invalid("anthropic: model is empty"));
         }
         if config.max_tokens == 0 {
             return Err(Error::invalid("anthropic: max_tokens must be above 0"));
         }
-        let http = ygg_http::client(Duration::from_secs(config.timeout_secs.max(1)));
+        let http = http_client(config.timeout_secs)?;
         Ok(Self {
             config,
             key,
@@ -77,26 +79,18 @@ impl AnthropicChat {
         }
         body
     }
-}
 
-#[async_trait]
-impl ChatModel for AnthropicChat {
-    fn id(&self) -> String {
-        format!("anthropic/{}", self.config.model)
-    }
-
-    async fn chat(&self, request: &ChatRequest) -> Result<String> {
+    /// Send one request and count its tokens.
+    async fn send(&self, what: &str, body: &Value) -> Result<Value> {
         let url = format!("{}/messages", self.config.base_url.trim_end_matches('/'));
-        let body = self.body(request);
         let fallback = self.config.fallbacks() == Fallbacks::Default;
-        let what = self.id();
-        let answer: Value = ygg_http::send_json(&what, || {
+        let answer: Value = ygg_http::send_json(what, || {
             let b = self
                 .http
                 .post(&url)
                 .header("x-api-key", self.key.expose())
                 .header("anthropic-version", ANTHROPIC_VERSION)
-                .json(&body);
+                .json(body);
             if fallback {
                 b.header("anthropic-beta", FALLBACK_BETA)
             } else {
@@ -109,7 +103,25 @@ impl ChatModel for AnthropicChat {
             usage["input_tokens"].as_u64().unwrap_or(0),
             usage["output_tokens"].as_u64().unwrap_or(0),
         );
+        Ok(answer)
+    }
+}
 
+#[async_trait]
+impl ChatModel for AnthropicChat {
+    fn id(&self) -> String {
+        format!("anthropic/{}", self.config.model)
+    }
+
+    async fn chat(&self, request: &ChatRequest) -> Result<String> {
+        let body = self.body(request);
+        let what = self.id();
+        let mut answer = self.send(&what, &body).await?;
+        if answer["stop_reason"] == SCHEMA_FAILED {
+            // The output never matched the schema. It must not be used, not
+            // even as an earlier answer. The same request can succeed.
+            answer = self.send(&what, &body).await?;
+        }
         match answer["stop_reason"].as_str() {
             Some("refusal") => {
                 let category = answer["stop_details"]["category"]
@@ -126,14 +138,26 @@ impl ChatModel for AnthropicChat {
                     self.config.max_tokens
                 )));
             }
+            Some("model_context_window_exceeded") => {
+                return Err(Error::invalid(format!(
+                    "{what}: the output was cut off, the context window of the model is full"
+                )));
+            }
+            Some(SCHEMA_FAILED) => {
+                return Err(Error::external(format!(
+                    "{what}: the output did not match the JSON schema, twice"
+                )));
+            }
             _ => {}
         }
         // Read by field: use the text blocks, skip every other block type.
+        // The JSON is in the last one: text before a `fallback` block comes
+        // from the model that declined.
         let text = answer["content"]
             .as_array()
             .into_iter()
             .flatten()
-            .find(|b| b["type"] == "text")
+            .rfind(|b| b["type"] == "text")
             .and_then(|b| b["text"].as_str());
         match text {
             Some(t) => Ok(t.to_string()),

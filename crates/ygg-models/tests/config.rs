@@ -244,3 +244,105 @@ fn the_confidential_filter_must_be_self_hosted() {
     // A look-alike host of the organization is fine.
     ok("kind: openai-compatible\nbase_url: https://openai.com.models.example.com/v1\nmodel: m\nself_hosted: true").unwrap();
 }
+
+#[test]
+fn a_url_with_credentials_is_refused_and_never_shown() {
+    let password = ["not", "for", "logs"].join("-");
+    let env = |_: &str| Some("k".to_string());
+    for (scheme, tail) in [("http", "v1"), ("ftp", "v1"), ("http", "v1?x=1")] {
+        let url = format!("{scheme}://user:{password}@models.example.com/{tail}");
+        let chat = format!("kind: openai-compatible\nbase_url: {url}\nmodel: m\n");
+        let embed = format!("{chat}dim: 8\n");
+        let http = format!("kind: http-decide\nurl: {url}\nself_hosted: true\n");
+        let anthropic = format!("kind: anthropic\nbase_url: {url}\n");
+        let errors = [
+            build_decider(&yaml(&chat).unwrap(), &env).err(),
+            build_decider(&yaml(&http).unwrap(), &env).err(),
+            build_writer(&yaml(&anthropic).unwrap(), &env).err(),
+            build_embedder(&yaml(&embed).unwrap(), &env).err(),
+            check_confidential(&yaml(&http).unwrap()).err(),
+        ];
+        for e in errors {
+            let e = e.unwrap_or_else(|| panic!("credentials in a URL must be refused: {scheme}"));
+            assert!(!e.to_string().contains(&password), "{scheme}");
+        }
+    }
+}
+
+#[test]
+fn a_base_url_must_be_a_plain_root() {
+    // The client adds a path to base_url. After a query that gives a broken URL.
+    let env = |_: &str| Some("k".to_string());
+    for tail in ["?api-version=1", "#part"] {
+        let chat =
+            format!("kind: openai-compatible\nbase_url: 'http://example.com/v1{tail}'\nmodel: m\n");
+        assert!(build_writer(&yaml(&chat).unwrap(), &env).is_err(), "{tail}");
+        let embed = format!("{chat}dim: 8\n");
+        assert!(
+            build_embedder(&yaml(&embed).unwrap(), &env).is_err(),
+            "{tail}"
+        );
+        let anthropic = format!("kind: anthropic\nbase_url: 'http://example.com/v1{tail}'\n");
+        assert!(
+            build_writer(&yaml(&anthropic).unwrap(), &env).is_err(),
+            "{tail}"
+        );
+    }
+    // The decide URL is used as it is: a query is fine.
+    let http = "kind: http-decide\nurl: 'http://example.com/decide?version=2'\n";
+    assert!(build_decider(&yaml(http).unwrap(), &env).is_ok());
+}
+
+#[test]
+fn a_bad_key_or_key_name_is_a_clear_error_without_the_value() {
+    // A key with a line break inside cannot be sent in a header.
+    let bad = ["part-one", "part-two"].join("\n");
+    let b = bad.clone();
+    let env = move |_: &str| Some(b.clone());
+    let Err(e) = build_writer(&yaml(ANTHROPIC).unwrap(), &env) else {
+        panic!("a key with a line break must fail at the start")
+    };
+    let text = e.to_string();
+    assert!(text.contains("ANTHROPIC_API_KEY"), "{text}");
+    assert!(
+        !text.contains("part-one") && !text.contains("part-two"),
+        "{text}"
+    );
+
+    // Someone writes the key itself where its variable name belongs.
+    let key = ["zz", "0123", "abcdef"].join("-");
+    for base in [OPENAI, HTTP] {
+        let c = yaml::<DeciderConfig>(&format!("{base}api_key_env: {key}")).unwrap();
+        let text = build_decider(&c, &no_env).err().unwrap().to_string();
+        assert!(!text.contains(&key), "{text}");
+        assert!(text.contains("api_key_env"), "{text}");
+    }
+}
+
+#[test]
+fn zero_limits_are_refused() {
+    let env = |_: &str| Some("k".to_string());
+    assert!(build_decider(&yaml(&format!("{OPENAI}timeout_secs: 0")).unwrap(), &env).is_err());
+    assert!(build_decider(&yaml(&format!("{OPENAI}max_tokens: 0")).unwrap(), &env).is_err());
+    assert!(build_decider(&yaml(&format!("{HTTP}timeout_secs: 0")).unwrap(), &env).is_err());
+    assert!(build_writer(&yaml(&format!("{ANTHROPIC}timeout_secs: 0")).unwrap(), &env).is_err());
+    assert!(build_embedder(&yaml(&format!("{EMBED}timeout_secs: 0")).unwrap(), &env).is_err());
+    assert!(build_embedder(&yaml(&format!("{EMBED}max_input_chars: 0")).unwrap(), &env).is_err());
+}
+
+#[test]
+fn more_hosted_apis_are_refused_for_the_confidential_filter() {
+    for host in [
+        "https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1",
+        "https://bedrock-mantle.us-east-1.api.aws/v1",
+        "https://example-resource.cognitiveservices.azure.com/openai/v1",
+        "https://ollama.com/v1",
+    ] {
+        let c = format!("kind: openai-compatible\nbase_url: {host}\nmodel: m\nself_hosted: true");
+        let e = check_confidential(&yaml(&c).unwrap());
+        assert!(e.is_err(), "{host}");
+    }
+    // The organization's own machines at a cloud provider are self-hosted.
+    let own = "kind: http-decide\nurl: http://ec2-192-0-2-1.compute-1.amazonaws.com:9000/decide\nself_hosted: true";
+    check_confidential(&yaml(own).unwrap()).unwrap();
+}

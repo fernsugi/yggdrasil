@@ -1,23 +1,23 @@
 //! A writer model over a chat model: extract, compare, verify, summarize
 //! and review, each with a JSON answer that is checked after parsing.
 
-use crate::baseline::BaselineWriter;
-use crate::chat::{ChatMessage, ChatModel, ChatRequest, DATA_RULE, data_block, parse_json_answer};
+use crate::baseline::{BaselineWriter, given};
+use crate::chat::{ChatMessage, ChatModel, ChatRequest, DATA_RULE, ask_json, data_block};
 use async_trait::async_trait;
 use chrono::{NaiveDate, Utc};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use ygg_core::Result;
 use ygg_core::card::{CardContent, CardKind, Draft, DraftStatus};
 use ygg_core::event::{Event, Link};
 use ygg_core::ids::CardId;
 use ygg_core::ports::{Brief, Comparison, Relation, Usage, Verdict, Writer};
-use ygg_core::text::estimate_tokens;
-use ygg_core::{Error, Result};
+use ygg_core::text::{estimate_tokens, normalize_ws};
 
 /// The version of the prompts below. Change it whenever a prompt or a
 /// schema changes: it is recorded with every AI review.
-pub const PROMPT_VERSION: &str = "llm-writer-1";
+pub const PROMPT_VERSION: &str = "llm-writer-2";
 
 /// Most drafts from one event.
 pub const MAX_DRAFTS: usize = 20;
@@ -34,15 +34,16 @@ const EXTRACT_TASK: &str = "Task: split the event into drafts. A draft is one \
 decision (kind \"decision\"), one code or infrastructure change with its \
 reason (kind \"change\"), or one piece of work information without a \
 decision (kind \"info\"). Use status \"proposed\" when something was only \
-suggested and not decided, else \"decided\". title: one short line. what: \
-what was decided, changed or said, complete enough to stand alone. why: the \
-reason the source gives, or an empty string. decided: the day of the \
+suggested and not decided, else \"decided\". title: one short line, different \
+for each draft. what: what was decided, changed or said, complete enough to \
+stand alone. why: the reason the source gives, or an empty string. decided: the day of the \
 decision as YYYY-MM-DD when the source makes it clear, else null. context: \
 where it was decided (for example the meeting name), or null. owner: null, \
-or one of the ids listed in known_owner_ids when the source names that \
-owner; never any other value. lang: the language code (BCP 47, for example \
-\"en\" or \"pt-BR\") of the text you wrote. Give an empty list when the \
-event holds no work information.";
+or one of the ids in the data block \"known-owner-ids\" when the source names \
+that owner; never any other value. lang: the language code (BCP 47, for example \
+\"en\" or \"pt-BR\") of the text you wrote. When the event has a \"hints\" \
+object, the sender already knows those parts: take them over. Give an empty \
+list when the event holds no work information.";
 
 const COMPARE_TASK: &str = "Task: compare the new card with the existing card. \
 relation is \"same\" when both record the same decision; \"update\" when the \
@@ -58,8 +59,9 @@ wrong, one short line each; it is empty when ok is true.";
 const SUMMARIZE_TASK: &str = "Task: write the title and summary of a tree \
 node from the titles and summaries of its children. title: a short name for \
 the group (keep the current title when it still fits). summary: what the \
-children cover, so that a reader can decide whether to look inside. Write in \
-the language most children use.";
+children cover, so that a reader can decide whether to look inside; never \
+empty. Both are stored in a permanent history: never name a person and never \
+give personal details. Write in the language most children use.";
 
 const REVIEW_TASK: &str = "Task: review a proposed change to the tree \
 structure or to the policy files. ok is true when the change is coherent, \
@@ -153,11 +155,13 @@ fn opt_str_field(v: &Value, name: &str) -> Check<Option<String>> {
     }
 }
 
-/// True for a plausible BCP 47 language tag, in any script family.
+/// True for a plausible BCP 47 language tag. It starts with an ISO 639 code
+/// of 2 or 3 letters. The longer first parts that BCP 47 reserves are not in
+/// use, but the name of a language ("English") would look like one.
 fn is_lang_tag(s: &str) -> bool {
     let mut parts = s.split('-');
     let first = parts.next().unwrap_or_default();
-    (2..=8).contains(&first.len())
+    (2..=3).contains(&first.len())
         && first.chars().all(|c| c.is_ascii_alphabetic())
         && parts.all(|p| (1..=8).contains(&p.len()) && p.chars().all(|c| c.is_ascii_alphanumeric()))
 }
@@ -226,7 +230,7 @@ impl LlmWriter {
         Self { chat }
     }
 
-    /// Ask once, check, ask again once with the problem, then give up.
+    /// Ask one task. See [`ask_json`] for the check and the retry.
     async fn ask<T>(
         &self,
         task_name: &str,
@@ -235,35 +239,18 @@ impl LlmWriter {
         schema: Value,
         check: impl Fn(Value) -> Check<T> + Send + Sync,
     ) -> Result<T> {
-        let mut request = ChatRequest {
+        let request = ChatRequest {
             system: format!("{BASE_SYSTEM}\n\n{DATA_RULE}\n\n{task}"),
             messages: vec![ChatMessage::user(user)],
             schema_name: task_name.to_string(),
             schema,
         };
-        let mut problem = String::new();
-        for attempt in 0..2 {
-            let text = self.chat.chat(&request).await?;
-            match parse_json_answer(&text).and_then(&check) {
-                Ok(v) => return Ok(v),
-                Err(why) => {
-                    tracing::debug!(model = %self.chat.id(), task = task_name, attempt, why = %why, "invalid writer answer");
-                    request.messages.push(ChatMessage::assistant(text));
-                    request.messages.push(ChatMessage::user(format!(
-                        "Your answer was not valid: {why}. Answer again with only the corrected JSON."
-                    )));
-                    problem = why;
-                }
-            }
-        }
-        Err(Error::external(format!(
-            "{}: {task_name}: the model gave an invalid answer twice: {problem}",
-            self.chat.id()
-        )))
+        ask_json(self.chat.as_ref(), request, check).await
     }
 }
 
-/// Check one draft of an extract answer.
+/// Check one draft of an extract answer. The error names the field and
+/// never quotes its value (see [`ask_json`]).
 fn check_draft(v: &Value, event: &Event, owners: &BTreeSet<String>) -> Check<Draft> {
     let kind: CardKind = serde_json::from_value(v.get("kind").cloned().unwrap_or_default())
         .map_err(|_| "kind must be decision, change or info".to_string())?;
@@ -279,23 +266,21 @@ fn check_draft(v: &Value, event: &Event, owners: &BTreeSet<String>) -> Check<Dra
         None => None,
         Some(d) => Some(
             NaiveDate::parse_from_str(&d, "%Y-%m-%d")
-                .map_err(|_| format!("decided {d:?} is not a date in the form YYYY-MM-DD"))?,
+                .map_err(|_| "decided is not a date in the form YYYY-MM-DD".to_string())?,
         ),
     };
-    let context = opt_str_field(v, "context")?.or_else(|| event.title.clone());
+    let context = opt_str_field(v, "context")?.or_else(|| given(&event.title));
     let owner = opt_str_field(v, "owner")?;
     if let Some(o) = &owner
         && !owners.contains(o)
     {
-        return Err(format!(
-            "owner {o:?} is not one of known_owner_ids; use null or one of those ids"
-        ));
+        return Err("owner is not one of known-owner-ids; use null or one of those ids".into());
     }
     let lang = opt_str_field(v, "lang")?;
     if let Some(l) = &lang
         && !is_lang_tag(l)
     {
-        return Err(format!("lang {l:?} is not a language code such as \"en\""));
+        return Err("lang is not a language code such as \"en\"".into());
     }
     let draft = Draft {
         kind,
@@ -343,23 +328,32 @@ impl Writer for LlmWriter {
 
     async fn extract(&self, event: &Event) -> Result<Vec<Draft>> {
         // A harness that sends the parts already did the writing.
-        if event.hints.as_ref().is_some_and(|h| h.what.is_some()) {
+        if event
+            .hints
+            .as_ref()
+            .is_some_and(|h| given(&h.what).is_some())
+        {
             return Ok(BaselineWriter::draft_from_hints(event)
                 .into_iter()
                 .collect());
         }
         let mut owners: BTreeSet<String> = event.people.iter().cloned().collect();
         owners.insert(event.team_or_default().to_string());
-        if let Some(o) = event.hints.as_ref().and_then(|h| h.owner.clone()) {
+        if let Some(o) = event.hints.as_ref().and_then(|h| given(&h.owner)) {
             owners.insert(o);
         }
         let ev = serde_json::to_value(event)?;
+        // The ids come from the event too, so they are data like its text.
         let user = format!(
-            "known_owner_ids (JSON): {}\n\nThe event:\n{}",
-            serde_json::to_string(&owners).unwrap_or_default(),
+            "The known owner ids:\n{}\n\nThe event:\n{}",
+            data_block("known-owner-ids", &json!(owners)),
             data_block("event", &ev)
         );
-        self.ask("extract", EXTRACT_TASK, user, extract_schema(), |v| {
+        let task = format!(
+            "{EXTRACT_TASK} Give at most {MAX_DRAFTS} drafts. When there is more, \
+             keep every decision and join the small pieces of information."
+        );
+        self.ask("extract", &task, user, extract_schema(), |v| {
             let list = v
                 .get("drafts")
                 .and_then(Value::as_array)
@@ -367,10 +361,22 @@ impl Writer for LlmWriter {
             if list.len() > MAX_DRAFTS {
                 return Err(format!("give at most {MAX_DRAFTS} drafts"));
             }
-            list.iter()
-                .enumerate()
-                .map(|(i, d)| check_draft(d, event, &owners).map_err(|e| format!("draft {i}: {e}")))
-                .collect()
+            let mut drafts = Vec::with_capacity(list.len());
+            // The engine makes the card id from the event and the title. Two
+            // drafts with one title would become one card and lose a decision.
+            let mut titles = BTreeSet::new();
+            for (i, d) in list.iter().enumerate() {
+                let draft =
+                    check_draft(d, event, &owners).map_err(|e| format!("draft {i}: {e}"))?;
+                if !titles.insert(normalize_ws(&draft.title).to_lowercase()) {
+                    return Err(format!(
+                        "draft {i}: an earlier draft has the same title; \
+                         give each draft its own title or join them"
+                    ));
+                }
+                drafts.push(draft);
+            }
+            Ok(drafts)
         })
         .await
     }
@@ -431,6 +437,9 @@ impl Writer for LlmWriter {
             if title.is_empty() {
                 return Err("the title is empty".into());
             }
+            if summary.is_empty() && !children.is_empty() {
+                return Err("the summary is empty".into());
+            }
             let chars = title.chars().count();
             if chars > MAX_SUMMARY_TITLE_CHARS {
                 return Err(format!(
@@ -477,7 +486,16 @@ mod tests {
         for ok in ["en", "pt-BR", "zh-Hant", "yue", "sr-Latn-RS"] {
             assert!(is_lang_tag(ok), "{ok}");
         }
-        for bad in ["", "e", "english language", "日本語", "en_US", "en-"] {
+        for bad in [
+            "",
+            "e",
+            "english language",
+            "English",
+            "Japanese",
+            "日本語",
+            "en_US",
+            "en-",
+        ] {
             assert!(!is_lang_tag(bad), "{bad}");
         }
     }

@@ -3,50 +3,44 @@
 //! contract. Both check every answer the same way.
 
 use crate::chat::{
-    ChatMessage, ChatModel, ChatRequest, DATA_RULE, Secret, UsageMeter, data_block, head,
-    parse_json_answer,
+    ChatMessage, ChatModel, ChatRequest, DATA_RULE, Secret, UsageMeter, ask_json, data_block,
+    http_client,
 };
 use crate::config::{HttpDecideConfig, check_url};
 use async_trait::async_trait;
-use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::Duration;
 use ygg_core::ports::{Answer, Decider, Question, Usage};
 use ygg_core::{Error, Result};
-
-/// One raw answer, before it is checked.
-#[derive(Debug, Deserialize)]
-struct RawAnswer {
-    id: String,
-    probs: Vec<f64>,
-}
 
 /// Check raw answers against the questions and normalize them.
 ///
 /// Every question must be answered once, no unknown or repeated ids, one
 /// number per option, every number finite and in `[0, 1]`, and not all
 /// zero. The numbers are scaled to sum to 1. The result is in question order.
+///
+/// The error says where the problem is. It never quotes the answer, because
+/// the error text goes back to a model and into logs.
 pub fn check_answers(
     questions: &[Question],
     answers: &Value,
 ) -> std::result::Result<Vec<Answer>, String> {
     let list = answers
         .get("answers")
-        .ok_or("the field \"answers\" is missing")?;
-    let raw: Vec<RawAnswer> = serde_json::from_value(list.clone())
-        .map_err(|e| format!("\"answers\" must be a list of {{id, probs}} objects ({e})"))?;
-    let mut by_id: BTreeMap<&str, &RawAnswer> = BTreeMap::new();
-    for a in &raw {
-        if !questions.iter().any(|q| q.id == a.id) {
-            return Err(format!(
-                "the answer id {:?} is not a question id",
-                head(&a.id, 80)
-            ));
+        .and_then(Value::as_array)
+        .ok_or("the field \"answers\" must be a list")?;
+    let mut by_id: BTreeMap<&str, &Value> = BTreeMap::new();
+    for (i, a) in list.iter().enumerate() {
+        let id = a
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("answers[{i}] must be an object with a string \"id\""))?;
+        if !questions.iter().any(|q| q.id == id) {
+            return Err(format!("the id of answers[{i}] is not a question id"));
         }
-        if by_id.insert(a.id.as_str(), a).is_some() {
-            return Err(format!("the question {:?} is answered twice", a.id));
+        if by_id.insert(id, a).is_some() {
+            return Err(format!("the question {id:?} is answered twice"));
         }
     }
     let mut out = Vec::with_capacity(questions.len());
@@ -54,40 +48,49 @@ pub fn check_answers(
         let a = by_id
             .get(q.id.as_str())
             .ok_or_else(|| format!("the question {:?} has no answer", q.id))?;
-        if a.probs.len() != q.options.len() {
+        let probs: Vec<f64> = a
+            .get("probs")
+            .and_then(Value::as_array)
+            .and_then(|p| p.iter().map(Value::as_f64).collect())
+            .ok_or_else(|| {
+                format!(
+                    "\"probs\" of the answer to {:?} must be a list of numbers",
+                    q.id
+                )
+            })?;
+        if probs.len() != q.options.len() {
             return Err(format!(
                 "the question {:?} has {} options, the answer gives {} numbers",
                 q.id,
                 q.options.len(),
-                a.probs.len()
+                probs.len()
             ));
         }
-        if a.probs
-            .iter()
-            .any(|p| !p.is_finite() || !(0.0..=1.0).contains(p))
-        {
+        // NaN and infinity are outside too.
+        if probs.iter().any(|p| !(0.0..=1.0).contains(p)) {
             return Err(format!(
                 "the answer to {:?} has a number outside 0 to 1",
                 q.id
             ));
         }
-        let sum: f64 = a.probs.iter().sum();
+        let sum: f64 = probs.iter().sum();
         if sum <= 0.0 {
             return Err(format!("the numbers for {:?} are all zero", q.id));
         }
         out.push(Answer {
             id: q.id.clone(),
-            probs: a.probs.iter().map(|p| (p / sum) as f32).collect(),
+            probs: probs.iter().map(|p| (p / sum) as f32).collect(),
         });
     }
     Ok(out)
 }
 
 const DECIDER_SYSTEM: &str = "You are a decision model. You read one state and \
-answer typed questions about it. For each question give one probability per \
-option, in the order of the options, each between 0 and 1, summing to 1. \
-Answer every question exactly once, using its id. Judge by meaning, in any \
-language. Give only the JSON answer.";
+answer typed questions about it. The options of each question are in the data \
+block \"options\", under the id of the question. For each question give one \
+probability per option, in the order of the options, each between 0 and 1, \
+summing to 1. Answer every question exactly once, using its id. Judge by \
+meaning, in any language. Give only the JSON answer.";
 
 pub(crate) fn decide_schema() -> Value {
     json!({
@@ -142,42 +145,35 @@ impl Decider for LlmDecider {
         if questions.is_empty() {
             return Ok(vec![]);
         }
-        // The questions come from the policy files: they are trusted. The
-        // state comes from events and cards: it is data.
+        // The question texts come from the policy files and the engine: they
+        // are trusted. The state and the options are data: the options of
+        // the tree walk are node titles, which a model wrote from sources.
         let qs: Vec<Value> = questions
             .iter()
-            .map(|q| json!({ "id": q.id, "question": q.prompt, "options": q.options }))
+            .map(
+                |q| json!({ "id": q.id, "question": q.prompt, "number_of_options": q.options.len() }),
+            )
+            .collect();
+        let options: Vec<Value> = questions
+            .iter()
+            .map(|q| json!({ "id": q.id, "options": q.options }))
             .collect();
         let user = format!(
-            "Questions (JSON):\n{}\n\nThe state:\n{}",
+            "Questions (JSON):\n{}\n\nThe options:\n{}\n\nThe state:\n{}",
             serde_json::to_string_pretty(&qs).unwrap_or_default(),
+            data_block("options", &json!(options)),
             data_block("state", &json!({ "text": state }))
         );
-        let mut request = ChatRequest {
+        let request = ChatRequest {
             system: format!("{DECIDER_SYSTEM}\n\n{DATA_RULE}"),
             messages: vec![ChatMessage::user(user)],
             schema_name: "decide".into(),
             schema: decide_schema(),
         };
-        let mut problem = String::new();
-        for attempt in 0..2 {
-            let text = self.chat.chat(&request).await?;
-            match parse_json_answer(&text).and_then(|v| check_answers(questions, &v)) {
-                Ok(answers) => return Ok(answers),
-                Err(why) => {
-                    tracing::debug!(model = %self.chat.id(), attempt, why = %why, "invalid decide answer");
-                    request.messages.push(ChatMessage::assistant(text));
-                    request.messages.push(ChatMessage::user(format!(
-                        "Your answer was not valid: {why}. Answer again with only the JSON."
-                    )));
-                    problem = why;
-                }
-            }
-        }
-        Err(Error::external(format!(
-            "{}: the model gave an invalid answer twice: {problem}",
-            self.chat.id()
-        )))
+        ask_json(self.chat.as_ref(), request, |v| {
+            check_answers(questions, &v)
+        })
+        .await
     }
 
     fn usage(&self) -> Usage {
@@ -210,10 +206,12 @@ impl Decider for LlmDecider {
 ///   do not sum to exactly 1 (but not all zero).
 /// * `usage` is optional. Both counts default to 0.
 /// * Unknown fields are ignored.
-/// * The state is untrusted text from events and cards. The server must
-///   treat it as data.
-/// * Errors: 400 for a bad request, 401 or 403 for a bad key, 429 or 5xx when
-///   busy (the client tries again with growing waits).
+/// * Question ids are unique in one request.
+/// * The state and the options are untrusted text from events and cards. The
+///   server must treat them as data.
+/// * Errors: 400 for a bad request, 401 or 403 for a bad key, 413 for a body
+///   that is too large, 429 or 5xx when busy (the client tries again with
+///   growing waits). A redirect is an error: the client does not follow it.
 ///
 /// An answer that breaks the contract gets one retry, then an error.
 #[derive(Debug)]
@@ -236,7 +234,7 @@ impl HttpDecider {
                 .clone()
                 .unwrap_or_else(|| url.host_str().unwrap_or_default().to_string())
         );
-        let http = ygg_http::client(Duration::from_secs(config.timeout_secs.max(1)));
+        let http = http_client(config.timeout_secs)?;
         Ok(Self {
             config,
             key,

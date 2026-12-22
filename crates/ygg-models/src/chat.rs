@@ -1,12 +1,14 @@
-//! The shared parts of the chat model clients: the request shape, usage
-//! metering, secret handling and the wrapping of untrusted text as data.
+//! The shared parts of the model clients: the request shape, the retry on
+//! an invalid answer, usage metering, secret handling, the HTTP client and
+//! the wrapping of untrusted text as data.
 
 use async_trait::async_trait;
 use serde_json::Value;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
-use ygg_core::Result;
+use std::time::Duration;
 use ygg_core::ports::Usage;
+use ygg_core::{Error, Result};
 
 /// Who wrote a message of a chat.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,6 +80,63 @@ pub trait ChatModel: Send + Sync {
     fn usage(&self) -> Usage;
 }
 
+/// Ask for JSON and check it. An invalid answer gets one retry that tells
+/// the model what was wrong; a second invalid answer is an error.
+///
+/// The text that `check` gives goes to the model as an instruction and into
+/// errors and logs. So it names the place of a problem and never quotes the
+/// answer: the answer can hold text that the model copied from a source.
+pub(crate) async fn ask_json<T>(
+    chat: &dyn ChatModel,
+    mut request: ChatRequest,
+    check: impl Fn(Value) -> std::result::Result<T, String> + Send + Sync,
+) -> Result<T> {
+    let task = request.schema_name.clone();
+    let mut problem = String::new();
+    for attempt in 0..2 {
+        let text = chat.chat(&request).await?;
+        match parse_json_answer(&text).and_then(&check) {
+            Ok(v) => return Ok(v),
+            Err(why) => {
+                tracing::debug!(model = %chat.id(), task, attempt, why = %why, "invalid model answer");
+                // APIs refuse a message with empty text.
+                let earlier = if text.trim().is_empty() {
+                    "(empty answer)".to_string()
+                } else {
+                    text
+                };
+                request.messages.push(ChatMessage::assistant(earlier));
+                request.messages.push(ChatMessage::user(format!(
+                    "Your answer was not valid: {why}. Answer again with only the corrected JSON."
+                )));
+                problem = why;
+            }
+        }
+    }
+    Err(Error::external(format!(
+        "{}: {task}: the model gave an invalid answer twice: {problem}",
+        chat.id()
+    )))
+}
+
+/// An HTTP client for a model API, with the settings of [`ygg_http::client`]
+/// but without redirects. A redirect would send the text to another host,
+/// and the `x-api-key` header with it. The confidential filter must only
+/// talk to the host in its config. A redirect answer is an error instead.
+pub(crate) fn http_client(timeout_secs: u64) -> Result<reqwest::Client> {
+    if timeout_secs == 0 {
+        return Err(Error::invalid("timeout_secs must be above 0"));
+    }
+    ygg_http::install_crypto();
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(timeout_secs))
+        .connect_timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent(concat!("yggdrasil/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| Error::internal(format!("HTTP client: {e}")))
+}
+
 /// Counts calls and tokens. Safe to share between tasks.
 #[derive(Debug, Default)]
 pub struct UsageMeter {
@@ -147,9 +206,15 @@ pub fn data_block(name: &str, value: &Value) -> String {
 }
 
 /// Read JSON from a model answer. Accepts a fenced code block around it,
-/// which models often add when no JSON mode is on.
+/// which models often add when no JSON mode is on. Skips a leading `<think>`
+/// block: some servers leave the thoughts of a reasoning model in the text.
 pub fn parse_json_answer(text: &str) -> std::result::Result<Value, String> {
     let mut t = text.trim();
+    if t.starts_with("<think>")
+        && let Some((_, answer)) = t.split_once("</think>")
+    {
+        t = answer.trim();
+    }
     if let Some(rest) = t.strip_prefix("```") {
         // Skip the language word of the fence, if any.
         let rest = rest.split_once('\n').map(|(_, body)| body).unwrap_or("");
@@ -195,6 +260,16 @@ mod tests {
             json!({"a":1})
         );
         assert!(parse_json_answer("sure! {").is_err());
+        assert_eq!(
+            parse_json_answer("<think>\n{\"a\":0}?\n</think>\n```json\n{\"a\":1}\n```").unwrap(),
+            json!({"a":1})
+        );
+        assert!(parse_json_answer("<think> {\"a\":1}").is_err());
+        // Only thoughts before the answer are skipped, never a part of it.
+        assert_eq!(
+            parse_json_answer("{\"a\":\"<think>x</think>\"}").unwrap(),
+            json!({"a":"<think>x</think>"})
+        );
     }
 
     #[test]

@@ -22,6 +22,8 @@ Tested (run `python -m pytest ml/tests -q` from the repository root):
 - the openai-logprobs backend, against a mock server written with the standard library
 - every metric, against numbers computed by hand in the test
 - the command line end to end (server in a thread, eval against it, report, gates)
+- the Rust client `HttpDecider` against this server, with the overlap backend
+  (`crates/ygg-models/tests/decide_server.rs`)
 
 NOT tested, NOT run:
 
@@ -29,7 +31,6 @@ NOT tested, NOT run:
   is tested with a fake tokenizer.
 - `lora/train.py` training code: never run. Only its data builder is tested.
 - the openai-logprobs backend against a real vLLM, llama.cpp or Ollama server.
-- the Rust client `HttpDecider` against this server.
 - the overlap backend is not a model. It is for contract tests and demos only.
 
 ## The decide contract

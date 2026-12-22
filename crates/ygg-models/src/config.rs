@@ -230,6 +230,12 @@ pub struct OpenAiEmbedConfig {
     /// Most texts per call.
     #[serde(default = "default_batch_size")]
     pub batch_size: usize,
+    /// Most characters of a text that are sent; the rest is cut off. Many
+    /// servers refuse a text over the token limit of the model, and then the
+    /// card cannot be stored. Set it when that limit is small: a character
+    /// can be one token or more, depending on the script. No limit when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_input_chars: Option<usize>,
     /// Cosine similarity at or above which two cards are duplicate candidates.
     #[serde(default = "default_duplicate_threshold")]
     pub duplicate_threshold: f32,
@@ -248,13 +254,13 @@ pub struct OpenAiEmbedConfig {
 impl OpenAiEmbedConfig {
     /// Check the values.
     pub fn check(&self) -> Result<()> {
-        check_url("base_url", &self.base_url)?;
+        check_base_url(&self.base_url)?;
         if self.model.trim().is_empty() {
             return Err(Error::invalid("embedder: model is empty"));
         }
-        if self.dim == 0 || self.batch_size == 0 {
+        if self.dim == 0 || self.batch_size == 0 || self.max_input_chars == Some(0) {
             return Err(Error::invalid(
-                "embedder: dim and batch_size must be above 0",
+                "embedder: dim, batch_size and max_input_chars must be above 0",
             ));
         }
         for (name, v) in [
@@ -344,26 +350,62 @@ pub enum EmbedderConfig {
     OpenaiCompatible(OpenAiEmbedConfig),
 }
 
-/// Check that a URL is an absolute http or https URL.
+/// Check that a URL is an absolute http or https URL without credentials.
+/// The error does not show the URL: a wrong one can hold a password.
 pub(crate) fn check_url(field: &str, value: &str) -> Result<url::Url> {
-    let u = url::Url::parse(value)
-        .map_err(|e| Error::invalid(format!("{field} {value:?} is not a URL: {e}")))?;
+    let u =
+        url::Url::parse(value).map_err(|e| Error::invalid(format!("{field} is not a URL: {e}")))?;
     if !matches!(u.scheme(), "http" | "https") || u.host_str().is_none() {
         return Err(Error::invalid(format!(
-            "{field} {value:?} must be an http or https URL with a host"
+            "{field} must be an http or https URL with a host"
+        )));
+    }
+    if !u.username().is_empty() || u.password().is_some() {
+        return Err(Error::invalid(format!(
+            "{field} must not hold a user name or password; name the environment variable \
+             with the key in api_key_env"
         )));
     }
     Ok(u)
 }
 
+/// Check a `base_url`. The clients add a path to it, so it must end with one.
+pub(crate) fn check_base_url(value: &str) -> Result<()> {
+    let u = check_url("base_url", value)?;
+    if u.query().is_some() || u.fragment().is_some() {
+        return Err(Error::invalid(
+            "base_url must end with its path, without a query (?) or a fragment (#)",
+        ));
+    }
+    Ok(())
+}
+
 /// Read a key from the environment. The error names the variable, never a value.
 fn read_key(name: &str, env: EnvLookup<'_>) -> Result<Secret> {
-    match env(name) {
-        Some(v) if !v.trim().is_empty() => Ok(Secret::new(v.trim())),
-        _ => Err(Error::invalid(format!(
-            "the environment variable {name} is not set or empty; it must hold the API key"
-        ))),
+    // A key that someone wrote here by mistake must not reach the logs.
+    let plain = !name.starts_with(|c: char| c.is_ascii_digit())
+        && !name.is_empty()
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if !plain {
+        return Err(Error::invalid(
+            "api_key_env must be the name of an environment variable (letters, digits and _), \
+             never the key itself",
+        ));
     }
+    let value = env(name).unwrap_or_default();
+    let value = value.trim();
+    if value.is_empty() {
+        return Err(Error::invalid(format!(
+            "the environment variable {name} is not set or empty; it must hold the API key"
+        )));
+    }
+    if reqwest::header::HeaderValue::from_str(value).is_err() {
+        return Err(Error::invalid(format!(
+            "the environment variable {name} holds characters that an API key cannot have \
+             (for example a line break)"
+        )));
+    }
+    Ok(Secret::new(value))
 }
 
 fn read_optional_key(name: Option<&str>, env: EnvLookup<'_>) -> Result<Option<Secret>> {
@@ -421,6 +463,7 @@ pub const HOSTED_API_HOSTS: &[&str] = &[
     "claude.ai",
     "googleapis.com",
     "openai.azure.com",
+    "cognitiveservices.azure.com",
     "services.ai.azure.com",
     "inference.ai.azure.com",
     "mistral.ai",
@@ -435,19 +478,27 @@ pub const HOSTED_API_HOSTS: &[&str] = &[
     "x.ai",
     "perplexity.ai",
     "huggingface.co",
+    "ollama.com",
+    "cerebras.ai",
+    "deepinfra.com",
+    "api.nvidia.com",
 ];
 
-fn hosted_host(url: &str) -> Result<Option<String>> {
-    let u = check_url("url", url)?;
-    let host = u
-        .host_str()
-        .unwrap_or_default()
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
-    Ok(HOSTED_API_HOSTS
-        .iter()
-        .any(|h| host == *h || host.ends_with(&format!(".{h}")))
-        .then_some(host))
+/// True for the model API hosts of a cloud provider that also rents out
+/// plain machines under the same domain (`bedrock-runtime.<region>...`).
+fn is_bedrock(host: &str) -> bool {
+    host.starts_with("bedrock")
+        && [".amazonaws.com", ".amazonaws.com.cn", ".api.aws"]
+            .iter()
+            .any(|d| host.ends_with(d))
+}
+
+/// True when a host belongs to a well-known hosted model API.
+fn is_hosted_api(host: &str) -> bool {
+    is_bedrock(host)
+        || HOSTED_API_HOSTS
+            .iter()
+            .any(|h| host == *h || host.ends_with(&format!(".{h}")))
 }
 
 /// Check the config of the confidential filter. Design rule: raw text never
@@ -458,6 +509,10 @@ fn hosted_host(url: &str) -> Result<Option<String>> {
 /// * `anthropic` is refused (a hosted API).
 /// * `openai-compatible` and `http-decide` need `self_hosted: true`, and
 ///   their URL must not be a well-known hosted API ([`HOSTED_API_HOSTS`]).
+///
+/// The list of hosts catches mistakes. It cannot know every hosted API: the
+/// operator answers for `self_hosted: true`. The clients follow no redirects,
+/// so the text goes to the host of the URL and nowhere else.
 pub fn check_confidential(config: &DeciderConfig) -> Result<()> {
     let (kind, url, self_hosted) = match config {
         DeciderConfig::Baseline {} => return Ok(()),
@@ -472,7 +527,12 @@ pub fn check_confidential(config: &DeciderConfig) -> Result<()> {
         }
         DeciderConfig::HttpDecide(c) => ("http-decide", c.url.as_str(), c.self_hosted),
     };
-    if let Some(host) = hosted_host(url)? {
+    let host = check_url("the URL of the confidential filter", url)?
+        .host_str()
+        .unwrap_or_default()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if is_hosted_api(&host) {
         return Err(Error::invalid(format!(
             "the confidential filter must be self-hosted, but {kind} points to the hosted API host {host}"
         )));
@@ -480,7 +540,7 @@ pub fn check_confidential(config: &DeciderConfig) -> Result<()> {
     if !self_hosted {
         return Err(Error::invalid(format!(
             "the confidential filter must be self-hosted: set self_hosted: true on the {kind} \
-             config to state that {url} runs inside the organization"
+             config to state that {host} runs inside the organization"
         )));
     }
     Ok(())

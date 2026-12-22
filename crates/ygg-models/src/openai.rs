@@ -2,11 +2,10 @@
 //! It works with vLLM, the llama.cpp server, Ollama and hosted APIs that
 //! speak the same protocol.
 
-use crate::chat::{ChatModel, ChatRequest, Secret, UsageMeter, head};
-use crate::config::{JsonMode, OpenAiChatConfig, OpenAiEmbedConfig, check_url};
+use crate::chat::{ChatModel, ChatRequest, Secret, UsageMeter, head, http_client};
+use crate::config::{JsonMode, OpenAiChatConfig, OpenAiEmbedConfig, check_base_url};
 use async_trait::async_trait;
 use serde_json::{Value, json};
-use std::time::Duration;
 use ygg_core::ports::Usage;
 use ygg_core::{Error, Result};
 
@@ -22,11 +21,16 @@ pub struct OpenAiChat {
 impl OpenAiChat {
     /// Make a client. `key` is sent as a bearer token when set.
     pub fn new(config: OpenAiChatConfig, key: Option<Secret>) -> Result<Self> {
-        check_url("base_url", &config.base_url)?;
+        check_base_url(&config.base_url)?;
         if config.model.trim().is_empty() {
             return Err(Error::invalid("openai-compatible: model is empty"));
         }
-        let http = ygg_http::client(Duration::from_secs(config.timeout_secs.max(1)));
+        if config.max_tokens == Some(0) {
+            return Err(Error::invalid(
+                "openai-compatible: max_tokens must be above 0",
+            ));
+        }
+        let http = http_client(config.timeout_secs)?;
         Ok(Self {
             config,
             key,
@@ -107,10 +111,10 @@ impl ChatModel for OpenAiChat {
 
         let choice = &answer["choices"][0];
         let message = &choice["message"];
-        if let Some(refusal) = message["refusal"].as_str().filter(|r| !r.is_empty()) {
+        // Errors never quote model text: it can repeat what the source says.
+        if message["refusal"].as_str().is_some_and(|r| !r.is_empty()) {
             return Err(Error::invalid(format!(
-                "{what}: the model declined to answer: {}",
-                head(refusal, 300)
+                "{what}: the model declined to answer"
             )));
         }
         match choice["finish_reason"].as_str() {
@@ -128,10 +132,14 @@ impl ChatModel for OpenAiChat {
         }
         match message["content"].as_str() {
             Some(text) => Ok(text.to_string()),
-            None => Err(Error::external(format!(
-                "{what}: the answer has no message text: {}",
-                head(&answer.to_string(), 300)
-            ))),
+            // Some gateways send an error object with HTTP 200.
+            None => Err(Error::external(match answer["error"]["message"].as_str() {
+                Some(e) => format!("{what}: the server sent an error: {}", head(e, 300)),
+                None => format!(
+                    "{what}: the answer has no message text (finish_reason {})",
+                    choice["finish_reason"]
+                ),
+            })),
         }
     }
 
@@ -153,7 +161,7 @@ impl OpenAiEmbeddings {
     /// Make a client. `key` is sent as a bearer token when set.
     pub fn new(config: OpenAiEmbedConfig, key: Option<Secret>) -> Result<Self> {
         config.check()?;
-        let http = ygg_http::client(Duration::from_secs(config.timeout_secs.max(1)));
+        let http = http_client(config.timeout_secs)?;
         Ok(Self {
             config,
             key,
@@ -167,10 +175,19 @@ impl OpenAiEmbeddings {
         &self.config
     }
 
+    /// The start of a text, up to the configured number of characters.
+    fn cut<'a>(&self, text: &'a str) -> &'a str {
+        self.config
+            .max_input_chars
+            .and_then(|max| text.char_indices().nth(max))
+            .map_or(text, |(end, _)| &text[..end])
+    }
+
     /// Embed one batch with one call.
     async fn embed_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
         let url = format!("{}/embeddings", self.config.base_url.trim_end_matches('/'));
-        let mut body = json!({ "model": self.config.model, "input": texts });
+        let input: Vec<&str> = texts.iter().map(|t| self.cut(t)).collect();
+        let mut body = json!({ "model": self.config.model, "input": input });
         if self.config.send_dimensions {
             body["dimensions"] = json!(self.config.dim);
         }
@@ -199,7 +216,15 @@ impl OpenAiEmbeddings {
         let mut out: Vec<Option<Vec<f32>>> = vec![None; texts.len()];
         for (pos, item) in data.iter().enumerate() {
             // Servers give `index`; without it, the list order counts.
-            let i = item["index"].as_u64().map(|i| i as usize).unwrap_or(pos);
+            let i = match &item["index"] {
+                Value::Null => pos,
+                v => v
+                    .as_u64()
+                    .and_then(|i| usize::try_from(i).ok())
+                    .ok_or_else(|| {
+                        Error::external(format!("{what}: item {pos} has a bad index"))
+                    })?,
+            };
             let vector: Vec<f32> = item["embedding"]
                 .as_array()
                 .ok_or_else(|| Error::external(format!("{what}: item {i} has no embedding")))?

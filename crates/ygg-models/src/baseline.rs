@@ -354,19 +354,25 @@ fn value_tokens(text: &str) -> BTreeSet<String> {
         .collect()
 }
 
+/// An optional text, or `None` when it is blank.
+pub(crate) fn given(text: &Option<String>) -> Option<String> {
+    text.clone().filter(|t| !t.trim().is_empty())
+}
+
 /// A writer that uses marker words and word overlap. It cannot rephrase;
 /// it copies sentences from the source.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct BaselineWriter;
 
 impl BaselineWriter {
+    /// The draft that the sender's hints describe. A blank hint counts as
+    /// missing: assistants often send an empty text for a field.
     pub(crate) fn draft_from_hints(event: &Event) -> Option<Draft> {
         let h = event.hints.as_ref()?;
-        let what = h.what.clone().or_else(|| Some(event.content.clone()))?;
-        let title = h
-            .title
-            .clone()
-            .or_else(|| event.title.clone())
+        let event_title = given(&event.title);
+        let what = given(&h.what).unwrap_or_else(|| event.content.clone());
+        let title = given(&h.title)
+            .or_else(|| event_title.clone())
             .unwrap_or_else(|| {
                 truncate_chars(sentences(&what).first().copied().unwrap_or(&what), 90)
             });
@@ -377,8 +383,8 @@ impl BaselineWriter {
             why: h.why.clone().unwrap_or_default(),
             status: h.status.unwrap_or_default(),
             decided: h.decided.or(Some(event.time.date_naive())),
-            context: event.title.clone(),
-            owner: h.owner.clone(),
+            context: event_title,
+            owner: given(&h.owner),
             lang: event.lang.clone(),
         })
     }
