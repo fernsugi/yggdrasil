@@ -125,6 +125,30 @@ pub struct CardContent {
 }
 
 impl CardContent {
+    /// The id of a card that an event gives. The same event gives the same id
+    /// again, so a second try makes no second card. `what` tells two decisions
+    /// with the same title apart.
+    pub fn id_from(event_key: &str, day: NaiveDate, title: &str, what: Option<&str>) -> CardId {
+        let title = truncate_chars(&normalize_ws(title), MAX_TITLE_CHARS).to_lowercase();
+        let mut seed = format!("{event_key}#{title}");
+        if let Some(what) = what {
+            seed.push('#');
+            seed.push_str(&truncate_chars(what.trim(), MAX_WHAT_CHARS));
+        }
+        CardId::derive(day, &seed)
+    }
+
+    /// True when the text of this card came from this event. An event that
+    /// said the same later is a source of the card too, but its text did not
+    /// come from there.
+    pub fn is_from(&self, event_key: &str) -> bool {
+        self.id.day().is_some_and(|day| {
+            [None, Some(self.what.as_str())]
+                .iter()
+                .any(|what| Self::id_from(event_key, day, &self.title, *what) == self.id)
+        })
+    }
+
     /// The hash of this version.
     pub fn hash(&self) -> ContentHash {
         ContentHash::of(self).expect("card content always serializes")
@@ -369,6 +393,31 @@ mod tests {
         let mut no_owner = content("t", "w");
         no_owner.owner = " ".into();
         assert!(no_owner.normalized().is_err());
+    }
+
+    #[test]
+    fn a_card_knows_the_event_that_its_text_came_from() {
+        let day = NaiveDate::from_ymd_opt(2026, 12, 3).unwrap();
+        let card = |title: &str, what: &str, second: bool| {
+            let mut c = content(title, what);
+            c.id = CardContent::id_from("slack:1", day, title, second.then_some(what));
+            c.normalized().unwrap()
+        };
+        // Also when the text is cut, at a space or not.
+        for n in MAX_WHAT_CHARS - 3..MAX_WHAT_CHARS + 3 {
+            let what = format!("{} {}", "a".repeat(n), "b ".repeat(100));
+            for title in ["Timeout  is\n10s", &what] {
+                for second in [false, true] {
+                    let c = card(title, &what, second);
+                    assert!(c.is_from("slack:1"), "{n} {second}");
+                    assert!(!c.is_from("slack:2") && !c.is_from("github:7"));
+                }
+            }
+        }
+        // Two decisions of one event with the same title.
+        let (a, b) = (card("Decision", "A", false), card("decision ", "B", true));
+        assert_ne!(a.id, b.id);
+        assert!(a.is_from("slack:1") && b.is_from("slack:1"));
     }
 
     #[test]

@@ -5,10 +5,12 @@
 
 use crate::actor::{Actor, Scope};
 use crate::engine::{Engine, ns};
+use crate::votes::add_votes;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use ygg_core::card::{CardStatus, CardVersion, Pointer};
+use ygg_core::event::Event;
 use ygg_core::ids::{CardId, NodeId, sha256_hex};
 use ygg_core::math::line_diff;
 use ygg_core::policy::{Approver, Policy, Review};
@@ -79,6 +81,20 @@ pub struct Health {
     pub recent_errors: Vec<AuditEntry>,
 }
 
+/// Why nobody can vote on this pull request any more.
+fn not_open(record: &PrRecord) -> Option<Error> {
+    let id = &record.id;
+    match &record.replaced_by {
+        Some(new) => Some(Error::Conflict(format!(
+            "pull request {id} continues in pull request {new}"
+        ))),
+        None if record.state != PrState::Open => {
+            Some(Error::Conflict(format!("pull request {id} is not open")))
+        }
+        None => None,
+    }
+}
+
 impl Engine {
     /// Everything that waits for a decision. Admins see all of it; other
     /// actors see what they own.
@@ -97,10 +113,12 @@ impl Engine {
                 .collect(),
             ..Default::default()
         };
-        for r in self.store.list_prs(true).await? {
+        let votes = self.votes().await?;
+        for mut r in self.store.list_prs(true).await? {
             if r.state != PrState::Open {
                 continue;
             }
+            add_votes(&mut r, &votes);
             let spec = l.policy.levels.spec(&r.level);
             let missing: Vec<&Approver> = spec
                 .approve
@@ -164,32 +182,29 @@ impl Engine {
         match (&hold.event, release) {
             (Some(event), true) => {
                 let key = event.key();
-                // The owner cleared it: skip the confidential filter this one time.
-                self.store
-                    .kv_put(
-                        ns::CLEARED,
-                        &key,
-                        json!({ "by": actor.id, "at": self.now(), "reason": reason }),
+                let doc = self.store.get_source(&key).await?;
+                if doc.is_some_and(|d| {
+                    matches!(
+                        d.outcome,
+                        SourceOutcome::Carded { .. } | SourceOutcome::SameAs { .. }
                     )
-                    .await?;
-                self.store.delete_source(&key).await?;
-                let subject = format!("ygg.events.{}", event.team_or_default());
-                self.queue
-                    .publish(&subject, &serde_json::to_vec(event)?, None)
-                    .await?;
+                }) {
+                    // Released once before, and processed since.
+                    result = "released; the event was processed before".into();
+                } else {
+                    // The owner cleared it: skip the confidential filter this one time.
+                    self.store
+                        .kv_put(
+                            ns::CLEARED,
+                            &key,
+                            json!({ "by": actor.id, "at": self.now(), "reason": reason }),
+                        )
+                        .await?;
+                    self.release_event(event, id).await?;
+                }
             }
             (Some(event), false) => {
-                self.store
-                    .put_source(SourceDoc {
-                        key: event.key(),
-                        content_hash: event.content_hash(),
-                        event: None,
-                        outcome: SourceOutcome::Dropped {
-                            reason: "discarded by the owner".into(),
-                        },
-                        at: self.now(),
-                    })
-                    .await?;
+                self.drop_held(event, "discarded by the owner").await?;
             }
             (None, true) => {
                 // Cards that a reviewer could not verify. The owner vouches
@@ -262,6 +277,25 @@ impl Engine {
         Ok(result)
     }
 
+    /// Record that a held event is dropped, unless it was processed since.
+    pub(crate) async fn drop_held(&self, event: &Event, reason: &str) -> Result<()> {
+        let doc = self.store.get_source(&event.key()).await?;
+        if doc.is_some_and(|d| !matches!(d.outcome, SourceOutcome::Held { .. })) {
+            return Ok(());
+        }
+        self.store
+            .put_source(SourceDoc {
+                key: event.key(),
+                content_hash: event.content_hash(),
+                event: None,
+                outcome: SourceOutcome::Dropped {
+                    reason: reason.into(),
+                },
+                at: self.now(),
+            })
+            .await
+    }
+
     /// Approve or reject a pull request as a member of a group that its
     /// level names. Only needed where an organization added human approvers.
     pub async fn approve_change(
@@ -272,14 +306,12 @@ impl Engine {
         reason: &str,
     ) -> Result<()> {
         actor.require(Scope::Write)?;
-        let mut record = self
+        let record = self
             .store
             .get_pr(pr)
             .await?
             .ok_or_else(|| Error::not_found(format!("pull request {pr}")))?;
-        if record.state != PrState::Open {
-            return Err(Error::Conflict(format!("pull request {pr} is not open")));
-        }
+        not_open(&record).map_or(Ok(()), Err)?;
         let l = self.loaded();
         let slots: Vec<Approver> = l
             .policy
@@ -296,17 +328,27 @@ impl Engine {
                 record.level
             )));
         }
-        for approver in slots {
-            record.reviews.push(Review {
-                approver,
-                by: actor.id.clone(),
-                approve,
-                reason: reason.to_string(),
-                prompt_version: None,
-                at: self.now(),
-            });
+        let reviews = slots.into_iter().map(|approver| Review {
+            approver,
+            by: actor.id.clone(),
+            approve,
+            reason: reason.to_string(),
+            prompt_version: None,
+            at: self.now(),
+        });
+        let reviews: Vec<Review> = reviews.collect();
+        for review in &reviews {
+            self.put_vote(&record, review.clone()).await?;
         }
-        self.store.put_pr(&record).await?;
+        // The pull request can have ended since it was read above, with this
+        // vote or without it.
+        if let Some(now) = self.store.get_pr(pr).await?
+            && let Some(ended) = not_open(&now)
+            && !reviews.iter().all(|r| now.reviews.contains(r))
+        {
+            self.forget_votes(&now).await?;
+            return Err(ended);
+        }
         self.audit(
             &actor.id,
             "admin.approve",
@@ -775,10 +817,13 @@ impl Engine {
     /// Read a pull request record.
     pub async fn get_change(&self, actor: &Actor, pr: &str) -> Result<PrRecord> {
         actor.require(Scope::Read)?;
-        self.store
+        let mut record = self
+            .store
             .get_pr(pr)
             .await?
-            .ok_or_else(|| Error::not_found(format!("pull request {pr}")))
+            .ok_or_else(|| Error::not_found(format!("pull request {pr}")))?;
+        add_votes(&mut record, &self.votes().await?);
+        Ok(record)
     }
 
     /// Read the audit log.

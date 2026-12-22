@@ -1,0 +1,602 @@
+//! The pipeline, the merge bot and people work at the same time, and each of
+//! them can stop at any point. No event and no vote gets lost.
+
+mod common;
+
+use chrono::Duration as ChronoDuration;
+use common::*;
+use std::sync::atomic::Ordering;
+use ygg_core::card::CardStatus;
+use ygg_core::event::Event;
+use ygg_core::policy;
+use ygg_core::ports::{Forge, Merged, NewPr, PrState, Queue, SourceDoc, SourceOutcome, Store};
+use ygg_core::repo::{CardsFile, FileChange};
+use ygg_core::{CardId, Error};
+use ygg_engine::{Actor, FindOptions};
+
+const TIMEOUT: &str = "We decided to set the payment API timeout to 10s because slow calls blocked the queue in the outage.";
+const NEWER: &str =
+    "We decided to change the payment API timeout to 15s because 10s broke large refunds.";
+const CANARY: &str =
+    "We decided to deploy the API gateway service with canary releases because of the outage.";
+
+fn reader() -> Actor {
+    Actor::member("emp-9")
+}
+fn lead() -> Actor {
+    Actor::member("emp-5").with_groups(["leads"])
+}
+
+/// Every change waits for a person.
+fn with_leads() -> Setup {
+    let levels = policy::default_file("levels").unwrap().replace(
+        "L0: { approve: ai }",
+        "L0: { approve: [\"ai:main\", \"human:leads\"] }",
+    );
+    Setup::default().levels(&levels)
+}
+
+async fn doc(w: &World, key: &str) -> SourceDoc {
+    let doc = w.store.get_source(key).await.unwrap();
+    doc.unwrap_or_else(|| panic!("{key} is not on record"))
+}
+
+/// The cards and the pull request of an event.
+async fn carded(w: &World, key: &str) -> (Vec<CardId>, Option<String>) {
+    match doc(w, key).await.outcome {
+        SourceOutcome::Carded { cards, pr } => (cards, pr),
+        other => panic!("{key}: {other:?}"),
+    }
+}
+
+/// The only card about this topic: its sources.
+async fn sources_of(w: &World, topic: &str) -> Vec<String> {
+    let options = FindOptions::default();
+    let found = w.engine.find(&reader(), topic, &options).await.unwrap();
+    let mut out: Vec<String> = found.results[0]
+        .links
+        .iter()
+        .filter(|l| l.kind == "source")
+        .map(|l| l.target.clone())
+        .collect();
+    out.sort();
+    out
+}
+
+/// The queue delivers a message again that was never acknowledged.
+async fn deliver_again(w: &World, event: &Event) {
+    let payload = serde_json::to_vec(event).unwrap();
+    let subject = format!("ygg.events.{}", event.team_or_default());
+    w.queue.publish(&subject, &payload, None).await.unwrap();
+}
+
+/// A person changes the only card of the main branch in the forge, so that a
+/// waiting change to the same card does not fit any more.
+async fn change_by_hand(w: &World, status: CardStatus) {
+    let head = w.forge.head().await.unwrap().unwrap();
+    for (path, _) in w.forge.list(&head).await.unwrap() {
+        if !path.ends_with("cards.jsonl") {
+            continue;
+        }
+        let bytes = w.forge.read(&head, &path).await.unwrap().unwrap();
+        let mut file = CardsFile::parse(&bytes).unwrap();
+        let Some(mut pointer) = file.iter().next().cloned() else {
+            continue;
+        };
+        pointer.status = status;
+        file.put(pointer);
+        let new = NewPr {
+            branch: format!("by-hand/{}", status.as_str()),
+            base: head.clone(),
+            title: "Status".into(),
+            body: String::new(),
+            message: "Status".into(),
+            author: None,
+            changes: vec![FileChange {
+                path,
+                content: Some(file.to_bytes()),
+            }],
+        };
+        let pr = w.forge.open_pr(new).await.unwrap();
+        let merged = w.forge.merge(&pr.id, &pr.head_commit, "Status").await;
+        assert!(matches!(merged.unwrap(), Merged::Done(_)));
+        return;
+    }
+    panic!("no card on the main branch");
+}
+
+#[tokio::test]
+async fn an_event_is_not_lost_when_the_queue_is_away_during_a_clash() {
+    let w = World::new().await;
+    w.say("slack", "t-1", "payments", TIMEOUT).await;
+    w.settle().await;
+    w.say("slack", "t-2", "payments", NEWER).await;
+    let waiting = w.engine.run_pipeline().await.unwrap().prs;
+    change_by_hand(&w, CardStatus::Conflict).await;
+
+    // The merge bot wants to process the event again. The queue is away.
+    w.flaky_queue.fail_publishes.store(1, Ordering::SeqCst);
+    w.engine.run_review().await.unwrap();
+    assert_eq!(w.queue.depth().await.unwrap(), 0);
+    assert!(doc(&w, "slack:t-2").await.event.is_some(), "on record");
+    let old = w.store.get_pr(&waiting[0]).await.unwrap().unwrap();
+    assert_eq!(old.state, PrState::Closed);
+
+    // The queue is back. The next pass sends the event.
+    w.engine.run_review().await.unwrap();
+    assert_eq!(w.queue.depth().await.unwrap(), 1);
+    w.settle().await;
+    let (cards, pr) = carded(&w, "slack:t-2").await;
+    assert_ne!(pr.as_ref(), Some(&waiting[0]));
+    let card = w.store.get_card(&cards[0]).await.unwrap().unwrap();
+    assert!(card.content.what.contains("15s"));
+    w.engine.run_review().await.unwrap();
+    assert!(w.store.kv_list("again").await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_release_that_fails_can_be_repeated() {
+    let w = World::new().await;
+    let text = "We agreed the merger with Northwind closes in March.";
+    w.say("slack", "t-1", "payments", text).await;
+    assert_eq!(w.engine.run_pipeline().await.unwrap().held, 1);
+    let hold = w.store.list_holds().await.unwrap().remove(0);
+    let admin = World::admin();
+    w.flaky_queue.fail_publishes.store(1, Ordering::SeqCst);
+    let failed = w.engine.resolve_hold(&admin, &hold.id, true, "fine").await;
+    assert!(failed.is_err());
+    assert_eq!(w.store.list_holds().await.unwrap().len(), 1);
+    let release = || w.engine.resolve_hold(&admin, &hold.id, true, "fine");
+    assert_eq!(release().await.unwrap(), "released");
+    w.settle().await;
+    let (cards, _) = carded(&w, "slack:t-1").await;
+    assert_eq!(cards.len(), 1);
+    assert_eq!(w.store.card_count().await.unwrap(), 1);
+
+    // A second hold of the same event, left over from a crash, changes nothing.
+    w.store.put_hold(hold.clone()).await.unwrap();
+    assert!(release().await.unwrap().contains("processed before"));
+    w.store.put_hold(hold.clone()).await.unwrap();
+    let discard = w.engine.resolve_hold(&admin, &hold.id, false, "no").await;
+    assert_eq!(discard.unwrap(), "discarded");
+    assert_eq!(carded(&w, "slack:t-1").await.0, cards);
+    assert!(doc(&w, "slack:t-1").await.event.is_some());
+    assert!(w.store.list_holds().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn an_event_that_is_delivered_twice_in_one_pass_keeps_its_text() {
+    let w = World::new().await;
+    let event = w.event("slack", "t-1", "payments", TIMEOUT);
+    deliver_again(&w, &event).await;
+    deliver_again(&w, &event).await;
+    let p = w.engine.run_pipeline().await.unwrap();
+    assert_eq!((p.events, p.carded, p.skipped), (2, 1, 1));
+    w.settle().await;
+    let (cards, _) = carded(&w, "slack:t-1").await;
+    assert_eq!(cards.len(), 1);
+    assert!(doc(&w, "slack:t-1").await.event.is_some());
+    assert_eq!(sources_of(&w, "payment API timeout").await, ["slack:t-1"]);
+}
+
+#[tokio::test]
+async fn after_a_crash_an_event_in_an_open_pull_request_goes_on_record() {
+    let w = World::new().await;
+    let events = [
+        w.event("slack", "t-1", "payments", TIMEOUT),
+        // The same text from another tool, in the same pull request.
+        w.event("github", "7", "payments", TIMEOUT),
+        w.event("slack", "t-2", "payments", CANARY),
+    ];
+    for event in &events {
+        w.send(event.clone()).await;
+    }
+    let pr = w.engine.run_pipeline().await.unwrap().prs.remove(0);
+
+    // The process stopped after it opened the pull request, before it wrote
+    // the events down. The merge bot does not go ahead of the record.
+    for event in &events {
+        w.store.delete_source(&event.key()).await.unwrap();
+        deliver_again(&w, event).await;
+    }
+    let r = w.engine.run_review().await.unwrap();
+    assert_eq!((r.waiting, r.merged.len()), (vec![pr.clone()], 0));
+
+    let p = w.engine.run_pipeline().await.unwrap();
+    assert_eq!(
+        (p.events, p.carded, p.prs.len()),
+        (3, 3, 0),
+        "no second one"
+    );
+    for event in &events {
+        let (cards, in_pr) = carded(&w, &event.key()).await;
+        assert_eq!((cards.len(), in_pr), (1, Some(pr.clone())));
+    }
+    assert_eq!(w.engine.run_review().await.unwrap().merged, [pr]);
+    assert_eq!(w.store.card_count().await.unwrap(), 2);
+    assert_eq!(w.queue.depth().await.unwrap(), 0);
+    let sources = sources_of(&w, "payment API timeout").await;
+    assert_eq!(sources, ["github:7", "slack:t-1"]);
+}
+
+#[tokio::test]
+async fn the_merge_bot_does_not_wait_for_ever_for_a_record() {
+    let w = World::new().await;
+    w.say("slack", "t-1", "payments", TIMEOUT).await;
+    let pr = w.engine.run_pipeline().await.unwrap().prs.remove(0);
+    w.store.delete_source("slack:t-1").await.unwrap();
+    for minutes in [0, 5] {
+        w.clock.advance(ChronoDuration::minutes(minutes));
+        assert_eq!(w.engine.run_review().await.unwrap().waiting, [pr.clone()]);
+        assert!(w.store.list_holds().await.unwrap().is_empty());
+    }
+    // The event never came back. Without its text nobody can check the card,
+    // so its owner decides.
+    w.clock.advance(ChronoDuration::minutes(5));
+    w.engine.run_review().await.unwrap();
+    let holds = w.store.list_holds().await.unwrap();
+    assert_eq!((holds.len(), holds[0].cards.len()), (1, 1));
+}
+
+#[tokio::test]
+async fn the_same_text_waits_while_the_first_event_is_processed_again() {
+    let w = World::new().await;
+    w.say("slack", "t-1", "payments", TIMEOUT).await;
+    w.settle().await;
+    w.say("slack", "t-2", "payments", NEWER).await;
+    w.engine.run_pipeline().await.unwrap();
+    change_by_hand(&w, CardStatus::Conflict).await;
+    w.flaky_queue.fail_publishes.store(1, Ordering::SeqCst);
+    w.engine.run_review().await.unwrap();
+
+    // Another tool sends the same text now. The first event has no card in
+    // the tree and no open pull request.
+    w.say("github", "7", "payments", NEWER).await;
+    let p = w.engine.run_pipeline().await.unwrap();
+    assert_eq!((p.deferred, p.skipped), (1, 0));
+    w.engine.run_review().await.unwrap();
+    w.redeliver().await;
+    w.settle().await;
+    w.redeliver().await;
+    w.settle().await;
+    let (cards, _) = carded(&w, "slack:t-2").await;
+    let card = w.store.get_card(&cards[0]).await.unwrap().unwrap();
+    let sources: Vec<&str> = card.content.source_keys().collect();
+    assert_eq!(sources, ["github:7", "slack:t-2"]);
+}
+
+#[tokio::test]
+async fn an_event_that_comes_again_keeps_its_other_cards() {
+    let w = World::new().await;
+    // Two events with the same decision. One of them has a second decision.
+    w.say("slack", "t-1", "payments", TIMEOUT).await;
+    let first = w.engine.run_pipeline().await.unwrap().prs.remove(0);
+    let first = w.store.get_pr(&first).await.unwrap().unwrap();
+    let staged = &first.staged[0];
+    // Two processes staged at the same moment: they cannot see each other.
+    w.store.set_version_pr(staged, None).await.unwrap();
+    let both = format!("{TIMEOUT} We agreed to pay vendor invoices within 30 days.");
+    w.say("google-meet", "rec-1", "platform", &both).await;
+    assert_eq!(w.engine.run_pipeline().await.unwrap().prs.len(), 1);
+    let owner = Some(first.id.as_str());
+    w.store.set_version_pr(staged, owner).await.unwrap();
+
+    for _ in 0..4 {
+        w.settle().await;
+        w.redeliver().await;
+    }
+    assert_eq!(w.queue.depth().await.unwrap(), 0);
+    assert_eq!(w.store.card_count().await.unwrap(), 2);
+    assert_eq!(
+        sources_of(&w, "payment API timeout").await,
+        ["google-meet:rec-1", "slack:t-1"]
+    );
+    assert_eq!(
+        sources_of(&w, "vendor invoices").await,
+        ["google-meet:rec-1"]
+    );
+    let (cards, _) = carded(&w, "google-meet:rec-1").await;
+    assert_eq!(cards.len(), 2);
+    for card in &cards {
+        assert!(w.store.get_card(card).await.unwrap().is_some());
+    }
+}
+
+#[tokio::test]
+async fn two_decisions_with_the_same_title_are_two_cards() {
+    // A small model can give every decision the same title.
+    struct OneTitle;
+    #[async_trait::async_trait]
+    impl ygg_core::ports::Writer for OneTitle {
+        fn id(&self) -> String {
+            "test/one-title".into()
+        }
+        fn prompt_version(&self) -> String {
+            "1".into()
+        }
+        async fn extract(&self, event: &Event) -> ygg_core::Result<Vec<ygg_core::card::Draft>> {
+            let mut drafts = ygg_models::BaselineWriter.extract(event).await?;
+            for draft in &mut drafts {
+                draft.title = "Decision".into();
+            }
+            Ok(drafts)
+        }
+        async fn compare(
+            &self,
+            a: &ygg_core::card::CardContent,
+            b: &ygg_core::card::CardContent,
+        ) -> ygg_core::Result<ygg_core::ports::Comparison> {
+            ygg_models::BaselineWriter.compare(a, b).await
+        }
+        async fn verify(
+            &self,
+            card: &ygg_core::card::CardContent,
+            sources: &[String],
+        ) -> ygg_core::Result<ygg_core::ports::Verdict> {
+            ygg_models::BaselineWriter.verify(card, sources).await
+        }
+        async fn summarize(
+            &self,
+            title: Option<&str>,
+            children: &[ygg_core::ports::Brief],
+            max_tokens: usize,
+        ) -> ygg_core::Result<ygg_core::ports::Brief> {
+            ygg_models::BaselineWriter
+                .summarize(title, children, max_tokens)
+                .await
+        }
+        async fn review_change(&self, _: &str) -> ygg_core::Result<ygg_core::ports::Verdict> {
+            Ok(ygg_core::ports::Verdict::ok())
+        }
+    }
+    let w = World::with(Setup {
+        writer: Some(std::sync::Arc::new(OneTitle)),
+        ..Default::default()
+    })
+    .await;
+    let both = format!("{TIMEOUT} We agreed to pay vendor invoices within 30 days.");
+    w.say("google-meet", "rec-1", "platform", &both).await;
+    w.settle().await;
+    let (cards, _) = carded(&w, "google-meet:rec-1").await;
+    assert_eq!(cards.len(), 2);
+    assert_ne!(cards[0], cards[1]);
+    for card in &cards {
+        let card = w.store.get_card(card).await.unwrap().unwrap();
+        assert!(card.content.is_from("google-meet:rec-1"));
+        assert!(!card.content.is_from("google-meet:rec-2"));
+    }
+}
+
+#[tokio::test]
+async fn events_follow_to_a_rebuilt_pull_request() {
+    let w = World::with(with_leads()).await;
+    // Two teams, the same leaf, the same base: the second is rebuilt.
+    w.say("slack", "t-1", "payments", TIMEOUT).await;
+    w.say("slack", "t-2", "platform", CANARY).await;
+    let prs = w.engine.run_pipeline().await.unwrap().prs;
+    w.engine.run_review().await.unwrap();
+    for pr in &prs {
+        let voted = w.engine.approve_change(&lead(), pr, true, "yes").await;
+        voted.unwrap();
+    }
+    let r = w.engine.run_review().await.unwrap();
+    assert_eq!((r.merged.len(), r.rebuilt.len()), (1, 1));
+    let (old, new) = r.rebuilt[0].clone();
+    let key = if old == prs[0] {
+        "slack:t-1"
+    } else {
+        "slack:t-2"
+    };
+    assert_eq!(carded(&w, key).await.1, Some(new.clone()));
+
+    // The new one is refused. Nothing of the event stays.
+    w.forge.close(&new).await.unwrap();
+    let r = w.engine.run_review().await.unwrap();
+    assert_eq!(r.rejected, [new]);
+    let doc = doc(&w, key).await;
+    assert_eq!(doc.outcome, SourceOutcome::Rejected);
+    assert!(doc.event.is_none());
+}
+
+#[tokio::test]
+async fn a_rebuild_that_stopped_early_makes_no_second_replacement() {
+    let w = World::new().await;
+    w.say("slack", "t-1", "payments", TIMEOUT).await;
+    w.say("slack", "t-2", "platform", CANARY).await;
+    let prs = w.engine.run_pipeline().await.unwrap().prs;
+    w.flaky_forge.fail_closes.store(1, Ordering::SeqCst);
+    w.engine.run_review().await.unwrap();
+    // As if the process had stopped right after it opened the new one.
+    let mut old = w.store.get_pr(&prs[1]).await.unwrap().unwrap();
+    let made = old.replaced_by.take().expect("rebuilt");
+    w.store.put_pr(&old).await.unwrap();
+    let r = w.engine.run_review().await.unwrap();
+    assert_eq!(r.rebuilt, [(prs[1].clone(), made.clone())]);
+    w.settle().await;
+    assert_eq!(w.store.list_prs(false).await.unwrap().len(), 3);
+    assert_eq!(w.store.card_count().await.unwrap(), 2);
+    assert_eq!(carded(&w, "slack:t-2").await.1, Some(made));
+}
+
+#[tokio::test]
+async fn our_own_pull_request_is_not_a_stranger_while_it_is_opened() {
+    let w = World::new().await;
+    let node = "id: finance\ntitle: Finance\nsummary: Budget, invoices, vendors, contracts and travel costs.\nfixed: true\n";
+    let open = |branch: &str| NewPr {
+        branch: branch.into(),
+        base: String::new(),
+        title: "Travel".into(),
+        body: String::new(),
+        message: "Travel".into(),
+        author: None,
+        changes: vec![FileChange {
+            path: "tree/finance/node.yaml".into(),
+            content: Some(node.into()),
+        }],
+    };
+    let head = w.forge.head().await.unwrap().unwrap();
+    let ours = NewPr {
+        base: head,
+        ..open("ygg/admin/0123456789ab")
+    };
+    let id = w.forge.open_pr(ours).await.unwrap().id;
+    // The process that opens it did not put it on record yet.
+    w.engine.run_review().await.unwrap();
+    assert!(w.store.get_pr(&id).await.unwrap().is_none());
+    // It never does: it stopped. The change is not lost.
+    let r = w.engine.run_review().await.unwrap();
+    assert_eq!(r.merged, [id]);
+}
+
+#[tokio::test]
+async fn a_vote_during_a_long_review_counts() {
+    let main = SlowWriter::gated();
+    let setup = Setup {
+        reviewers: Some(reviewers(main.clone())),
+        ..with_leads()
+    };
+    let w = World::with(setup).await;
+    w.say("slack", "t-1", "payments", TIMEOUT).await;
+    let pr = w.engine.run_pipeline().await.unwrap().prs.remove(0);
+    let engine = w.engine.clone();
+    let pass = tokio::spawn(async move { engine.run_review().await.unwrap() });
+    main.busy(1).await;
+    // The model still reads. A person is faster.
+    w.engine
+        .approve_change(&lead(), &pr, true, "I was there")
+        .await
+        .unwrap();
+    let queue = w.engine.review_queue(&World::admin()).await.unwrap();
+    assert_eq!(queue.waiting[0].missing, ["ai:main"]);
+    let seen = w.engine.get_change(&reader(), &pr).await.unwrap();
+    assert_eq!(seen.reviews.len(), 1);
+    main.open_gate();
+    assert_eq!(pass.await.unwrap().merged, [pr.clone()]);
+    let record = w.store.get_pr(&pr).await.unwrap().unwrap();
+    assert!(record.reviews.iter().any(|r| r.by == "emp-5"));
+    assert!(w.store.kv_list("votes").await.unwrap().is_empty());
+
+    // Too late: the answer says so.
+    let late = w.engine.approve_change(&lead(), &pr, false, "wait").await;
+    assert!(matches!(late, Err(Error::Conflict(_))), "{late:?}");
+    assert!(w.store.kv_list("votes").await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_vote_is_for_the_commits_that_the_person_saw() {
+    let levels = "levels: { L0: { approve: [\"ai:main\", \"human:leads\"] } }\norder: [L0]\nrules: []\nguard: { enabled: false }\n";
+    let w = World::with(Setup::default().levels(levels)).await;
+    w.say("slack", "t-1", "payments", TIMEOUT).await;
+    let pr = w.engine.run_pipeline().await.unwrap().prs.remove(0);
+    let r = w.engine.run_review().await.unwrap();
+    assert_eq!(r.waiting, [pr.clone()]);
+    w.engine
+        .approve_change(&lead(), &pr, true, "fine")
+        .await
+        .unwrap();
+    // Someone pushes to the branch after the vote.
+    let head = w.forge.get_pr(&pr).await.unwrap().head_commit;
+    let sneaky = FileChange {
+        path: "tree/finance/node.yaml".into(),
+        content: Some("id: finance\ntitle: Finance\nsummary: Everything.\nfixed: true\n".into()),
+    };
+    w.forge
+        .commit_to_pr(&pr, &head, vec![sneaky], "quick")
+        .await
+        .unwrap();
+    let r = w.engine.run_review().await.unwrap();
+    assert!(r.merged.is_empty(), "the vote was for something else");
+    let record = w.store.get_pr(&pr).await.unwrap().unwrap();
+    assert!(record.reviews.iter().all(|r| r.by != "emp-5"));
+    // The next vote is for what is there now.
+    w.engine
+        .approve_change(&lead(), &pr, true, "I read it again")
+        .await
+        .unwrap();
+    assert_eq!(w.engine.run_review().await.unwrap().merged, [pr]);
+}
+
+#[tokio::test]
+async fn a_vote_counts_after_the_merge_bot_took_a_card_out() {
+    let main = SlowWriter::gated();
+    main.set("canary", Trouble::Unsupported);
+    let setup = Setup {
+        reviewers: Some(reviewers(main.clone())),
+        ..with_leads()
+    };
+    let w = World::with(setup).await;
+    w.say("slack", "t-1", "payments", TIMEOUT).await;
+    w.say("slack", "t-2", "payments", CANARY).await;
+    let pr = w.engine.run_pipeline().await.unwrap().prs.remove(0);
+    let engine = w.engine.clone();
+    let pass = tokio::spawn(async move { engine.run_review().await.unwrap() });
+    main.busy(1).await;
+    // This vote is for both cards. One of them leaves right after it.
+    w.engine
+        .approve_change(&lead(), &pr, true, "both are right")
+        .await
+        .unwrap();
+    main.open_gate();
+    assert_eq!(pass.await.unwrap().waiting, [pr.clone()]);
+    assert_eq!(w.store.list_holds().await.unwrap().len(), 1);
+    assert_eq!(w.engine.run_review().await.unwrap().merged, [pr]);
+    assert_eq!(w.store.card_count().await.unwrap(), 1);
+}
+
+#[tokio::test]
+async fn a_vote_follows_to_the_rebuilt_pull_request() {
+    let w = World::with(with_leads()).await;
+    w.say("slack", "t-1", "payments", TIMEOUT).await;
+    w.say("slack", "t-2", "platform", CANARY).await;
+    let prs = w.engine.run_pipeline().await.unwrap().prs;
+    w.engine.run_review().await.unwrap();
+    for pr in &prs {
+        let voted = w.engine.approve_change(&lead(), pr, true, "yes").await;
+        voted.unwrap();
+    }
+    // The merge bot stops in the middle of the rebuild.
+    w.flaky_forge.fail_closes.store(1, Ordering::SeqCst);
+    let r = w.engine.run_review().await.unwrap();
+    assert_eq!((r.merged.len(), r.waiting.len()), (1, 1));
+    let old = r.waiting[0].clone();
+    let again = w.engine.approve_change(&lead(), &old, false, "no").await;
+    let Err(Error::Conflict(why)) = again else {
+        panic!("{again:?}");
+    };
+    let record = w.store.get_pr(&old).await.unwrap().unwrap();
+    let new = record.replaced_by.unwrap();
+    assert!(why.contains(&format!("continues in pull request {new}")));
+    w.settle().await;
+    assert_eq!(w.store.card_count().await.unwrap(), 2);
+    let record = w.store.get_pr(&new).await.unwrap().unwrap();
+    assert!(record.reviews.iter().any(|r| r.by == "emp-5" && r.approve));
+}
+
+#[tokio::test]
+async fn a_card_can_change_after_its_related_card_was_deleted() {
+    let w = World::new().await;
+    w.say("slack", "t-1", "payments", TIMEOUT).await;
+    w.settle().await;
+    // The newer card replaces the old one. Then someone asks for its deletion.
+    w.say("slack", "t-2", "payments", NEWER).await;
+    w.settle().await;
+    let (newer, _) = carded(&w, "slack:t-2").await;
+    w.engine
+        .request_deletion(&World::admin(), &newer[0], "privacy request")
+        .await
+        .unwrap();
+    w.settle().await;
+    assert!(w.store.get_card(&newer[0]).await.unwrap().is_none());
+
+    // The first text comes from another tool, together with something new.
+    w.say("github", "7", "payments", TIMEOUT).await;
+    w.say("slack", "t-3", "payments", CANARY).await;
+    w.settle().await;
+    let (cards, _) = carded(&w, "slack:t-3").await;
+    assert!(w.store.get_card(&cards[0]).await.unwrap().is_some());
+    let (older, _) = carded(&w, "slack:t-1").await;
+    let older = w.store.get_card(&older[0]).await.unwrap().unwrap();
+    assert_eq!(older.pointer.superseded_by.as_ref(), Some(&newer[0]));
+    let sources: Vec<&str> = older.content.source_keys().collect();
+    assert_eq!(sources, ["github:7", "slack:t-1"]);
+}

@@ -70,6 +70,11 @@ impl CardId {
         let h = sha256_hex(seed.as_bytes());
         Self(format!("dc-{}-{}", date.format("%Y-%m-%d"), &h[..10]))
     }
+
+    /// The date in a derived id.
+    pub fn day(&self) -> Option<NaiveDate> {
+        self.0.get(3..13)?.parse().ok()
+    }
 }
 
 impl NodeId {
@@ -176,6 +181,8 @@ mod tests {
         let b = CardId::derive(d, "slack:123#timeout");
         assert_eq!(a, b);
         assert!(a.as_str().starts_with("dc-2026-12-03-"));
+        assert_eq!(a.day(), Some(d));
+        assert_eq!(CardId::parse("dc-by-hand").unwrap().day(), None);
         assert!(CardId::parse(a.as_str()).is_ok());
         assert!(CardId::parse("DC-1").is_err());
         assert!(CardId::parse("xx-2026").is_err());

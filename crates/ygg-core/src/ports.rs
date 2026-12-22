@@ -461,6 +461,10 @@ pub struct PrRecord {
     /// The newest commit of the branch that the reviews are for.
     #[serde(default)]
     pub head: String,
+    /// Older heads, where the merge bot itself took something out since. A
+    /// vote for one of them still counts: the change only got smaller.
+    #[serde(default)]
+    pub earlier_heads: Vec<String>,
     /// Marks, for example `unverified` for cards that an owner released by hand.
     #[serde(default)]
     pub flags: std::collections::BTreeSet<String>,

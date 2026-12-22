@@ -14,9 +14,7 @@ use ygg_core::card::{CardRecord, CardStatus};
 use ygg_core::ids::{NodeId, sha256_hex};
 use ygg_core::math::{cosine, split_groups};
 use ygg_core::policy::AutoF32;
-use ygg_core::ports::{
-    Brief, Notice, PrKind, PrRecord, PrState, Relation, SearchScope, SourceDoc, SourceOutcome,
-};
+use ygg_core::ports::{Brief, Notice, PrKind, PrRecord, PrState, Relation, SearchScope};
 use ygg_core::repo::{CardsFile, Op};
 use ygg_core::text::truncate_chars;
 use ygg_core::tree::{NodeMeta, cards_file};
@@ -269,16 +267,7 @@ impl Engine {
             }
             self.store.remove_hold(&hold.id).await?;
             if let Some(event) = &hold.event {
-                self.store
-                    .put_source(SourceDoc {
-                        key: event.key(),
-                        content_hash: event.content_hash(),
-                        event: None,
-                        outcome: SourceOutcome::Dropped {
-                            reason: "the hold ran out without a decision".into(),
-                        },
-                        at: self.now(),
-                    })
+                self.drop_held(event, "the hold ran out without a decision")
                     .await?;
             }
             self.audit(

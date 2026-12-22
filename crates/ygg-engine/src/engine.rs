@@ -7,7 +7,7 @@ use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::AtomicI64;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use ygg_core::card::{CardStatus, Pointer};
 use ygg_core::ids::{CardId, NodeId};
@@ -118,6 +118,12 @@ pub struct Engine {
     /// When an event last went through the pipeline of this process, in
     /// milliseconds since 1970. 0: not yet.
     pub(crate) last_event_ok: AtomicI64,
+    /// Pull requests with a branch name of ours that were not on record in
+    /// the last pass of the merge bot.
+    pub(crate) unknown: Mutex<BTreeSet<String>>,
+    /// Pull requests with events that are not on record yet, and since when
+    /// the merge bot of this process waits for them.
+    pub(crate) recording: Mutex<BTreeMap<String, DateTime<Utc>>>,
 }
 
 /// Key-value namespaces in the store.
@@ -138,6 +144,8 @@ pub(crate) mod ns {
     pub const INJECTION: &str = "injection";
     pub const FAILURES: &str = "failures";
     pub const ASKED: &str = "asked";
+    pub const AGAIN: &str = "again";
+    pub const VOTES: &str = "votes";
 }
 
 /// The default top level of a new tree. Organizations replace it.
@@ -213,6 +221,8 @@ impl Engine {
                 head: String::new(),
             })),
             last_event_ok: AtomicI64::new(0),
+            unknown: Mutex::default(),
+            recording: Mutex::default(),
         }
     }
 

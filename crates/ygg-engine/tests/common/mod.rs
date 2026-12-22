@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use ygg_core::Result;
+use tokio::sync::Semaphore;
 use ygg_core::card::{CardContent, Draft};
 use ygg_core::event::{Event, EventKind, Hints};
 use ygg_core::ids::NodeId;
@@ -19,6 +19,7 @@ use ygg_core::ports::{
 };
 use ygg_core::repo::FileChange;
 use ygg_core::tree::NodeMeta;
+use ygg_core::{Error, Result};
 use ygg_engine::{Actor, Engine, Models, PipelineReport, ReviewReport, Reviewer};
 use ygg_forge::LocalForge;
 use ygg_models::{BaselineDecider, BaselineWriter, HashEmbedder};
@@ -209,15 +210,21 @@ impl Decider for MarkerDecider {
     }
 }
 
-/// A queue whose next acknowledgements fail, as after a lost connection.
+/// A queue with calls that fail, as after a lost connection.
 pub struct FlakyQueue {
     pub inner: Arc<EmbeddedQueue>,
+    /// Lose the next acknowledgements.
     pub fail_acks: AtomicUsize,
+    /// Refuse the next messages.
+    pub fail_publishes: AtomicUsize,
 }
 
 #[async_trait]
 impl Queue for FlakyQueue {
     async fn publish(&self, subject: &str, payload: &[u8], dedup_id: Option<&str>) -> Result<()> {
+        if take(&self.fail_publishes) {
+            return Err(Error::external("the queue is away"));
+        }
         self.inner.publish(subject, payload, dedup_id).await
     }
     async fn pull(&self, max: usize, wait: Duration) -> Result<Vec<Delivery>> {
@@ -225,7 +232,7 @@ impl Queue for FlakyQueue {
     }
     async fn ack(&self, delivery: &Delivery) -> Result<()> {
         if take(&self.fail_acks) {
-            return Err(ygg_core::Error::external("connection lost"));
+            return Err(Error::external("connection lost"));
         }
         self.inner.ack(delivery).await
     }
@@ -276,7 +283,7 @@ fn take(counter: &AtomicUsize) -> bool {
 impl Forge for FlakyForge {
     async fn head(&self) -> Result<Option<String>> {
         if self.down.load(Ordering::SeqCst) {
-            return Err(ygg_core::Error::external("the forge does not answer"));
+            return Err(Error::external("the forge does not answer"));
         }
         self.inner.head().await
     }
@@ -291,11 +298,11 @@ impl Forge for FlakyForge {
     }
     async fn open_pr(&self, new: NewPr) -> Result<PrInfo> {
         if take(&self.fail_opens) {
-            return Err(ygg_core::Error::external("the forge is busy"));
+            return Err(Error::external("the forge is busy"));
         }
         let info = self.inner.open_pr(new).await?;
         if take(&self.lose_open_answers) {
-            return Err(ygg_core::Error::external("the answer was lost"));
+            return Err(Error::external("the answer was lost"));
         }
         Ok(info)
     }
@@ -336,11 +343,11 @@ impl Forge for FlakyForge {
     }
     async fn close(&self, id: &str) -> Result<()> {
         if take(&self.fail_closes) {
-            return Err(ygg_core::Error::external("the forge is away"));
+            return Err(Error::external("the forge is away"));
         }
         self.inner.close(id).await?;
         if take(&self.lose_close_answers) {
-            return Err(ygg_core::Error::external("the answer was lost"));
+            return Err(Error::external("the answer was lost"));
         }
         Ok(())
     }
@@ -476,6 +483,7 @@ impl World {
         let flaky_queue = Arc::new(FlakyQueue {
             inner: queue.clone(),
             fail_acks: AtomicUsize::new(0),
+            fail_publishes: AtomicUsize::new(0),
         });
         let flaky_forge = Arc::new(FlakyForge {
             inner: forge.clone(),
@@ -604,4 +612,142 @@ impl World {
     pub fn admin() -> Actor {
         Actor::system("admin-agent")
     }
+}
+
+#[derive(Clone, Copy)]
+pub enum Trouble {
+    Down,
+    Invalid,
+    Panic,
+    /// The sources do not support the card.
+    Unsupported,
+}
+
+/// The baseline writer, with waits and trouble that tests set.
+pub struct SlowWriter {
+    wait: Duration,
+    /// When set, each call waits for a permit.
+    pub gate: Option<Semaphore>,
+    /// Texts with this word give trouble.
+    pub trouble: Mutex<BTreeMap<&'static str, Trouble>>,
+    /// Calls in work, and the most at one time.
+    pub now: AtomicUsize,
+    pub most: AtomicUsize,
+    /// The events and the card titles that it saw.
+    pub extracts: Mutex<Vec<String>>,
+    pub verifies: Mutex<Vec<String>>,
+}
+
+impl SlowWriter {
+    pub fn new(wait_ms: u64) -> Arc<Self> {
+        Arc::new(Self::build(wait_ms, None))
+    }
+
+    /// Every call waits until the test opens the gate.
+    pub fn gated() -> Arc<Self> {
+        Arc::new(Self::build(0, Some(Semaphore::new(0))))
+    }
+
+    fn build(wait_ms: u64, gate: Option<Semaphore>) -> Self {
+        Self {
+            wait: Duration::from_millis(wait_ms),
+            gate,
+            trouble: Mutex::default(),
+            now: AtomicUsize::new(0),
+            most: AtomicUsize::new(0),
+            extracts: Mutex::default(),
+            verifies: Mutex::default(),
+        }
+    }
+
+    pub fn set(&self, word: &'static str, trouble: Trouble) {
+        self.trouble.lock().unwrap().insert(word, trouble);
+    }
+
+    pub fn open_gate(&self) {
+        self.gate.as_ref().unwrap().add_permits(1000);
+    }
+
+    /// Wait until `n` calls are in work.
+    pub async fn busy(&self, n: usize) {
+        while self.now.load(Ordering::SeqCst) < n {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    async fn work(&self, text: &str) -> Result<()> {
+        let now = self.now.fetch_add(1, Ordering::SeqCst) + 1;
+        self.most.fetch_max(now, Ordering::SeqCst);
+        tokio::time::sleep(self.wait).await;
+        if let Some(gate) = &self.gate {
+            gate.acquire().await.unwrap().forget();
+        }
+        self.now.fetch_sub(1, Ordering::SeqCst);
+        let trouble = self
+            .trouble
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(word, _)| text.contains(*word))
+            .map(|(_, t)| *t);
+        match trouble {
+            None | Some(Trouble::Unsupported) => Ok(()),
+            Some(Trouble::Down) => Err(Error::external("the model does not answer")),
+            Some(Trouble::Invalid) => Err(Error::invalid("no usable answer")),
+            Some(Trouble::Panic) => panic!("cannot work on: {text}"),
+        }
+    }
+}
+
+#[async_trait]
+impl Writer for SlowWriter {
+    fn id(&self) -> String {
+        "test/slow".into()
+    }
+    fn prompt_version(&self) -> String {
+        "test-1".into()
+    }
+    async fn extract(&self, event: &Event) -> Result<Vec<Draft>> {
+        self.extracts.lock().unwrap().push(event.key());
+        self.work(&event.content).await?;
+        BaselineWriter.extract(event).await
+    }
+    async fn compare(&self, a: &CardContent, b: &CardContent) -> Result<Comparison> {
+        BaselineWriter.compare(a, b).await
+    }
+    async fn verify(&self, card: &CardContent, sources: &[String]) -> Result<Verdict> {
+        self.verifies.lock().unwrap().push(card.title.clone());
+        let text = card.search_text();
+        self.work(&text).await?;
+        let trouble = self.trouble.lock().unwrap().clone();
+        let mut trouble = trouble.iter();
+        if trouble.any(|(word, t)| matches!(t, Trouble::Unsupported) && text.contains(word)) {
+            return Ok(Verdict {
+                ok: false,
+                issues: vec!["not in the sources".into()],
+            });
+        }
+        BaselineWriter.verify(card, sources).await
+    }
+    async fn summarize(
+        &self,
+        title: Option<&str>,
+        children: &[Brief],
+        max_tokens: usize,
+    ) -> Result<Brief> {
+        BaselineWriter.summarize(title, children, max_tokens).await
+    }
+    async fn review_change(&self, _: &str) -> Result<Verdict> {
+        Ok(Verdict::ok())
+    }
+}
+
+/// The reviewers of the default levels. This writer is the first one.
+pub fn reviewers(main: Arc<SlowWriter>) -> BTreeMap<String, Arc<dyn Writer>> {
+    let other = || Arc::new(BaselineWriter) as Arc<dyn Writer>;
+    BTreeMap::from([
+        ("main".into(), main as Arc<dyn Writer>),
+        ("judge".into(), other()),
+        ("judge-2".into(), other()),
+    ])
 }

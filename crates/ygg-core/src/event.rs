@@ -191,6 +191,14 @@ pub struct Event {
     pub submitted_by: Option<String>,
 }
 
+fn is_slug(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.')
+        })
+}
+
 impl Event {
     /// `source:id`. Unique for each item of each source system.
     pub fn key(&self) -> String {
@@ -211,23 +219,22 @@ impl Event {
             .unwrap_or("default")
     }
 
-    /// Check the event. The gateway calls this before it accepts an event.
-    pub fn validate(&self) -> Result<()> {
-        let slug = |s: &str| {
-            !s.is_empty()
-                && s.len() <= 64
-                && s.bytes().all(|b| {
-                    b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.')
-                })
-        };
-        if !slug(&self.source) {
+    /// Check the two parts of an event key.
+    pub fn validate_key(source: &str, id: &str) -> Result<()> {
+        if !is_slug(source) {
             return Err(Error::invalid(
                 "source must be a slug of a-z, 0-9, '-', '_' or '.'",
             ));
         }
-        if self.id.is_empty() || self.id.len() > 256 || self.id.chars().any(char::is_control) {
+        if id.is_empty() || id.len() > 256 || id.chars().any(char::is_control) {
             return Err(Error::invalid("id must have 1 to 256 printable characters"));
         }
+        Ok(())
+    }
+
+    /// Check the event. The gateway calls this before it accepts an event.
+    pub fn validate(&self) -> Result<()> {
+        Self::validate_key(&self.source, &self.id)?;
         if self.content.trim().is_empty() {
             return Err(Error::invalid("content is empty"));
         }
@@ -237,7 +244,7 @@ impl Event {
             )));
         }
         if let Some(team) = &self.team
-            && !slug(team)
+            && !is_slug(team)
         {
             return Err(Error::invalid(
                 "team must be a slug of a-z, 0-9, '-', '_' or '.'",
@@ -342,6 +349,10 @@ links:
         let mut e = sample();
         e.source = "Bad Source".into();
         assert!(e.validate().is_err());
+        assert!(Event::validate_key("google-meet", "rec 1").is_ok());
+        for (source, id) in [("Meet", "1"), ("", "1"), ("meet", ""), ("meet", "1\n2")] {
+            assert!(Event::validate_key(source, id).is_err());
+        }
         let mut e = sample();
         e.content = "  ".into();
         assert!(e.validate().is_err());

@@ -514,6 +514,7 @@ async fn pull_requests(s: &dyn Store) {
         replaced_by: None,
         rebuilds: 0,
         head: "abc".into(),
+        earlier_heads: vec!["aaa".into()],
         flags: ["unverified".to_string()].into(),
     };
     s.put_pr(&r).await.unwrap();

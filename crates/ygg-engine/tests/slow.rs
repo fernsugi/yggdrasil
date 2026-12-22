@@ -2,22 +2,11 @@
 
 mod common;
 
-use async_trait::async_trait;
 use common::*;
-use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
-use tokio::sync::Semaphore;
-use ygg_core::card::{CardContent, Draft};
-use ygg_core::event::Event;
-use ygg_core::ports::{
-    AuditQuery, Brief, Comparison, HoldReason, PrState, Queue, SourceOutcome, Store, Verdict,
-    Writer,
-};
-use ygg_core::{Error, Result};
+use ygg_core::ports::{AuditQuery, HoldReason, PrState, Queue, SourceOutcome, Store};
 use ygg_engine::{Actor, Scope};
-use ygg_models::BaselineWriter;
 
 const TIMEOUT: &str = "We decided to set the payment API timeout to 10s because slow calls blocked the queue in the outage.";
 
@@ -35,130 +24,6 @@ const TOPICS: [&str; 12] = [
     "We decided to freeze travel spending until autumn because cash is short.",
     "We decided to use blue-green deploys for web servers because rollbacks hurt.",
 ];
-
-#[derive(Clone, Copy)]
-enum Trouble {
-    Down,
-    Invalid,
-    Panic,
-}
-
-/// The baseline writer, with waits and trouble that tests set.
-struct SlowWriter {
-    wait: Duration,
-    /// When set, each call waits for a permit.
-    gate: Option<Semaphore>,
-    /// Texts with this word give trouble.
-    trouble: Mutex<BTreeMap<&'static str, Trouble>>,
-    now: AtomicUsize,
-    most: AtomicUsize,
-    extracts: Mutex<Vec<String>>,
-    verifies: Mutex<Vec<String>>,
-}
-
-impl SlowWriter {
-    fn new(wait_ms: u64) -> Arc<Self> {
-        Arc::new(Self::build(wait_ms, None))
-    }
-
-    /// Every call waits until the test opens the gate.
-    fn gated() -> Arc<Self> {
-        Arc::new(Self::build(0, Some(Semaphore::new(0))))
-    }
-
-    fn build(wait_ms: u64, gate: Option<Semaphore>) -> Self {
-        Self {
-            wait: Duration::from_millis(wait_ms),
-            gate,
-            trouble: Mutex::default(),
-            now: AtomicUsize::new(0),
-            most: AtomicUsize::new(0),
-            extracts: Mutex::default(),
-            verifies: Mutex::default(),
-        }
-    }
-
-    fn set(&self, word: &'static str, trouble: Trouble) {
-        self.trouble.lock().unwrap().insert(word, trouble);
-    }
-
-    fn open_gate(&self) {
-        self.gate.as_ref().unwrap().add_permits(1000);
-    }
-
-    /// Wait until `n` calls are in work.
-    async fn busy(&self, n: usize) {
-        while self.now.load(Ordering::SeqCst) < n {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    }
-
-    async fn work(&self, text: &str) -> Result<()> {
-        let now = self.now.fetch_add(1, Ordering::SeqCst) + 1;
-        self.most.fetch_max(now, Ordering::SeqCst);
-        tokio::time::sleep(self.wait).await;
-        if let Some(gate) = &self.gate {
-            gate.acquire().await.unwrap().forget();
-        }
-        self.now.fetch_sub(1, Ordering::SeqCst);
-        let trouble = self
-            .trouble
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|(word, _)| text.contains(*word))
-            .map(|(_, t)| *t);
-        match trouble {
-            None => Ok(()),
-            Some(Trouble::Down) => Err(Error::external("the model does not answer")),
-            Some(Trouble::Invalid) => Err(Error::invalid("no usable answer")),
-            Some(Trouble::Panic) => panic!("cannot work on: {text}"),
-        }
-    }
-}
-
-#[async_trait]
-impl Writer for SlowWriter {
-    fn id(&self) -> String {
-        "test/slow".into()
-    }
-    fn prompt_version(&self) -> String {
-        "test-1".into()
-    }
-    async fn extract(&self, event: &Event) -> Result<Vec<Draft>> {
-        self.extracts.lock().unwrap().push(event.key());
-        self.work(&event.content).await?;
-        BaselineWriter.extract(event).await
-    }
-    async fn compare(&self, a: &CardContent, b: &CardContent) -> Result<Comparison> {
-        BaselineWriter.compare(a, b).await
-    }
-    async fn verify(&self, card: &CardContent, sources: &[String]) -> Result<Verdict> {
-        self.verifies.lock().unwrap().push(card.title.clone());
-        self.work(&card.search_text()).await?;
-        BaselineWriter.verify(card, sources).await
-    }
-    async fn summarize(
-        &self,
-        title: Option<&str>,
-        children: &[Brief],
-        max_tokens: usize,
-    ) -> Result<Brief> {
-        BaselineWriter.summarize(title, children, max_tokens).await
-    }
-    async fn review_change(&self, _: &str) -> Result<Verdict> {
-        Ok(Verdict::ok())
-    }
-}
-
-fn reviewers(main: Arc<SlowWriter>) -> BTreeMap<String, Arc<dyn Writer>> {
-    let other = || Arc::new(BaselineWriter) as Arc<dyn Writer>;
-    BTreeMap::from([
-        ("main".into(), main as Arc<dyn Writer>),
-        ("judge".into(), other()),
-        ("judge-2".into(), other()),
-    ])
-}
 
 async fn say_topics(w: &World, n: usize) {
     for (i, text) in TOPICS.iter().take(n).enumerate() {
