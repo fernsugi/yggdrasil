@@ -839,6 +839,22 @@ impl Engine {
         if !self.models.confidential.semantic() {
             warnings.push("the confidential filter has no real model: it uses only keywords and credential patterns".into());
         }
+        let stand_in = |id: String| id.starts_with("baseline/");
+        let mut slots: Vec<String> = Vec::new();
+        if stand_in(self.models.writer.id()) {
+            slots.push("writer".into());
+        }
+        if stand_in(self.models.embedder.id()) {
+            slots.push("embedder".into());
+        }
+        for (name, r) in &self.models.reviewers {
+            if stand_in(r.writer.id()) {
+                slots.push(format!("reviewer {name}"));
+            }
+        }
+        if !slots.is_empty() {
+            warnings.push(format!("these model slots use an offline stand-in that compares words: {}. Use real models for real work", slots.join(", ")));
+        }
         if self.models.auditor.is_none() {
             warnings.push(
                 "no auditor model is configured: the sample audit of AI merges is off".into(),

@@ -2,7 +2,9 @@
 //! It works with vLLM, the llama.cpp server, Ollama and hosted APIs that
 //! speak the same protocol.
 
-use crate::chat::{ChatModel, ChatRequest, Secret, UsageMeter, head, http_client};
+use crate::chat::{
+    ChatModel, ChatRequest, Secret, UsageMeter, http_client, post_json, server_error,
+};
 use crate::config::{JsonMode, OpenAiChatConfig, OpenAiEmbedConfig, check_base_url};
 use async_trait::async_trait;
 use serde_json::{Value, json};
@@ -98,7 +100,8 @@ impl ChatModel for OpenAiChat {
         );
         let body = self.body(request);
         let what = self.id();
-        let answer: Value = ygg_http::send_json(&what, || {
+        let texts = request.texts();
+        let answer = post_json(&what, &texts, || {
             let b = self.http.post(&url).json(&body);
             match &self.key {
                 Some(k) => b.bearer_auth(k.expose()),
@@ -133,13 +136,14 @@ impl ChatModel for OpenAiChat {
         match message["content"].as_str() {
             Some(text) => Ok(text.to_string()),
             // Some gateways send an error object with HTTP 200.
-            None => Err(Error::external(match answer["error"]["message"].as_str() {
-                Some(e) => format!("{what}: the server sent an error: {}", head(e, 300)),
-                None => format!(
-                    "{what}: the answer has no message text (finish_reason {})",
-                    choice["finish_reason"]
-                ),
-            })),
+            None if !answer["error"].is_null() => Err(Error::external(format!(
+                "{what}: the server sent an error: {}",
+                server_error(&serde_json::to_vec(&answer)?, &texts)
+            ))),
+            None => Err(Error::external(format!(
+                "{what}: the answer has no message text (finish_reason {})",
+                choice["finish_reason"]
+            ))),
         }
     }
 
@@ -192,7 +196,7 @@ impl OpenAiEmbeddings {
             body["dimensions"] = json!(self.config.dim);
         }
         let what = format!("openai-compatible/{}", self.config.model);
-        let answer: Value = ygg_http::send_json(&what, || {
+        let answer = post_json(&what, &input, || {
             let b = self.http.post(&url).json(&body);
             match &self.key {
                 Some(k) => b.bearer_auth(k.expose()),

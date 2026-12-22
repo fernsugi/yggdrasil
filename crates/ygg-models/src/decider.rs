@@ -4,7 +4,7 @@
 
 use crate::chat::{
     ChatMessage, ChatModel, ChatRequest, DATA_RULE, Secret, UsageMeter, ask_json, data_block,
-    http_client,
+    http_client, post_json,
 };
 use crate::config::{HttpDecideConfig, check_url};
 use async_trait::async_trait;
@@ -258,7 +258,7 @@ impl Decider for HttpDecider {
         let body = json!({ "state": state, "questions": questions });
         let mut problem = String::new();
         for attempt in 0..2 {
-            let answer: Value = ygg_http::send_json(&self.id, || {
+            let answer = post_json(&self.id, &[state], || {
                 let b = self.http.post(&self.config.url).json(&body);
                 match &self.key {
                     Some(k) => b.bearer_auth(k.expose()),

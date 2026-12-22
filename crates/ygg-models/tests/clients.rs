@@ -539,7 +539,7 @@ async fn two_invalid_outputs_give_an_error() {
     let w = openai_writer(&base, "");
     let e = w.review_change("x").await.unwrap_err();
     assert!(
-        matches!(&e, Error::External(m) if m.contains("invalid answer twice")),
+        matches!(&e, Error::Invalid(m) if m.contains("invalid answer twice")),
         "{e}"
     );
     assert_eq!(m.hits().len(), 2, "exactly one retry");
@@ -1028,6 +1028,39 @@ async fn no_client_follows_a_redirect() {
 }
 
 #[tokio::test]
+async fn errors_do_not_quote_a_server_that_repeats_the_request() {
+    // Some servers send the bad request back in the error.
+    let statuses = [400, 413, 422, 418];
+    let (base, _) = mock(move |n, hit| {
+        let error = json!({"type": "bad_request", "message": "bad input", "input": hit.body});
+        (statuses[n % statuses.len()], json!({"detail": [error]}))
+    })
+    .await;
+    let decider: DeciderConfig = yaml(&format!("kind: http-decide\nurl: {base}/decide"));
+    let decider = build_decider(&decider, &no_env).unwrap();
+    let writers = [openai_writer(&base, ""), anthropic_writer(&base, "")];
+    let text = "The Friday payroll is late.";
+    let question = [Question::yes_no("q", "Is it about pay?")];
+    for status in statuses {
+        for e in [
+            writers[0].review_change(text).await.unwrap_err(),
+            writers[1].review_change(text).await.unwrap_err(),
+            decider.decide(text, &question).await.unwrap_err(),
+        ] {
+            let shown = e.to_string();
+            assert!(!shown.contains("payroll"), "{e}");
+            assert!(shown.contains("so it is not shown"), "{e}");
+            // The server works, but not with this input: no use to repeat it.
+            assert_eq!(
+                e.is_retryable(),
+                shown.contains("HTTP 418"),
+                "{status}: {e}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn errors_do_not_quote_model_text() {
     // A reasoning model that gives no content: its thoughts quote the source.
     let (base, _) = mock(|n, _| {
@@ -1077,7 +1110,7 @@ async fn anthropic_schema_failure_is_sent_again_and_never_parsed() {
     );
     let e = w.review_change("x").await.unwrap_err();
     assert!(
-        matches!(&e, Error::External(m) if m.contains("schema")),
+        matches!(&e, Error::Invalid(m) if m.contains("schema")),
         "{e}"
     );
     assert_eq!(m.hits().len(), 4, "sent again once, then an error");

@@ -1,0 +1,184 @@
+# Models
+
+Yggdrasil uses several models. Each one is a slot in the config of `yggd`. You
+can change a slot without a change to the code, and mix vendors.
+
+| Slot | What it does | May run outside your organization |
+|---|---|---|
+| `confidential` | reads every new text first and says if it is confidential | **no**, always self-hosted |
+| `decider` | makes small choices: is this about work, which branch, same topic, how risky | yes |
+| `writer` | writes cards from events, compares cards, writes summaries | yes |
+| `embedder` | turns text into vectors, for the search by meaning | yes |
+| `reviewers` | check each change before the merge: `main`, `judge`, `judge-2` | yes |
+| `auditor` | checks a small sample of merged changes again | yes |
+
+## What leaves your organization
+
+1. Text that looks like a key or a password is held. No model sees it.
+2. The `confidential` model reads the text. It must run inside your organization.
+   `yggd` does not start when this slot points to a well-known hosted API.
+3. Only text that passes goes to the other models.
+
+When all slots are self-hosted, no text leaves your organization.
+
+`yggd` sends text only to the address in the config. It follows no redirects.
+Errors, logs and notices do not repeat the text, also when a model server does.
+
+## The built-in stand-ins
+
+`kind: baseline` needs no server and no key. It compares words. It does not
+understand text. Use it to try Yggdrasil, not for real work:
+
+- two cards about the same thing in other words stay two cards
+- the confidential filter only knows your keywords and patterns
+
+The tool `health` shows a warning for each slot that still is a stand-in.
+
+## Kinds of model servers
+
+| Kind | For the slots |
+|---|---|
+| `baseline` | all |
+| `openai-compatible` | all |
+| `anthropic` | `decider`, `writer`, `reviewers`, `auditor` |
+| `http-decide` | `confidential`, `decider` |
+
+Keys are never in the config. `api_key_env` is the name of an environment
+variable that holds the key.
+
+### `openai-compatible`
+
+Any server with `/chat/completions` or `/embeddings`: vLLM, llama.cpp, Ollama, a
+gateway, and most hosted APIs.
+
+| Field | Default | Meaning |
+|---|---|---|
+| `base_url` | | The API root with its version, for example `http://models.internal:8000/v1`. |
+| `model` | | The name that the server knows. |
+| `api_key_env` | no key | Name of the environment variable with the key. |
+| `json_mode` | `json_schema` | How to ask for JSON. Use `json_object` or `none` when the server does not know `json_schema`. |
+| `max_tokens` | server default | Longest answer. Some hosted models refuse this field: leave it out. |
+| `timeout_secs` | 300 | Longest wait for one answer. |
+| `self_hosted` | `false` | Your statement that this server runs inside your organization. The `confidential` slot needs `true`. |
+
+An `embedder` has these fields too:
+
+| Field | Default | Meaning |
+|---|---|---|
+| `dim` | | The vector length of the model. |
+| `batch_size` | 64 | Most texts in one call. |
+| `max_input_chars` | no limit | A longer text is cut. Set it when the model has a small input limit. |
+| `duplicate_threshold` | 0.88 | From this similarity on, two cards are compared. |
+| `relevance_floor` | 0.35 | Below this similarity, a card is not an answer. |
+| `send_dimensions` | `false` | Ask the model for shorter vectors of length `dim`. |
+| `timeout_secs` | 60 | Longest wait for one answer. |
+
+Each model spreads its similarities in another way. Measure both thresholds on
+your own cards.
+
+### `anthropic`
+
+| Field | Default | Meaning |
+|---|---|---|
+| `model` | `claude-opus-5-5` | The model id, exactly as the API lists it. |
+| `api_key_env` | `ANTHROPIC_API_KEY` | Name of the environment variable with the key. |
+| `effort` | model default | `low`, `medium`, `high`, `xhigh` or `max`. More thinking costs more time and tokens. |
+| `fallbacks` | `default` for models that support it | When the model refuses a text for safety reasons, the API asks another model in the same call. `off` turns this off. |
+| `max_tokens` | 16000 | Longest answer, with the thinking. |
+| `timeout_secs` | 600 | Longest wait for one answer. |
+| `base_url` | `https://api.anthropic.com/v1` | The API root. |
+
+### `http-decide`
+
+A small model that only chooses is faster and cheaper than a chat model, and it
+gives real probabilities. This kind talks to such a model over a small contract:
+a text and questions go in, a probability for each option comes out.
+[`ml/`](../ml/README.md) has the contract, a reference server and a template to
+train your own model.
+
+| Field | Default | Meaning |
+|---|---|---|
+| `url` | | The full address, for example `http://decider.internal:9000/decide`. |
+| `model` | the host | A name for logs. |
+| `api_key_env` | no key | Name of the environment variable with the key. |
+| `timeout_secs` | 120 | Longest wait for one answer. |
+| `self_hosted` | `false` | As above. |
+
+## Example: every model on your own machines
+
+```yaml
+models:
+  confidential:
+    kind: http-decide
+    url: http://decider.internal:9000/decide
+    self_hosted: true
+  decider:
+    kind: http-decide
+    url: http://decider.internal:9000/decide
+  writer:
+    kind: openai-compatible
+    base_url: http://models.internal:8000/v1
+    model: example-writer
+  embedder:
+    kind: openai-compatible
+    base_url: http://models.internal:8001/v1
+    model: example-embedder
+    dim: 1024
+  reviewers:
+    main:
+      vendor: team-a
+      writer: { kind: openai-compatible, base_url: "http://models.internal:8000/v1", model: example-writer }
+    judge:
+      vendor: team-b
+      writer: { kind: openai-compatible, base_url: "http://judge.internal:8000/v1", model: example-judge }
+    judge-2:
+      vendor: team-c
+      writer: { kind: openai-compatible, base_url: "http://judge2.internal:8000/v1", model: example-judge-2 }
+```
+
+`crates/yggd/config.example.yaml` has a second example with API keys, where only
+the confidential filter runs on your own machines.
+
+Check the config before you start:
+
+```bash
+yggd check --config config.yaml
+```
+
+## Reviewers
+
+The file `config/levels.yaml` says which reviewers look at a change. By default:
+
+| Level | Reviewers |
+|---|---|
+| L0, L1 | `main` |
+| L2 | `main` and `judge` |
+| L3 | `main`, `judge` and `judge-2` |
+
+Use different models, best from different vendors. A model often does not see its
+own mistakes. `health` warns when two reviewers of a level are the same model.
+
+A change cannot merge while a reviewer of its level is missing in the config.
+`health` warns about that too.
+
+## Measure before you trust
+
+`ml/eval` has starter cases in several languages and a tool that measures a
+decision model. Add cases from your own organization. The two numbers that matter
+most:
+
+- **confidential filter:** how many confidential texts does it find? A miss is
+  stored and can be read by everybody.
+- **relevance filter:** how many work texts does it keep? A miss is lost.
+
+[`ml/README.md`](../ml/README.md) has the commands and the thresholds.
+
+## Cost and speed
+
+- `health` and the address `/metrics` show the calls and tokens of each model.
+- `batch.parallel` in `config/settings.yaml` says how many texts go to the models
+  at the same time (default 8). Lower it for a small server or a low rate limit.
+- The search waits 3 seconds for a model, then it answers without it
+  (`find.model_timeout_ms`).
+- What happens when a model is slow or away:
+  [Architecture](architecture.md#when-something-does-not-work).

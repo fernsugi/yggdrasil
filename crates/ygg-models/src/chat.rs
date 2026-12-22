@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use ygg_core::ports::Usage;
 use ygg_core::{Error, Result};
+use ygg_http::{Failure, reqwest};
 
 /// Who wrote a message of a chat.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,6 +70,13 @@ pub struct ChatRequest {
     pub schema: Value,
 }
 
+impl ChatRequest {
+    /// The texts that no error may show: everything after the system prompt.
+    pub(crate) fn texts(&self) -> Vec<&str> {
+        self.messages.iter().map(|m| m.content.as_str()).collect()
+    }
+}
+
 /// A chat model that answers with JSON text.
 #[async_trait]
 pub trait ChatModel: Send + Sync {
@@ -81,7 +89,8 @@ pub trait ChatModel: Send + Sync {
 }
 
 /// Ask for JSON and check it. An invalid answer gets one retry that tells
-/// the model what was wrong; a second invalid answer is an error.
+/// the model what was wrong. After a second invalid answer the error is
+/// [`Error::Invalid`]: the server works, but not with this input.
 ///
 /// The text that `check` gives goes to the model as an instruction and into
 /// errors and logs. So it names the place of a problem and never quotes the
@@ -113,28 +122,109 @@ pub(crate) async fn ask_json<T>(
             }
         }
     }
-    Err(Error::external(format!(
+    Err(Error::invalid(format!(
         "{}: {task}: the model gave an invalid answer twice: {problem}",
         chat.id()
     )))
 }
 
-/// An HTTP client for a model API, with the settings of [`ygg_http::client`]
-/// but without redirects. A redirect would send the text to another host,
-/// and the `x-api-key` header with it. The confidential filter must only
-/// talk to the host in its config. A redirect answer is an error instead.
+/// An HTTP client for a model API. It follows no redirects, so a text goes
+/// only to the host in the config.
 pub(crate) fn http_client(timeout_secs: u64) -> Result<reqwest::Client> {
     if timeout_secs == 0 {
         return Err(Error::invalid("timeout_secs must be above 0"));
     }
-    ygg_http::install_crypto();
-    reqwest::Client::builder()
-        .timeout(Duration::from_secs(timeout_secs))
-        .connect_timeout(Duration::from_secs(10))
-        .redirect(reqwest::redirect::Policy::none())
-        .user_agent(concat!("yggdrasil/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .map_err(|e| Error::internal(format!("HTTP client: {e}")))
+    Ok(ygg_http::client(Duration::from_secs(timeout_secs)))
+}
+
+/// Send a request to a model API and read the JSON answer.
+///
+/// `texts` are the private texts in the request. No error shows a piece of
+/// them: some servers repeat the request when they refuse it, and errors go
+/// to the audit log and to the admins.
+pub(crate) async fn post_json(
+    what: &str,
+    texts: &[&str],
+    build: impl Fn() -> reqwest::RequestBuilder,
+) -> Result<Value> {
+    let bytes = ygg_http::request(build).await.map_err(|f| match f {
+        Failure::NoAnswer(why) => Error::external(format!("{what}: {why}")),
+        Failure::Redirect(status, to) => {
+            Error::external(ygg_http::redirect_text(what, status, &to))
+        }
+        Failure::Status(status, body) => {
+            let text = format!("{what}: HTTP {status}: {}", server_error(&body, texts));
+            match status.as_u16() {
+                // The server works, but not with this input or this config.
+                400 | 413 | 422 => Error::Invalid(text),
+                401 | 403 => Error::Denied(text),
+                404 => Error::NotFound(text),
+                _ => Error::External(text),
+            }
+        }
+    })?;
+    serde_json::from_slice(&bytes)
+        .map_err(|_| Error::external(format!("{what}: the answer of the server is not JSON")))
+}
+
+/// What a server says about an error: kind, code, parameter and message. The
+/// message is left out when it repeats a piece of `texts`.
+pub(crate) fn server_error(body: &[u8], texts: &[&str]) -> String {
+    let raw = String::from_utf8_lossy(body);
+    let v: Value = serde_json::from_slice(body).unwrap_or_default();
+    let e = if v["error"].is_object() {
+        &v["error"]
+    } else {
+        &v
+    };
+    let mut parts: Vec<String> = Vec::new();
+    for field in ["type", "code", "param"] {
+        let value = match &e[field] {
+            Value::String(s) => s.clone(),
+            Value::Number(n) => n.to_string(),
+            _ => continue,
+        };
+        if !value.is_empty() && !repeats(&value, texts) {
+            parts.push(format!("{field} {}", head(&value, 60)));
+        }
+    }
+    let message = e["message"].as_str().or(v["error"].as_str());
+    let message = message.unwrap_or(&raw).trim();
+    if repeats(message, texts) {
+        parts.push("the message of the server repeats the text, so it is not shown".into());
+    } else if !message.is_empty() {
+        parts.push(head(message, 300).to_string());
+    }
+    if parts.is_empty() {
+        return "no reason given".into();
+    }
+    parts.join(", ")
+}
+
+/// True when `message` holds a piece of one of the texts. Only letters and
+/// digits count, so quotes and escapes make no difference.
+fn repeats(message: &str, texts: &[&str]) -> bool {
+    /// Bytes of a piece: about two words, or four Chinese characters.
+    const PIECE: usize = 12;
+    let plain = |s: &str| -> String {
+        s.chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect()
+    };
+    let message = plain(message);
+    texts.iter().map(|t| plain(t)).any(|text| {
+        if text.len() <= PIECE {
+            return !text.is_empty() && message.contains(&text);
+        }
+        message.char_indices().any(|(start, _)| {
+            message[start..]
+                .char_indices()
+                .map(|(i, c)| i + c.len_utf8())
+                .find(|len| *len >= PIECE)
+                .is_some_and(|len| text.contains(&message[start..start + len]))
+        })
+    })
 }
 
 /// Counts calls and tokens. Safe to share between tasks.
@@ -232,6 +322,40 @@ pub(crate) fn head(text: &str, max: usize) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_server_error_never_repeats_private_text() {
+        let text =
+            "Decision of the team: \"Friday payroll\" is late.\n給与の支払いが遅れています。";
+        let show = |body: Value| server_error(body.to_string().as_bytes(), &["", text]);
+        // Useful parts stay.
+        assert_eq!(
+            show(
+                json!({"error": {"type": "invalid_request_error", "code": 400, "param": null, "message": "max_tokens is too large: 9000"}})
+            ),
+            "type invalid_request_error, code 400, max_tokens is too large: 9000"
+        );
+        assert_eq!(show(json!({"error": "model not found"})), "model not found");
+        assert_eq!(show(json!({})), "{}");
+        assert_eq!(server_error(b"", &[text]), "no reason given");
+        assert_eq!(
+            server_error(b"<h1>Bad Gateway</h1>", &[text]),
+            "<h1>Bad Gateway</h1>"
+        );
+        // Servers that quote the request, as text or escaped, in any language.
+        for body in [
+            json!({"error": {"type": "bad", "message": "cannot parse: Friday payroll"}}),
+            json!({"detail": [{"msg": "bad input", "input": text}]}),
+            json!({"error": {"type": "bad", "message": "unknown: 給与の支払い"}}),
+            json!({"error": {"type": "bad", "message": "bad token near friday\\\" PAYROLL"}}),
+        ] {
+            let shown = show(body);
+            assert!(shown.contains("not shown"), "{shown}");
+            assert!(!shown.to_lowercase().contains("payroll") && !shown.contains('給'));
+        }
+        // A short text counts as a whole.
+        assert!(server_error(br#"{"error":"bad: Yes!"}"#, &["yes"]).contains("not shown"));
+    }
 
     #[test]
     fn data_block_cannot_be_closed_from_inside() {

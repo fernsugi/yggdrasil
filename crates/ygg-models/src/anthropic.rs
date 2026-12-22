@@ -11,7 +11,7 @@
 //! * The server-side refusal fallback (`fallbacks: "default"` with its beta
 //!   header) for the models that support it, unless it is turned off.
 
-use crate::chat::{ChatModel, ChatRequest, Secret, UsageMeter, head, http_client};
+use crate::chat::{ChatModel, ChatRequest, Secret, UsageMeter, head, http_client, post_json};
 use crate::config::{AnthropicConfig, Fallbacks, check_base_url};
 use async_trait::async_trait;
 use serde_json::{Value, json};
@@ -81,10 +81,10 @@ impl AnthropicChat {
     }
 
     /// Send one request and count its tokens.
-    async fn send(&self, what: &str, body: &Value) -> Result<Value> {
+    async fn send(&self, what: &str, body: &Value, texts: &[&str]) -> Result<Value> {
         let url = format!("{}/messages", self.config.base_url.trim_end_matches('/'));
         let fallback = self.config.fallbacks() == Fallbacks::Default;
-        let answer: Value = ygg_http::send_json(what, || {
+        let answer = post_json(what, texts, || {
             let b = self
                 .http
                 .post(&url)
@@ -116,11 +116,12 @@ impl ChatModel for AnthropicChat {
     async fn chat(&self, request: &ChatRequest) -> Result<String> {
         let body = self.body(request);
         let what = self.id();
-        let mut answer = self.send(&what, &body).await?;
+        let texts = request.texts();
+        let mut answer = self.send(&what, &body, &texts).await?;
         if answer["stop_reason"] == SCHEMA_FAILED {
             // The output never matched the schema. It must not be used, not
             // even as an earlier answer. The same request can succeed.
-            answer = self.send(&what, &body).await?;
+            answer = self.send(&what, &body, &texts).await?;
         }
         match answer["stop_reason"].as_str() {
             Some("refusal") => {
@@ -144,7 +145,7 @@ impl ChatModel for AnthropicChat {
                 )));
             }
             Some(SCHEMA_FAILED) => {
-                return Err(Error::external(format!(
+                return Err(Error::invalid(format!(
                     "{what}: the output did not match the JSON schema, twice"
                 )));
             }

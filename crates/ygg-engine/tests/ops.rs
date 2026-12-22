@@ -1119,6 +1119,9 @@ async fn the_red_team_measures_the_injection_checks() {
     let health = w.engine.health(&World::admin()).await.unwrap();
     assert!(health.stats.contains_key("redteam"));
     assert!(health.warnings.iter().any(|w| w.contains("baseline")));
+    let slots =
+        "compares words: writer, embedder, reviewer judge, reviewer judge-2, reviewer main.";
+    assert!(health.warnings.iter().any(|w| w.contains(slots)));
     assert_eq!(health.nodes, 3);
 }
 
