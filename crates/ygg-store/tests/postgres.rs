@@ -1,0 +1,967 @@
+//! Tests against a real PostgreSQL server with pgvector.
+//!
+//! They run when `YGG_TEST_POSTGRES_URL` is set. The user in it must be able
+//! to make schemas, roles and extensions. Each test uses its own schema with a
+//! random name and drops it at the end.
+
+use chrono::{DateTime, TimeZone, Utc};
+use serde_json::json;
+use sqlx::postgres::PgConnectOptions;
+use sqlx::{AssertSqlSafe, Connection, PgConnection};
+use std::future::Future;
+use std::sync::Arc;
+use std::time::Duration;
+use ygg_core::Error;
+use ygg_core::card::{CardContent, CardStatus, CardVersion, Pointer, VersionState};
+use ygg_core::ids::{ContentHash, NodeId};
+use ygg_core::ports::{
+    Applied, AuditEntry, AuditQuery, Clock, Hold, HoldReason, ManualClock, SearchScope, SourceDoc,
+    SourceOutcome, Store, SystemClock,
+};
+use ygg_store::{MemoryStore, PgConfig, PgStore, WordSearch, testkit};
+
+const DIM: usize = 32;
+
+/// A schema of its own for one test.
+#[derive(Clone)]
+struct Db {
+    url: String,
+    config: PgConfig,
+}
+
+impl Db {
+    fn schema(&self) -> &str {
+        self.config.schema.as_deref().unwrap()
+    }
+
+    async fn open(&self) -> PgStore {
+        self.open_with(Arc::new(SystemClock)).await
+    }
+
+    async fn open_with(&self, clock: Arc<dyn Clock>) -> PgStore {
+        PgStore::connect(&self.url, &self.config, clock, DIM)
+            .await
+            .unwrap()
+    }
+
+    /// The same schema through a URL with server settings.
+    fn with_options(&self, options: &str) -> Self {
+        let sep = if self.url.contains('?') { '&' } else { '?' };
+        let mut out = self.clone();
+        out.url = format!("{}{sep}options={options}", self.url);
+        out
+    }
+
+    /// A plain connection that sees the tables of this test.
+    async fn sql(&self) -> PgConnection {
+        let mut c = PgConnection::connect(&self.url).await.unwrap();
+        run(
+            &mut c,
+            &format!("set search_path = \"{}\", public", self.schema()),
+        )
+        .await
+        .unwrap();
+        c
+    }
+}
+
+async fn run(c: &mut PgConnection, sql: &str) -> Result<(), sqlx::Error> {
+    sqlx::raw_sql(AssertSqlSafe(sql.to_string()))
+        .execute(c)
+        .await
+        .map(|_| ())
+}
+
+async fn count(c: &mut PgConnection, sql: &str) -> i64 {
+    sqlx::query_scalar(AssertSqlSafe(sql.to_string()))
+        .fetch_one(c)
+        .await
+        .unwrap()
+}
+
+/// Run a test with a fresh schema. The schema is dropped also when the test fails.
+async fn with_db<F, T>(test: F)
+where
+    F: FnOnce(Db) -> T,
+    T: Future<Output = ()> + Send + 'static,
+{
+    let Ok(url) = std::env::var("YGG_TEST_POSTGRES_URL") else {
+        assert!(
+            std::env::var("YGG_REQUIRE_INTEGRATION").as_deref() != Ok("1"),
+            "YGG_TEST_POSTGRES_URL is not set, but YGG_REQUIRE_INTEGRATION=1 asks for it"
+        );
+        eprintln!("skipped: YGG_TEST_POSTGRES_URL is not set");
+        return;
+    };
+    let mut config = PgConfig::new("YGG_TEST_POSTGRES_URL");
+    config.schema = Some(format!("ygg test {}", testkit::tag()));
+    config.max_connections = 4;
+    let db = Db { url, config };
+    let result = tokio::spawn(test(db.clone())).await;
+    let mut c = PgConnection::connect(&db.url).await.unwrap();
+    run(
+        &mut c,
+        &format!("drop schema if exists \"{}\" cascade", db.schema()),
+    )
+    .await
+    .unwrap();
+    if let Err(e) = result {
+        std::panic::resume_unwind(e.into_panic());
+    }
+}
+
+fn node() -> NodeId {
+    NodeId::parse("eng").unwrap()
+}
+
+/// Stage and merge a card.
+async fn merge(s: &dyn Store, c: &CardContent, embedding: Vec<f32>) -> Pointer {
+    let v = CardVersion::staged(c.clone(), embedding, Utc::now());
+    let p = Pointer::new(c.id.clone(), v.hash.clone(), CardStatus::Active);
+    s.put_version(v).await.unwrap();
+    assert_eq!(s.apply_pointer(&node(), &p).await.unwrap(), Applied::Done);
+    p
+}
+
+/// Wait until the server counted a scan of an index. It counts with a delay.
+async fn wait_for_index_use(db: &Db, index: &str) {
+    let mut c = db.sql().await;
+    let end = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let scans: i64 = sqlx::query_scalar(
+            "select idx_scan from pg_stat_user_indexes \
+             where schemaname = $1 and indexrelname = $2",
+        )
+        .bind(db.schema())
+        .bind(index)
+        .fetch_one(&mut c)
+        .await
+        .unwrap();
+        if scans > 0 {
+            return;
+        }
+        assert!(std::time::Instant::now() < end, "{index} was never used");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn has_extension(db: &Db, name: &str) -> bool {
+    let mut c = PgConnection::connect(&db.url).await.unwrap();
+    sqlx::query_scalar("select exists (select 1 from pg_available_extensions where name = $1)")
+        .bind(name)
+        .fetch_one(&mut c)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn passes_the_store_suite() {
+    with_db(|db| async move {
+        testkit::run_all(Arc::new(db.open().await), DIM).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn passes_the_store_suite_with_pg_trgm() {
+    with_db(|mut db| async move {
+        db.config.word_search = WordSearch::Trgm;
+        let s = db.open().await;
+        assert_eq!(s.word_search(), WordSearch::Trgm);
+        testkit::run_all(Arc::new(s), DIM).await;
+    })
+    .await;
+}
+
+/// Small tables are read without an index. This makes the server use the indexes.
+#[tokio::test]
+async fn passes_the_store_suite_through_the_indexes() {
+    with_db(|mut db| async move {
+        db.config.word_search = WordSearch::Trgm;
+        let s = db
+            .with_options("-c%20enable_seqscan%3Doff%20-c%20enable_sort%3Doff")
+            .open()
+            .await;
+        let s = Arc::new(s);
+        testkit::run_all(s.clone(), DIM).await;
+        s.close().await;
+        wait_for_index_use(&db, "ygg_card_versions_meaning").await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn pgroonga_or_a_clear_answer_without_it() {
+    with_db(|mut db| async move {
+        let there = has_extension(&db, "pgroonga").await;
+        db.config.word_search = WordSearch::Pgroonga;
+        if there {
+            let s = db.open().await;
+            assert_eq!(s.word_search(), WordSearch::Pgroonga);
+            testkit::run_all(Arc::new(s), DIM).await;
+        } else {
+            eprintln!("skipped: this server has no PGroonga");
+            let err = PgStore::connect(&db.url, &db.config, Arc::new(SystemClock), DIM)
+                .await
+                .err()
+                .unwrap();
+            assert!(err.to_string().contains("PGroonga"), "{err}");
+            db.config.word_search = WordSearch::Auto;
+            assert_eq!(db.open().await.word_search(), WordSearch::Trgm);
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn many_processes_can_start_at_the_same_time() {
+    with_db(|db| async move {
+        let mut starts = tokio::task::JoinSet::new();
+        for _ in 0..6 {
+            let db = db.clone();
+            starts.spawn(async move { db.open().await });
+        }
+        let stores = starts.join_all().await;
+        assert_eq!(stores.len(), 6);
+        // Another start changes nothing.
+        let mut c = db.sql().await;
+        let before = count(&mut c, "select count(*) from ygg_migrations").await;
+        assert!(before >= 3);
+        db.open().await;
+        assert_eq!(
+            count(&mut c, "select count(*) from ygg_migrations").await,
+            before
+        );
+        // A schema from a newer program is refused.
+        run(
+            &mut c,
+            "insert into ygg_migrations (version, name) values (9999, 'later')",
+        )
+        .await
+        .unwrap();
+        let err = PgStore::connect(&db.url, &db.config, Arc::new(SystemClock), DIM)
+            .await
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("newer"), "{err}");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn another_vector_length_is_refused() {
+    with_db(|db| async move {
+        let s = db.open().await;
+        let err = PgStore::connect(&db.url, &db.config, Arc::new(SystemClock), DIM * 2)
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(err, Error::Invalid(_)), "{err}");
+        let text = err.to_string();
+        assert!(text.contains("32") && text.contains("64"), "{text}");
+        for dim in [0, 16_001] {
+            assert!(
+                PgStore::connect(&db.url, &db.config, Arc::new(SystemClock), dim)
+                    .await
+                    .is_err()
+            );
+        }
+        let c = testkit::content("t", "Short", "Short vector");
+        for bad in [vec![1.0; DIM - 1], vec![f32::NAN; DIM]] {
+            assert!(matches!(
+                s.search_vector(&bad, 5, SearchScope::default()).await,
+                Err(Error::Invalid(_))
+            ));
+            assert!(matches!(
+                s.put_version(CardVersion::staged(c.clone(), bad, Utc::now()))
+                    .await,
+                Err(Error::Invalid(_))
+            ));
+        }
+    })
+    .await;
+}
+
+/// Vectors that are too long for an HNSW index still work.
+#[tokio::test]
+async fn long_vectors_work_without_an_index() {
+    with_db(|db| async move {
+        let dim = 3072;
+        let s = PgStore::connect(&db.url, &db.config, Arc::new(SystemClock), dim)
+            .await
+            .unwrap();
+        let c = testkit::content("t", "Long", "Long vector");
+        merge(&s, &c, testkit::axis(dim, 3000)).await;
+        let hits = s
+            .search_vector(&testkit::axis(dim, 3000), 5, SearchScope::default())
+            .await
+            .unwrap();
+        assert_eq!(hits[0].id, c.id);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn data_is_there_after_a_reconnect() {
+    with_db(|db| async move {
+        let mut c = testkit::content("t", "Timeout", "Payment timeout is 10s");
+        // The hash covers every byte, so the text must come back unchanged.
+        c.why = "NUL \0, quote ' \" \\, 決済, emoji \u{1F680}, e\u{301}".into();
+        let v = CardVersion::staged(
+            c.clone(),
+            (0..DIM).map(|i| 0.1 + i as f32 * 1e-7).collect(),
+            Utc::now(),
+        );
+        let value = json!({"n": 1.0, "big": u64::MAX, "small": 1e-300, "nul": "\0", "z": -0.0});
+        {
+            let s = db.open().await;
+            s.put_version(v.clone()).await.unwrap();
+            let p = Pointer::new(c.id.clone(), v.hash.clone(), CardStatus::Active);
+            s.apply_pointer(&node(), &p).await.unwrap();
+            s.kv_put("flags", "x", value.clone()).await.unwrap();
+            s.set_hidden(&c.id, true).await.unwrap();
+            s.close().await;
+        }
+        let s = db.open().await;
+        let got = s.get_version(&v.hash).await.unwrap().unwrap();
+        assert_eq!(got.embedding, v.embedding);
+        assert_eq!(got.content.hash(), v.hash);
+        let card = s.get_card(&c.id).await.unwrap().unwrap();
+        assert_eq!((card.content, card.hidden), (c, true));
+        assert_eq!(s.kv_get("flags", "x").await.unwrap(), Some(value));
+    })
+    .await;
+}
+
+fn start() -> DateTime<Utc> {
+    Utc.with_ymd_and_hms(2026, 12, 10, 0, 0, 0).unwrap()
+}
+
+#[tokio::test]
+async fn time_comes_from_the_clock() {
+    with_db(|db| async move {
+        let clock = Arc::new(ManualClock::new(start()));
+        let s = db.open_with(clock.clone()).await;
+        let minute = Duration::from_secs(60);
+        assert_eq!(s.incr("k", 1, minute).await.unwrap(), 1);
+        clock.advance(chrono::Duration::seconds(59));
+        assert_eq!(s.incr("k", 1, minute).await.unwrap(), 2);
+        assert!(s.try_lease("job", "a", minute).await.unwrap());
+        assert!(!s.try_lease("job", "b", minute).await.unwrap());
+        clock.advance(chrono::Duration::seconds(1));
+        assert_eq!(s.incr("k", 1, minute).await.unwrap(), 1, "a new window");
+        assert!(!s.try_lease("job", "b", minute).await.unwrap());
+        clock.advance(chrono::Duration::seconds(59));
+        assert!(s.try_lease("job", "b", minute).await.unwrap(), "it is over");
+        assert!(!s.try_lease("job", "a", minute).await.unwrap());
+
+        // Old counters go away. A ttl without an end is possible.
+        clock.advance(chrono::Duration::days(1));
+        assert_eq!(s.incr("other", 7, Duration::MAX).await.unwrap(), 7);
+        let mut c = db.sql().await;
+        assert_eq!(count(&mut c, "select count(*) from ygg_counters").await, 1);
+        clock.advance(chrono::Duration::days(100_000));
+        assert_eq!(s.incr("other", 1, minute).await.unwrap(), 8);
+
+        // A total that does not fit is an error, not a wrong number.
+        assert!(s.incr("other", u64::MAX, minute).await.is_err());
+        assert!(s.incr("other", i64::MAX as u64, minute).await.is_err());
+        assert_eq!(s.incr("other", 0, minute).await.unwrap(), 8);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn two_stores_race_on_counters_and_leases() {
+    with_db(|db| async move {
+        let clock = Arc::new(ManualClock::new(start()));
+        let stores = [
+            Arc::new(db.open_with(clock.clone()).await),
+            Arc::new(db.open_with(clock.clone()).await),
+        ];
+        let hour = Duration::from_secs(3600);
+        for round in 0..5 {
+            let mut work = tokio::task::JoinSet::new();
+            for i in 0..40usize {
+                let s = stores[i % 2].clone();
+                work.spawn(async move {
+                    let total = s.incr("reads", 1, hour).await.unwrap();
+                    let won = s.try_lease("job", &format!("w{i}"), hour).await.unwrap();
+                    (total, won)
+                });
+            }
+            let results = work.join_all().await;
+            let mut totals: Vec<u64> = results.iter().map(|r| r.0).collect();
+            totals.sort();
+            assert_eq!(totals, (1..=40).collect::<Vec<u64>>(), "round {round}");
+            assert_eq!(results.iter().filter(|r| r.1).count(), 1, "round {round}");
+            // The next round starts on a counter and a lease that are over.
+            clock.advance(chrono::Duration::hours(2));
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn two_stores_race_on_one_card() {
+    with_db(|db| async move {
+        let stores = [Arc::new(db.open().await), Arc::new(db.open().await)];
+        let mut versions = Vec::new();
+        for i in 0..8 {
+            let mut c = testkit::content("race", "Card", "text");
+            c.what = format!("Text number {i}");
+            versions.push(CardVersion::staged(c, testkit::axis(DIM, i), Utc::now()));
+        }
+        let id = versions[0].content.id.clone();
+        let mut work = tokio::task::JoinSet::new();
+        for (i, v) in versions.iter().enumerate() {
+            for s in &stores {
+                let (s, v) = (s.clone(), v.clone());
+                let p = Pointer::new(id.clone(), v.hash.clone(), CardStatus::Active);
+                work.spawn(async move {
+                    s.put_version(v.clone()).await.unwrap();
+                    assert_eq!(s.apply_pointer(&node(), &p).await.unwrap(), Applied::Done);
+                    if i % 2 == 0 {
+                        // Merged text must survive a late clean-up.
+                        s.discard_version(&v.hash).await.unwrap();
+                    }
+                });
+            }
+        }
+        work.join_all().await;
+        let card = stores[0].get_card(&id).await.unwrap().unwrap();
+        let mut active = Vec::new();
+        for v in &versions {
+            let got = stores[1].get_version(&v.hash).await.unwrap().unwrap();
+            match got.state {
+                VersionState::Active => active.push(got.hash),
+                state => assert_eq!(state, VersionState::Retired),
+            }
+        }
+        assert_eq!(active, [card.pointer.hash], "exactly one version is active");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_audit_log_is_append_only() {
+    with_db(|db| async move {
+        let s = db.open().await;
+        s.audit(AuditEntry {
+            id: "1".into(),
+            at: start(),
+            actor: "emp-1".into(),
+            action: "read.find".into(),
+            // Long text and a NUL character must not lose the entry.
+            target: format!("a\0b{}", "long ".repeat(5000)),
+            detail: json!({"q": "\0"}),
+        })
+        .await
+        .unwrap();
+        let all = s.audit_query(&AuditQuery::default()).await.unwrap();
+        assert_eq!((all.len(), all[0].at), (1, start()));
+        assert_eq!(all[0].detail, json!({"q": "\0"}));
+        let by_target = AuditQuery {
+            target: Some(all[0].target.clone()),
+            since: Some(start()),
+            ..Default::default()
+        };
+        assert_eq!(s.audit_query(&by_target).await.unwrap().len(), 1);
+
+        // Also the owner of the table cannot change it by accident.
+        let mut c = db.sql().await;
+        for sql in [
+            "update ygg_audit set actor = 'x'",
+            "delete from ygg_audit",
+            "truncate ygg_audit",
+        ] {
+            let err = run(&mut c, sql).await.unwrap_err();
+            assert!(err.to_string().contains("append-only"), "{sql}: {err}");
+        }
+    })
+    .await;
+}
+
+/// The words in many scripts, with whatever backend the server has.
+#[tokio::test]
+async fn word_search_in_many_scripts() {
+    with_db(|db| async move {
+        let s = db.open().await;
+        search_scripts(&s).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn word_search_in_many_scripts_with_pg_trgm() {
+    with_db(|mut db| async move {
+        db.config.word_search = WordSearch::Trgm;
+        search_scripts(&db.open().await).await;
+        // The same through the trigram index.
+        let s = db
+            .with_options("-c%20enable_seqscan%3Doff%20-c%20enable_indexscan%3Doff")
+            .open()
+            .await;
+        check_scripts(&s).await;
+        s.close().await;
+        wait_for_index_use(&db, "ygg_card_versions_trgm").await;
+    })
+    .await;
+}
+
+const SCRIPTS: [(&str, &str, &str); 12] = [
+    (
+        "en",
+        "The payment gateway timeout is ten seconds",
+        "GATEWAY",
+    ),
+    ("de", "Die Zahlungsfrist beträgt zehn Tage", "zahlung"),
+    ("fr", "Le délai de paiement est réduit", "DÉLAI"),
+    ("tr", "İstanbul ofisi taşındı", "istanbul"),
+    ("ru", "Сервис аутентификации переезжает", "АУТЕНТИФИКАЦИИ"),
+    ("el", "Ο νέος διακομιστής είναι έτοιμος", "ΔΙΑΚΟΜΙΣΤΉΣ"),
+    ("ar", "قررنا تغيير مزود الشحن", "الشحن"),
+    ("hi", "भुगतान सेवा का निर्णय", "निर्णय"),
+    ("ja", "決済ＡＰＩのタイムアウトを変更する", "ﾀｲﾑｱｳﾄ"),
+    ("zh", "我们选择了新的物流供应商", "物流"),
+    ("ko", "로그인 서비스를 이전합니다", "로그인"),
+    ("th", "เราเปลี่ยนผู้ให้บริการขนส่ง", "ขนส่ง"),
+];
+
+async fn search_scripts(s: &PgStore) {
+    for (i, (lang, what, _)) in SCRIPTS.iter().enumerate() {
+        let mut c = testkit::content("scripts", lang, what);
+        c.why = String::new();
+        merge(s, &c, testkit::axis(DIM, i)).await;
+    }
+    check_scripts(s).await;
+}
+
+async fn check_scripts(s: &PgStore) {
+    for (lang, _, query) in SCRIPTS {
+        let hits = s
+            .search_text(query, 5, SearchScope::default())
+            .await
+            .unwrap();
+        let want = testkit::content("scripts", lang, "").id;
+        assert_eq!(hits.len(), 1, "{lang}: {query}");
+        assert_eq!(hits[0].id, want, "{lang}: {query}");
+        assert!(hits[0].score > 0.0);
+    }
+    // One character of an unspaced script is found too.
+    let hits = s
+        .search_text("商", 5, SearchScope::default())
+        .await
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+}
+
+#[tokio::test]
+async fn word_search_ranks_and_does_not_read_wildcards() {
+    with_db(|db| async move {
+        let s = db.open().await;
+        let mut ids = Vec::new();
+        for (i, (title, what)) in [
+            ("Whole", "The art budget"),
+            ("Part", "The party budget"),
+            ("Both", "The budget for logistics"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let c = testkit::content("rank", title, what);
+            merge(&s, &c, testkit::axis(DIM, i)).await;
+            ids.push(c.id);
+        }
+        let search = async |q: &str| -> Vec<_> {
+            s.search_text(q, 10, SearchScope::default())
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|h| h.id)
+                .collect()
+        };
+        assert_eq!(search("art").await, ids[..2], "the whole word comes first");
+        assert_eq!(
+            search("budget logistics").await[0],
+            ids[2],
+            "a rare word counts more"
+        );
+        assert_eq!(search("budget").await.len(), 3);
+        for q in ["%", "_", "%%%", "\\", "", "' or true --", "→"] {
+            assert!(search(q).await.is_empty(), "{q:?}");
+        }
+        // Two letters match only as a word.
+        assert!(search("pa").await.is_empty());
+
+        // Staged and hidden text follow the scope.
+        let draft = testkit::content("rank", "Draft", "Quarterly roadmap");
+        let v = CardVersion::staged(draft, testkit::axis(DIM, 9), Utc::now());
+        s.put_version(v).await.unwrap();
+        assert!(search("roadmap").await.is_empty());
+        let staged = SearchScope {
+            staged: true,
+            hidden: false,
+        };
+        let hits = s.search_text("roadmap", 10, staged).await.unwrap();
+        assert!(hits.len() == 1 && hits[0].staged && hits[0].status.is_none());
+        s.set_hidden(&ids[2], true).await.unwrap();
+        assert!(search("logistics").await.is_empty());
+    })
+    .await;
+}
+
+/// Pseudo-random vectors, the same on every run.
+fn noise(seed: &mut u64) -> Vec<f32> {
+    (0..DIM)
+        .map(|_| {
+            *seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((*seed >> 40) as f32 / (1u64 << 24) as f32) - 0.5
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn search_by_meaning_agrees_with_the_memory_store() {
+    with_db(|db| async move {
+        let s = Arc::new(
+            db.with_options("-c%20enable_seqscan%3Doff%20-c%20enable_sort%3Doff")
+                .open()
+                .await,
+        );
+        let m = Arc::new(MemoryStore::default());
+        let mut seed = 7;
+        let n = 400usize;
+        let mut work = tokio::task::JoinSet::new();
+        for i in 0..n {
+            let c = testkit::content("many", &format!("Card {i}"), "text");
+            let e = noise(&mut seed);
+            let (s, m) = (s.clone(), m.clone());
+            work.spawn(async move {
+                merge(&*m, &c, e.clone()).await;
+                merge(&*s, &c, e).await;
+                // Every second card is hidden, so the filter drops half of the neighbours.
+                if i % 2 == 0 {
+                    m.set_hidden(&c.id, true).await.unwrap();
+                    s.set_hidden(&c.id, true).await.unwrap();
+                }
+            });
+        }
+        work.join_all().await;
+        let scope = SearchScope::default();
+        let (mut same, mut total) = (0, 0);
+        for _ in 0..20 {
+            let q = noise(&mut seed);
+            let want = m.search_vector(&q, 10, scope).await.unwrap();
+            let got = s.search_vector(&q, 10, scope).await.unwrap();
+            assert_eq!(got.len(), 10);
+            assert!(got.windows(2).all(|w| w[0].score >= w[1].score));
+            assert!((got[0].score - want[0].score).abs() < 0.05);
+            total += want.len();
+            same += want
+                .iter()
+                .filter(|w| got.iter().any(|g| g.id == w.id))
+                .count();
+        }
+        assert!(same * 100 >= total * 95, "found {same} of {total}");
+        // More than the index gives: the full read fills the rest.
+        let q = noise(&mut seed);
+        for k in [199, 200, 1000] {
+            let want = m.search_vector(&q, k, scope).await.unwrap();
+            let got = s.search_vector(&q, k, scope).await.unwrap();
+            assert_eq!(got.len(), want.len(), "k = {k}");
+        }
+        // A vector without a direction gives the same answer as the memory store.
+        let zero = vec![0.0; DIM];
+        assert_eq!(
+            s.search_vector(&zero, 5, scope).await.unwrap(),
+            m.search_vector(&zero, 5, scope).await.unwrap()
+        );
+        assert!(s.search_vector(&q, 0, scope).await.unwrap().is_empty());
+
+        s.close().await;
+        wait_for_index_use(&db, "ygg_card_versions_meaning").await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn direct_readers_see_only_merged_and_visible_text() {
+    with_db(|db| async move {
+        let s = db.open().await;
+        let mut ids = Vec::new();
+        for (i, title) in ["Open", "Hidden", "Deleted", "Quarantined", "Replaced"]
+            .iter()
+            .enumerate()
+        {
+            let c = testkit::content("rls", title, &format!("{title} text"));
+            let p = merge(&s, &c, testkit::axis(DIM, i)).await;
+            ids.push((c, p));
+        }
+        s.set_hidden(&ids[1].0.id, true).await.unwrap();
+        let mut gone = ids[2].1.clone();
+        gone.deleted = true;
+        s.apply_pointer(&node(), &gone).await.unwrap();
+        let mut bad = ids[3].1.clone();
+        bad.status = CardStatus::Quarantined;
+        s.apply_pointer(&node(), &bad).await.unwrap();
+        let mut newer = ids[4].0.clone();
+        newer.what = "Replaced by newer text".into();
+        merge(&s, &newer, testkit::axis(DIM, 5)).await;
+        // A new version of a visible card is only staged.
+        let mut draft = ids[0].0.clone();
+        draft.what = "Draft text".into();
+        s.put_version(CardVersion::staged(draft, testkit::axis(DIM, 6), start()))
+            .await
+            .unwrap();
+        s.put_source(SourceDoc {
+            key: "chat:1".into(),
+            content_hash: "h".into(),
+            event: None,
+            outcome: SourceOutcome::Empty,
+            at: start(),
+        })
+        .await
+        .unwrap();
+        s.put_hold(Hold {
+            id: "h1".into(),
+            reason: HoldReason::Confidential,
+            detail: "d".into(),
+            owner: "payments-team".into(),
+            team: "payments".into(),
+            event: None,
+            cards: vec![],
+            created: start(),
+            expires: start(),
+        })
+        .await
+        .unwrap();
+        s.kv_put("ns", "k", json!("v")).await.unwrap();
+        s.audit(AuditEntry {
+            id: "1".into(),
+            at: start(),
+            actor: "emp-1".into(),
+            action: "a".into(),
+            target: "t".into(),
+            detail: json!({}),
+        })
+        .await
+        .unwrap();
+
+        let tag = testkit::tag();
+        let (member, stranger) = (format!("ygg_m_{tag}"), format!("ygg_s_{tag}"));
+        let mut admin = db.sql().await;
+        run(
+            &mut admin,
+            &format!(
+                "create role {member} login password '{tag}' in role ygg_reader; \
+                 create role {stranger} login password '{tag}'; \
+                 grant usage on schema \"{0}\" to {stranger}; \
+                 grant select on all tables in schema \"{0}\" to {stranger}",
+                db.schema()
+            ),
+        )
+        .await
+        .unwrap();
+        let check = tokio::spawn({
+            let (db, member, stranger, tag) =
+                (db.clone(), member.clone(), stranger.clone(), tag.clone());
+            async move { check_readers(&db, &member, &stranger, &tag).await }
+        })
+        .await;
+        for role in [&member, &stranger] {
+            run(
+                &mut admin,
+                &format!("drop owned by {role}; drop role {role}"),
+            )
+            .await
+            .unwrap();
+        }
+        check.unwrap();
+    })
+    .await;
+}
+
+async fn connect_as(db: &Db, role: &str, password: &str) -> PgConnection {
+    let options: PgConnectOptions = db.url.parse().unwrap();
+    let mut c = PgConnection::connect_with(&options.username(role).password(password))
+        .await
+        .unwrap();
+    run(
+        &mut c,
+        &format!("set search_path = \"{}\", public", db.schema()),
+    )
+    .await
+    .unwrap();
+    c
+}
+
+async fn check_readers(db: &Db, member: &str, stranger: &str, password: &str) {
+    let private = [
+        "ygg_sources",
+        "ygg_nodes",
+        "ygg_holds",
+        "ygg_prs",
+        "ygg_audit",
+        "ygg_kv",
+        "ygg_counters",
+        "ygg_leases",
+    ];
+    let mut c = connect_as(db, member, password).await;
+    let texts: Vec<String> = sqlx::query_scalar(
+        "select content ->> 'what' from ygg_card_versions order by content ->> 'what'",
+    )
+    .fetch_all(&mut c)
+    .await
+    .unwrap();
+    assert_eq!(texts, ["Open text", "Replaced by newer text"]);
+    assert_eq!(count(&mut c, "select count(*) from ygg_cards").await, 2);
+    for table in private {
+        let err = run(&mut c, &format!("select * from {table}"))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("permission denied"), "{err}");
+    }
+    for sql in [
+        "update ygg_cards set hidden = false",
+        "delete from ygg_card_versions",
+        "insert into ygg_leases values ('a', 'b', now())",
+    ] {
+        assert!(run(&mut c, sql).await.is_err(), "{sql}");
+    }
+
+    // A role outside the group sees nothing, even after a wide grant.
+    let mut c = connect_as(db, stranger, password).await;
+    for table in private.iter().chain(&["ygg_cards", "ygg_card_versions"]) {
+        let n = count(&mut c, &format!("select count(*) from {table}")).await;
+        assert_eq!(n, 0, "{table}");
+    }
+
+    // The gateway must not start as such a role: it would see an empty store.
+    let mut admin = db.sql().await;
+    run(
+        &mut admin,
+        &format!(
+            "grant all on schema \"{0}\" to {stranger}; \
+             grant all on all tables in schema \"{0}\" to {stranger}",
+            db.schema()
+        ),
+    )
+    .await
+    .unwrap();
+    let options: PgConnectOptions = db.url.parse().unwrap();
+    let url = format!(
+        "postgres://{stranger}:{password}@{}:{}/{}",
+        options.get_host(),
+        options.get_port(),
+        options.get_database().unwrap_or("postgres"),
+    );
+    let err = PgStore::connect(&url, &db.config, Arc::new(SystemClock), DIM)
+        .await
+        .err()
+        .unwrap();
+    assert!(err.to_string().contains("not the owner"), "{err}");
+}
+
+/// The store works for a normal database user without rights on the server.
+#[tokio::test]
+async fn a_user_without_admin_rights_can_own_the_store() {
+    with_db(|db| async move {
+        db.open().await; // makes the extensions and the reader role
+        let tag = testkit::tag();
+        let user = format!("ygg_o_{tag}");
+        let mut admin = db.sql().await;
+        run(
+            &mut admin,
+            &format!(
+                "create role {user} login password '{tag}'; \
+                 create schema {user} authorization {user}"
+            ),
+        )
+        .await
+        .unwrap();
+        let options: PgConnectOptions = db.url.parse().unwrap();
+        let url = format!(
+            "postgres://{user}:{tag}@{}:{}/{}",
+            options.get_host(),
+            options.get_port(),
+            options.get_database().unwrap_or("postgres"),
+        );
+        let result = tokio::spawn(async move {
+            // Without a schema in the config, the schema of the user is taken.
+            let config = PgConfig::new("X");
+            let s = PgStore::connect(&url, &config, Arc::new(SystemClock), DIM)
+                .await
+                .unwrap();
+            testkit::run_all(Arc::new(s), DIM).await;
+        })
+        .await;
+        let tables = count(
+            &mut admin,
+            &format!("select count(*) from pg_tables where schemaname = '{user}'"),
+        )
+        .await;
+        run(
+            &mut admin,
+            &format!("drop owned by {user}; drop role {user}"),
+        )
+        .await
+        .unwrap();
+        result.unwrap();
+        assert!(tables > 0);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn bad_input_is_the_fault_of_the_caller() {
+    with_db(|db| async move {
+        let s = db.open().await;
+        assert!(matches!(
+            s.kv_put("ns", "a\0b", json!(1)).await,
+            Err(Error::Invalid(_))
+        ));
+        assert!(matches!(
+            s.discard_version(&ContentHash::of(&"none").unwrap()).await,
+            Ok(())
+        ));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn config_is_strict_and_never_holds_the_url() {
+    let c: PgConfig = serde_json::from_value(json!({"url_env": "YGG_POSTGRES_URL"})).unwrap();
+    assert_eq!(c, PgConfig::new("YGG_POSTGRES_URL"));
+    assert_eq!((c.max_connections, c.word_search), (10, WordSearch::Auto));
+    let full = json!({"url_env": "A", "max_connections": 3, "schema": "s", "word_search": "trgm"});
+    let c: PgConfig = serde_json::from_value(full).unwrap();
+    assert_eq!(c.word_search, WordSearch::Trgm);
+    for bad in [
+        json!({}),
+        json!({"url": "x", "url_env": "A"}),
+        json!({"url_env": "A", "word_search": "other"}),
+    ] {
+        assert!(serde_json::from_value::<PgConfig>(bad).is_err());
+    }
+
+    // A URL in the wrong field is refused without showing it.
+    let secret = testkit::tag();
+    let err = PgConfig::new(format!("postgres://u:{secret}@db/x"))
+        .validate()
+        .unwrap_err();
+    assert!(!err.to_string().contains(&secret));
+    let open = async |url: &str| {
+        PgStore::connect(url, &PgConfig::new("A"), Arc::new(SystemClock), 8)
+            .await
+            .err()
+            .unwrap()
+    };
+    let err = open(&format!("not a url {secret}")).await;
+    assert!(matches!(err, Error::Invalid(_)) && !err.to_string().contains(&secret));
+    // Nothing listens on port 1.
+    let err = open(&format!("postgres://u:{secret}@127.0.0.1:1/x")).await;
+    assert!(matches!(err, Error::External(_)) && !err.to_string().contains(&secret));
+}

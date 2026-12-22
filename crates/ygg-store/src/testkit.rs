@@ -446,6 +446,8 @@ async fn nodes(s: &dyn Store) {
 
 async fn holds(s: &dyn Store) {
     let t = tag();
+    // One time for both, so that a slow store does not change their order.
+    let now = Utc::now();
     let mk = |i: i64| Hold {
         id: format!("h-{t}-{i}"),
         reason: HoldReason::Confidential,
@@ -454,8 +456,8 @@ async fn holds(s: &dyn Store) {
         team: "payments".into(),
         event: None,
         cards: vec![content(&t, "held", "held text")],
-        created: Utc::now() + ChronoDuration::milliseconds(i),
-        expires: Utc::now() + ChronoDuration::hours(72),
+        created: now + ChronoDuration::milliseconds(i),
+        expires: now + ChronoDuration::hours(72),
     };
     s.put_hold(mk(2)).await.unwrap();
     s.put_hold(mk(1)).await.unwrap();

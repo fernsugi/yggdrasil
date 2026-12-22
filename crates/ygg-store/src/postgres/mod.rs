@@ -1,0 +1,983 @@
+//! The PostgreSQL content store.
+//!
+//! * Search by meaning: pgvector with an HNSW index and cosine distance.
+//! * Search by words: PGroonga when the server has it, else pg_trgm.
+//! * Several processes can use one database. Each call is one statement or
+//!   one transaction. Time always comes from the injected clock.
+//! * Row-level security protects the text from direct readers. The tables
+//!   belong to the user that this store connects as, and only that user sees
+//!   everything. Members of the role `ygg_reader` see merged cards that are
+//!   not hidden, not deleted and not quarantined, and nothing else.
+//!
+//! What differs from the memory store:
+//!
+//! * Times in columns (staging time, audit time) are kept to the microsecond.
+//! * All vectors must have the length that the store was made for.
+//! * The HNSW index is approximate: a very close neighbour can be missed.
+//!   A card with a zero vector is not in the index.
+//! * Word search ignores the width and the case of letters in every script, and
+//!   finds words inside longer words. It uses the first 64 terms of a query.
+//!
+//! What pg_trgm cannot do: its index needs three characters. A shorter term
+//! is still found, but the search then reads the text of all cards. Most
+//! Chinese, Japanese, Korean and Thai searches use pairs of characters, so
+//! they get slower as the store grows. Use PGroonga for them. Neither backend
+//! knows word forms or synonyms: that is the work of the search by meaning.
+
+mod schema;
+mod words;
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use schema::Prepared;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use sqlx::postgres::{PgConnectOptions, PgConnection, PgPool, PgPoolOptions};
+use sqlx::{Connection, Postgres, QueryBuilder};
+use std::sync::Arc;
+use std::time::Duration;
+use ygg_core::card::{CardRecord, CardStatus, CardVersion, Pointer, VersionState};
+use ygg_core::ids::{CardId, ContentHash, NodeId};
+use ygg_core::ports::{
+    Applied, AuditEntry, AuditQuery, Clock, Hit, Hold, PrRecord, PrState, SearchScope, SourceDoc,
+    Store,
+};
+use ygg_core::tree::NodeMeta;
+use ygg_core::{Error, Result};
+
+/// How long to wait for a connection, a new one or a free one.
+const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a connection without work stays open.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// How long a connection lives. New ones find a new server after a failover.
+const MAX_LIFETIME: Duration = Duration::from_secs(30 * 60);
+/// Neighbours that one HNSW search looks at. More is slower and more exact.
+/// The search by meaning has the same number as its inner limit.
+const HNSW_EF_SEARCH: usize = 200;
+/// First key of the advisory locks that put changes of one card in a row.
+const CARD_LOCK: i32 = 0x7967_6763;
+
+/// Which backend finds cards by words.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WordSearch {
+    /// PGroonga when the server has it, else pg_trgm.
+    #[default]
+    Auto,
+    /// PGroonga. Its index works for every script. An error when it is missing.
+    Pgroonga,
+    /// pg_trgm. Its index works for terms of three characters and more.
+    Trgm,
+}
+
+/// Settings of the PostgreSQL store.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PgConfig {
+    /// Name of the environment variable that holds the connection URL. The
+    /// URL can hold a password, so it never stands in the config itself. Add
+    /// `?sslmode=verify-full` to the URL to insist on TLS with a checked certificate.
+    pub url_env: String,
+    /// Most open connections of this process.
+    #[serde(default = "default_max_connections")]
+    pub max_connections: u32,
+    /// Schema for the tables. It is made when it is missing. Without this,
+    /// the default schema of the database user is used.
+    #[serde(default)]
+    pub schema: Option<String>,
+    /// Which backend finds cards by words.
+    #[serde(default)]
+    pub word_search: WordSearch,
+}
+
+fn default_max_connections() -> u32 {
+    10
+}
+
+impl PgConfig {
+    /// Settings with the default values.
+    pub fn new(url_env: impl Into<String>) -> Self {
+        Self {
+            url_env: url_env.into(),
+            max_connections: default_max_connections(),
+            schema: None,
+            word_search: WordSearch::Auto,
+        }
+    }
+
+    /// Check the settings.
+    pub fn validate(&self) -> Result<()> {
+        if self.url_env.contains("://") {
+            // Do not repeat the value: it can hold a password.
+            return Err(Error::invalid(
+                "url_env must be the name of an environment variable, not the URL itself",
+            ));
+        }
+        if self.max_connections == 0 {
+            return Err(Error::invalid("max_connections must be at least 1"));
+        }
+        if let Some(s) = &self.schema
+            && (s.is_empty() || s.len() > 63 || s.contains('\0'))
+        {
+            return Err(Error::invalid("schema must have 1 to 63 bytes"));
+        }
+        Ok(())
+    }
+}
+
+/// The PostgreSQL store.
+pub struct PgStore {
+    pool: PgPool,
+    clock: Arc<dyn Clock>,
+    dim: usize,
+    words: WordSearch,
+}
+
+impl PgStore {
+    /// Connect to `url`, bring the tables up to date and open the store.
+    /// `dim` is the vector length of the embedding model. It is fixed when
+    /// the tables are made; another length is an error.
+    pub async fn connect(
+        url: &str,
+        config: &PgConfig,
+        clock: Arc<dyn Clock>,
+        dim: usize,
+    ) -> Result<Self> {
+        config.validate()?;
+        let options: PgConnectOptions = url
+            .parse::<PgConnectOptions>()
+            .map_err(|e| Error::invalid(format!("the PostgreSQL URL is not valid: {e}")))?
+            .application_name("yggdrasil");
+        let mut conn = tokio::time::timeout(ACQUIRE_TIMEOUT, PgConnection::connect_with(&options))
+            .await
+            .map_err(|_| Error::external("PostgreSQL does not answer"))?
+            .map_err(|e| Error::external(format!("connect to PostgreSQL: {e}")))?;
+        let prepared =
+            schema::prepare(&mut conn, config.schema.as_deref(), config.word_search, dim).await;
+        // The work is committed or rolled back by now.
+        let _ = conn.close().await;
+        let Prepared { search_path, words } = prepared?;
+
+        let search_path: Arc<str> = search_path.into();
+        let pool = PgPoolOptions::new()
+            .max_connections(config.max_connections)
+            .acquire_timeout(ACQUIRE_TIMEOUT)
+            .idle_timeout(IDLE_TIMEOUT)
+            .max_lifetime(MAX_LIFETIME)
+            .after_connect(move |conn, _| {
+                let path = search_path.clone();
+                Box::pin(async move {
+                    sqlx::query(
+                        "select set_config('search_path', $1, false), \
+                                set_config('hnsw.ef_search', $2, false), \
+                                set_config('default_transaction_isolation', 'read committed', false), \
+                                set_config('statement_timeout', '30s', false), \
+                                set_config('lock_timeout', '10s', false), \
+                                set_config('idle_in_transaction_session_timeout', '60s', false)",
+                    )
+                    .bind(&*path)
+                    .bind(HNSW_EF_SEARCH.to_string())
+                    .execute(conn)
+                    .await?;
+                    Ok(())
+                })
+            })
+            .connect_with(options)
+            .await
+            .map_err(db_err)?;
+        Ok(Self {
+            pool,
+            clock,
+            dim,
+            words,
+        })
+    }
+
+    /// The word search in use: `Pgroonga` or `Trgm`.
+    pub fn word_search(&self) -> WordSearch {
+        self.words
+    }
+
+    /// Close all connections. Waits for the calls that still run.
+    pub async fn close(&self) {
+        self.pool.close().await;
+    }
+
+    fn check_vector(&self, v: &[f32]) -> Result<()> {
+        if v.len() != self.dim {
+            return Err(Error::invalid(format!(
+                "the vector has length {}, the store was made for {}",
+                v.len(),
+                self.dim
+            )));
+        }
+        if v.iter().any(|x| !x.is_finite()) {
+            return Err(Error::invalid(
+                "the vector holds a value that is not a number",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Search the merged cards by meaning. `exact` reads all of them and does
+    /// not use the index.
+    async fn nearest_active(
+        &self,
+        query: &[f32],
+        k: usize,
+        hidden: bool,
+        exact: bool,
+    ) -> Result<Vec<Hit>> {
+        // The inner query of the first form is what the HNSW index can answer.
+        // It has its own limit, so that the planner sees the short read. The
+        // `+ 0` in the second form keeps the index out.
+        let sql = if exact {
+            "select v.card_id, v.hash, c.status, v.embedding <=> $1::real[]::vector as distance \
+             from ygg_card_versions v join ygg_cards c on c.id = v.card_id and c.hash = v.hash \
+             where v.state = 'active' and not c.deleted and (not c.hidden or $2) \
+             order by (v.embedding <=> $1::real[]::vector) + 0, v.card_id limit $3"
+        } else {
+            "with near as materialized ( \
+               select card_id, hash, embedding <=> $1::real[]::vector as distance \
+               from ygg_card_versions where state = 'active' \
+               order by embedding <=> $1::real[]::vector limit 200) \
+             select near.card_id, near.hash, c.status, near.distance \
+             from near join ygg_cards c on c.id = near.card_id and c.hash = near.hash \
+             where not c.deleted and (not c.hidden or $2) \
+             order by near.distance, near.card_id limit $3"
+        };
+        let rows: Vec<(String, String, String, f64)> = sqlx::query_as(sql)
+            .bind(query)
+            .bind(hidden)
+            .bind(limit(k))
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db_err)?;
+        rows.into_iter()
+            .map(|(id, hash, status, distance)| hit(id, hash, similarity(distance), Some(status)))
+            .collect()
+    }
+
+    async fn doc<T: DeserializeOwned>(&self, sql: &'static str, id: &str) -> Result<Option<T>> {
+        let doc: Option<String> = sqlx::query_scalar(sql)
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db_err)?;
+        doc.map(|d| from_json(&d)).transpose()
+    }
+
+    async fn docs<T: DeserializeOwned>(&self, sql: &'static str) -> Result<Vec<T>> {
+        let docs: Vec<String> = sqlx::query_scalar(sql)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db_err)?;
+        docs.iter().map(|d| from_json(d)).collect()
+    }
+
+    /// Run a statement that has one text value and gives no rows.
+    async fn run(&self, sql: &'static str, id: &str) -> Result<()> {
+        sqlx::query(sql)
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Delete some counters whose time is over. Skips rows that others use.
+    async fn drop_old_counters(&self, now: DateTime<Utc>) {
+        let done = sqlx::query(
+            "delete from ygg_counters where key in (select key from ygg_counters \
+             where expires <= $1 order by expires limit 1000 for update skip locked)",
+        )
+        .bind(now)
+        .execute(&self.pool)
+        .await;
+        if let Err(e) = done {
+            tracing::warn!(error = %e, "old counters were not deleted");
+        }
+    }
+}
+
+/// Map a database error. Bad input is the fault of the caller; a deadlock or
+/// a serialization failure can be tried again; the rest is an outside failure.
+fn db_err(e: sqlx::Error) -> Error {
+    let code = match &e {
+        sqlx::Error::Database(d) => d.code().map(|c| c.into_owned()).unwrap_or_default(),
+        sqlx::Error::PoolTimedOut => {
+            return Error::external("PostgreSQL: no connection was free in time");
+        }
+        _ => String::new(),
+    };
+    let text = format!("PostgreSQL: {e}");
+    match code.as_str() {
+        "40001" | "40P01" => Error::Conflict(text),
+        // Data that a column cannot hold, or a key that is too long for an index.
+        "54000" => Error::Invalid(text),
+        c if c.starts_with("22") => Error::Invalid(text),
+        _ => Error::External(text),
+    }
+}
+
+fn to_json<T: Serialize>(value: &T) -> Result<String> {
+    Ok(serde_json::to_string(value)?)
+}
+
+fn from_json<T: DeserializeOwned>(text: &str) -> Result<T> {
+    serde_json::from_str(text)
+        .map_err(|e| Error::internal(format!("a stored document cannot be read: {e}")))
+}
+
+/// Read an enum that is stored as its lowercase name.
+fn from_name<T: DeserializeOwned>(name: String) -> Result<T> {
+    serde_json::from_value(serde_json::Value::String(name))
+        .map_err(|e| Error::internal(format!("a stored value cannot be read: {e}")))
+}
+
+fn state_name(state: VersionState) -> &'static str {
+    match state {
+        VersionState::Staged => "staged",
+        VersionState::Active => "active",
+        VersionState::Retired => "retired",
+    }
+}
+
+fn limit(k: usize) -> i64 {
+    i64::try_from(k).unwrap_or(i64::MAX)
+}
+
+/// `now` plus a time to live. A very long one means "never".
+fn deadline(now: DateTime<Utc>, ttl: Duration) -> DateTime<Utc> {
+    chrono::Duration::from_std(ttl)
+        .ok()
+        .and_then(|ttl| now.checked_add_signed(ttl))
+        .unwrap_or(DateTime::<Utc>::MAX_UTC)
+}
+
+/// Cosine similarity from cosine distance. A zero vector gives "not a
+/// number" in pgvector; like the memory store, that counts as 0.
+fn similarity(distance: f64) -> f32 {
+    if distance.is_nan() {
+        0.0
+    } else {
+        (1.0 - distance) as f32
+    }
+}
+
+/// A hit. Merged cards have a status, staged versions have none.
+fn hit(id: String, hash: String, score: f32, status: Option<String>) -> Result<Hit> {
+    Ok(Hit {
+        id: CardId::parse(&id)?,
+        hash: ContentHash::parse(&hash)?,
+        score,
+        staged: status.is_none(),
+        status: status.map(from_name::<CardStatus>).transpose()?,
+    })
+}
+
+fn record((content, pointer, node, hidden): (String, String, String, bool)) -> Result<CardRecord> {
+    Ok(CardRecord {
+        content: from_json(&content)?,
+        pointer: from_json(&pointer)?,
+        node: NodeId::parse(&node)?,
+        hidden,
+    })
+}
+
+/// PostgreSQL text cannot hold the NUL character. The audit log must not
+/// lose an entry because of it.
+fn no_nul(s: &str) -> String {
+    s.replace('\0', "\u{fffd}")
+}
+
+#[async_trait]
+impl Store for PgStore {
+    async fn put_version(&self, v: CardVersion) -> Result<()> {
+        if v.hash != v.content.hash() {
+            return Err(Error::invalid("version hash does not match its content"));
+        }
+        self.check_vector(&v.embedding)?;
+        sqlx::query(
+            "insert into ygg_card_versions \
+             (hash, card_id, content, search_text, embedding, state, pr, staged_at) \
+             values ($1, $2, $3::json, $4, $5::real[]::vector, $6, $7, $8) \
+             on conflict (hash) do nothing",
+        )
+        .bind(v.hash.as_str())
+        .bind(v.content.id.as_str())
+        .bind(to_json(&v.content)?)
+        .bind(words::searchable(&v.content.search_text()))
+        .bind(&v.embedding)
+        .bind(state_name(v.state))
+        .bind(&v.pr)
+        .bind(v.staged_at)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    async fn get_version(&self, hash: &ContentHash) -> Result<Option<CardVersion>> {
+        let row: Option<(String, Vec<f32>, String, Option<String>, DateTime<Utc>)> =
+            sqlx::query_as(
+                "select content::text, embedding::real[], state, pr, staged_at \
+                 from ygg_card_versions where hash = $1",
+            )
+            .bind(hash.as_str())
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db_err)?;
+        row.map(|(content, embedding, state, pr, staged_at)| {
+            Ok(CardVersion {
+                hash: hash.clone(),
+                content: from_json(&content)?,
+                embedding,
+                state: from_name(state)?,
+                pr,
+                staged_at,
+            })
+        })
+        .transpose()
+    }
+
+    async fn set_version_pr(&self, hash: &ContentHash, pr: Option<&str>) -> Result<()> {
+        sqlx::query("update ygg_card_versions set pr = $2 where hash = $1 and state = 'staged'")
+            .bind(hash.as_str())
+            .bind(pr)
+            .execute(&self.pool)
+            .await
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    async fn discard_version(&self, hash: &ContentHash) -> Result<()> {
+        self.run(
+            "delete from ygg_card_versions where hash = $1 and state = 'staged'",
+            hash.as_str(),
+        )
+        .await
+    }
+
+    async fn staged_before(
+        &self,
+        before: DateTime<Utc>,
+    ) -> Result<Vec<(ContentHash, Option<String>)>> {
+        let rows: Vec<(String, Option<String>)> = sqlx::query_as(
+            "select hash, pr from ygg_card_versions \
+             where state = 'staged' and staged_at < $1 order by hash",
+        )
+        .bind(before)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+        rows.into_iter()
+            .map(|(hash, pr)| Ok((ContentHash::parse(&hash)?, pr)))
+            .collect()
+    }
+
+    async fn apply_pointer(&self, node: &NodeId, pointer: &Pointer) -> Result<Applied> {
+        let id = pointer.id.as_str();
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        // The card can have no row yet, so there is no row to lock.
+        sqlx::query("select pg_advisory_xact_lock($1, hashtext($2))")
+            .bind(CARD_LOCK)
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        if pointer.deleted {
+            sqlx::query("delete from ygg_card_versions where card_id = $1")
+                .bind(id)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
+        } else {
+            let owner: Option<String> = sqlx::query_scalar(
+                "select card_id from ygg_card_versions where hash = $1 for update",
+            )
+            .bind(pointer.hash.as_str())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            match owner {
+                None => return Ok(Applied::MissingContent),
+                Some(owner) if owner != id => {
+                    return Err(Error::invalid(format!(
+                        "hash {} belongs to card {owner}, not {id}",
+                        pointer.hash
+                    )));
+                }
+                Some(_) => {}
+            }
+            sqlx::query(
+                "update ygg_card_versions set state = 'retired' \
+                 where card_id = $1 and state = 'active' and hash <> $2",
+            )
+            .bind(id)
+            .bind(pointer.hash.as_str())
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            // Skip the write when only the pointer changed: it would write the vector again.
+            sqlx::query(
+                "update ygg_card_versions set state = 'active', pr = null \
+                 where hash = $1 and (state <> 'active' or pr is not null)",
+            )
+            .bind(pointer.hash.as_str())
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        }
+        // `hidden` is not in the list: an emergency quarantine stays.
+        sqlx::query(
+            "insert into ygg_cards (id, hash, node, status, pointer, deleted) \
+             values ($1, $2, $3, $4, $5::json, $6) \
+             on conflict (id) do update set hash = excluded.hash, node = excluded.node, \
+             status = excluded.status, pointer = excluded.pointer, deleted = excluded.deleted",
+        )
+        .bind(id)
+        .bind(pointer.hash.as_str())
+        .bind(node.as_str())
+        .bind(pointer.status.as_str())
+        .bind(to_json(pointer)?)
+        .bind(pointer.deleted)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(Applied::Done)
+    }
+
+    async fn get_card(&self, id: &CardId) -> Result<Option<CardRecord>> {
+        let row: Option<(String, String, String, bool)> = sqlx::query_as(
+            "select v.content::text, c.pointer::text, c.node, c.hidden \
+             from ygg_cards c join ygg_card_versions v on v.hash = c.hash \
+             where c.id = $1 and not c.deleted",
+        )
+        .bind(id.as_str())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        row.map(record).transpose()
+    }
+
+    async fn cards_in_node(&self, node: &NodeId) -> Result<Vec<CardRecord>> {
+        let rows: Vec<(String, String, String, bool)> = sqlx::query_as(
+            "select v.content::text, c.pointer::text, c.node, c.hidden \
+             from ygg_cards c join ygg_card_versions v on v.hash = c.hash \
+             where c.node = $1 and not c.deleted order by c.id",
+        )
+        .bind(node.as_str())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+        rows.into_iter().map(record).collect()
+    }
+
+    async fn card_count(&self) -> Result<u64> {
+        let n: i64 = sqlx::query_scalar("select count(*) from ygg_cards where not deleted")
+            .fetch_one(&self.pool)
+            .await
+            .map_err(db_err)?;
+        Ok(n.unsigned_abs())
+    }
+
+    async fn set_hidden(&self, id: &CardId, hidden: bool) -> Result<()> {
+        let done = sqlx::query("update ygg_cards set hidden = $2 where id = $1")
+            .bind(id.as_str())
+            .bind(hidden)
+            .execute(&self.pool)
+            .await
+            .map_err(db_err)?;
+        if done.rows_affected() == 0 {
+            return Err(Error::not_found(format!("card {id}")));
+        }
+        Ok(())
+    }
+
+    async fn search_vector(&self, query: &[f32], k: usize, scope: SearchScope) -> Result<Vec<Hit>> {
+        self.check_vector(query)?;
+        if k == 0 {
+            return Ok(vec![]);
+        }
+        // The index cannot answer a query without a direction, and it gives a
+        // limited number of neighbours.
+        let exact = k > HNSW_EF_SEARCH || query.iter().all(|x| *x == 0.0);
+        let mut hits = self.nearest_active(query, k, scope.hidden, exact).await?;
+        if hits.len() < k && !exact {
+            // Hidden cards can take the places of others. Then only a full
+            // read gives the rest.
+            hits = self.nearest_active(query, k, scope.hidden, true).await?;
+        }
+        if scope.staged {
+            let rows: Vec<(String, String, f64)> = sqlx::query_as(
+                "select card_id, hash, embedding <=> $1::real[]::vector as distance \
+                 from ygg_card_versions where state = 'staged' \
+                 order by distance, card_id, hash limit $2",
+            )
+            .bind(query)
+            .bind(limit(k))
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db_err)?;
+            for (id, hash, distance) in rows {
+                hits.push(hit(id, hash, similarity(distance), None)?);
+            }
+        }
+        hits.sort_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| a.id.cmp(&b.id))
+                .then_with(|| a.hash.cmp(&b.hash))
+        });
+        hits.truncate(k);
+        Ok(hits)
+    }
+
+    async fn search_text(&self, query: &str, k: usize, scope: SearchScope) -> Result<Vec<Hit>> {
+        let terms = words::query_terms(query);
+        if terms.is_empty() || k == 0 {
+            return Ok(vec![]);
+        }
+        let column = |f: fn(&words::Term) -> &String| -> Vec<String> {
+            terms.iter().map(|t| f(t).clone()).collect()
+        };
+        // The index only chooses the candidates. `strpos` checks them, so both
+        // backends give the same hits and scores: BM25 with one count per
+        // text, where a match inside a longer word counts half. The rarity of
+        // a term is measured on the candidates.
+        let mut q: QueryBuilder<Postgres> = QueryBuilder::new(
+            "with cand as materialized ( \
+               select v.card_id, v.hash, c.status, char_length(v.search_text) as len, m.ords, m.weights \
+               from ygg_card_versions v \
+               left join ygg_cards c on v.state = 'active' and c.id = v.card_id and c.hash = v.hash \
+                 and not c.deleted \
+               cross join lateral ( \
+                 select array_agg(t.ord) as ords, \
+                        array_agg(case when strpos(v.search_text, t.whole) > 0 then 1.0 else 0.5 end) as weights \
+                 from unnest(",
+        );
+        q.push_bind(column(|t| &t.needle));
+        q.push("::text[], ");
+        q.push_bind(column(|t| &t.whole));
+        q.push(
+            "::text[]) with ordinality as t(needle, whole, ord) \
+                 where strpos(v.search_text, t.needle) > 0) m \
+               where m.ords is not null and ((v.state = 'active' and c.id is not null and (not c.hidden or ",
+        );
+        q.push_bind(scope.hidden);
+        q.push("))");
+        if scope.staged {
+            q.push(" or v.state = 'staged'");
+        }
+        q.push(") and (");
+        if self.words == WordSearch::Pgroonga {
+            q.push("v.search_text &@| ");
+            q.push_bind(column(|t| &t.text));
+            q.push("::text[]");
+        } else {
+            // One arm per term, so that the index can serve each of them. The
+            // terms hold letters, digits and marks only: nothing to escape.
+            let mut arms = q.separated(" or ");
+            for t in &terms {
+                arms.push("v.search_text like ");
+                arms.push_bind_unseparated(format!("%{}%", t.needle));
+            }
+        }
+        q.push(
+            ")), hit as ( \
+               select cand.card_id, cand.hash, cand.status, cand.len, m.ord, m.weight \
+               from cand cross join lateral unnest(cand.ords, cand.weights) as m(ord, weight)), \
+             rare as ( \
+               select ord, ln(1 + ((select count(*) from cand) - count(*) + 0.5)::float8 \
+                                  / (count(*) + 0.5)::float8) as idf \
+               from hit group by ord), \
+             avg_len as (select greatest(avg(len), 1)::float8 as len from cand) \
+             select hit.card_id, hit.hash, hit.status, \
+                    (sum(rare.idf * hit.weight::float8) \
+                     * 2.2 / (1 + 1.2 * (0.25 + 0.75 * hit.len / avg_len.len)))::float8 as score \
+             from hit join rare using (ord) cross join avg_len \
+             group by hit.card_id, hit.hash, hit.status, hit.len, avg_len.len \
+             order by score desc, hit.card_id, hit.hash limit ",
+        );
+        q.push_bind(limit(k));
+        let rows: Vec<(String, String, Option<String>, f64)> = q
+            .build_query_as()
+            // The text differs per query, so a cached plan has no use.
+            .persistent(false)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db_err)?;
+        rows.into_iter()
+            .map(|(id, hash, status, score)| hit(id, hash, score as f32, status))
+            .collect()
+    }
+
+    async fn put_source(&self, doc: SourceDoc) -> Result<()> {
+        sqlx::query(
+            "insert into ygg_sources (key, content_hash, has_text, doc) \
+             values ($1, $2, $3, $4::json) on conflict (key) do update set \
+             content_hash = excluded.content_hash, has_text = excluded.has_text, doc = excluded.doc",
+        )
+        .bind(&doc.key)
+        .bind(&doc.content_hash)
+        .bind(doc.event.is_some())
+        .bind(to_json(&doc)?)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    async fn get_source(&self, key: &str) -> Result<Option<SourceDoc>> {
+        self.doc("select doc::text from ygg_sources where key = $1", key)
+            .await
+    }
+
+    async fn find_source_by_hash(&self, content_hash: &str) -> Result<Option<SourceDoc>> {
+        self.doc(
+            "select doc::text from ygg_sources where content_hash = $1 and has_text \
+             order by key limit 1",
+            content_hash,
+        )
+        .await
+    }
+
+    async fn delete_source(&self, key: &str) -> Result<()> {
+        self.run("delete from ygg_sources where key = $1", key)
+            .await
+    }
+
+    async fn put_node(&self, node: &NodeMeta) -> Result<()> {
+        sqlx::query(
+            "insert into ygg_nodes (id, doc) values ($1, $2::json) \
+             on conflict (id) do update set doc = excluded.doc",
+        )
+        .bind(node.id.as_str())
+        .bind(to_json(node)?)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    async fn remove_node(&self, id: &NodeId) -> Result<()> {
+        self.run("delete from ygg_nodes where id = $1", id.as_str())
+            .await
+    }
+
+    async fn nodes(&self) -> Result<Vec<NodeMeta>> {
+        self.docs("select doc::text from ygg_nodes order by id")
+            .await
+    }
+
+    async fn put_hold(&self, hold: Hold) -> Result<()> {
+        sqlx::query(
+            "insert into ygg_holds (id, doc) values ($1, $2::json) \
+             on conflict (id) do update set doc = excluded.doc",
+        )
+        .bind(&hold.id)
+        .bind(to_json(&hold)?)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    async fn get_hold(&self, id: &str) -> Result<Option<Hold>> {
+        self.doc("select doc::text from ygg_holds where id = $1", id)
+            .await
+    }
+
+    async fn list_holds(&self) -> Result<Vec<Hold>> {
+        let mut holds: Vec<Hold> = self.docs("select doc::text from ygg_holds").await?;
+        holds.sort_by(|a, b| a.created.cmp(&b.created).then_with(|| a.id.cmp(&b.id)));
+        Ok(holds)
+    }
+
+    async fn remove_hold(&self, id: &str) -> Result<()> {
+        self.run("delete from ygg_holds where id = $1", id).await
+    }
+
+    async fn put_pr(&self, record: &PrRecord) -> Result<()> {
+        let pending = match record.state {
+            PrState::Open => true,
+            PrState::Merged => !record.applied,
+            PrState::Closed => false,
+        };
+        sqlx::query(
+            "insert into ygg_prs (id, pending, doc) values ($1, $2, $3::json) \
+             on conflict (id) do update set pending = excluded.pending, doc = excluded.doc",
+        )
+        .bind(&record.id)
+        .bind(pending)
+        .bind(to_json(record)?)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    async fn get_pr(&self, id: &str) -> Result<Option<PrRecord>> {
+        self.doc("select doc::text from ygg_prs where id = $1", id)
+            .await
+    }
+
+    async fn list_prs(&self, pending: bool) -> Result<Vec<PrRecord>> {
+        let mut prs: Vec<PrRecord> = self
+            .docs(if pending {
+                "select doc::text from ygg_prs where pending"
+            } else {
+                "select doc::text from ygg_prs"
+            })
+            .await?;
+        prs.sort_by(|a, b| a.created.cmp(&b.created).then_with(|| a.id.cmp(&b.id)));
+        Ok(prs)
+    }
+
+    async fn audit(&self, entry: AuditEntry) -> Result<()> {
+        sqlx::query(
+            "insert into ygg_audit (id, at, actor, action, target, detail) \
+             values ($1, $2, $3, $4, $5, $6::json)",
+        )
+        .bind(no_nul(&entry.id))
+        .bind(entry.at)
+        .bind(no_nul(&entry.actor))
+        .bind(no_nul(&entry.action))
+        .bind(no_nul(&entry.target))
+        .bind(to_json(&entry.detail)?)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    async fn audit_query(&self, query: &AuditQuery) -> Result<Vec<AuditEntry>> {
+        let mut q: QueryBuilder<Postgres> = QueryBuilder::new(
+            "select id, at, actor, action, target, detail::text from ygg_audit where true",
+        );
+        if let Some(actor) = &query.actor {
+            q.push(" and actor = ").push_bind(no_nul(actor));
+        }
+        if let Some(action) = &query.action {
+            q.push(" and starts_with(action, ")
+                .push_bind(no_nul(action))
+                .push(")");
+        }
+        if let Some(target) = &query.target {
+            q.push(" and target = ").push_bind(no_nul(target));
+        }
+        if let Some(since) = query.since {
+            q.push(" and at >= ").push_bind(since);
+        }
+        q.push(" order by seq desc limit ")
+            .push_bind(limit(query.limit.unwrap_or(100)));
+        let rows: Vec<(String, DateTime<Utc>, String, String, String, String)> = q
+            .build_query_as()
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db_err)?;
+        rows.into_iter()
+            .map(|(id, at, actor, action, target, detail)| {
+                Ok(AuditEntry {
+                    id,
+                    at,
+                    actor,
+                    action,
+                    target,
+                    detail: from_json(&detail)?,
+                })
+            })
+            .collect()
+    }
+
+    async fn kv_get(&self, ns: &str, key: &str) -> Result<Option<serde_json::Value>> {
+        let value: Option<String> =
+            sqlx::query_scalar("select value::text from ygg_kv where ns = $1 and key = $2")
+                .bind(ns)
+                .bind(key)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(db_err)?;
+        value.map(|v| from_json(&v)).transpose()
+    }
+
+    async fn kv_put(&self, ns: &str, key: &str, value: serde_json::Value) -> Result<()> {
+        sqlx::query(
+            "insert into ygg_kv (ns, key, value) values ($1, $2, $3::json) \
+             on conflict (ns, key) do update set value = excluded.value",
+        )
+        .bind(ns)
+        .bind(key)
+        .bind(to_json(&value)?)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    async fn kv_delete(&self, ns: &str, key: &str) -> Result<()> {
+        sqlx::query("delete from ygg_kv where ns = $1 and key = $2")
+            .bind(ns)
+            .bind(key)
+            .execute(&self.pool)
+            .await
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    async fn kv_list(&self, ns: &str) -> Result<Vec<(String, serde_json::Value)>> {
+        let rows: Vec<(String, String)> =
+            sqlx::query_as("select key, value::text from ygg_kv where ns = $1 order by key")
+                .bind(ns)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(db_err)?;
+        rows.into_iter()
+            .map(|(key, value)| Ok((key, from_json(&value)?)))
+            .collect()
+    }
+
+    async fn incr(&self, key: &str, by: u64, ttl: Duration) -> Result<u64> {
+        let now = self.clock.now();
+        let by = i64::try_from(by).map_err(|_| Error::invalid("the counter step is too large"))?;
+        let (total, fresh): (i64, bool) = sqlx::query_as(
+            "insert into ygg_counters as c (key, value, expires) values ($1, $2, $4) \
+             on conflict (key) do update set \
+               value = excluded.value + case when c.expires > $3 then c.value else 0 end, \
+               expires = case when c.expires > $3 then c.expires else excluded.expires end \
+             returning value, value = $2",
+        )
+        .bind(key)
+        .bind(by)
+        .bind(now)
+        .bind(deadline(now, ttl))
+        .fetch_one(&self.pool)
+        .await
+        .map_err(db_err)?;
+        // A new count is a good moment to clean up: it happens once per key and `ttl`.
+        if fresh {
+            self.drop_old_counters(now).await;
+        }
+        Ok(total.unsigned_abs())
+    }
+
+    async fn try_lease(&self, name: &str, holder: &str, ttl: Duration) -> Result<bool> {
+        let now = self.clock.now();
+        let got: Option<bool> = sqlx::query_scalar(
+            "insert into ygg_leases as l (name, holder, expires) values ($1, $2, $3) \
+             on conflict (name) do update set holder = excluded.holder, expires = excluded.expires \
+             where l.holder = excluded.holder or l.expires <= $4 \
+             returning true",
+        )
+        .bind(name)
+        .bind(holder)
+        .bind(deadline(now, ttl))
+        .bind(now)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(got.is_some())
+    }
+}
