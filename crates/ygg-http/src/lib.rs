@@ -33,15 +33,31 @@ pub fn install_crypto() {
 /// A client with a total timeout for each request. It follows no redirects:
 /// a redirect would carry the request, its text and some of its keys to a
 /// place that is not in the configuration.
+///
+/// On a system without certificate authorities, `https` fails and the log says
+/// why. Plain `http` to this machine still works.
 pub fn client(timeout: Duration) -> reqwest::Client {
     install_crypto();
-    reqwest::Client::builder()
-        .timeout(timeout)
-        .connect_timeout(timeout.min(Duration::from_secs(10)))
-        .redirect(reqwest::redirect::Policy::none())
-        .user_agent(concat!("yggdrasil/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .expect("the HTTP client settings are valid")
+    let settings = || {
+        reqwest::Client::builder()
+            .timeout(timeout)
+            .connect_timeout(timeout.min(Duration::from_secs(10)))
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent(concat!("yggdrasil/", env!("CARGO_PKG_VERSION")))
+    };
+    settings().build().unwrap_or_else(|e| {
+        static ONCE: Once = Once::new();
+        ONCE.call_once(|| {
+            tracing::warn!(
+                error = %reason(e),
+                "https does not work: install the package ca-certificates, or correct SSL_CERT_FILE"
+            );
+        });
+        settings()
+            .tls_certs_only([])
+            .build()
+            .expect("the HTTP client settings are valid")
+    })
 }
 
 /// Why a request did not work, after all tries.
@@ -220,6 +236,28 @@ mod tests {
     {
         let hits = hits.clone();
         get(move || answer(hits.fetch_add(1, Ordering::SeqCst)))
+    }
+
+    /// Runs itself again as a process that finds no certificate authorities.
+    #[tokio::test]
+    async fn a_system_without_certificate_authorities_gets_a_client() {
+        const CHILD: &str = "YGG_TEST_NO_CERTIFICATES";
+        if std::env::var_os(CHILD).is_some() {
+            let base = serve(axum::Router::new().route("/", get(|| async { "here" }))).await;
+            let c = client(Duration::from_secs(5));
+            assert_eq!(send("local", || c.get(&base)).await.unwrap(), b"here");
+            return;
+        }
+        let me = std::env::current_exe().unwrap();
+        let out = std::process::Command::new(me)
+            .args(["a_system_without_certificate_authorities", "--nocapture"])
+            .env(CHILD, "1")
+            .env("SSL_CERT_FILE", "/does/not/exist")
+            .env("SSL_CERT_DIR", "/does/not/exist")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && text.contains("1 passed"), "{text}");
     }
 
     #[tokio::test]

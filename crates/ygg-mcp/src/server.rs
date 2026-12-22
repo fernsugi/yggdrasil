@@ -593,7 +593,7 @@ impl YggServer {
                 }
                 let x: A = args(a)?;
                 let r = e.get_change(actor, &x.change).await?;
-                plain(json!({
+                data(json!({
                     "id": r.id, "title": r.title, "kind": r.kind, "state": r.state, "level": r.level, "reasons": r.reasons,
                     "reviews": r.reviews, "team": r.team, "author": r.author, "created": r.created,
                     "waiting_since": r.waiting_since, "merged_commit": r.merged_commit, "replaced_by": r.replaced_by, "sources": r.sources,
@@ -810,9 +810,10 @@ impl YggServer {
                     since: q.since,
                     limit: q.limit.map(|l| l.min(1000)),
                 };
-                data(serde_json::to_value(e.audit_log(actor, &query).await?)?)
+                data(json!({ "entries": e.audit_log(actor, &query).await? }))
             }
-            "health" => plain(serde_json::to_value(e.health(actor).await?)?),
+            // It repeats error texts of other systems.
+            "health" => data(serde_json::to_value(e.health(actor).await?)?),
             "map_identity" => {
                 #[derive(Deserialize)]
                 #[serde(deny_unknown_fields)]
@@ -901,16 +902,22 @@ impl ServerHandler for YggServer {
         }
         let arguments = Value::Object(request.arguments.unwrap_or_default());
         let result = match self.dispatch(&actor, name, &arguments).await {
-            Ok((value, true)) => {
-                let mut r = CallToolResult::structured(value.clone());
-                r.content = vec![ContentBlock::text(data_block(&value))];
+            Ok((mut value, true)) => {
+                let block = data_block(&value);
+                // Some clients show a model only the structured part.
+                if let Some(fields) = value.as_object_mut() {
+                    fields.insert("data_note".into(), DATA_NOTE.into());
+                }
+                let mut r = CallToolResult::structured(value);
+                r.content = vec![ContentBlock::text(block)];
                 r
             }
             Ok((value, false)) => CallToolResult::structured(value),
             // A tool error is a result that the model can read and act on.
             Err(e) => {
                 tracing::debug!(tool = name, actor = %actor.id, error = %e, "tool call failed");
-                CallToolResult::error(vec![ContentBlock::text(format!("{}: {e}", e.code()))])
+                let text = format!("{}: {}", e.code(), e.message());
+                CallToolResult::error(vec![ContentBlock::text(text)])
             }
         };
         Ok(result.into())

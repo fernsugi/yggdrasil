@@ -61,6 +61,19 @@ impl Error {
             Self::External(_) | Self::Conflict(_) | Self::RateLimited { .. }
         )
     }
+    /// The text without the kind, to show next to [`Error::code`].
+    pub fn message(&self) -> String {
+        match self {
+            Self::NotFound(m)
+            | Self::Invalid(m)
+            | Self::Conflict(m)
+            | Self::Denied(m)
+            | Self::Unavailable(m)
+            | Self::External(m)
+            | Self::Internal(m) => m.clone(),
+            Self::RateLimited { retry_after } => format!("retry after {retry_after:?}"),
+        }
+    }
     /// A short stable code, used in audit entries and tool errors.
     pub fn code(&self) -> &'static str {
         match self {
@@ -91,5 +104,21 @@ impl From<serde_yaml_ng::Error> for Error {
 impl From<std::io::Error> for Error {
     fn from(e: std::io::Error) -> Self {
         Self::External(format!("io: {e}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_message_does_not_repeat_the_kind() {
+        let e = Error::not_found("card dc-1");
+        assert_eq!(e.to_string(), "not found: card dc-1");
+        assert_eq!((e.code(), e.message().as_str()), ("not_found", "card dc-1"));
+        let e = Error::RateLimited {
+            retry_after: Duration::from_secs(3),
+        };
+        assert_eq!(e.message(), "retry after 3s");
     }
 }

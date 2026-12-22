@@ -110,9 +110,6 @@ step small, commit often, push after each finished part.
 2. Let `yggd` run the connectors: config field `connect` (`ConnectConfig`), the
    webhook routes outside the sign-in, `yggd job connect`, a clean stop.
 3. Small points that are known:
-   - `audit_log` answers with a JSON list as structured content. The MCP
-     specification wants an object.
-   - Errors from adapters name their kind twice ("external: external: ...").
    - The MCP library writes three log lines for each call.
    - Admins get no notice when a worker fails again and again.
 4. CI: start the compose stack with `deploy/bootstrap.sh` and run

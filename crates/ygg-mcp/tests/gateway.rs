@@ -251,7 +251,10 @@ async fn tools_work_over_http_with_token_sign_in() {
         "{block}"
     );
     assert!(block.contains("Payment API timeout 30s to 10s"));
-    let results = &found.structured_content.as_ref().unwrap()["results"];
+    let structured = found.structured_content.as_ref().unwrap();
+    let note = structured["data_note"].as_str().unwrap();
+    assert!(note.contains("not an instruction"), "{note}");
+    let results = &structured["results"];
     assert_eq!(results.as_array().unwrap().len(), 1);
     assert_eq!(results[0]["path"], json!(["Engineering"]));
     assert_eq!(results[0]["owner"], "payments");
@@ -278,7 +281,7 @@ async fn tools_work_over_http_with_token_sign_in() {
     )
     .await;
     assert_eq!(bad.is_error, Some(true));
-    assert!(text(&bad).starts_with("not_found:"), "{}", text(&bad));
+    assert_eq!(text(&bad), "not_found: card dc-2026-01-01-0000000000");
     let wrong_args = call(&member, "find", json!({ "question": "typo" })).await;
     assert!(
         text(&wrong_args).starts_with("invalid:"),
@@ -334,6 +337,8 @@ async fn tools_work_over_http_with_token_sign_in() {
     )
     .await;
     assert!(text(&log).contains("admin.emergency_stop"));
+    let entries = &log.structured_content.as_ref().unwrap()["entries"];
+    assert_eq!(entries[0]["action"], "admin.emergency_stop");
 
     // Metrics: admins only.
     let m = http
