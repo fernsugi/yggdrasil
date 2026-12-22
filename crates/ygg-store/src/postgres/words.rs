@@ -30,15 +30,32 @@ pub(super) struct Term {
     pub whole: String,
 }
 
+/// Characters without a shape of their own, such as the soft hyphen, the joiners
+/// and the variation selectors (Unicode: Default_Ignorable_Code_Point). They
+/// come with copied text, and a reader cannot see them.
+fn is_invisible(c: char) -> bool {
+    matches!(c as u32,
+        0x00AD | 0x034F | 0x061C | 0x115F..=0x1160 | 0x17B4..=0x17B5 | 0x180B..=0x180F
+        | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x206F | 0x3164 | 0xFE00..=0xFE0F
+        | 0xFEFF | 0xFFA0 | 0xFFF0..=0xFFF8 | 0x1BCA0..=0x1BCA3 | 0x1D173..=0x1D17A
+        | 0xE0000..=0xE0FFF
+    )
+}
+
 /// Compatibility form (full-width and half-width letters become plain
-/// letters) without upper and lower case. Going through upper case also joins
+/// letters) without invisible characters and without upper and lower case,
+/// like NFKC_Casefold of the Unicode standard. Going through upper case also joins
 /// letters with two lowercase forms, such as the Greek sigma. The dotted
-/// capital I would become two characters, so it is replaced first.
+/// capital I would become two characters, so it is replaced first. A change of
+/// case can take a letter and its marks apart, so they are joined again at the end.
 fn fold(s: &str) -> impl Iterator<Item = char> + '_ {
-    s.nfkc()
+    s.chars()
+        .filter(|c| !is_invisible(*c))
+        .nfkc()
         .map(|c| if c == 'İ' { 'i' } else { c })
         .flat_map(char::to_uppercase)
         .flat_map(char::to_lowercase)
+        .nfkc()
 }
 
 fn tokens(s: &str) -> Vec<Token> {
@@ -140,8 +157,26 @@ mod tests {
         );
         assert_eq!(searchable("STRASSE"), searchable("Straße"));
         assert_eq!(searchable("Cafe\u{301}"), searchable("CAFÉ"));
+        // Some letters fall apart when their case changes.
+        assert_eq!(searchable("ΜΑΪ\u{301}ΟΥ"), searchable("Μαΐου"));
         assert_eq!(searchable("a\0b"), " a b ", "no NUL reaches the database");
         assert_eq!(searchable(" !? "), " ");
+    }
+
+    /// Such characters come with copied text. A reader cannot see them.
+    #[test]
+    fn invisible_characters_do_not_split_words() {
+        for (with, without) in [
+            ("Zahlungs\u{ad}frist", "Zahlungsfrist"),
+            ("葛\u{e0100}城市", "葛城市"),
+            ("می\u{200c}خواهم", "میخواهم"),
+            ("ශ්\u{200d}රී", "ශ්රී"),
+            ("pay\u{200b}ment\u{feff}", "payment"),
+            ("ขน\u{200b}ส่ง", "ขนส่ง"),
+        ] {
+            assert_eq!(searchable(with), searchable(without), "{without}");
+            assert_eq!(query_terms(with), query_terms(without), "{without}");
+        }
     }
 
     #[test]

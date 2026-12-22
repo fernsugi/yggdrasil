@@ -151,6 +151,8 @@ alter table ygg_leases enable row level security;
 /// hidden, not deleted and not quarantined. The policy on the versions reads
 /// `ygg_cards` as the reader, so the policy on the cards also counts there.
 const READER_SQL: &str = r#"
+drop policy if exists ygg_reader_cards on ygg_cards;
+drop policy if exists ygg_reader_versions on ygg_card_versions;
 create policy ygg_reader_cards on ygg_cards for select to ygg_reader
     using (not hidden and not deleted and status <> 'quarantined');
 create policy ygg_reader_versions on ygg_card_versions for select to ygg_reader
@@ -186,6 +188,15 @@ pub(super) async fn prepare(
         "select set_config('default_transaction_isolation', 'read committed', false), \
                 set_config('client_min_messages', 'warning', false), \
                 set_config('lock_timeout', '120s', false)",
+    )
+    .execute(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    // An index can take long to build. Limits of the server or the role are for
+    // normal statements. `transaction_timeout` is new in PostgreSQL 17.
+    sqlx::query(
+        "select set_config(name, '0', false) from pg_settings \
+         where name in ('statement_timeout', 'transaction_timeout')",
     )
     .execute(&mut *conn)
     .await
@@ -269,6 +280,9 @@ pub(super) async fn prepare(
              security would hide all cards. Connect as the owner"
         )));
     }
+    if words == WordSearch::Pgroonga {
+        close_pgroonga(&mut tx).await?;
+    }
     indexes(&mut tx, words, dim).await?;
     reader_role(&mut tx, &schema).await?;
     tx.commit().await.map_err(db_err)?;
@@ -330,6 +344,49 @@ async fn check_dim(conn: &mut PgConnection, schema: &str, dim: usize) -> Result<
     Ok(())
 }
 
+/// Keep the text in the PGroonga index private. PGroonga has its own copy of
+/// the text, and `pgroonga_command` reads it without a look at table rights or
+/// row-level security. By default every database user may call it. This takes
+/// the right from the public. The store does not need the function.
+async fn close_pgroonga(conn: &mut PgConnection) -> Result<()> {
+    let open = "select p.oid::regprocedure::text from pg_proc p \
+                join pg_depend d on d.classid = 'pg_proc'::regclass and d.objid = p.oid \
+                join pg_extension e on d.refclassid = 'pg_extension'::regclass and d.refobjid = e.oid \
+                where e.extname = 'pgroonga' and p.proname = 'pgroonga_command' \
+                and has_function_privilege('public', p.oid, 'execute')";
+    let functions: Vec<String> = sqlx::query_scalar(open)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(db_err)?;
+    if functions.is_empty() {
+        return Ok(());
+    }
+    let sql = format!(
+        "revoke execute on function {} from public",
+        functions.join(", ")
+    );
+    // Only the owner of the extension can do it. For others the server gives a
+    // warning or an error, so look again after it.
+    let mut save = conn.begin().await.map_err(db_err)?;
+    match run(&mut save, sql.clone()).await {
+        Ok(()) => save.commit().await.map_err(db_err)?,
+        Err(_) => save.rollback().await.map_err(db_err)?,
+    }
+    let left: Vec<String> = sqlx::query_scalar(open)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(db_err)?;
+    if left.is_empty() {
+        tracing::info!("the public can no longer call pgroonga_command: it reads all card text");
+    } else {
+        tracing::warn!(
+            "every user of this database can read all card text, also staged and hidden text, \
+             with pgroonga_command. As the owner of the PGroonga extension, run: {sql}"
+        );
+    }
+    Ok(())
+}
+
 /// Make the search indexes that are missing. A look first keeps a normal
 /// start free of table locks.
 async fn indexes(conn: &mut PgConnection, words: WordSearch, dim: usize) -> Result<()> {
@@ -354,8 +411,8 @@ async fn indexes(conn: &mut PgConnection, words: WordSearch, dim: usize) -> Resu
         );
     }
     match words {
-        // This tokenizer also splits words into character pairs, so that a
-        // word is found inside a longer word, as with pg_trgm.
+        // PGroonga serves `like` too. This tokenizer also splits words into
+        // character pairs, so that the index finds a word inside a longer one.
         WordSearch::Pgroonga => want.push((
             "ygg_card_versions_pgroonga",
             "create index ygg_card_versions_pgroonga on ygg_card_versions \

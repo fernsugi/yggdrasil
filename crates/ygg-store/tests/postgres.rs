@@ -123,13 +123,14 @@ async fn merge(s: &dyn Store, c: &CardContent, embedding: Vec<f32>) -> Pointer {
     p
 }
 
-/// Wait until the server counted a scan of an index. It counts with a delay.
+/// Wait until the server counted a read from an index. It counts with a delay.
+/// PGroonga does not count its scans, only the rows it reads.
 async fn wait_for_index_use(db: &Db, index: &str) {
     let mut c = db.sql().await;
     let end = std::time::Instant::now() + Duration::from_secs(20);
     loop {
-        let scans: i64 = sqlx::query_scalar(
-            "select idx_scan from pg_stat_user_indexes \
+        let read: i64 = sqlx::query_scalar(
+            "select idx_tup_read from pg_stat_user_indexes \
              where schemaname = $1 and indexrelname = $2",
         )
         .bind(db.schema())
@@ -137,7 +138,7 @@ async fn wait_for_index_use(db: &Db, index: &str) {
         .fetch_one(&mut c)
         .await
         .unwrap();
-        if scans > 0 {
+        if read > 0 {
             return;
         }
         assert!(std::time::Instant::now() < end, "{index} was never used");
@@ -199,6 +200,11 @@ async fn pgroonga_or_a_clear_answer_without_it() {
             let s = db.open().await;
             assert_eq!(s.word_search(), WordSearch::Pgroonga);
             testkit::run_all(Arc::new(s), DIM).await;
+            // The same through the index: a small table is read without it.
+            let s = Arc::new(db.with_options("-c%20enable_seqscan%3Doff").open().await);
+            testkit::run_all(s.clone(), DIM).await;
+            s.close().await;
+            wait_for_index_use(&db, "ygg_card_versions_pgroonga").await;
         } else {
             eprintln!("skipped: this server has no PGroonga");
             let err = PgStore::connect(&db.url, &db.config, Arc::new(SystemClock), DIM)
@@ -486,8 +492,10 @@ async fn the_audit_log_is_append_only() {
 #[tokio::test]
 async fn word_search_in_many_scripts() {
     with_db(|db| async move {
-        let s = db.open().await;
-        search_scripts(&s).await;
+        search_scripts(&db.open().await).await;
+        // The same through the index.
+        let s = db.with_options("-c%20enable_seqscan%3Doff").open().await;
+        check_scripts(&s).await;
     })
     .await;
 }
@@ -591,6 +599,9 @@ async fn word_search_ranks_and_does_not_read_wildcards() {
         for q in ["%", "_", "%%%", "\\", "", "' or true --", "→"] {
             assert!(search(q).await.is_empty(), "{q:?}");
         }
+        // A long query uses its first terms. Every term is bound as a value.
+        let long: String = (0..500).map(|i| format!("budget x{i}y ")).collect();
+        assert_eq!(search(&long).await.len(), 3);
         // Two letters match only as a word.
         assert!(search("pa").await.is_empty());
 
@@ -832,8 +843,13 @@ async fn check_readers(db: &Db, member: &str, stranger: &str, password: &str) {
         assert!(run(&mut c, sql).await.is_err(), "{sql}");
     }
 
+    // PGroonga keeps a copy of the text that knows no row-level security.
+    let copy = "select pgroonga_command('table_list')";
+    assert!(run(&mut c, copy).await.is_err());
+
     // A role outside the group sees nothing, even after a wide grant.
     let mut c = connect_as(db, stranger, password).await;
+    assert!(run(&mut c, copy).await.is_err());
     for table in private.iter().chain(&["ygg_cards", "ygg_card_versions"]) {
         let n = count(&mut c, &format!("select count(*) from {table}")).await;
         assert_eq!(n, 0, "{table}");
@@ -911,6 +927,181 @@ async fn a_user_without_admin_rights_can_own_the_store() {
         .unwrap();
         result.unwrap();
         assert!(tables > 0);
+    })
+    .await;
+}
+
+/// A TCP proxy in front of the server. After a cut the open connections stay
+/// open but carry nothing, like after a network failure or the loss of a
+/// server. New connections work.
+struct Proxy {
+    port: u16,
+    cut: tokio::sync::watch::Sender<()>,
+}
+
+impl Proxy {
+    async fn start(url: &str) -> Self {
+        let options: PgConnectOptions = url.parse().unwrap();
+        let server = (options.get_host().to_string(), options.get_port());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (cut, watch) = tokio::sync::watch::channel(());
+        tokio::spawn(async move {
+            while let Ok((mut client, _)) = listener.accept().await {
+                let (server, mut watch) = (server.clone(), watch.clone());
+                watch.mark_unchanged();
+                tokio::spawn(async move {
+                    let mut server = tokio::net::TcpStream::connect(server).await.unwrap();
+                    tokio::select! {
+                        _ = tokio::io::copy_bidirectional(&mut client, &mut server) => {}
+                        Ok(()) = watch.changed() => std::future::pending().await,
+                    }
+                });
+            }
+        });
+        Self { port, cut }
+    }
+}
+
+/// An answer that never comes must not block a worker for ever, and the dead
+/// connection must not keep its place in the pool.
+#[tokio::test]
+async fn a_dead_network_ends_the_call_and_frees_the_pool() {
+    with_db(|mut db| async move {
+        db.open().await.close().await;
+        db.config.max_connections = 2;
+        let proxy = Proxy::start(&db.url).await;
+        let mut url = url::Url::parse(&db.url).unwrap();
+        url.set_host(Some("127.0.0.1")).unwrap();
+        url.set_port(Some(proxy.port)).unwrap();
+        let s = PgStore::connect(url.as_str(), &db.config, Arc::new(SystemClock), DIM)
+            .await
+            .unwrap();
+        let s = Arc::new(s);
+
+        // Both connections wait for a lock when the network goes away.
+        let mut admin = db.sql().await;
+        run(&mut admin, "begin; lock table ygg_cards")
+            .await
+            .unwrap();
+        let mut calls = tokio::task::JoinSet::new();
+        for _ in 0..2 {
+            let s = s.clone();
+            calls.spawn(async move { s.card_count().await });
+        }
+        let end = std::time::Instant::now() + Duration::from_secs(20);
+        let waiting = "select count(*) from pg_locks \
+                       where relation = 'ygg_cards'::regclass and not granted";
+        while count(&mut admin, waiting).await < 2 {
+            assert!(std::time::Instant::now() < end, "the calls never started");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        proxy.cut.send(()).unwrap();
+        run(&mut admin, "commit").await.unwrap();
+
+        // The test clock jumps to the next timer while nothing else happens.
+        tokio::time::pause();
+        let results = tokio::time::timeout(Duration::from_secs(300), calls.join_all())
+            .await
+            .expect("the calls wait for ever");
+        for r in results {
+            assert!(matches!(&r, Err(Error::External(_))), "{r:?}");
+        }
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        tokio::time::resume();
+        assert_eq!(s.card_count().await.unwrap(), 0, "the pool has room again");
+
+        // A connection that died without work is replaced: no call fails.
+        proxy.cut.send(()).unwrap();
+        assert_eq!(s.card_count().await.unwrap(), 0);
+    })
+    .await;
+}
+
+/// Schema work can take long. A time limit that the server or the role sets for
+/// normal statements must not stop it.
+#[tokio::test]
+async fn schema_work_has_no_time_limit() {
+    with_db(|db| async move {
+        // Another process holds the lock for schema work.
+        let mut other = db.sql().await;
+        let lock = "8748074482303857513";
+        run(&mut other, &format!("select pg_advisory_lock({lock})"))
+            .await
+            .unwrap();
+        let start = tokio::spawn({
+            let db = db.with_options("-c%20statement_timeout%3D200");
+            async move { PgStore::connect(&db.url, &db.config, Arc::new(SystemClock), DIM).await }
+        });
+        let end = std::time::Instant::now() + Duration::from_secs(20);
+        let waiting = "select count(*) from pg_locks l join pg_stat_activity a using (pid) \
+                       where l.locktype = 'advisory' and not l.granted and a.query_start < \
+                       clock_timestamp() - interval '400 ms' and a.datname = current_database()";
+        while !start.is_finished() && count(&mut other, waiting).await == 0 {
+            assert!(std::time::Instant::now() < end, "nobody waits for the lock");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        run(&mut other, &format!("select pg_advisory_unlock({lock})"))
+            .await
+            .unwrap();
+        start.await.unwrap().unwrap();
+    })
+    .await;
+}
+
+/// An administrator can take a policy away. The next start repairs it.
+#[tokio::test]
+async fn a_missing_reader_policy_is_made_again() {
+    with_db(|db| async move {
+        db.open().await.close().await;
+        let mut c = db.sql().await;
+        run(
+            &mut c,
+            "drop policy ygg_reader_versions on ygg_card_versions",
+        )
+        .await
+        .unwrap();
+        db.open().await.close().await;
+        let sql = format!(
+            "select count(*) from pg_policies where schemaname = '{}'",
+            db.schema()
+        );
+        assert_eq!(count(&mut c, &sql).await, 2);
+    })
+    .await;
+}
+
+/// A text without any known word can have a zero vector. It counts as 0,
+/// before the cards that point the other way.
+#[tokio::test]
+async fn a_zero_vector_has_the_same_place_as_in_the_memory_store() {
+    with_db(|db| async move {
+        let s = db.open().await;
+        let m = MemoryStore::default();
+        let axis = testkit::axis(DIM, 0);
+        let away: Vec<f32> = axis.iter().map(|x| -x).collect();
+        let staged = SearchScope {
+            staged: true,
+            hidden: false,
+        };
+        for (title, e) in [("Away", away), ("Zero", vec![0.0; DIM])] {
+            let c = testkit::content("zero", title, "text");
+            merge(&s, &c, e.clone()).await;
+            merge(&m, &c, e.clone()).await;
+            let draft = testkit::content("zero", &format!("Draft {title}"), "text");
+            let v = CardVersion::staged(draft, e, Utc::now());
+            s.put_version(v.clone()).await.unwrap();
+            m.put_version(v).await.unwrap();
+        }
+        for scope in [SearchScope::default(), staged] {
+            for k in 1..5 {
+                assert_eq!(
+                    s.search_vector(&axis, k, scope).await.unwrap(),
+                    m.search_vector(&axis, k, scope).await.unwrap(),
+                    "k = {k}"
+                );
+            }
+        }
     })
     .await;
 }

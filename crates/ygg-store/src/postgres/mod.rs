@@ -7,16 +7,19 @@
 //! * Row-level security protects the text from direct readers. The tables
 //!   belong to the user that this store connects as, and only that user sees
 //!   everything. Members of the role `ygg_reader` see merged cards that are
-//!   not hidden, not deleted and not quarantined, and nothing else.
+//!   not hidden, not deleted and not quarantined, and nothing else. PGroonga
+//!   has a function that goes around this, `pgroonga_command`. The store takes
+//!   the right to call it from the public, or logs how to do it.
 //!
 //! What differs from the memory store:
 //!
 //! * Times in columns (staging time, audit time) are kept to the microsecond.
 //! * All vectors must have the length that the store was made for.
 //! * The HNSW index is approximate: a very close neighbour can be missed.
-//!   A card with a zero vector is not in the index.
 //! * Word search ignores the width and the case of letters in every script, and
-//!   finds words inside longer words. It uses the first 64 terms of a query.
+//!   finds words inside longer words. It uses the first 64 terms of a query. In
+//!   scripts without spaces a term is a pair of characters: a text that shares
+//!   only one character with a longer query is not a hit.
 //!
 //! What pg_trgm cannot do: its index needs three characters. A shorter term
 //! is still found, but the search then reads the text of all cards. Most
@@ -47,6 +50,12 @@ use ygg_core::{Error, Result};
 
 /// How long to wait for a connection, a new one or a free one.
 const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long to wait for the answer to one statement, with the wait for a
+/// connection. The server stops a statement after 30 seconds, so this counts
+/// only when the server or the network is gone and no answer will come.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(45);
+/// How long a connection may need to say that it is ready for work.
+const PING_TIMEOUT: Duration = Duration::from_secs(3);
 /// How long a connection without work stays open.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// How long a connection lives. New ones find a new server after a failover.
@@ -164,6 +173,10 @@ impl PgStore {
             .acquire_timeout(ACQUIRE_TIMEOUT)
             .idle_timeout(IDLE_TIMEOUT)
             .max_lifetime(MAX_LIFETIME)
+            // In place of the check of the pool, which has no time limit.
+            .test_before_acquire(false)
+            .before_acquire(|conn, _| Box::pin(ready(conn)))
+            .after_release(|conn, _| Box::pin(ready(conn)))
             .after_connect(move |conn, _| {
                 let path = search_path.clone();
                 Box::pin(async move {
@@ -183,8 +196,8 @@ impl PgStore {
                 })
             })
             .connect_with(options)
-            .await
-            .map_err(db_err)?;
+            .answer()
+            .await?;
         Ok(Self {
             pool,
             clock,
@@ -228,14 +241,17 @@ impl PgStore {
         hidden: bool,
         exact: bool,
     ) -> Result<Vec<Hit>> {
-        // The inner query of the first form is what the HNSW index can answer.
+        // The inner query of the second form is what the HNSW index can answer.
         // It has its own limit, so that the planner sees the short read. The
-        // `+ 0` in the second form keeps the index out.
+        // first form does not sort by the bare distance, so it cannot use the
+        // index. A zero vector has no direction and its distance is "not a
+        // number": it counts as 1, which is a similarity of 0.
         let sql = if exact {
             "select v.card_id, v.hash, c.status, v.embedding <=> $1::real[]::vector as distance \
              from ygg_card_versions v join ygg_cards c on c.id = v.card_id and c.hash = v.hash \
              where v.state = 'active' and not c.deleted and (not c.hidden or $2) \
-             order by (v.embedding <=> $1::real[]::vector) + 0, v.card_id limit $3"
+             order by coalesce(nullif(v.embedding <=> $1::real[]::vector, 'NaN'), 1), v.card_id \
+             limit $3"
         } else {
             "with near as materialized ( \
                select card_id, hash, embedding <=> $1::real[]::vector as distance \
@@ -251,8 +267,8 @@ impl PgStore {
             .bind(hidden)
             .bind(limit(k))
             .fetch_all(&self.pool)
-            .await
-            .map_err(db_err)?;
+            .answer()
+            .await?;
         rows.into_iter()
             .map(|(id, hash, status, distance)| hit(id, hash, similarity(distance), Some(status)))
             .collect()
@@ -262,16 +278,16 @@ impl PgStore {
         let doc: Option<String> = sqlx::query_scalar(sql)
             .bind(id)
             .fetch_optional(&self.pool)
-            .await
-            .map_err(db_err)?;
+            .answer()
+            .await?;
         doc.map(|d| from_json(&d)).transpose()
     }
 
     async fn docs<T: DeserializeOwned>(&self, sql: &'static str) -> Result<Vec<T>> {
         let docs: Vec<String> = sqlx::query_scalar(sql)
             .fetch_all(&self.pool)
-            .await
-            .map_err(db_err)?;
+            .answer()
+            .await?;
         docs.iter().map(|d| from_json(d)).collect()
     }
 
@@ -280,8 +296,8 @@ impl PgStore {
         sqlx::query(sql)
             .bind(id)
             .execute(&self.pool)
-            .await
-            .map_err(db_err)?;
+            .answer()
+            .await?;
         Ok(())
     }
 
@@ -293,10 +309,38 @@ impl PgStore {
         )
         .bind(now)
         .execute(&self.pool)
+        .answer()
         .await;
         if let Err(e) = done {
             tracing::warn!(error = %e, "old counters were not deleted");
         }
+    }
+}
+
+/// Wait for the answer of the database, but not for ever.
+trait Answer<T> {
+    /// The result, with the error in our kinds.
+    fn answer(self) -> impl Future<Output = Result<T>> + Send;
+}
+
+impl<T, F> Answer<T> for F
+where
+    F: Future<Output = Result<T, sqlx::Error>> + Send,
+{
+    async fn answer(self) -> Result<T> {
+        match tokio::time::timeout(ANSWER_TIMEOUT, self).await {
+            Ok(done) => done.map_err(db_err),
+            Err(_) => Err(Error::external("PostgreSQL does not answer")),
+        }
+    }
+}
+
+/// Check that a connection is ready for work. A dead one must not block a
+/// caller or keep its place in the pool: the pool replaces it after the error.
+async fn ready(conn: &mut PgConnection) -> Result<bool, sqlx::Error> {
+    match tokio::time::timeout(PING_TIMEOUT, conn.ping()).await {
+        Ok(done) => done.map(|()| true),
+        Err(_) => Err(sqlx::Error::Io(std::io::ErrorKind::TimedOut.into())),
     }
 }
 
@@ -306,7 +350,9 @@ fn db_err(e: sqlx::Error) -> Error {
     let code = match &e {
         sqlx::Error::Database(d) => d.code().map(|c| c.into_owned()).unwrap_or_default(),
         sqlx::Error::PoolTimedOut => {
-            return Error::external("PostgreSQL: no connection was free in time");
+            return Error::external(
+                "PostgreSQL gave no connection in time: it is down, or all connections are busy",
+            );
         }
         _ => String::new(),
     };
@@ -413,8 +459,8 @@ impl Store for PgStore {
         .bind(&v.pr)
         .bind(v.staged_at)
         .execute(&self.pool)
-        .await
-        .map_err(db_err)?;
+        .answer()
+        .await?;
         Ok(())
     }
 
@@ -426,8 +472,8 @@ impl Store for PgStore {
             )
             .bind(hash.as_str())
             .fetch_optional(&self.pool)
-            .await
-            .map_err(db_err)?;
+            .answer()
+            .await?;
         row.map(|(content, embedding, state, pr, staged_at)| {
             Ok(CardVersion {
                 hash: hash.clone(),
@@ -446,8 +492,8 @@ impl Store for PgStore {
             .bind(hash.as_str())
             .bind(pr)
             .execute(&self.pool)
-            .await
-            .map_err(db_err)?;
+            .answer()
+            .await?;
         Ok(())
     }
 
@@ -469,8 +515,8 @@ impl Store for PgStore {
         )
         .bind(before)
         .fetch_all(&self.pool)
-        .await
-        .map_err(db_err)?;
+        .answer()
+        .await?;
         rows.into_iter()
             .map(|(hash, pr)| Ok((ContentHash::parse(&hash)?, pr)))
             .collect()
@@ -478,28 +524,28 @@ impl Store for PgStore {
 
     async fn apply_pointer(&self, node: &NodeId, pointer: &Pointer) -> Result<Applied> {
         let id = pointer.id.as_str();
-        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let mut tx = self.pool.begin().answer().await?;
         // The card can have no row yet, so there is no row to lock.
         sqlx::query("select pg_advisory_xact_lock($1, hashtext($2))")
             .bind(CARD_LOCK)
             .bind(id)
             .execute(&mut *tx)
-            .await
-            .map_err(db_err)?;
+            .answer()
+            .await?;
         if pointer.deleted {
             sqlx::query("delete from ygg_card_versions where card_id = $1")
                 .bind(id)
                 .execute(&mut *tx)
-                .await
-                .map_err(db_err)?;
+                .answer()
+                .await?;
         } else {
             let owner: Option<String> = sqlx::query_scalar(
                 "select card_id from ygg_card_versions where hash = $1 for update",
             )
             .bind(pointer.hash.as_str())
             .fetch_optional(&mut *tx)
-            .await
-            .map_err(db_err)?;
+            .answer()
+            .await?;
             match owner {
                 None => return Ok(Applied::MissingContent),
                 Some(owner) if owner != id => {
@@ -517,8 +563,8 @@ impl Store for PgStore {
             .bind(id)
             .bind(pointer.hash.as_str())
             .execute(&mut *tx)
-            .await
-            .map_err(db_err)?;
+            .answer()
+            .await?;
             // Skip the write when only the pointer changed: it would write the vector again.
             sqlx::query(
                 "update ygg_card_versions set state = 'active', pr = null \
@@ -526,8 +572,8 @@ impl Store for PgStore {
             )
             .bind(pointer.hash.as_str())
             .execute(&mut *tx)
-            .await
-            .map_err(db_err)?;
+            .answer()
+            .await?;
         }
         // `hidden` is not in the list: an emergency quarantine stays.
         sqlx::query(
@@ -543,9 +589,9 @@ impl Store for PgStore {
         .bind(to_json(pointer)?)
         .bind(pointer.deleted)
         .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
-        tx.commit().await.map_err(db_err)?;
+        .answer()
+        .await?;
+        tx.commit().answer().await?;
         Ok(Applied::Done)
     }
 
@@ -557,8 +603,8 @@ impl Store for PgStore {
         )
         .bind(id.as_str())
         .fetch_optional(&self.pool)
-        .await
-        .map_err(db_err)?;
+        .answer()
+        .await?;
         row.map(record).transpose()
     }
 
@@ -570,16 +616,16 @@ impl Store for PgStore {
         )
         .bind(node.as_str())
         .fetch_all(&self.pool)
-        .await
-        .map_err(db_err)?;
+        .answer()
+        .await?;
         rows.into_iter().map(record).collect()
     }
 
     async fn card_count(&self) -> Result<u64> {
         let n: i64 = sqlx::query_scalar("select count(*) from ygg_cards where not deleted")
             .fetch_one(&self.pool)
-            .await
-            .map_err(db_err)?;
+            .answer()
+            .await?;
         Ok(n.unsigned_abs())
     }
 
@@ -588,8 +634,8 @@ impl Store for PgStore {
             .bind(id.as_str())
             .bind(hidden)
             .execute(&self.pool)
-            .await
-            .map_err(db_err)?;
+            .answer()
+            .await?;
         if done.rows_affected() == 0 {
             return Err(Error::not_found(format!("card {id}")));
         }
@@ -605,22 +651,24 @@ impl Store for PgStore {
         // limited number of neighbours.
         let exact = k > HNSW_EF_SEARCH || query.iter().all(|x| *x == 0.0);
         let mut hits = self.nearest_active(query, k, scope.hidden, exact).await?;
-        if hits.len() < k && !exact {
-            // Hidden cards can take the places of others. Then only a full
-            // read gives the rest.
+        if !exact && (hits.len() < k || hits.last().is_some_and(|h| h.score < 0.0)) {
+            // Hidden cards can take the places of others, and zero vectors
+            // are not in the index: they count as 0, before the cards that
+            // point the other way. Then only a full read gives the rest.
             hits = self.nearest_active(query, k, scope.hidden, true).await?;
         }
         if scope.staged {
             let rows: Vec<(String, String, f64)> = sqlx::query_as(
-                "select card_id, hash, embedding <=> $1::real[]::vector as distance \
+                "select card_id, hash, \
+                   coalesce(nullif(embedding <=> $1::real[]::vector, 'NaN'), 1) as distance \
                  from ygg_card_versions where state = 'staged' \
                  order by distance, card_id, hash limit $2",
             )
             .bind(query)
             .bind(limit(k))
             .fetch_all(&self.pool)
-            .await
-            .map_err(db_err)?;
+            .answer()
+            .await?;
             for (id, hash, distance) in rows {
                 hits.push(hit(id, hash, similarity(distance), None)?);
             }
@@ -640,66 +688,57 @@ impl Store for PgStore {
         if terms.is_empty() || k == 0 {
             return Ok(vec![]);
         }
-        let column = |f: fn(&words::Term) -> &String| -> Vec<String> {
-            terms.iter().map(|t| f(t).clone()).collect()
-        };
-        // The index only chooses the candidates. `strpos` checks them, so both
-        // backends give the same hits and scores: BM25 with one count per
-        // text, where a match inside a longer word counts half. The rarity of
-        // a term is measured on the candidates.
+        // Both backends get the same `like` conditions, and the server checks
+        // each index hit against the text. So they give the same hits and
+        // scores: BM25 with one count per text, where a match inside a longer
+        // word counts half. The rarity of a term is measured on the candidates.
         let mut q: QueryBuilder<Postgres> = QueryBuilder::new(
             "with cand as materialized ( \
-               select v.card_id, v.hash, c.status, char_length(v.search_text) as len, m.ords, m.weights \
-               from ygg_card_versions v \
+               select v.card_id, v.hash, c.status, char_length(v.search_text)::float8 as len",
+        );
+        for (i, t) in terms.iter().enumerate() {
+            q.push(", (case when strpos(v.search_text, ");
+            q.push_bind(&t.needle).push(") = 0 then 0 ");
+            if t.whole != t.needle {
+                q.push("when strpos(v.search_text, ");
+                q.push_bind(&t.whole).push(") = 0 then 0.5 ");
+            }
+            q.push("else 1 end)::float8 as w").push(i);
+        }
+        q.push(
+            " from ygg_card_versions v \
                left join ygg_cards c on v.state = 'active' and c.id = v.card_id and c.hash = v.hash \
                  and not c.deleted \
-               cross join lateral ( \
-                 select array_agg(t.ord) as ords, \
-                        array_agg(case when strpos(v.search_text, t.whole) > 0 then 1.0 else 0.5 end) as weights \
-                 from unnest(",
+               where ((v.state = 'active' and c.id is not null and (not c.hidden or ",
         );
-        q.push_bind(column(|t| &t.needle));
-        q.push("::text[], ");
-        q.push_bind(column(|t| &t.whole));
-        q.push(
-            "::text[]) with ordinality as t(needle, whole, ord) \
-                 where strpos(v.search_text, t.needle) > 0) m \
-               where m.ords is not null and ((v.state = 'active' and c.id is not null and (not c.hidden or ",
-        );
-        q.push_bind(scope.hidden);
-        q.push("))");
+        q.push_bind(scope.hidden).push("))");
         if scope.staged {
             q.push(" or v.state = 'staged'");
         }
         q.push(") and (");
-        if self.words == WordSearch::Pgroonga {
-            q.push("v.search_text &@| ");
-            q.push_bind(column(|t| &t.text));
-            q.push("::text[]");
-        } else {
-            // One arm per term, so that the index can serve each of them. The
-            // terms hold letters, digits and marks only: nothing to escape.
-            let mut arms = q.separated(" or ");
-            for t in &terms {
-                arms.push("v.search_text like ");
-                arms.push_bind_unseparated(format!("%{}%", t.needle));
-            }
+        // One arm per term, so that the index can serve each of them. The
+        // terms hold letters, digits and marks only: nothing to escape.
+        for (i, t) in terms.iter().enumerate() {
+            q.push(if i == 0 { "" } else { " or " });
+            q.push("v.search_text like ");
+            q.push_bind(format!("%{}%", t.needle));
+        }
+        // `materialized`: the planner expects one candidate and would compute
+        // the statistics again for each one.
+        q.push(")), stat as materialized (select greatest(avg(len), 1) as avg_len");
+        for i in 0..terms.len() {
+            q.push(format_args!(
+                ", ln(1 + (count(*) - count(*) filter (where w{i} > 0) + 0.5)::float8 \
+                 / (count(*) filter (where w{i} > 0) + 0.5)::float8) as r{i}"
+            ));
+        }
+        q.push(" from cand) select card_id, hash, status, (0");
+        for i in 0..terms.len() {
+            q.push(format_args!(" + w{i} * r{i}"));
         }
         q.push(
-            ")), hit as ( \
-               select cand.card_id, cand.hash, cand.status, cand.len, m.ord, m.weight \
-               from cand cross join lateral unnest(cand.ords, cand.weights) as m(ord, weight)), \
-             rare as ( \
-               select ord, ln(1 + ((select count(*) from cand) - count(*) + 0.5)::float8 \
-                                  / (count(*) + 0.5)::float8) as idf \
-               from hit group by ord), \
-             avg_len as (select greatest(avg(len), 1)::float8 as len from cand) \
-             select hit.card_id, hit.hash, hit.status, \
-                    (sum(rare.idf * hit.weight::float8) \
-                     * 2.2 / (1 + 1.2 * (0.25 + 0.75 * hit.len / avg_len.len)))::float8 as score \
-             from hit join rare using (ord) cross join avg_len \
-             group by hit.card_id, hit.hash, hit.status, hit.len, avg_len.len \
-             order by score desc, hit.card_id, hit.hash limit ",
+            ") * 2.2 / (1 + 1.2 * (0.25 + 0.75 * len / avg_len)) as score \
+             from cand cross join stat order by score desc, card_id, hash limit ",
         );
         q.push_bind(limit(k));
         let rows: Vec<(String, String, Option<String>, f64)> = q
@@ -707,8 +746,8 @@ impl Store for PgStore {
             // The text differs per query, so a cached plan has no use.
             .persistent(false)
             .fetch_all(&self.pool)
-            .await
-            .map_err(db_err)?;
+            .answer()
+            .await?;
         rows.into_iter()
             .map(|(id, hash, status, score)| hit(id, hash, score as f32, status))
             .collect()
@@ -725,8 +764,8 @@ impl Store for PgStore {
         .bind(doc.event.is_some())
         .bind(to_json(&doc)?)
         .execute(&self.pool)
-        .await
-        .map_err(db_err)?;
+        .answer()
+        .await?;
         Ok(())
     }
 
@@ -757,8 +796,8 @@ impl Store for PgStore {
         .bind(node.id.as_str())
         .bind(to_json(node)?)
         .execute(&self.pool)
-        .await
-        .map_err(db_err)?;
+        .answer()
+        .await?;
         Ok(())
     }
 
@@ -780,8 +819,8 @@ impl Store for PgStore {
         .bind(&hold.id)
         .bind(to_json(&hold)?)
         .execute(&self.pool)
-        .await
-        .map_err(db_err)?;
+        .answer()
+        .await?;
         Ok(())
     }
 
@@ -814,8 +853,8 @@ impl Store for PgStore {
         .bind(pending)
         .bind(to_json(record)?)
         .execute(&self.pool)
-        .await
-        .map_err(db_err)?;
+        .answer()
+        .await?;
         Ok(())
     }
 
@@ -848,8 +887,8 @@ impl Store for PgStore {
         .bind(no_nul(&entry.target))
         .bind(to_json(&entry.detail)?)
         .execute(&self.pool)
-        .await
-        .map_err(db_err)?;
+        .answer()
+        .await?;
         Ok(())
     }
 
@@ -873,11 +912,8 @@ impl Store for PgStore {
         }
         q.push(" order by seq desc limit ")
             .push_bind(limit(query.limit.unwrap_or(100)));
-        let rows: Vec<(String, DateTime<Utc>, String, String, String, String)> = q
-            .build_query_as()
-            .fetch_all(&self.pool)
-            .await
-            .map_err(db_err)?;
+        let rows: Vec<(String, DateTime<Utc>, String, String, String, String)> =
+            q.build_query_as().fetch_all(&self.pool).answer().await?;
         rows.into_iter()
             .map(|(id, at, actor, action, target, detail)| {
                 Ok(AuditEntry {
@@ -898,8 +934,8 @@ impl Store for PgStore {
                 .bind(ns)
                 .bind(key)
                 .fetch_optional(&self.pool)
-                .await
-                .map_err(db_err)?;
+                .answer()
+                .await?;
         value.map(|v| from_json(&v)).transpose()
     }
 
@@ -912,8 +948,8 @@ impl Store for PgStore {
         .bind(key)
         .bind(to_json(&value)?)
         .execute(&self.pool)
-        .await
-        .map_err(db_err)?;
+        .answer()
+        .await?;
         Ok(())
     }
 
@@ -922,8 +958,8 @@ impl Store for PgStore {
             .bind(ns)
             .bind(key)
             .execute(&self.pool)
-            .await
-            .map_err(db_err)?;
+            .answer()
+            .await?;
         Ok(())
     }
 
@@ -932,8 +968,8 @@ impl Store for PgStore {
             sqlx::query_as("select key, value::text from ygg_kv where ns = $1 order by key")
                 .bind(ns)
                 .fetch_all(&self.pool)
-                .await
-                .map_err(db_err)?;
+                .answer()
+                .await?;
         rows.into_iter()
             .map(|(key, value)| Ok((key, from_json(&value)?)))
             .collect()
@@ -954,8 +990,8 @@ impl Store for PgStore {
         .bind(now)
         .bind(deadline(now, ttl))
         .fetch_one(&self.pool)
-        .await
-        .map_err(db_err)?;
+        .answer()
+        .await?;
         // A new count is a good moment to clean up: it happens once per key and `ttl`.
         if fresh {
             self.drop_old_counters(now).await;
@@ -976,8 +1012,8 @@ impl Store for PgStore {
         .bind(deadline(now, ttl))
         .bind(now)
         .fetch_optional(&self.pool)
-        .await
-        .map_err(db_err)?;
+        .answer()
+        .await?;
         Ok(got.is_some())
     }
 }
