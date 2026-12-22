@@ -37,6 +37,50 @@ jobs:
       - name: Tests
         run: cargo test --workspace
 
+  integration:
+    name: adapters with real servers (${{ matrix.forge }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - forge: Gitea
+            image: gitea/gitea:1.27.3-rootless
+            packages: -p ygg-store -p ygg-queue -p ygg-forge -p yggd
+          - forge: Forgejo
+            image: codeberg.org/forgejo/forgejo:15-rootless
+            packages: -p ygg-forge
+    env:
+      # A missing server is a failure here, not a skipped test.
+      YGG_REQUIRE_INTEGRATION: "1"
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Start PostgreSQL, the forge and get the NATS server
+        run: |
+          scripts/test-servers.sh start
+          cat target/test-servers/env >> "$GITHUB_ENV"
+        env:
+          FORGE_IMAGE: ${{ matrix.image }}
+      - name: Tests
+        run: cargo test ${{ matrix.packages }}
+
+  licenses:
+    name: licenses and advisories
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check
+          arguments: --all-features
+
   ml:
     name: ml tools (Python ${{ matrix.python }})
     runs-on: ubuntu-latest
