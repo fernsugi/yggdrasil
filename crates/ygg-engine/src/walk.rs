@@ -5,7 +5,7 @@ use crate::engine::Engine;
 use ygg_core::ids::NodeId;
 use ygg_core::ports::Question;
 use ygg_core::text::truncate_chars;
-use ygg_core::tree::Tree;
+use ygg_core::tree::{NodeMeta, Tree};
 use ygg_core::{Error, Result};
 
 /// A leaf that the walk reached, with the probability of its path.
@@ -67,41 +67,34 @@ impl Engine {
         let mut open: Vec<(Option<NodeId>, f32, usize)> = vec![(None, 1.0, 0)];
         let mut leaves: Vec<Reached> = Vec::new();
         while !open.is_empty() {
-            let mut next: Vec<(Option<NodeId>, f32, usize)> = Vec::new();
-            for (at, prob, hops) in open {
-                let children = tree.child_nodes(at.as_ref());
-                match (children.len(), at) {
-                    (0, Some(node)) => leaves.push(Reached { node, prob, hops }),
-                    (0, None) => {}
-                    (1, _) => next.push((Some(children[0].id.clone()), prob, hops)),
-                    (_, _) => {
-                        let options: Vec<String> = children
-                            .iter()
-                            .map(|c| {
-                                if c.summary.is_empty() {
-                                    c.title.clone()
-                                } else {
-                                    format!("{}: {}", c.title, c.summary)
-                                }
-                            })
-                            .collect();
-                        let q = Question::choice(
-                            "branch",
-                            "Which branch of the tree fits this text best?",
-                            options,
-                        );
-                        let answers = self
-                            .models
-                            .decider
-                            .decide(&state, std::slice::from_ref(&q))
-                            .await?;
-                        let probs = answers.first().map(|a| a.probs.clone()).unwrap_or_default();
-                        for (i, child) in children.iter().enumerate() {
+            // One question for each open path of this level, all at the same time.
+            let steps = open.into_iter().map(|(at, prob, hops)| {
+                let state = &state;
+                async move {
+                    let children = tree.child_nodes(at.as_ref());
+                    let probs = match children.len() {
+                        0 | 1 => vec![1.0; children.len()],
+                        _ => self.pick(state, &children).await?,
+                    };
+                    let hops = hops + usize::from(children.len() > 1);
+                    let next: Vec<_> = children
+                        .iter()
+                        .enumerate()
+                        .map(|(i, child)| {
                             let p = probs.get(i).copied().unwrap_or(0.0);
-                            next.push((Some(child.id.clone()), prob * p, hops + 1));
-                        }
-                    }
+                            (Some(child.id.clone()), prob * p, hops)
+                        })
+                        .collect();
+                    let leaf =
+                        at.filter(|_| next.is_empty())
+                            .map(|node| Reached { node, prob, hops });
+                    Ok::<_, Error>((next, leaf))
                 }
+            });
+            let mut next = Vec::new();
+            for (children, leaf) in futures::future::try_join_all(steps).await? {
+                next.extend(children);
+                leaves.extend(leaf);
             }
             next.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
             next.truncate(beam);
@@ -113,6 +106,36 @@ impl Engine {
             return Err(Error::internal("the tree walk reached no leaf"));
         }
         Ok(leaves)
+    }
+
+    /// Ask the decision model which of these nodes fits. Gives one probability
+    /// for each node.
+    async fn pick(&self, state: &str, nodes: &[&NodeMeta]) -> Result<Vec<f32>> {
+        let options = nodes
+            .iter()
+            .map(|n| {
+                if n.summary.is_empty() {
+                    n.title.clone()
+                } else {
+                    format!("{}: {}", n.title, n.summary)
+                }
+            })
+            .collect();
+        let q = Question::choice(
+            "branch",
+            "Which branch of the tree fits this text best?",
+            options,
+        );
+        let answers = self
+            .models
+            .decider
+            .decide(state, std::slice::from_ref(&q))
+            .await?;
+        Ok(answers
+            .into_iter()
+            .next()
+            .map(|a| a.probs)
+            .unwrap_or_default())
     }
 
     /// The leaf where new information with this text belongs.

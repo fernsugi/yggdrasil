@@ -690,6 +690,9 @@ settings_section!(
         beam: usize = 2,
         /// Cards in an answer.
         results: usize = 5,
+        /// How long a search waits for a model, in milliseconds. After that it
+        /// answers without the part that needs the model.
+        model_timeout_ms: u64 = 3000,
     }
 );
 
@@ -734,9 +737,10 @@ impl Settings {
             || s.dedup.max_candidates == 0
             || s.find.results == 0
             || s.find.beam == 0
+            || s.find.model_timeout_ms == 0
         {
             return Err(Error::invalid(
-                "settings: batch.max_events, dedup.max_candidates, find.results and find.beam must be above 0",
+                "settings: batch.max_events, dedup.max_candidates, find.results, find.beam and find.model_timeout_ms must be above 0",
             ));
         }
         Ok(s)

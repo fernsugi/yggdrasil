@@ -31,3 +31,6 @@ find:
   search_k: 24
   beam: 2
   results: 5
+  # How long a search waits for a model, in milliseconds. After that it
+  # answers without the part that needs the model.
+  model_timeout_ms: 3000

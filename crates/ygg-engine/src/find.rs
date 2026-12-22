@@ -17,6 +17,10 @@ use ygg_core::text::{estimate_tokens, truncate_chars};
 use ygg_core::tree::Tree;
 use ygg_core::{Error, Result};
 
+/// Names of the parts of a search that need a model.
+const MEANING: &str = "search by meaning";
+const WALK: &str = "tree walk";
+
 /// Options of a find call.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct FindOptions {
@@ -124,6 +128,10 @@ pub struct FindResult {
     pub took_ms: u64,
     /// True when text was cut or cards were left out to fit the token budget.
     pub truncated: bool,
+    /// Parts of the search that a model did not answer in time. The cards come
+    /// from the other parts, so some can be missing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unavailable: Vec<String>,
 }
 
 /// One child in a browse answer.
@@ -305,6 +313,51 @@ impl Engine {
         Ok((out, truncated))
     }
 
+    /// Wait for a model, but not for long: a reader gets an answer without it
+    /// instead of an error.
+    async fn in_time<T>(&self, part: &str, call: impl Future<Output = Result<T>>) -> Option<T> {
+        let wait = self.loaded().policy.settings.find.model_timeout_ms;
+        let error = match tokio::time::timeout(Duration::from_millis(wait), call).await {
+            Ok(Ok(value)) => return Some(value),
+            Ok(Err(e)) => e.to_string(),
+            Err(_) => format!("no answer in {wait} ms"),
+        };
+        tracing::warn!(part, error, "a search goes on without a model");
+        self.bump("find.unavailable", 1).await;
+        None
+    }
+
+    /// The vector of a query and the cards near it. `None` when the embedding
+    /// model does not answer.
+    async fn by_meaning(&self, query: &str, k: usize) -> Result<Option<(Vec<f32>, Vec<CardId>)>> {
+        let embedder = &self.models.embedder;
+        let texts = [query.to_string()];
+        let Some(mut vectors) = self.in_time(MEANING, embedder.embed(&texts)).await else {
+            return Ok(None);
+        };
+        let vector = vectors.pop().unwrap_or_default();
+        // Nearest neighbours that are not near at all are not answers.
+        let floor = embedder.relevance_floor();
+        let near = self
+            .store
+            .search_vector(&vector, k, SearchScope::default())
+            .await?
+            .into_iter()
+            .filter(|h| h.score >= floor)
+            .map(|h| h.id)
+            .collect();
+        Ok(Some((vector, near)))
+    }
+
+    /// The cards that hold the words of a query.
+    async fn by_words(&self, query: &str, k: usize) -> Result<Vec<CardId>> {
+        let hits = self
+            .store
+            .search_text(query, k, SearchScope::default())
+            .await?;
+        Ok(hits.into_iter().map(|h| h.id).collect())
+    }
+
     /// Find the cards that answer a question: search by meaning, search by
     /// words and a tree walk, fused into one ranking.
     pub async fn find(&self, actor: &Actor, query: &str, opts: &FindOptions) -> Result<FindResult> {
@@ -316,43 +369,40 @@ impl Engine {
         }
         let l = self.loaded();
         let f = &l.policy.settings.find;
-        let scope = SearchScope::default();
-        let embedding = self
-            .models
-            .embedder
-            .embed(&[query.to_string()])
-            .await?
-            .pop()
-            .unwrap_or_default();
-        // Nearest neighbours that are not near at all are not answers.
-        let floor = self.models.embedder.relevance_floor();
-        let by_meaning: Vec<CardId> = self
-            .store
-            .search_vector(&embedding, f.search_k, scope)
-            .await?
-            .into_iter()
-            .filter(|h| h.score >= floor)
-            .map(|h| h.id)
-            .collect();
-        let by_words: Vec<CardId> = self
-            .store
-            .search_text(query, f.search_k, scope)
-            .await?
-            .into_iter()
-            .map(|h| h.id)
-            .collect();
+        let walk = async {
+            if l.tree.is_empty() {
+                return Some(Vec::new());
+            }
+            self.in_time(WALK, self.walk(&l.tree, query, f.beam)).await
+        };
+        let (meaning, words, walk) = futures::join!(
+            self.by_meaning(query, f.search_k),
+            self.by_words(query, f.search_k),
+            walk
+        );
+        let (meaning, by_words) = (meaning?, words?);
+        let mut unavailable = Vec::new();
+        if meaning.is_none() {
+            unavailable.push(MEANING.to_string());
+        }
+        if walk.is_none() {
+            unavailable.push(WALK.to_string());
+        }
+        let (embedding, by_meaning) = meaning.unwrap_or_default();
 
+        let floor = self.models.embedder.relevance_floor();
         let mut hops = 0;
         let mut by_walk: Vec<(CardId, f32)> = Vec::new();
-        if !l.tree.is_empty() {
-            for reached in self.walk(&l.tree, query, f.beam).await? {
-                hops = hops.max(reached.hops);
-                for card in self.store.cards_in_node(&reached.node).await? {
-                    if let Some(v) = self.store.get_version(&card.pointer.hash).await? {
-                        let score = cosine(&embedding, &v.embedding);
-                        if score >= floor {
-                            by_walk.push((card.content.id, score));
-                        }
+        for reached in walk.unwrap_or_default() {
+            hops = hops.max(reached.hops);
+            if embedding.is_empty() {
+                continue; // Nothing says which cards of the leaf are close.
+            }
+            for card in self.store.cards_in_node(&reached.node).await? {
+                if let Some(v) = self.store.get_version(&card.pointer.hash).await? {
+                    let score = cosine(&embedding, &v.embedding);
+                    if score >= floor {
+                        by_walk.push((card.content.id, score));
                     }
                 }
             }
@@ -376,6 +426,7 @@ impl Engine {
             hops,
             took_ms,
             truncated,
+            unavailable,
         })
     }
 
@@ -390,30 +441,13 @@ impl Engine {
         self.read_start(actor).await?;
         let l = self.loaded();
         let k = l.policy.settings.find.search_k;
-        let scope = SearchScope::default();
-        let embedding = self
-            .models
-            .embedder
-            .embed(&[query.to_string()])
-            .await?
-            .pop()
-            .unwrap_or_default();
-        let floor = self.models.embedder.relevance_floor();
-        let by_meaning: Vec<CardId> = self
-            .store
-            .search_vector(&embedding, k, scope)
-            .await?
-            .into_iter()
-            .filter(|h| h.score >= floor)
-            .map(|h| h.id)
-            .collect();
-        let by_words: Vec<CardId> = self
-            .store
-            .search_text(query, k, scope)
-            .await?
-            .into_iter()
-            .map(|h| h.id)
-            .collect();
+        let (meaning, words) = futures::join!(self.by_meaning(query, k), self.by_words(query, k));
+        let (meaning, by_words) = (meaning?, words?);
+        let unavailable = match &meaning {
+            Some(_) => vec![],
+            None => vec![MEANING.to_string()],
+        };
+        let (_, by_meaning) = meaning.unwrap_or_default();
         let (results, truncated) = self
             .answer(&l.tree, rrf(&[by_meaning, by_words]), opts)
             .await?;
@@ -431,6 +465,7 @@ impl Engine {
             hops: 0,
             took_ms,
             truncated,
+            unavailable,
         })
     }
 

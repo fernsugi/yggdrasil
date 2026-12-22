@@ -14,8 +14,8 @@ use ygg_core::card::{CardContent, Draft};
 use ygg_core::event::{Event, EventKind, Hints};
 use ygg_core::ids::NodeId;
 use ygg_core::ports::{
-    Answer, Brief, Comparison, Decider, Delivery, Forge, ManualClock, Merged, NewPr, Notice,
-    Notifier, PrInfo, Question, Queue, Relation, Verdict, Writer,
+    Answer, Brief, Comparison, Decider, Delivery, Embedder, Forge, ManualClock, Merged, NewPr,
+    Notice, Notifier, PrInfo, Question, Queue, Relation, Verdict, Writer,
 };
 use ygg_core::repo::FileChange;
 use ygg_core::tree::NodeMeta;
@@ -305,6 +305,8 @@ impl Forge for FlakyForge {
 pub struct Setup {
     pub policy: BTreeMap<String, String>,
     pub semantic: bool,
+    pub decider: Option<Arc<dyn Decider>>,
+    pub embedder: Option<Arc<dyn Embedder>>,
     pub writer: Option<Arc<dyn Writer>>,
     pub reviewers: Option<BTreeMap<String, Arc<dyn Writer>>>,
     pub auditor: Option<Arc<dyn Writer>>,
@@ -384,9 +386,10 @@ impl World {
         let forge = Arc::new(LocalForge::open(dir.path().join("forge")).unwrap());
         let notices = Arc::new(Recorder::default());
         let marker = setup.semantic.then(|| Arc::new(MarkerDecider::default()));
-        let decider: Arc<dyn Decider> = match &marker {
-            Some(m) => m.clone(),
-            None => Arc::new(BaselineDecider),
+        let decider: Arc<dyn Decider> = match (&marker, setup.decider) {
+            (_, Some(d)) => d,
+            (Some(m), None) => m.clone(),
+            (None, None) => Arc::new(BaselineDecider),
         };
         let writer: Arc<dyn Writer> = setup.writer.unwrap_or_else(|| Arc::new(BaselineWriter));
         let reviewers = setup.reviewers.unwrap_or_else(|| {
@@ -399,7 +402,7 @@ impl World {
             decider: decider.clone(),
             confidential: decider,
             writer,
-            embedder: Arc::new(HashEmbedder),
+            embedder: setup.embedder.unwrap_or_else(|| Arc::new(HashEmbedder)),
             reviewers: reviewers
                 .into_iter()
                 .map(|(name, writer)| {
