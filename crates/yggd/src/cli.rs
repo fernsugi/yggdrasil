@@ -1,0 +1,302 @@
+//! The command line.
+
+use crate::config::{Config, DEFAULT_LISTEN, LogConfig, Mode, process_env};
+use crate::run::{self, Job, WhenEmpty};
+use clap::{Parser, Subcommand, ValueEnum};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use ygg_core::{Error, Result};
+use ygg_engine::default_seed;
+
+/// Yggdrasil: organizational memory as reviewed decision cards in a Git tree.
+#[derive(Debug, Parser)]
+#[command(name = "yggd", version, about)]
+pub struct Cli {
+    /// What to do.
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+/// The commands.
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Run everything locally with zero setup (one open identity, loopback only).
+    Dev {
+        /// Folder for the local files.
+        #[arg(long, default_value = ".ygg")]
+        data_dir: PathBuf,
+        /// Address and port of the gateway. Must be a loopback address.
+        #[arg(long, default_value = DEFAULT_LISTEN)]
+        listen: String,
+        /// The identity of every request.
+        #[arg(long = "as", value_name = "ID", default_value = "dev")]
+        actor: String,
+        /// Name of the organization, for a new tree.
+        #[arg(long, default_value = "Dev")]
+        organization: String,
+    },
+    /// Make the first commit of the tree repository.
+    Init {
+        /// The deployment config.
+        #[arg(long)]
+        config: PathBuf,
+        /// Name of the organization.
+        #[arg(long)]
+        organization: String,
+        /// A YAML list of the fixed top-level nodes. Default: the built-in seed.
+        #[arg(long)]
+        seed: Option<PathBuf>,
+        /// A folder with policy files (levels.yaml, filters.yaml,
+        /// settings.yaml, connectors.yaml) that replace the built-in defaults.
+        #[arg(long)]
+        policy_dir: Option<PathBuf>,
+    },
+    /// Run the HTTP gateway and the workers.
+    Serve {
+        /// The deployment config.
+        #[arg(long)]
+        config: PathBuf,
+    },
+    /// Serve MCP over standard input and output as one identity (dev mode only).
+    Stdio {
+        /// The deployment config. Without it, the local setup of `yggd dev` is used.
+        #[arg(long, conflicts_with = "data_dir")]
+        config: Option<PathBuf>,
+        /// Folder for the local files, when there is no config.
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// The identity of every call.
+        #[arg(long = "as", value_name = "ID")]
+        actor: String,
+    },
+    /// Run one pass of a worker and print its report as JSON.
+    Job {
+        /// Which pass.
+        which: JobArg,
+        /// The deployment config.
+        #[arg(long)]
+        config: PathBuf,
+    },
+    /// Read a token on standard input and print its SHA-256 for auth.tokens.
+    TokenHash,
+    /// Check a config and print a summary (never a secret value).
+    Check {
+        /// The deployment config.
+        #[arg(long)]
+        config: PathBuf,
+    },
+}
+
+/// The passes of `yggd job`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum JobArg {
+    /// One pipeline pass.
+    Pipeline,
+    /// One merge bot pass.
+    Review,
+    /// One upkeep run.
+    Upkeep,
+    /// One red-team run.
+    Redteam,
+    /// Bring the store in line with the main branch.
+    Sync,
+}
+
+impl From<JobArg> for Job {
+    fn from(j: JobArg) -> Self {
+        match j {
+            JobArg::Pipeline => Job::Pipeline,
+            JobArg::Review => Job::Review,
+            JobArg::Upkeep => Job::Upkeep,
+            JobArg::Redteam => Job::Redteam,
+            JobArg::Sync => Job::Sync,
+        }
+    }
+}
+
+/// Run a parsed command line. Errors go to standard error, with exit code 1.
+pub fn run(cli: Cli) -> ExitCode {
+    match execute(cli) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("yggd: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn runtime() -> Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| Error::internal(format!("cannot start the async runtime: {e}")))
+}
+
+fn load(path: &Path) -> Result<Config> {
+    let cfg = Config::load(path)?;
+    run::init_logging(&cfg.log);
+    Ok(cfg)
+}
+
+fn execute(cli: Cli) -> Result<()> {
+    ygg_http::install_crypto();
+    let env = &process_env;
+    match cli.command {
+        Command::TokenHash => {
+            let mut input = String::new();
+            std::io::stdin()
+                .read_to_string(&mut input)
+                .map_err(|e| Error::invalid(format!("cannot read standard input: {e}")))?;
+            println!("{}", token_hash_of(&input)?);
+            Ok(())
+        }
+        Command::Check { config } => {
+            let cfg = Config::load(&config)?;
+            println!("{}", run::check(&cfg, env)?);
+            Ok(())
+        }
+        Command::Dev {
+            data_dir,
+            listen,
+            actor,
+            organization,
+        } => {
+            run::init_logging(&LogConfig::default());
+            let cfg = Config::dev(data_dir, listen, &actor);
+            runtime()?.block_on(run::serve(
+                &cfg,
+                Mode::Dev,
+                env,
+                &WhenEmpty::Initialize { organization },
+            ))
+        }
+        Command::Serve { config } => {
+            let cfg = load(&config)?;
+            runtime()?.block_on(run::serve(&cfg, Mode::Serve, env, &WhenEmpty::Refuse))
+        }
+        Command::Stdio {
+            config,
+            data_dir,
+            actor,
+        } => {
+            let (cfg, when_empty) = match config {
+                Some(path) => (load(&path)?, WhenEmpty::Refuse),
+                None => {
+                    run::init_logging(&LogConfig::default());
+                    let dir = data_dir.unwrap_or_else(|| PathBuf::from(".ygg"));
+                    (
+                        Config::dev(dir, DEFAULT_LISTEN, &actor),
+                        WhenEmpty::Initialize {
+                            organization: "Dev".into(),
+                        },
+                    )
+                }
+            };
+            runtime()?.block_on(run::stdio(&cfg, &actor, env, &when_empty))
+        }
+        Command::Job { which, config } => {
+            let cfg = load(&config)?;
+            let report = runtime()?.block_on(run::job(&cfg, which.into(), env))?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            Ok(())
+        }
+        Command::Init {
+            config,
+            organization,
+            seed,
+            policy_dir,
+        } => {
+            let cfg = load(&config)?;
+            let seed = match seed {
+                Some(path) => run::load_seed(&path)?,
+                None => default_seed(),
+            };
+            let policy = match policy_dir {
+                Some(dir) => run::load_policy_dir(&dir)?,
+                None => Default::default(),
+            };
+            let commit = runtime()?.block_on(run::init(&cfg, &organization, seed, &policy, env))?;
+            println!("Initialized the tree for {organization:?}: commit {commit}");
+            Ok(())
+        }
+    }
+}
+
+/// The hash for `auth.tokens` of a token read from input. The line break
+/// at the end is not part of the token. Empty input is refused.
+pub fn token_hash_of(input: &str) -> Result<String> {
+    let token = input.trim_end_matches(['\r', '\n']);
+    if token.trim().is_empty() {
+        return Err(Error::invalid(
+            "no token on standard input; use: printf '%s' \"$TOKEN\" | yggd token-hash",
+        ));
+    }
+    Ok(ygg_mcp::token_hash(token))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn the_command_line_is_consistent() {
+        Cli::command().debug_assert();
+        let cli = Cli::try_parse_from(["yggd", "dev"]).unwrap();
+        match cli.command {
+            Command::Dev {
+                data_dir,
+                listen,
+                actor,
+                organization,
+            } => {
+                assert_eq!(data_dir, PathBuf::from(".ygg"));
+                assert_eq!(listen, DEFAULT_LISTEN);
+                assert_eq!(actor, "dev");
+                assert_eq!(organization, "Dev");
+            }
+            other => panic!("{other:?}"),
+        }
+        let cli = Cli::try_parse_from(["yggd", "job", "redteam", "--config", "c.yaml"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Job {
+                which: JobArg::Redteam,
+                ..
+            }
+        ));
+        // stdio takes a config or a data folder, not both, and needs --as.
+        assert!(
+            Cli::try_parse_from([
+                "yggd",
+                "stdio",
+                "--config",
+                "c",
+                "--data-dir",
+                "d",
+                "--as",
+                "a"
+            ])
+            .is_err()
+        );
+        assert!(Cli::try_parse_from(["yggd", "stdio"]).is_err());
+        assert!(Cli::try_parse_from(["yggd", "job", "nap", "--config", "c"]).is_err());
+    }
+
+    #[test]
+    fn token_hash_strips_the_line_break_and_refuses_empty_input() {
+        let raw = ["tok", "en"].concat();
+        assert_eq!(
+            token_hash_of(&format!("{raw}\n")).unwrap(),
+            ygg_mcp::token_hash(&raw)
+        );
+        assert_eq!(
+            token_hash_of(&format!("{raw}\r\n")).unwrap(),
+            ygg_mcp::token_hash(&raw)
+        );
+        assert!(token_hash_of("").is_err());
+        assert!(token_hash_of("\n").is_err());
+        assert!(token_hash_of("  \n").is_err());
+    }
+}

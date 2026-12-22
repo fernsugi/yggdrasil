@@ -1,0 +1,95 @@
+# Example deployment config for `yggd serve`.
+#
+# Check it with:   yggd check --config config.yaml
+# First commit:    yggd init --config config.yaml --organization "Acme"
+# Run:             yggd serve --config config.yaml
+#
+# Policy (levels, filters, settings, connectors) is not in this file.
+# Policy lives in the tree repository and changes through pull requests.
+#
+# Secrets are never values in this file. Fields that end in `_env` name an
+# environment variable. yggd reads it at start and fails when it is missing.
+
+# Address and port of the HTTP gateway. A public address needs allowed_hosts.
+listen: 0.0.0.0:7878
+# The address that clients use. Used in sign-in metadata.
+public_url: https://ygg.example.com
+# Host names that clients use. The gateway refuses other Host headers.
+allowed_hosts: [ygg.example.com]
+# Folder for local files. A relative path starts at the folder of this file.
+data_dir: /var/lib/yggdrasil
+
+# Content store. `memory` keeps everything in memory and writes a snapshot
+# file under data_dir. `snapshot: null` keeps it in memory only.
+store:
+  kind: memory
+  snapshot: store.json
+
+# Event queue. `embedded` is an append-only log file under data_dir.
+queue:
+  kind: embedded
+  folder: queue
+  # A taken message that is not acknowledged in this time comes back.
+  visibility_seconds: 300
+
+# The Git forge with the tree repository. `local` is a bare Git repository
+# under data_dir.
+forge:
+  kind: local
+  folder: forge
+
+# Model slots. `baseline` models are offline word-overlap stand-ins: good
+# for trying Yggdrasil, not for real quality.
+models:
+  decider: { kind: baseline }
+  # The confidential filter reads raw text first. It must be self-hosted.
+  confidential: { kind: baseline }
+  writer: { kind: baseline }
+  embedder: { kind: baseline }
+  # AI reviewers by the names that config/levels.yaml uses.
+  reviewers:
+    main: { vendor: baseline, writer: { kind: baseline } }
+    judge: { vendor: baseline, writer: { kind: baseline } }
+    judge-2: { vendor: baseline, writer: { kind: baseline } }
+  # The independent auditor that checks a sample of AI-only merges again.
+  # Leave it out to turn the check off.
+  auditor: { vendor: baseline, writer: { kind: baseline } }
+
+# Sign-in. Use `tokens` for services and `oidc` for people.
+auth:
+  tokens:
+    # Make the hash with: printf '%s' "$TOKEN" | yggd token-hash
+    - sha256: 2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae
+      id: connector-github
+      scopes: [ingest]
+  oidc:
+    issuer: https://id.example.com
+    audience: yggdrasil
+    admin_groups: [ygg-admins]
+    emergency_groups: [ygg-oncall]
+  # dev_actor: dev   # dev mode only; refused on a public address
+
+# Where notices go: `log`, or `webhook` (signed JSON POST).
+notifier:
+  kind: webhook
+  url: https://hooks.example.com/yggdrasil
+  secret_env: YGG_WEBHOOK_SECRET
+  timeout_seconds: 10
+  queue_size: 1000
+
+# Background workers. An interval of 0 turns that worker off.
+workers:
+  enabled: true
+  # Leave pipeline_seconds out to follow the policy value
+  # settings.batch.window_minutes (every idle_seconds when it is 0).
+  idle_seconds: 5
+  review_seconds: 30
+  upkeep_seconds: 3600
+  redteam_seconds: 604800
+  flush_seconds: 10
+  shutdown_seconds: 30
+
+# Logs always go to standard error. RUST_LOG overrides the level.
+log:
+  format: json
+  level: info
