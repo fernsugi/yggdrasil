@@ -1,0 +1,16 @@
+# NEVER RUN. Example settings for train.py. Change every value for your case.
+base_model: path-or-hub-id-of-a-small-causal-model   # check its license first
+output_dir: out/adapter
+cases:                       # labelled cases (same format as ml/eval/cases)
+  - ../eval/cases/confidential.jsonl
+shuffle_options: true
+seed: 0
+lora:
+  r: 8
+  alpha: 16
+  dropout: 0.05
+  target_modules: [q_proj, v_proj]   # depends on the model
+train:
+  epochs: 3
+  batch_size: 4
+  learning_rate: 0.0002
