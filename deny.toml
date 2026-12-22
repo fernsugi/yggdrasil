@@ -7,6 +7,11 @@ all-features = true
 [advisories]
 version = 2
 yanked = "warn"
+# Each entry needs a reason. Look at them again with every new release.
+ignore = [
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4 through async-nats and nkeys, no fixed version for them yet. The bug needs a nightly compiler, yggd is built with stable. The code only signs the NATS login with our own key." },
+    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained. It has no known hole. A move to jiff or time is open work." },
+]
 
 [licenses]
 version = 2
@@ -20,11 +25,9 @@ allow = [
     "BSD-3-Clause",
     "ISC",
     "Zlib",
-    "0BSD",
     "BSL-1.0",
     "CC0-1.0",
     "Unicode-3.0",
-    "Unicode-DFS-2016",
     "CDLA-Permissive-2.0",
 ]
 
