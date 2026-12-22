@@ -623,6 +623,13 @@ pub trait Queue: Send + Sync {
     async fn ack(&self, delivery: &Delivery) -> Result<()>;
     /// Give a message back, to be delivered again after `delay`.
     async fn nack(&self, delivery: &Delivery, delay: Duration) -> Result<()>;
+    /// The work for this message still goes on: the wait of
+    /// [`Queue::redelivery`] starts again. No effect on a message that is
+    /// already acknowledged.
+    async fn extend(&self, delivery: &Delivery) -> Result<()>;
+    /// How long a worker has for a message. After this time without an answer
+    /// or an [`Queue::extend`], the message is delivered again.
+    fn redelivery(&self) -> Duration;
     /// Messages that are not acknowledged yet.
     async fn depth(&self) -> Result<u64>;
 }

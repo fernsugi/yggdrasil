@@ -12,6 +12,9 @@ batch:
   # One pull request per team for each window. 0 = process at once.
   window_minutes: 60
   max_events: 200
+  # How many events the models read at the same time. A lower number is easier
+  # on a small model server or a low rate limit.
+  parallel: 8
 proposed:
   # A proposed card must be decided within this many days.
   review_days: 30

@@ -326,6 +326,21 @@ impl Queue for EmbeddedQueue {
         Ok(())
     }
 
+    async fn extend(&self, delivery: &Delivery) -> Result<()> {
+        let seq = seq_of(delivery)?;
+        // Another worker can have the message by now. Then it is not ours any more.
+        if let Some(m) = self.lock().pending.get_mut(&seq)
+            && m.attempts == delivery.attempt
+        {
+            m.visible_at = Instant::now() + self.visibility;
+        }
+        Ok(())
+    }
+
+    fn redelivery(&self) -> Duration {
+        self.visibility
+    }
+
     async fn depth(&self) -> Result<u64> {
         Ok(self.lock().pending.len() as u64)
     }

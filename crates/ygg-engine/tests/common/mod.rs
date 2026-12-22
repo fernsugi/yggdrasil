@@ -6,7 +6,7 @@
 use async_trait::async_trait;
 use chrono::{TimeZone, Utc};
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use ygg_core::Result;
@@ -233,20 +233,34 @@ impl Queue for FlakyQueue {
     async fn nack(&self, delivery: &Delivery, delay: Duration) -> Result<()> {
         self.inner.nack(delivery, delay).await
     }
+    async fn extend(&self, delivery: &Delivery) -> Result<()> {
+        self.inner.extend(delivery).await
+    }
+    fn redelivery(&self) -> Duration {
+        self.inner.redelivery()
+    }
     async fn depth(&self) -> Result<u64> {
         self.inner.depth().await
     }
 }
 
-/// A forge that opens the next pull request but loses the answer.
+/// A forge with outages that tests can switch on.
 pub struct FlakyForge {
     pub inner: Arc<LocalForge>,
+    /// Open the next pull requests, but lose the answer.
     pub lose_open_answers: AtomicUsize,
+    /// Refuse to open the next pull requests.
+    pub fail_opens: AtomicUsize,
+    /// The server does not answer at all.
+    pub down: AtomicBool,
 }
 
 #[async_trait]
 impl Forge for FlakyForge {
     async fn head(&self) -> Result<Option<String>> {
+        if self.down.load(Ordering::SeqCst) {
+            return Err(ygg_core::Error::external("the forge does not answer"));
+        }
         self.inner.head().await
     }
     async fn init(&self, files: Vec<FileChange>, message: &str) -> Result<String> {
@@ -259,6 +273,10 @@ impl Forge for FlakyForge {
         self.inner.list(rev).await
     }
     async fn open_pr(&self, new: NewPr) -> Result<PrInfo> {
+        if self.fail_opens.load(Ordering::SeqCst) > 0 {
+            self.fail_opens.fetch_sub(1, Ordering::SeqCst);
+            return Err(ygg_core::Error::external("the forge is busy"));
+        }
         let info = self.inner.open_pr(new).await?;
         if self.lose_open_answers.load(Ordering::SeqCst) > 0 {
             self.lose_open_answers.fetch_sub(1, Ordering::SeqCst);
@@ -311,6 +329,8 @@ pub struct Setup {
     pub reviewers: Option<BTreeMap<String, Arc<dyn Writer>>>,
     pub auditor: Option<Arc<dyn Writer>>,
     pub nodes: Option<Vec<NodeMeta>>,
+    /// How long the queue waits for an answer before it delivers again.
+    pub redelivery: Option<Duration>,
 }
 
 impl Setup {
@@ -382,7 +402,10 @@ impl World {
             Utc.with_ymd_and_hms(2026, 12, 10, 9, 0, 0).unwrap(),
         ));
         let store = Arc::new(MemoryStore::new(clock.clone()));
-        let queue = Arc::new(EmbeddedQueue::in_memory());
+        let queue = Arc::new(match setup.redelivery {
+            Some(d) => EmbeddedQueue::open(dir.path().join("queue"), d).unwrap(),
+            None => EmbeddedQueue::in_memory(),
+        });
         let forge = Arc::new(LocalForge::open(dir.path().join("forge")).unwrap());
         let notices = Arc::new(Recorder::default());
         let marker = setup.semantic.then(|| Arc::new(MarkerDecider::default()));
@@ -429,6 +452,8 @@ impl World {
         let flaky_forge = Arc::new(FlakyForge {
             inner: forge.clone(),
             lose_open_answers: AtomicUsize::new(0),
+            fail_opens: AtomicUsize::new(0),
+            down: AtomicBool::new(false),
         });
         let engine = Arc::new(Engine::new(
             store.clone(),

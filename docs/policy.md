@@ -150,6 +150,7 @@ deleted.
 | `tree.summary_max_tokens` | 100 | Longest summary of a node. |
 | `batch.window_minutes` | 60 | One pull request per team in this time. 0 = at once. |
 | `batch.max_events` | 200 | Most events in one batch. |
+| `batch.parallel` | 8 | How many events, or checks of cards, go to the models at the same time. |
 | `proposed.review_days` | 30 | Days until a proposed card must be decided. |
 | `audit.sample_rate` | 0.01 | Share of AI-only merges that are checked again. |
 | `audit.penalty_days` | 14 | Days with a stricter level after a failed check. |

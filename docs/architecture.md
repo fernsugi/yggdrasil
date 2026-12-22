@@ -83,6 +83,25 @@ on the queue. The pipeline takes a batch and processes it team by team:
 An event is done only after its pull request exists. After a crash the event
 comes back, and step 1 makes the second try safe.
 
+Steps 1 to 5 run for several events at the same time (`batch.parallel`). Steps 6
+to 9 run one after another, because each event must see the cards of the event
+before it.
+
+### When something does not work
+
+- **A model is slow.** `yggd` tells the queue that it still works on its events.
+  So no other process gets them.
+- **A model does not answer, or its answers are not usable.** The event waits and
+  is tried again: after 30 seconds, then after twice as long each time, up to one
+  hour. After five failures in a row, a pass leaves its other events for later.
+  The admins get the notice `pipeline_stuck`, once an hour at most.
+- **One event fails while others work.** After three failures its team gets it as
+  a held item. Nothing is lost, and the other events do not wait.
+- **Nothing works for about three days.** Then each event becomes a held item.
+- **The forge does not answer.** The pipeline takes no events until it does.
+- **Emergency stop.** It also counts in the middle of a pass. Events that are not
+  done go back to the queue, and no change merges.
+
 ## The merge bot
 
 For each open pull request the merge bot:
@@ -106,6 +125,10 @@ quarantine, and the branch gets a stricter level for some days.
 
 A person can also merge or close a pull request in the forge. The store follows
 the main branch.
+
+A change can wait days for a person. The merge bot looks at it in every pass, but
+asks a model each question about the same text only once. It keeps the answers in
+the store until the change is merged or closed.
 
 ## The read path
 

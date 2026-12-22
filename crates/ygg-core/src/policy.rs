@@ -643,6 +643,8 @@ settings_section!(
         window_minutes: u32 = 60,
         /// Most events in one pull request.
         max_events: usize = 200,
+        /// How many events the filters and the writer read at the same time.
+        parallel: usize = 8,
     }
 );
 settings_section!(
@@ -734,13 +736,14 @@ impl Settings {
             ));
         }
         if s.batch.max_events == 0
+            || s.batch.parallel == 0
             || s.dedup.max_candidates == 0
             || s.find.results == 0
             || s.find.beam == 0
             || s.find.model_timeout_ms == 0
         {
             return Err(Error::invalid(
-                "settings: batch.max_events, dedup.max_candidates, find.results, find.beam and find.model_timeout_ms must be above 0",
+                "settings: batch.max_events, batch.parallel, dedup.max_candidates, find.results, find.beam and find.model_timeout_ms must be above 0",
             ));
         }
         Ok(s)

@@ -15,6 +15,7 @@ pub async fn run_all(q: Arc<dyn Queue>, redelivery: Duration) {
             .is_empty()
     );
     assert_eq!(q.depth().await.unwrap(), 0);
+    assert_eq!(q.redelivery(), redelivery);
 
     // Publish, pull in order, acknowledge.
     q.publish("ygg.events.payments", b"one", Some("id-1"))
@@ -83,6 +84,36 @@ pub async fn run_all(q: Arc<dyn Queue>, redelivery: Duration) {
         (b"two".as_slice(), 3)
     );
     q.ack(&back[0]).await.unwrap();
+    assert_eq!(q.depth().await.unwrap(), 0);
+
+    // A worker that needs more time keeps its message.
+    q.publish("ygg.events.payments", b"slow work", None)
+        .await
+        .unwrap();
+    let slow = q.pull(1, wait).await.unwrap();
+    for _ in 0..5 {
+        tokio::time::sleep(redelivery / 3).await;
+        q.extend(&slow[0]).await.unwrap();
+    }
+    assert!(
+        q.pull(1, Duration::from_millis(20))
+            .await
+            .unwrap()
+            .is_empty(),
+        "a message in work must not go to another worker"
+    );
+    // When it stops to say so, the message comes back.
+    let back = q
+        .pull(1, redelivery + Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_eq!(back.len(), 1);
+    assert_eq!(
+        (back[0].payload.as_slice(), back[0].attempt),
+        (b"slow work".as_slice(), 2)
+    );
+    q.ack(&back[0]).await.unwrap();
+    q.extend(&back[0]).await.unwrap(); // harmless after the ack
     assert_eq!(q.depth().await.unwrap(), 0);
 
     // A waiting pull wakes up when a message arrives.

@@ -844,6 +844,10 @@ impl Engine {
                 "no auditor model is configured: the sample audit of AI merges is off".into(),
             );
         }
+        let failing = self.store.kv_list(ns::FAILURES).await?.len();
+        if failing > 0 {
+            warnings.push(format!("events that failed and wait for another try: {failing}. See the entries error.pipeline.event in the audit log"));
+        }
         let errors = AuditQuery {
             action: Some("error.".into()),
             limit: Some(10),

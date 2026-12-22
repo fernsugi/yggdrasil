@@ -4,11 +4,11 @@
 
 use crate::ask;
 use crate::engine::{Engine, ns};
+use crate::keep::Lease;
 use chrono::Duration as ChronoDuration;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeSet;
-use std::time::Duration;
 use ygg_core::Result;
 use ygg_core::card::{CardRecord, CardStatus};
 use ygg_core::ids::{NodeId, sha256_hex};
@@ -209,17 +209,10 @@ impl Engine {
     /// proposals and cleanup.
     pub async fn run_upkeep(&self) -> Result<UpkeepReport> {
         let mut report = UpkeepReport::default();
-        if !self
-            .store
-            .try_lease("upkeep", &self.instance, Duration::from_secs(600))
-            .await?
-        {
+        let Some(lease) = Lease::take(self.store.clone(), "upkeep", &self.instance).await? else {
             return Ok(report);
-        }
+        };
         self.cleanup(&mut report).await?;
-        if self.flag("stop.merge").await {
-            return Ok(report);
-        }
         // One structure change at a time: wait until the last one is merged.
         let busy = self
             .store
@@ -227,16 +220,28 @@ impl Engine {
             .await?
             .iter()
             .any(|r| r.kind == PrKind::Upkeep && r.state == PrState::Open);
-        if !busy && let Some(pr) = self.maintain_tree().await? {
+        // Each step can wait long for models. Look at the switches in between.
+        if self.may_go_on(&lease).await?
+            && !busy
+            && let Some(pr) = self.maintain_tree().await?
+        {
             report.prs.push(pr);
         }
-        if let Some(pr) = self.sweep_proposed().await? {
+        if self.may_go_on(&lease).await?
+            && let Some(pr) = self.sweep_proposed().await?
+        {
             report.prs.push(pr);
         }
-        if let Some(pr) = self.sweep_duplicates().await? {
+        if self.may_go_on(&lease).await?
+            && let Some(pr) = self.sweep_duplicates().await?
+        {
             report.prs.push(pr);
         }
         Ok(report)
+    }
+
+    async fn may_go_on(&self, lease: &Lease) -> Result<bool> {
+        Ok(!lease.lost() && !self.flag("stop.merge").await?)
     }
 
     /// Delete staged text that no open pull request needs, and holds that ran out.

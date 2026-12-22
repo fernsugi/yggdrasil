@@ -8,11 +8,15 @@
 use crate::actor::{Actor, Scope};
 use crate::ask;
 use crate::engine::{Engine, Loaded, ns};
+use crate::keep::InWork;
 use crate::walk::chunks;
 use chrono::Duration as ChronoDuration;
+use futures::{FutureExt as _, StreamExt as _};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use ygg_core::card::{
     CardContent, CardRecord, CardStatus, CardVersion, Draft, DraftStatus, Pointer, VersionState,
@@ -29,8 +33,34 @@ use ygg_core::repo::{Op, Workspace};
 use ygg_core::text::{detect_lang, normalize_ws, truncate_chars};
 use ygg_core::{Error, Result};
 
-/// How often an event is tried before it goes to the owner as a failed item.
-const MAX_ATTEMPTS: u32 = 5;
+/// Failures of an event itself, after which its owner gets it.
+const MOST_OWN_FAILURES: u64 = 3;
+/// The same for all failures, also when another system does not work (a model,
+/// the store). An outage can last a weekend: with growing waits, 80 failures
+/// take about three days.
+const MOST_FAILURES: u64 = 80;
+/// Failures in a row after which a pass leaves the other events for later.
+/// The admins also hear about one event that fails so many times.
+const FAILURES_IN_A_ROW: usize = 5;
+/// How long an event waits that was put back without a failure.
+const PUT_BACK: Duration = Duration::from_secs(30);
+
+/// How long an event waits after its `failures`th failure: 30 seconds, then
+/// twice as long each time, up to one hour.
+fn retry_wait(failures: u64) -> Duration {
+    let doublings = failures.saturating_sub(1).min(7);
+    Duration::from_secs((30u64 << doublings).min(3600))
+}
+
+/// Run a piece of work so that a panic in it is an error.
+async fn contained<T>(work: impl Future<Output = Result<T>>) -> Result<T> {
+    // The text of a panic can hold a part of the event. It stays in the
+    // error output of the process and does not go to the audit log.
+    AssertUnwindSafe(work)
+        .catch_unwind()
+        .await
+        .unwrap_or_else(|_| Err(Error::internal("a bug: the work on this event panicked")))
+}
 
 /// What one pipeline pass did.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -49,7 +79,8 @@ pub struct PipelineReport {
     pub skipped: usize,
     /// Events with no work information.
     pub empty: usize,
-    /// Events put back to wait for another pull request.
+    /// Events put back: they wait for another pull request, or this pass
+    /// stopped before their turn.
     pub deferred: usize,
     /// Events that failed and will be tried again.
     pub failed: usize,
@@ -61,6 +92,16 @@ struct Planned {
     node: NodeId,
     pointer: Pointer,
     content: CardContent,
+}
+
+/// The failures of one event so far.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct Failures {
+    all: u64,
+    /// Failures of the event itself: other events went through since `first`.
+    own: u64,
+    /// When it failed first, in milliseconds since 1970.
+    first: i64,
 }
 
 /// The changes one event adds to a batch.
@@ -87,6 +128,55 @@ impl Plan {
         self.updated += other.updated;
         self.linked += other.linked;
         self.conflicts += other.conflicts;
+    }
+}
+
+/// An event with its place in the queue.
+struct Item {
+    delivery: Delivery,
+    event: Event,
+    /// An earlier event of the same pass has the same text.
+    twin: bool,
+}
+
+/// What the filters and the writer say about one event.
+enum Read {
+    /// Not read yet: the pass stopped, or an earlier event has the same text.
+    Later,
+    /// The same event was here before.
+    Seen,
+    /// An event with this key has the same text and gave these cards.
+    Twin(String, Vec<CardId>),
+    /// A recorded event has the same text.
+    SameText(Box<SourceDoc>),
+    /// Nothing to keep, and why.
+    Drop(String),
+    /// The owner must look at it first.
+    Hold(HoldReason, String),
+    /// A participant confirms this card.
+    Confirm(CardId),
+    /// The cards that the writer found. Can be empty.
+    Drafts(Vec<Draft>),
+}
+
+/// The events of one team in one pass. They become one pull request.
+struct Batch {
+    team: String,
+    plan: Plan,
+    /// Events that wait for the pull request.
+    waiting: Vec<(Item, Outcome)>,
+    /// Texts of this batch, by content hash: the key of the event and its cards.
+    texts: BTreeMap<String, (String, Vec<CardId>)>,
+}
+
+impl Batch {
+    fn new(team: &str) -> Self {
+        Self {
+            team: team.to_string(),
+            plan: Plan::default(),
+            waiting: Vec::new(),
+            texts: BTreeMap::new(),
+        }
     }
 }
 
@@ -125,7 +215,8 @@ impl Engine {
             event.lang = detect_lang(&event.content);
         }
         event.validate()?;
-        if self.flag("stop.ingest").await {
+        // The queue takes events also while the store does not answer.
+        if self.flag("stop.ingest").await.unwrap_or(false) {
             return Err(Error::Unavailable(
                 "ingestion is stopped by the emergency stop".into(),
             ));
@@ -147,239 +238,146 @@ impl Engine {
 
     /// One pass of the pipeline: take the waiting events, process them team
     /// by team, open one pull request per team.
+    ///
+    /// The filters and the writer read several events at the same time
+    /// (`batch.parallel`). The steps that compare an event with other cards
+    /// run one after another, in the order of the queue.
     pub async fn run_pipeline(&self) -> Result<PipelineReport> {
         let mut report = PipelineReport::default();
-        if self.flag("stop.ingest").await {
+        if self.flag("stop.ingest").await? {
             return Ok(report);
         }
+        // Without the forge the work of this pass could not be saved.
+        self.forge.head().await?;
         let loaded = self.loaded();
+        let settings = &loaded.policy.settings.batch;
         let deliveries = self
             .queue
-            .pull(
-                loaded.policy.settings.batch.max_events,
-                Duration::from_millis(20),
-            )
+            .pull(settings.max_events, Duration::from_millis(20))
             .await?;
-        let mut teams: BTreeMap<String, Vec<(Delivery, Event)>> = BTreeMap::new();
-        for d in deliveries {
-            match serde_json::from_slice::<Event>(&d.payload)
+        let work = InWork::new(self.queue.clone(), &deliveries);
+        let mut items: Vec<Item> = Vec::new();
+        for delivery in deliveries {
+            match serde_json::from_slice::<Event>(&delivery.payload)
                 .map_err(Error::from)
                 .and_then(|e| e.validate().map(|()| e))
             {
-                Ok(event) => teams
-                    .entry(event.team_or_default().to_string())
-                    .or_default()
-                    .push((d, event)),
+                Ok(event) => items.push(Item {
+                    delivery,
+                    event,
+                    twin: false,
+                }),
                 Err(e) => {
                     // A message that is not an event can never succeed. Drop it, on the record.
-                    self.note_error("pipeline.bad_message", &d.id, &e).await;
-                    self.queue.ack(&d).await?;
+                    self.note_error("pipeline.bad_message", &delivery.id, &e)
+                        .await;
+                    work.ack(&delivery).await;
                 }
             }
         }
-        for (team, items) in teams {
-            report.events += items.len();
-            self.process_batch(&loaded, &team, items, &mut report).await;
+        report.events = items.len();
+        items.sort_by(|a, b| a.event.team_or_default().cmp(b.event.team_or_default()));
+        let mut texts = BTreeSet::new();
+        for item in &mut items {
+            item.twin = !texts.insert(item.event.content_hash());
         }
-        Ok(report)
-    }
 
-    async fn process_batch(
-        &self,
-        loaded: &Arc<Loaded>,
-        team: &str,
-        items: Vec<(Delivery, Event)>,
-        report: &mut PipelineReport,
-    ) {
-        let mut batch = Plan::default();
-        let mut done: Vec<(Delivery, Event, Outcome)> = Vec::new();
-        for (delivery, event) in items {
-            match self.process_event(loaded, &batch, &event).await {
-                Ok((Outcome::Deferred(why), _)) => {
-                    tracing::debug!(key = %event.key(), why, "event waits for another pull request");
+        let stopped = AtomicBool::new(false);
+        let (send, mut read_items) = tokio::sync::mpsc::channel(1);
+        let reader = async {
+            let send = send;
+            let mut reads = futures::stream::iter(items)
+                .map(|item| self.read_item(&loaded, item, &stopped))
+                .buffered(settings.parallel);
+            while let Some(read) = reads.next().await {
+                if send.send(read).await.is_err() {
+                    break;
+                }
+            }
+        };
+        let planner = async {
+            let mut batch: Option<Batch> = None;
+            let mut failures_in_a_row = 0;
+            while let Some((item, read)) = read_items.recv().await {
+                let team = item.event.team_or_default();
+                if let Some(done) = batch.take_if(|b| b.team != team) {
+                    self.close_batch(done, &work, &mut report).await;
+                }
+                if !stopped.load(Ordering::Relaxed)
+                    && self.flag("stop.ingest").await.unwrap_or(true)
+                {
+                    stopped.store(true, Ordering::Relaxed);
+                }
+                if stopped.load(Ordering::Relaxed) {
                     report.deferred += 1;
-                    let _ = self.queue.nack(&delivery, Duration::from_secs(30)).await;
+                    work.nack(&item.delivery, PUT_BACK).await;
+                    continue;
                 }
-                Ok((outcome, plan)) => {
-                    batch.absorb(plan);
-                    done.push((delivery, event, outcome));
-                }
-                Err(e) if delivery.attempt < MAX_ATTEMPTS => {
-                    self.note_error("pipeline.event", &event.key(), &e).await;
-                    report.failed += 1;
-                    let _ = self
-                        .queue
-                        .nack(
-                            &delivery,
-                            Duration::from_secs(10 * u64::from(delivery.attempt)),
-                        )
-                        .await;
-                }
-                Err(e) => {
-                    // Tried enough. Give it to the owner; do not lose it.
-                    self.note_error("pipeline.event_gave_up", &event.key(), &e)
-                        .await;
-                    match self
-                        .hold_event(
-                            loaded,
-                            &event,
-                            HoldReason::Failed,
-                            &format!("failed {MAX_ATTEMPTS} times: {e}"),
-                        )
-                        .await
-                    {
-                        Ok(id) => done.push((delivery, event, Outcome::Held(id))),
-                        Err(_) => {
-                            let _ = self.queue.nack(&delivery, Duration::from_secs(300)).await;
+                let batch = batch.get_or_insert_with(|| Batch::new(team));
+                match self.plan_item(&loaded, batch, &item, read).await {
+                    Ok((outcome, plan)) => {
+                        failures_in_a_row = 0;
+                        self.last_event_ok
+                            .store(self.now().timestamp_millis(), Ordering::Relaxed);
+                        self.take_outcome(batch, item, outcome, plan, &work, &mut report)
+                            .await;
+                    }
+                    Err(e) => {
+                        self.take_failure(&loaded, item, &e, &work, &mut report)
+                            .await;
+                        failures_in_a_row += 1;
+                        if failures_in_a_row == FAILURES_IN_A_ROW {
+                            // The problem is not one event. Leave the rest for later.
+                            stopped.store(true, Ordering::Relaxed);
+                            self.tell_stuck(&e).await;
                         }
                     }
                 }
             }
-        }
-
-        // One pull request for the batch.
-        let mut pr_id = None;
-        if !batch.ops.is_empty() {
-            let keys: Vec<String> = done.iter().map(|(_, e, _)| e.key()).collect();
-            let authors: BTreeSet<&str> = done
-                .iter()
-                .filter_map(|(_, e, _)| e.submitted_by.as_deref())
-                .collect();
-            let author = if authors.len() == 1 {
-                authors.into_iter().next().map(str::to_string)
-            } else {
-                None
-            };
-            let title = format!(
-                "[{team}] {} new, {} updated, {} linked, {} in conflict",
-                batch.new, batch.updated, batch.linked, batch.conflicts
-            );
-            let body = format!(
-                "Batch of {} events for team `{team}`.\n\nGit shows only content hashes. The text below comes from the content store.\n\n{}",
-                keys.len(),
-                batch.sections.join("\n\n")
-            );
-            let seed = format!("{team}\n{}", keys.join("\n"));
-            match self
-                .open_change(
-                    PrKind::Ingest,
-                    Some(team),
-                    author.as_deref(),
-                    title,
-                    body,
-                    batch.ops,
-                    batch.staged,
-                    keys,
-                    &seed,
-                    BTreeSet::new(),
-                )
-                .await
-            {
-                Ok(record) => {
-                    report.prs.push(record.id.clone());
-                    pr_id = Some(record.id);
-                }
-                Err(e) => {
-                    // No pull request: nothing is recorded, every event comes back.
-                    self.note_error("pipeline.open_pr", team, &e).await;
-                    report.failed += done.len();
-                    for (delivery, _, _) in &done {
-                        let _ = self.queue.nack(delivery, Duration::from_secs(15)).await;
-                    }
-                    return;
-                }
+            if let Some(done) = batch {
+                self.close_batch(done, &work, &mut report).await;
             }
-        }
-
-        for (delivery, event, outcome) in done {
-            let (source_outcome, keep_text) = match outcome {
-                Outcome::Skipped => {
-                    report.skipped += 1;
-                    let _ = self.queue.ack(&delivery).await;
-                    continue;
-                }
-                Outcome::SameAs(key) => {
-                    report.skipped += 1;
-                    (SourceOutcome::SameAs { key }, false)
-                }
-                Outcome::Dropped(reason) => {
-                    report.dropped += 1;
-                    (SourceOutcome::Dropped { reason }, false)
-                }
-                Outcome::Held(hold) => {
-                    report.held += 1;
-                    (SourceOutcome::Held { hold }, false)
-                }
-                Outcome::Empty => {
-                    report.empty += 1;
-                    (SourceOutcome::Empty, false)
-                }
-                Outcome::Carded(cards) => {
-                    report.carded += 1;
-                    (
-                        SourceOutcome::Carded {
-                            cards,
-                            pr: pr_id.clone(),
-                        },
-                        true,
-                    )
-                }
-                Outcome::Deferred(_) => continue,
-            };
-            let doc = SourceDoc {
-                key: event.key(),
-                content_hash: event.content_hash(),
-                event: keep_text.then(|| event.clone()),
-                outcome: source_outcome,
-                at: self.now(),
-            };
-            match self.store.put_source(doc).await {
-                Ok(()) => {
-                    let _ = self.queue.ack(&delivery).await;
-                }
-                Err(e) => {
-                    self.note_error("pipeline.record_source", &event.key(), &e)
-                        .await;
-                    let _ = self.queue.nack(&delivery, Duration::from_secs(15)).await;
-                }
-            }
-        }
+        };
+        tokio::join!(reader, planner);
+        Ok(report)
     }
 
-    /// Run one event through the filters and plan its cards.
-    async fn process_event(
+    /// Read one event, unless the pass has stopped. A panic is an error of
+    /// this event, so one bad event cannot stop all others.
+    async fn read_item(
         &self,
-        l: &Arc<Loaded>,
-        batch: &Plan,
-        event: &Event,
-    ) -> Result<(Outcome, Plan)> {
+        l: &Loaded,
+        item: Item,
+        stopped: &AtomicBool,
+    ) -> (Item, Result<Read>) {
+        let read = if stopped.load(Ordering::Relaxed) || item.twin {
+            Ok(Read::Later)
+        } else {
+            contained(self.read_event(l, &item.event)).await
+        };
+        (item, read)
+    }
+
+    /// The part that does not look at other new events: the filters and the
+    /// writer. It changes nothing.
+    async fn read_event(&self, l: &Loaded, event: &Event) -> Result<Read> {
         let key = event.key();
-        let none = Plan::default;
 
         // Check 1: the same event again (a retry or a resent webhook).
         if self.store.get_source(&key).await?.is_some() {
-            return Ok((Outcome::Skipped, none()));
+            return Ok(Read::Seen);
         }
         if self.store.kv_get(ns::OTR, &key).await?.is_some() {
-            return Ok((Outcome::Dropped("off the record".into()), none()));
+            return Ok(Read::Drop("off the record".into()));
         }
 
-        // Check 2: the same text from another tool. Link the new source, add no card.
+        // Check 2: the same text from another tool.
         if let Some(orig) = self
             .store
             .find_source_by_hash(&event.content_hash())
             .await?
         {
-            let mut plan = Plan::default();
-            if let SourceOutcome::Carded { cards, .. } = &orig.outcome {
-                for id in cards {
-                    if let Some(cur) = self.current(batch, &plan, id).await? {
-                        self.plan_link(&mut plan, &cur, event, "same text from another source")
-                            .await?;
-                    }
-                }
-            }
-            return Ok((Outcome::SameAs(orig.key), plan));
+            return Ok(Read::SameText(Box::new(orig)));
         }
 
         let cleared = self.store.kv_get(ns::CLEARED, &key).await?.is_some();
@@ -390,28 +388,20 @@ impl Engine {
 
         // Rules first: credentials are held at once, known noise is dropped.
         if !cleared && l.scanner.has_secret(&text) {
-            let id = self
-                .hold_event(
-                    l,
-                    event,
-                    HoldReason::Secret,
-                    "the text holds something that looks like a credential",
-                )
-                .await?;
-            return Ok((Outcome::Held(id), none()));
+            return Ok(Read::Hold(
+                HoldReason::Secret,
+                "the text holds something that looks like a credential".into(),
+            ));
         }
         if l.scanner
             .should_drop(event.title.as_deref(), &event.content)
         {
-            return Ok((Outcome::Dropped("matched a drop pattern".into()), none()));
+            return Ok(Read::Drop("matched a drop pattern".into()));
         }
 
         // Confidential filter: if not sure, hold and ask the owner.
         if !cleared && let Some(detail) = self.confidential_check(l, &text).await? {
-            let id = self
-                .hold_event(l, event, HoldReason::Confidential, &detail)
-                .await?;
-            return Ok((Outcome::Held(id), none()));
+            return Ok(Read::Hold(HoldReason::Confidential, detail));
         }
 
         // Relevance filter: if not sure, keep. Needs a model that reads meaning.
@@ -431,53 +421,385 @@ impl Engine {
                 }
             }
             if least >= rel.drop_threshold {
-                return Ok((
-                    Outcome::Dropped(format!("not work-related (probability {least:.2})")),
-                    none(),
-                ));
+                return Ok(Read::Drop(format!(
+                    "not work-related (probability {least:.2})"
+                )));
             }
         }
 
-        let mut plan = Plan::default();
-        let hints = event.hints.clone().unwrap_or_default();
-
         // A participant confirms an existing card.
-        if hints.action == HintAction::Confirm {
+        if let Some(hints) = &event.hints
+            && hints.action == HintAction::Confirm
+        {
             let id = hints
                 .card
                 .clone()
                 .ok_or_else(|| Error::invalid("confirm needs a card id"))?;
-            let cur = self
-                .current(batch, &plan, &id)
-                .await?
-                .ok_or_else(|| Error::not_found(format!("card {id}")))?;
-            self.plan_link(&mut plan, &cur, event, "confirmed by a participant")
-                .await?;
-            return Ok((Outcome::Carded(vec![id]), plan));
+            return Ok(Read::Confirm(id));
         }
 
-        let drafts = self.models.writer.extract(event).await?;
-        if drafts.is_empty() {
-            return Ok((Outcome::Empty, none()));
+        Ok(Read::Drafts(self.models.writer.extract(event).await?))
+    }
+
+    /// The part that looks at other cards: plan what this event changes.
+    async fn plan_item(
+        &self,
+        l: &Arc<Loaded>,
+        batch: &Batch,
+        item: &Item,
+        read: Result<Read>,
+    ) -> Result<(Outcome, Plan)> {
+        contained(async {
+            let event = &item.event;
+            let read = match read? {
+                Read::Later => match batch.texts.get(&event.content_hash()) {
+                    Some((key, cards)) => Read::Twin(key.clone(), cards.clone()),
+                    // The earlier event gave no card in this batch.
+                    None => self.read_event(l, event).await?,
+                },
+                read => read,
+            };
+            self.plan_event(l, &batch.plan, event, read).await
+        })
+        .await
+    }
+
+    async fn plan_event(
+        &self,
+        l: &Arc<Loaded>,
+        batch: &Plan,
+        event: &Event,
+        read: Read,
+    ) -> Result<(Outcome, Plan)> {
+        const SAME_TEXT: &str = "same text from another source";
+        let mut plan = Plan::default();
+        let outcome = match read {
+            Read::Later => return Err(Error::internal("an event was not read")),
+            Read::Seen => Outcome::Skipped,
+            Read::Drop(why) => Outcome::Dropped(why),
+            Read::Hold(reason, detail) => {
+                Outcome::Held(self.hold_event(l, event, reason, &detail).await?)
+            }
+            // The same text twice: link the new source, add no card.
+            Read::Twin(key, cards) => {
+                for id in &cards {
+                    if let Some(cur) = self.current(batch, &plan, id).await? {
+                        self.plan_link(&mut plan, &cur, event, SAME_TEXT).await?;
+                    }
+                }
+                Outcome::SameAs(key)
+            }
+            Read::SameText(orig) => {
+                if let SourceOutcome::Carded { cards, pr } = &orig.outcome {
+                    for id in cards {
+                        if let Some(cur) = self.current(batch, &plan, id).await? {
+                            self.plan_link(&mut plan, &cur, event, SAME_TEXT).await?;
+                        } else if let Some(pr) = pr
+                            && self.is_open(pr).await?
+                        {
+                            // Linked now, the source would get lost.
+                            return Ok((
+                                Outcome::Deferred(format!(
+                                    "a card with the same text waits in pull request {pr}"
+                                )),
+                                Plan::default(),
+                            ));
+                        }
+                    }
+                }
+                Outcome::SameAs(orig.key)
+            }
+            Read::Confirm(id) => {
+                let cur = self
+                    .current(batch, &plan, &id)
+                    .await?
+                    .ok_or_else(|| Error::not_found(format!("card {id}")))?;
+                self.plan_link(&mut plan, &cur, event, "confirmed by a participant")
+                    .await?;
+                Outcome::Carded(vec![id])
+            }
+            Read::Drafts(drafts) if drafts.is_empty() => Outcome::Empty,
+            Read::Drafts(drafts) => {
+                let mut target = event
+                    .hints
+                    .as_ref()
+                    .filter(|h| h.action == HintAction::Update)
+                    .and_then(|h| h.card.clone());
+                for draft in drafts {
+                    // Only the first draft is the update that a person asked for.
+                    if let Some(why) = self
+                        .plan_draft(l, batch, &mut plan, event, draft, target.take())
+                        .await?
+                    {
+                        // Text staged for this event so far is orphaned; the cleanup job removes it.
+                        return Ok((Outcome::Deferred(why), Plan::default()));
+                    }
+                }
+                Outcome::Carded(plan.cards.clone())
+            }
+        };
+        Ok((outcome, plan))
+    }
+
+    async fn is_open(&self, pr: &str) -> Result<bool> {
+        Ok(self
+            .store
+            .get_pr(pr)
+            .await?
+            .is_some_and(|r| r.state == PrState::Open))
+    }
+
+    /// An event is planned. A result without a change is final and recorded
+    /// at once. The others wait for the pull request of the batch.
+    async fn take_outcome(
+        &self,
+        batch: &mut Batch,
+        item: Item,
+        outcome: Outcome,
+        plan: Plan,
+        work: &InWork,
+        report: &mut PipelineReport,
+    ) {
+        if item.delivery.attempt > 1 {
+            let key = item.event.key();
+            if let Err(e) = self.store.kv_delete(ns::FAILURES, &key).await {
+                tracing::warn!(key, error = %e, "cannot clear the failure count");
+            }
         }
-        let force_update = (hints.action == HintAction::Update)
-            .then(|| hints.card.clone())
-            .flatten();
-        for (i, draft) in drafts.into_iter().enumerate() {
-            let target = if i == 0 { force_update.clone() } else { None };
+        match &outcome {
+            Outcome::Deferred(why) => {
+                tracing::debug!(key = %item.event.key(), why, "event waits for another pull request");
+                report.deferred += 1;
+                work.nack(&item.delivery, PUT_BACK).await;
+                return;
+            }
+            Outcome::Carded(cards) => {
+                batch
+                    .texts
+                    .insert(item.event.content_hash(), (item.event.key(), cards.clone()));
+            }
+            _ => {}
+        }
+        if plan.ops.is_empty() {
+            self.record(&item, outcome, None, work, report).await;
+        } else {
+            batch.plan.absorb(plan);
+            batch.waiting.push((item, outcome));
+        }
+    }
+
+    /// An event failed. Try it again later, with growing waits. When only this
+    /// event fails, its owner gets it soon. When nothing works, all events
+    /// wait, and the admins hear about it.
+    async fn take_failure(
+        &self,
+        l: &Loaded,
+        item: Item,
+        e: &Error,
+        work: &InWork,
+        report: &mut PipelineReport,
+    ) {
+        let key = item.event.key();
+        self.note_error("pipeline.event", &key, e).await;
+        let failures = match self.count_failure(&key, e).await {
+            Ok(failures) => failures,
+            Err(e) => {
+                tracing::warn!(key, error = %e, "cannot count a failure");
+                Failures::default()
+            }
+        };
+        if failures.own >= MOST_OWN_FAILURES || failures.all >= MOST_FAILURES {
+            let detail = format!("failed {} times: {e}", failures.all);
             match self
-                .plan_draft(l, batch, &mut plan, event, draft, target)
-                .await?
+                .hold_event(l, &item.event, HoldReason::Failed, &detail)
+                .await
             {
-                None => {}
-                Some(why) => {
-                    // Text staged for this event so far is orphaned; the cleanup job removes it.
-                    return Ok((Outcome::Deferred(why), none()));
+                Ok(id) => {
+                    let _ = self.store.kv_delete(ns::FAILURES, &key).await;
+                    self.record(&item, Outcome::Held(id), None, work, report)
+                        .await;
+                    return;
+                }
+                Err(e) => self.note_error("pipeline.hold", &key, &e).await,
+            }
+        }
+        if failures.all == FAILURES_IN_A_ROW as u64 {
+            self.tell_stuck(e).await;
+        }
+        report.failed += 1;
+        work.nack(&item.delivery, retry_wait(failures.all)).await;
+    }
+
+    async fn count_failure(&self, key: &str, e: &Error) -> Result<Failures> {
+        let before = self.store.kv_get(ns::FAILURES, key).await?;
+        let mut failures: Failures = before
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+        if failures.all == 0 {
+            failures.first = self.now().timestamp_millis();
+        }
+        failures.all += 1;
+        // A model that gives no usable answer to anybody is not the fault of
+        // the event. The time also counts right after a restart and with
+        // several processes.
+        let others_work = self.last_event_ok.load(Ordering::Relaxed) >= failures.first;
+        if !e.is_retryable() && (failures.all == 1 || others_work) {
+            failures.own += 1;
+        }
+        let value = serde_json::to_value(&failures)?;
+        self.store.kv_put(ns::FAILURES, key, value).await?;
+        Ok(failures)
+    }
+
+    /// Events fail again and again. Tell the admins, once an hour at most.
+    async fn tell_stuck(&self, e: &Error) {
+        tracing::error!(error = %e, "events fail again and again; the pipeline tries again later");
+        let hour = Duration::from_secs(3600);
+        if !matches!(
+            self.store.incr("notice:pipeline_stuck", 1, hour).await,
+            Ok(1)
+        ) {
+            return;
+        }
+        self.notifier
+            .notify(Notice {
+                kind: "pipeline_stuck".into(),
+                to: "admin".into(),
+                title: "Events fail again and again. They wait in the queue and are tried again."
+                    .into(),
+                detail: json!({ "error": e.to_string(), "code": e.code() }),
+            })
+            .await;
+    }
+
+    /// Open the pull request of a batch, then record its events.
+    async fn close_batch(&self, batch: Batch, work: &InWork, report: &mut PipelineReport) {
+        let Batch {
+            team,
+            plan,
+            waiting,
+            ..
+        } = batch;
+        if waiting.is_empty() {
+            return;
+        }
+        // The emergency stop can come while the models read.
+        if self.flag("stop.ingest").await.unwrap_or(true) {
+            report.deferred += waiting.len();
+            for (item, _) in &waiting {
+                work.nack(&item.delivery, PUT_BACK).await;
+            }
+            return;
+        }
+        let keys: Vec<String> = waiting.iter().map(|(i, _)| i.event.key()).collect();
+        let authors: BTreeSet<&str> = waiting
+            .iter()
+            .filter_map(|(i, _)| i.event.submitted_by.as_deref())
+            .collect();
+        let author = if authors.len() == 1 {
+            authors.into_iter().next().map(str::to_string)
+        } else {
+            None
+        };
+        let title = format!(
+            "[{team}] {} new, {} updated, {} linked, {} in conflict",
+            plan.new, plan.updated, plan.linked, plan.conflicts
+        );
+        let body = format!(
+            "Batch of {} events for team `{team}`.\n\nGit shows only content hashes. The text below comes from the content store.\n\n{}",
+            keys.len(),
+            plan.sections.join("\n\n")
+        );
+        let seed = format!("{team}\n{}", keys.join("\n"));
+        let opened = self
+            .open_change(
+                PrKind::Ingest,
+                Some(&team),
+                author.as_deref(),
+                title,
+                body,
+                plan.ops,
+                plan.staged,
+                keys,
+                &seed,
+                BTreeSet::new(),
+            )
+            .await;
+        match opened {
+            Ok(record) => {
+                report.prs.push(record.id.clone());
+                for (item, outcome) in waiting {
+                    self.record(&item, outcome, Some(&record.id), work, report)
+                        .await;
+                }
+            }
+            Err(e) => {
+                // No pull request: nothing is recorded, every event comes back.
+                self.note_error("pipeline.open_pr", &team, &e).await;
+                report.failed += waiting.len();
+                for (item, _) in &waiting {
+                    work.nack(&item.delivery, Duration::from_secs(15)).await;
                 }
             }
         }
-        let cards = plan.cards.clone();
-        Ok((Outcome::Carded(cards), plan))
+    }
+
+    /// Record what became of an event, then acknowledge it.
+    async fn record(
+        &self,
+        item: &Item,
+        outcome: Outcome,
+        pr: Option<&str>,
+        work: &InWork,
+        report: &mut PipelineReport,
+    ) {
+        let event = &item.event;
+        let (counter, outcome, keep_text) = match outcome {
+            Outcome::Skipped => {
+                report.skipped += 1;
+                work.ack(&item.delivery).await;
+                return;
+            }
+            Outcome::Deferred(_) => {
+                work.nack(&item.delivery, PUT_BACK).await;
+                return;
+            }
+            Outcome::SameAs(key) => (&mut report.skipped, SourceOutcome::SameAs { key }, false),
+            Outcome::Dropped(reason) => (
+                &mut report.dropped,
+                SourceOutcome::Dropped { reason },
+                false,
+            ),
+            Outcome::Held(hold) => (&mut report.held, SourceOutcome::Held { hold }, false),
+            Outcome::Empty => (&mut report.empty, SourceOutcome::Empty, false),
+            Outcome::Carded(cards) => (
+                &mut report.carded,
+                SourceOutcome::Carded {
+                    cards,
+                    pr: pr.map(str::to_string),
+                },
+                true,
+            ),
+        };
+        let doc = SourceDoc {
+            key: event.key(),
+            content_hash: event.content_hash(),
+            event: keep_text.then(|| event.clone()),
+            outcome,
+            at: self.now(),
+        };
+        match self.store.put_source(doc).await {
+            Ok(()) => {
+                *counter += 1;
+                work.ack(&item.delivery).await;
+            }
+            Err(e) => {
+                report.failed += 1;
+                self.note_error("pipeline.record_source", &event.key(), &e)
+                    .await;
+                work.nack(&item.delivery, Duration::from_secs(15)).await;
+            }
+        }
     }
 
     /// The confidential filter. Gives a detail text when the event must be held.

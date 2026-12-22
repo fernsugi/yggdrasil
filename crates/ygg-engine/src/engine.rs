@@ -6,6 +6,7 @@ use crate::actor::Actor;
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::AtomicI64;
 use std::sync::{Arc, RwLock};
 use ygg_core::card::{CardStatus, Pointer};
 use ygg_core::ids::{CardId, NodeId};
@@ -113,6 +114,9 @@ pub struct Engine {
     /// Name of this process, for leases.
     pub instance: String,
     loaded: RwLock<Arc<Loaded>>,
+    /// When an event last went through the pipeline of this process, in
+    /// milliseconds since 1970. 0: not yet.
+    pub(crate) last_event_ok: AtomicI64,
 }
 
 /// Key-value namespaces in the store.
@@ -131,6 +135,8 @@ pub(crate) mod ns {
     pub const STATS: &str = "stats";
     pub const FLAGGED: &str = "flagged";
     pub const INJECTION: &str = "injection";
+    pub const FAILURES: &str = "failures";
+    pub const ASKED: &str = "asked";
 }
 
 /// The default top level of a new tree. Organizations replace it.
@@ -205,6 +211,7 @@ impl Engine {
                 tree: Tree::default(),
                 head: String::new(),
             })),
+            last_event_ok: AtomicI64::new(0),
         }
     }
 
@@ -544,11 +551,9 @@ impl Engine {
     }
 
     /// Read a switch (for example the emergency stop).
-    pub async fn flag(&self, name: &str) -> bool {
-        matches!(
-            self.store.kv_get(ns::FLAGS, name).await,
-            Ok(Some(Value::Bool(true)))
-        )
+    pub async fn flag(&self, name: &str) -> Result<bool> {
+        let value = self.store.kv_get(ns::FLAGS, name).await?;
+        Ok(value == Some(Value::Bool(true)))
     }
 
     /// Trust score of a source system: 1.0 = no failed checks so far.

@@ -3,8 +3,11 @@
 //! level needs, and merges. It never trusts a pull request description.
 
 use crate::ask;
+use crate::asked::{Asked, Check};
 use crate::engine::{Engine, Loaded, Reviewer, ns};
+use crate::keep::Lease;
 use chrono::Duration as ChronoDuration;
+use futures::StreamExt as _;
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -92,13 +95,9 @@ impl Engine {
     /// One pass of the merge bot over all pending pull requests.
     pub async fn run_review(&self) -> Result<ReviewReport> {
         let mut report = ReviewReport::default();
-        if !self
-            .store
-            .try_lease("review", &self.instance, Duration::from_secs(300))
-            .await?
-        {
+        let Some(lease) = Lease::take(self.store.clone(), "review", &self.instance).await? else {
             return Ok(report);
-        }
+        };
         // Someone merged in the forge, or pushed: bring the store in line first.
         let head = self.forge.head().await?;
         let synced = self
@@ -116,6 +115,9 @@ impl Engine {
             }
         }
         for record in self.store.list_prs(true).await? {
+            if lease.lost() {
+                break;
+            }
             let id = record.id.clone();
             if let Err(e) = self.review_pr(record, &mut report).await {
                 self.note_error("review", &id, &e).await;
@@ -205,7 +207,7 @@ impl Engine {
         info: PrInfo,
         report: &mut ReviewReport,
     ) -> Result<()> {
-        if self.flag("stop.merge").await {
+        if self.flag("stop.merge").await? {
             report.waiting.push(record.id);
             return Ok(());
         }
@@ -251,7 +253,10 @@ impl Engine {
         record.ops = diff.to_ops();
 
         // 2. Level: the highest of the rules, the AI and the level so far.
-        let (facts, notes) = self.facts(&l, &record, diff).await?;
+        let mut asked = self.asked(&record.id).await?;
+        let assessed = self.assess(&l, &record, diff, &mut asked).await;
+        self.keep_asked(&record.id, &mut asked).await?;
+        let (facts, notes, ai_level) = assessed?;
         let decision = l.policy.levels.evaluate(&facts)?;
         let mut level = l
             .policy
@@ -260,23 +265,11 @@ impl Engine {
             .to_string();
         let mut reasons = decision.reasons;
         reasons.extend(notes);
-        if self.models.decider.semantic() {
-            let q = ask::risk(l.policy.levels.order());
-            let state = truncate_chars(&self.describe(diff).await?, 6000);
-            if let Some(a) = self
-                .models
-                .decider
-                .decide(&state, std::slice::from_ref(&q))
-                .await?
-                .first()
-            {
-                let (idx, p) = a.best();
-                let ai = &l.policy.levels.order()[idx.min(l.policy.levels.order().len() - 1)];
-                if p >= ask::RISK_MIN && l.policy.levels.rank(ai) > l.policy.levels.rank(&level) {
-                    reasons.push(format!("the decision model raised the level to {ai}"));
-                    level = ai.clone();
-                }
-            }
+        if let Some(ai) = ai_level
+            && l.policy.levels.rank(&ai) > l.policy.levels.rank(&level)
+        {
+            reasons.push(format!("the decision model raised the level to {ai}"));
+            level = ai;
         }
         if level != record.level {
             record.level = level;
@@ -300,7 +293,9 @@ impl Engine {
                 }
                 continue;
             };
-            let (review, card_issues) = self.ai_review(reviewer, approver, diff).await?;
+            let (review, card_issues) = self
+                .ai_review(reviewer, approver, &record.id, diff, &mut asked)
+                .await?;
             if !card_issues.is_empty() {
                 // Merge what is verified. Hold the rest for the owner.
                 self.drop_cards(&mut record, &files, &card_issues, true)
@@ -310,6 +305,8 @@ impl Engine {
                 return Ok(());
             }
             record.reviews.push(review);
+            // The next reviewer can fail. This review stays.
+            self.store.put_pr(&record).await?;
         }
 
         // 4. Decide.
@@ -533,11 +530,35 @@ impl Engine {
     }
 
     /// The facts of a change, for the rules. Also gives notes for people.
+    /// Everything that sets the level: the facts for the rules, notes for
+    /// people, and the level that the decision model picks when it is sure.
+    async fn assess(
+        &self,
+        l: &Loaded,
+        record: &PrRecord,
+        diff: &PrDiff,
+        asked: &mut Asked,
+    ) -> Result<(Facts, Vec<String>, Option<String>)> {
+        let (facts, notes) = self.facts(l, record, diff, asked).await?;
+        let mut level = None;
+        if self.models.decider.semantic() {
+            let order = l.policy.levels.order();
+            let state = truncate_chars(&self.describe(diff).await?, 6000);
+            let (idx, p) = self
+                .decide_once(asked, &state, &ask::risk(order))
+                .await?
+                .best();
+            level = order.get(idx).filter(|_| p >= ask::RISK_MIN).cloned();
+        }
+        Ok((facts, notes, level))
+    }
+
     async fn facts(
         &self,
         l: &Loaded,
         record: &PrRecord,
         diff: &PrDiff,
+        asked: &mut Asked,
     ) -> Result<(Facts, Vec<String>)> {
         let mut f = known_facts();
         let mut notes = Vec::new();
@@ -604,13 +625,10 @@ impl Engine {
                     text.id, hits
                 ));
             } else if self.models.decider.semantic() {
-                let q = ask::injection();
                 let a = self
-                    .models
-                    .decider
-                    .decide(&text.search_text(), std::slice::from_ref(&q))
+                    .decide_once(asked, &text.search_text(), &ask::injection())
                     .await?;
-                if a.first().is_some_and(|a| a.yes() >= ask::INJECTION_MIN) {
+                if a.yes() >= ask::INJECTION_MIN {
                     injection = true;
                     notes.push(format!("the decision model marked card {} as a possible instruction to an AI system", text.id));
                 }
@@ -841,10 +859,12 @@ impl Engine {
         &self,
         reviewer: &Reviewer,
         approver: &Approver,
+        pr: &str,
         diff: &PrDiff,
+        asked: &mut Asked,
     ) -> Result<(Review, Vec<(CardId, String)>)> {
-        let mut issues: Vec<(CardId, String)> = Vec::new();
-        let mut checked = 0usize;
+        // What to check: each card with the sources that must support it.
+        let mut checks: Vec<(CardId, CardContent, Vec<String>)> = Vec::new();
         // New cards: every claim against all sources. No source, no merge.
         for (_, p) in &diff.cards_added {
             if p.deleted {
@@ -853,12 +873,8 @@ impl Engine {
             let Some(v) = self.store.get_version(&p.hash).await? else {
                 continue;
             };
-            let texts = self.source_texts(v.content.source_keys()).await?;
-            let verdict = reviewer.writer.verify(&v.content, &texts).await?;
-            checked += 1;
-            if !verdict.ok {
-                issues.push((p.id.clone(), verdict.issues.join("; ")));
-            }
+            let keys = v.content.source_keys().map(str::to_string).collect();
+            checks.push((p.id.clone(), v.content, keys));
         }
         // Changed text: against all sources. New source links only: the new
         // sources must support the card.
@@ -873,25 +889,58 @@ impl Engine {
             ) else {
                 continue;
             };
-            let texts = if source_only(&b.content, &a.content) {
-                let old: BTreeSet<&str> = b.content.source_keys().collect();
-                let fresh: Vec<&str> = a
-                    .content
-                    .source_keys()
-                    .filter(|k| !old.contains(k))
-                    .collect();
-                if fresh.is_empty() {
-                    continue;
-                }
-                self.source_texts(fresh.into_iter()).await?
+            let old: BTreeSet<&str> = if source_only(&b.content, &a.content) {
+                b.content.source_keys().collect()
             } else {
-                self.source_texts(a.content.source_keys()).await?
+                BTreeSet::new()
             };
-            let verdict = reviewer.writer.verify(&a.content, &texts).await?;
-            checked += 1;
-            if !verdict.ok {
-                issues.push((c.after.id.clone(), verdict.issues.join("; ")));
+            let keys: Vec<String> = a
+                .content
+                .source_keys()
+                .filter(|k| !old.contains(k))
+                .map(str::to_string)
+                .collect();
+            if keys.is_empty() && source_only(&b.content, &a.content) {
+                continue;
             }
+            checks.push((c.after.id.clone(), a.content, keys));
+        }
+        let checked = checks.len();
+        let (issues, new, failed) = {
+            let known = &*asked;
+            let mut verdicts = futures::stream::iter(checks)
+                .map(|(id, card, keys)| async move {
+                    let texts = self.source_texts(keys.iter().map(String::as_str)).await?;
+                    let (verdict, key) = Check::new(reviewer, &card, &texts).run(known).await?;
+                    Ok::<_, Error>((id, verdict, key))
+                })
+                .buffered(self.loaded().policy.settings.batch.parallel);
+            let mut issues: Vec<(CardId, String)> = Vec::new();
+            let mut new = Vec::new();
+            let mut failed = None;
+            while let Some(done) = verdicts.next().await {
+                match done {
+                    Ok((id, verdict, key)) => {
+                        if !verdict.ok {
+                            issues.push((id, verdict.issues.join("; ")));
+                        }
+                        new.extend(key.map(|key| (key, verdict)));
+                    }
+                    Err(e) => {
+                        failed = Some(e);
+                        break;
+                    }
+                }
+            }
+            (issues, new, failed)
+        };
+        // A pass that stops half way goes on from here next time.
+        for (key, verdict) in new {
+            asked.add_verdict(key, verdict);
+        }
+        self.keep_asked(pr, asked).await?;
+        if let Some(e) = failed {
+            return Err(e);
         }
         // Everything else (structure, status, policy): one review of the description.
         let structural = !diff.nodes_added.is_empty()
@@ -1247,6 +1296,12 @@ impl Engine {
             record.level,
             reviewers.join(", ")
         );
+        // The reviews can take a long time. The emergency stop counts now.
+        if self.flag("stop.merge").await? {
+            self.store.put_pr(&record).await?;
+            report.waiting.push(record.id);
+            return Ok(());
+        }
         match self.forge.merge(&record.id, &message).await? {
             Merged::Done(commit) => {
                 record.state = PrState::Merged;
@@ -1486,6 +1541,7 @@ impl Engine {
         record.state = PrState::Merged;
         record.applied = true;
         self.store.put_pr(record).await?;
+        self.forget_asked(&record.id).await?;
         for content in doomed {
             self.after_delete(&content).await?;
         }
@@ -1610,6 +1666,7 @@ impl Engine {
         record.state = PrState::Closed;
         record.applied = true;
         self.store.put_pr(record).await?;
+        self.forget_asked(&record.id).await?;
         self.audit("merge-bot", "pr.close", &record.id, json!({ "why": why }))
             .await;
         Ok(())
