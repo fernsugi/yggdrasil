@@ -81,7 +81,8 @@ def test_normalize():
     assert normalize([0, 0]) == [0.5, 0.5]
     assert normalize([float("nan"), -1, 3]) == [0.0, 0.0, 1.0]
     for xs in ([0.1] * 7, [1e-12, 3.3, 7.1], [1 / 3] * 3):
-        assert sum(normalize(xs)) == 1.0
+        # fsum: the plain sum() rounds differently before Python 3.12.
+        assert math.fsum(normalize(xs)) == 1.0
 
 
 def test_backend_that_breaks_the_contract_gives_500(start):
