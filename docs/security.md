@@ -46,6 +46,9 @@ your own computer. The program refuses it on a public address.
 - **One service account for the forge.** People do not need access to the tree
   repository. The files there hold titles and summaries only. But the pull
   request descriptions show the text of the cards, so that a reviewer can read it.
+  Everyone who can push a branch to the tree repository can propose a change by
+  hand. It goes through the same checks. Yggdrasil ignores pull requests from
+  forks, because everyone who can read the repository can make one.
 - **Encrypt the disks and the backups.**
 - **Choose real models.** The built-in `baseline` models compare words. They
   cannot read meaning, so the confidential filter then works with keywords only.

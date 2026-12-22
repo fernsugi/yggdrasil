@@ -187,10 +187,11 @@ impl Forge for SaveBeforeMerge {
     async fn commit_to_pr(
         &self,
         id: &str,
+        head: &str,
         changes: Vec<FileChange>,
         message: &str,
     ) -> Result<String> {
-        self.forge.commit_to_pr(id, changes, message).await
+        self.forge.commit_to_pr(id, head, changes, message).await
     }
     async fn set_body(&self, id: &str, body: &str) -> Result<()> {
         self.forge.set_body(id, body).await
@@ -198,9 +199,9 @@ impl Forge for SaveBeforeMerge {
     async fn comment(&self, id: &str, text: &str) -> Result<()> {
         self.forge.comment(id, text).await
     }
-    async fn merge(&self, id: &str, message: &str) -> Result<Merged> {
+    async fn merge(&self, id: &str, head: &str, message: &str) -> Result<Merged> {
         flush(&self.memory).await?;
-        self.forge.merge(id, message).await
+        self.forge.merge(id, head, message).await
     }
     async fn close(&self, id: &str) -> Result<()> {
         flush(&self.memory).await?;
@@ -442,17 +443,17 @@ mod tests {
             author: None,
             changes: vec![file(branch)],
         };
-        let one = forge.open_pr(new("one")).await.unwrap().id;
+        let one = forge.open_pr(new("one")).await.unwrap();
         let two = forge.open_pr(new("two")).await.unwrap().id;
         let put = |value: &'static str| memory.kv_put("test", "pr", value.into());
         put("known").await.unwrap();
         // A file is in the place of the folder: the store cannot be written.
         std::fs::remove_dir_all(&folder).ok();
         std::fs::write(&folder, b"").unwrap();
-        assert!(forge.merge(&one, "m").await.is_err());
+        assert!(forge.merge(&one.id, &one.head_commit, "m").await.is_err());
         assert!(forge.close(&two).await.is_err());
         assert!(forge.open_pr(new("three")).await.is_err());
-        for id in [&one, &two] {
+        for id in [&one.id, &two] {
             assert_eq!(forge.get_pr(id).await.unwrap().state, PrState::Open);
         }
         std::fs::remove_file(&folder).unwrap();
@@ -460,7 +461,7 @@ mod tests {
             let store = MemoryStore::open(folder.join("store.json"), clock.clone()).unwrap();
             store.kv_get("test", "pr").await.unwrap()
         };
-        forge.merge(&one, "m").await.unwrap();
+        forge.merge(&one.id, &one.head_commit, "m").await.unwrap();
         assert_eq!(saved().await, Some("known".into()));
         put("newer").await.unwrap();
         forge.close(&two).await.unwrap();

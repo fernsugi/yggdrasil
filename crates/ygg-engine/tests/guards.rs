@@ -721,3 +721,32 @@ async fn permissions_are_enforced() {
     assert!(w.engine.health(&admin_only).await.is_ok());
     let _ = (CardStatus::Active, Relation::Same);
 }
+
+#[tokio::test]
+async fn a_push_during_the_review_is_reviewed_too() {
+    let w = World::new().await;
+    w.say("slack", "t-1", "payments", TIMEOUT).await;
+    let pr = w.engine.run_pipeline().await.unwrap().prs[0].clone();
+    // A person pushes a policy file to the branch, right before the merge of
+    // a small change that nobody looks at twice.
+    let policy = "find: { results: 1 }\n";
+    let sneaky = ygg_core::repo::FileChange {
+        path: "config/settings.yaml".into(),
+        content: Some(policy.into()),
+    };
+    *w.flaky_forge.push_at_merge.lock().unwrap() = vec![sneaky];
+    let head = w.forge.head().await.unwrap();
+    let r = w.engine.run_review().await.unwrap();
+    assert_eq!(r.waiting, [pr.clone()]);
+    assert!(r.merged.is_empty());
+    assert_eq!(w.forge.head().await.unwrap(), head, "nothing merged");
+    let health = w.engine.health(&World::admin()).await.unwrap();
+    assert!(health.recent_errors.is_empty(), "a push is not an error");
+
+    // The next pass reviews what is there now, at the level of a policy change.
+    let r = w.engine.run_review().await.unwrap();
+    assert_eq!(r.merged, [pr.clone()]);
+    let record = w.store.get_pr(&pr).await.unwrap().unwrap();
+    assert_eq!(record.level, "L3");
+    assert_eq!(record.reviews.len(), 3);
+}

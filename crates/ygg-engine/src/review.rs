@@ -1125,7 +1125,12 @@ impl Engine {
             .await?;
         record.head = self
             .forge
-            .commit_to_pr(&record.id, changes, "Remove cards from this change")
+            .commit_to_pr(
+                &record.id,
+                &record.head,
+                changes,
+                "Remove cards from this change",
+            )
             .await?;
         for hash in dropped_hashes {
             // Only text that this pull request staged. Merged text stays.
@@ -1310,7 +1315,18 @@ impl Engine {
             report.waiting.push(record.id);
             return Ok(());
         }
-        match self.forge.merge(&record.id, &message).await? {
+        let merged = match self.forge.merge(&record.id, &record.head, &message).await {
+            // Someone pushed to it, merged or closed it since this pass read it.
+            // The next pass looks again.
+            Err(Error::Conflict(why)) => {
+                tracing::info!(pr = %record.id, why, "the pull request changed during the review");
+                self.store.put_pr(&record).await?;
+                report.waiting.push(record.id);
+                return Ok(());
+            }
+            merged => merged?,
+        };
+        match merged {
             Merged::Done(commit) => {
                 record.state = PrState::Merged;
                 record.merged_commit = Some(commit);

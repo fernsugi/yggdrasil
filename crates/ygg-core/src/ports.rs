@@ -704,14 +704,20 @@ pub trait Forge: Send + Sync {
     async fn find_pr(&self, branch: &str) -> Result<Option<PrInfo>>;
     /// Read a pull request.
     async fn get_pr(&self, id: &str) -> Result<PrInfo>;
-    /// All open pull requests.
+    /// All open pull requests from branches of this repository. A pull request
+    /// from anywhere else (a fork, or a push to `refs/for/...`) is left out:
+    /// everyone who can read the repository can make one, and the merge bot
+    /// must not work for them.
     async fn open_prs(&self) -> Result<Vec<PrInfo>>;
     /// Paths that a pull request changes.
     async fn pr_paths(&self, id: &str) -> Result<Vec<String>>;
-    /// Add a commit to the branch of a pull request.
+    /// Add a commit to the branch of a pull request. `head` is the newest
+    /// commit of the branch that the caller has looked at. When the branch has
+    /// another one, nothing changes and the answer is [`Error::Conflict`].
     async fn commit_to_pr(
         &self,
         id: &str,
+        head: &str,
         changes: Vec<FileChange>,
         message: &str,
     ) -> Result<String>;
@@ -719,8 +725,10 @@ pub trait Forge: Send + Sync {
     async fn set_body(&self, id: &str, body: &str) -> Result<()>;
     /// Add a comment to a pull request.
     async fn comment(&self, id: &str, text: &str) -> Result<()>;
-    /// Merge a pull request into the main branch.
-    async fn merge(&self, id: &str, message: &str) -> Result<Merged>;
+    /// Merge a pull request into the main branch. `head` is the commit that was
+    /// reviewed. When the branch has another newest commit, nothing changes and
+    /// the answer is [`Error::Conflict`]: nobody has reviewed that commit.
+    async fn merge(&self, id: &str, head: &str, message: &str) -> Result<Merged>;
     /// Close a pull request without a merge.
     async fn close(&self, id: &str) -> Result<()>;
 }

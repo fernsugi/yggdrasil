@@ -130,6 +130,17 @@ fn tree_id_of(repo: &gix::Repository, commit: ObjectId) -> Result<ObjectId> {
         .detach())
 }
 
+/// A commit or a merge is only for the head commit that the caller has looked
+/// at. A review takes a while, and someone can push to the branch in this time.
+pub(crate) fn check_head(id: &str, known: &str, head: &str) -> Result<()> {
+    if known == head {
+        return Ok(());
+    }
+    Err(Error::Conflict(format!(
+        "pull request {id} has new commits since the last look at it"
+    )))
+}
+
 pub(crate) fn check_path(path: &str) -> Result<()> {
     let ok = !path.is_empty()
         && !path.starts_with('/')
@@ -368,6 +379,7 @@ impl Forge for LocalForge {
     async fn commit_to_pr(
         &self,
         id: &str,
+        head: &str,
         changes: Vec<FileChange>,
         message: &str,
     ) -> Result<String> {
@@ -383,6 +395,7 @@ impl Forge for LocalForge {
         let ref_name = format!("refs/heads/{}", pr.info.branch);
         let tip = branch_id(&repo, &ref_name)?
             .ok_or_else(|| Error::not_found(format!("branch {}", pr.info.branch)))?;
+        check_head(id, head, &tip.to_string())?;
         let tree = write_tree(&repo, Some(tree_id_of(&repo, tip)?), &changes)?;
         let head = commit(
             &repo,
@@ -416,7 +429,7 @@ impl Forge for LocalForge {
         self.save(&meta)
     }
 
-    async fn merge(&self, id: &str, message: &str) -> Result<Merged> {
+    async fn merge(&self, id: &str, head: &str, message: &str) -> Result<Merged> {
         let mut meta = self.lock();
         let repo = self.repo.to_thread_local();
         let pr = meta
@@ -427,8 +440,10 @@ impl Forge for LocalForge {
             return Err(Error::Conflict(format!("pull request {id} is not open")));
         }
         let ref_name = format!("refs/heads/{}", pr.info.branch);
-        let head = branch_id(&repo, &ref_name)?
+        let tip = branch_id(&repo, &ref_name)?
             .ok_or_else(|| Error::not_found(format!("branch {}", pr.info.branch)))?;
+        check_head(id, head, &tip.to_string())?;
+        let head = tip;
         let base = resolve(&repo, &pr.info.base_commit)?;
         let main = main_id(&repo)?.ok_or_else(|| Error::internal("main branch vanished"))?;
 

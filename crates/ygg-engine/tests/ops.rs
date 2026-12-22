@@ -800,7 +800,8 @@ async fn a_clash_that_stops_half_way_processes_its_events_again() {
         })
         .await
         .unwrap();
-    let merged = w.forge.merge(&pr.id, "Status").await.unwrap();
+    let merged = w.forge.merge(&pr.id, &pr.head_commit, "Status").await;
+    let merged = merged.unwrap();
     assert!(matches!(merged, Merged::Done(_)), "{merged:?}");
 
     // The waiting change does not fit any more. The merge bot closes it in
@@ -1139,9 +1140,9 @@ async fn a_restart_and_a_merge_in_the_forge_are_both_picked_up() {
     w.say("slack", "t-1", "payments", TIMEOUT).await;
     let p = w.engine.run_pipeline().await.unwrap();
     // A person with merge permission merges in the forge, not through the bot.
-    let Merged::Done(_) = w.forge.merge(&p.prs[0], "merged by hand").await.unwrap() else {
-        panic!()
-    };
+    let head = w.forge.get_pr(&p.prs[0]).await.unwrap().head_commit;
+    let merged = w.forge.merge(&p.prs[0], &head, "merged by hand").await;
+    assert!(matches!(merged, Ok(Merged::Done(_))), "{merged:?}");
     assert!(
         w.engine
             .find(&reader(), "payment timeout", &FindOptions::default())

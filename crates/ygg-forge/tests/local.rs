@@ -16,7 +16,7 @@ async fn state_survives_a_restart_and_git_can_read_it() {
         path: p.into(),
         content: Some(t.as_bytes().to_vec()),
     };
-    let pr_id;
+    let (pr_id, head);
     {
         let f = LocalForge::open(dir.path()).unwrap();
         let base = f
@@ -35,11 +35,11 @@ async fn state_survives_a_restart_and_git_can_read_it() {
             })
             .await
             .unwrap();
-        pr_id = pr.id;
+        (pr_id, head) = (pr.id, pr.head_commit);
     }
     let f = LocalForge::open(dir.path()).unwrap();
     assert_eq!(f.body(&pr_id).as_deref(), Some("the text diff"));
-    f.merge(&pr_id, "merge x").await.unwrap();
+    f.merge(&pr_id, &head, "merge x").await.unwrap();
 
     // The real git program reads the same repository.
     let git = |args: &[&str]| {

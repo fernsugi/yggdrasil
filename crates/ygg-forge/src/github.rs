@@ -8,9 +8,9 @@
 //! for many people through this one account, so the id of the person goes
 //! into the author of each commit.
 
-use crate::local::check_path;
+use crate::local::{check_head, check_path};
 use crate::remote::{
-    self, Api, Entry, MERGE_LIMIT, MERGE_PATIENCE, Seen, Trees, author_of, by_path, check_branch,
+    self, Api, Entry, MERGE_LIMIT, MERGE_PATIENCE, Trees, author_of, by_path, check_branch,
     check_names, identity, is_commit_id, is_status, number, split_message,
 };
 use async_trait::async_trait;
@@ -92,7 +92,6 @@ pub struct GitHubForge {
     compared: Mutex<HashMap<String, Arc<Comparison>>>,
     /// Files by commit and path. See [`FileMemory`].
     files: Mutex<FileMemory>,
-    seen: Seen,
 }
 
 /// Files that were read, by commit id and path. A commit never changes, so
@@ -319,7 +318,6 @@ impl GitHubForge {
             started: AtomicBool::new(false),
             compared: Mutex::new(HashMap::new()),
             files: Mutex::default(),
-            seen: Seen::default(),
         })
     }
 
@@ -749,7 +747,7 @@ impl GitHubForge {
             Err(Error::NotFound(m)) => return Err(Error::Invalid(m)),
             Err(e) => return Err(e),
         };
-        Ok(self.seen.show(self.info(pull, &base)))
+        Ok(self.info(pull, &base))
     }
 
     /// The newest pull request of a branch in our repository.
@@ -1034,7 +1032,7 @@ impl Forge for GitHubForge {
                 }
             },
         };
-        Ok(self.seen.show(self.info(pull, &base)))
+        Ok(self.info(pull, &base))
     }
 
     async fn find_pr(&self, branch: &str) -> Result<Option<PrInfo>> {
@@ -1061,6 +1059,9 @@ impl Forge for GitHubForge {
         ];
         let mut out = Vec::new();
         for pull in self.pulls(&query).await? {
+            if !pull.own_branch() {
+                continue;
+            }
             // An older comparison is good enough for a list. It saves one
             // request for each pull request after each merge.
             let base = match self.remembered(&pull.head.sha) {
@@ -1068,9 +1069,9 @@ impl Forge for GitHubForge {
                 None => match self.compare_pull(&pull).await {
                     Ok(c) => c.merge_base.clone(),
                     Err(e @ Error::RateLimited { .. }) => return Err(e),
-                    // For example: the owner of a fork replaced the branch
-                    // with another history. One such pull request must not
-                    // stop the work on all others. `get_pr` gives the error.
+                    // For example: a person replaced the branch with another
+                    // history. One such pull request must not stop the work on
+                    // all others. `get_pr` gives the error.
                     Err(e) => {
                         tracing::warn!(id = pull.number, error = %e, "a pull request cannot be compared");
                         pull.base.sha.clone()
@@ -1103,6 +1104,7 @@ impl Forge for GitHubForge {
     async fn commit_to_pr(
         &self,
         id: &str,
+        head: &str,
         changes: Vec<FileChange>,
         message: &str,
     ) -> Result<String> {
@@ -1113,8 +1115,7 @@ impl Forge for GitHubForge {
                 "the branch of pull request {id} is in a fork"
             )));
         }
-        let id = pull.number.to_string();
-        self.seen.check(&id, &pull.head.sha)?;
+        check_head(id, head, &pull.head.sha)?;
         let parent = pull.head.sha;
         let old = self.commit(&parent).await?.tree.sha;
         let Some(tree) = self.make_tree(Some((&parent, &old)), changes).await? else {
@@ -1127,7 +1128,6 @@ impl Forge for GitHubForge {
             .await?;
         // Without force: a commit that someone pushed now is not lost.
         self.move_branch(&pull.head.branch, &head, false).await?;
-        self.seen.set(&id, &head);
         Ok(head)
     }
 
@@ -1145,9 +1145,9 @@ impl Forge for GitHubForge {
         Ok(())
     }
 
-    async fn merge(&self, id: &str, message: &str) -> Result<Merged> {
+    async fn merge(&self, id: &str, head: &str, message: &str) -> Result<Merged> {
         let pull = self.open_pull(id).await?;
-        self.seen.check(&pull.number.to_string(), &pull.head.sha)?;
+        check_head(id, head, &pull.head.sha)?;
         let (title, text) = split_message(message);
         let body = json!({
             "merge_method": "merge",
@@ -1231,7 +1231,6 @@ impl Forge for GitHubForge {
         if pull.own_branch() {
             self.drop_branch(&pull.head.branch).await;
         }
-        self.seen.forget(&pull.number.to_string());
         Ok(Merged::Done(commit))
     }
 
@@ -1243,7 +1242,6 @@ impl Forge for GitHubForge {
                 self.drop_branch(&pull.head.branch).await;
             }
         }
-        self.seen.forget(&pull.number.to_string());
         Ok(())
     }
 }

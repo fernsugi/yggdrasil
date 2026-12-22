@@ -3,10 +3,8 @@
 
 use crate::local::check_path;
 use async_trait::async_trait;
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::{Mutex, MutexGuard};
+use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
-use ygg_core::ports::{PrInfo, PrState};
 use ygg_core::repo::FileChange;
 use ygg_core::{Error, Result};
 use ygg_http::reqwest::header::HeaderValue;
@@ -126,52 +124,6 @@ pub(crate) fn escape(segment: &str) -> String {
         }
     }
     out
-}
-
-/// The head commit of each open pull request that the caller has seen.
-///
-/// The merge bot reads a pull request, reviews it, and merges it or adds a
-/// commit. A review takes a while. Someone can push to the branch in this
-/// time, and nobody has reviewed that. So a merge and a new commit are only
-/// for the head commit that the caller knows. A pull request that this
-/// process has never read has no such limit.
-#[derive(Default)]
-pub(crate) struct Seen(Mutex<HashMap<String, String>>);
-
-impl Seen {
-    fn lock(&self) -> MutexGuard<'_, HashMap<String, String>> {
-        self.0.lock().unwrap_or_else(|p| p.into_inner())
-    }
-
-    /// The caller gets this pull request. Gives it back.
-    pub(crate) fn show(&self, info: PrInfo) -> PrInfo {
-        if info.state == PrState::Open {
-            self.set(&info.id, &info.head_commit);
-        } else {
-            self.forget(&info.id);
-        }
-        info
-    }
-
-    /// The pull request is finished.
-    pub(crate) fn forget(&self, id: &str) {
-        self.lock().remove(id);
-    }
-
-    /// The caller knows this head commit, because it is our own.
-    pub(crate) fn set(&self, id: &str, head: &str) {
-        self.lock().insert(id.to_string(), head.to_string());
-    }
-
-    /// An error when the head commit is not the one that the caller knows.
-    pub(crate) fn check(&self, id: &str, head: &str) -> Result<()> {
-        match self.lock().get(id) {
-            Some(known) if known != head => Err(Error::Conflict(format!(
-                "pull request {id} has new commits since the last look at it"
-            ))),
-            _ => Ok(()),
-        }
-    }
 }
 
 /// Check the parts of a repository address in a configuration.

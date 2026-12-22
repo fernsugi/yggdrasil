@@ -161,15 +161,15 @@ async fn commits_carry_the_identity_and_the_message() {
         Some("https://github.example.com/acme/tree/pull/1")
     );
     hub.with(|r| r.person_commits("ygg/who", "b.txt", "by hand\n"));
-    f.get_pr(&p.id).await.unwrap();
+    let theirs = f.get_pr(&p.id).await.unwrap().head_commit;
     let head = f
-        .commit_to_pr(&p.id, vec![put("a.txt", "2\n")], "fix it")
+        .commit_to_pr(&p.id, &theirs, vec![put("a.txt", "2\n")], "fix it")
         .await
         .unwrap();
     f.set_body(&p.id, "the new text").await.unwrap();
     f.comment(&p.id, "looks good").await.unwrap();
     let merged = done(
-        f.merge(&p.id, "Merge 1: who\n\nLevel low.\n\nBy: x.")
+        f.merge(&p.id, &head, "Merge 1: who\n\nLevel low.\n\nBy: x.")
             .await
             .unwrap(),
     );
@@ -203,8 +203,8 @@ async fn a_finished_pull_request_keeps_its_base_and_paths() {
     )
     .await;
     let three = open(&f, &base, "three", vec![put("three.txt", "3")]).await;
-    done(f.merge(&one.id, "one").await.unwrap());
-    done(f.merge(&two.id, "two").await.unwrap());
+    done(f.merge(&one.id, &one.head_commit, "one").await.unwrap());
+    done(f.merge(&two.id, &two.head_commit, "two").await.unwrap());
     f.close(&three.id).await.unwrap();
     hub.with(|r| r.person_commits("main", "later", "x"));
     // Also for a process that did not see the merge.
@@ -230,12 +230,12 @@ async fn a_branch_that_took_in_the_main_branch_shows_only_its_own_files() {
     let (hub, f, base) = started().await;
     let one = open(&f, &base, "one", vec![put("one.txt", "1")]).await;
     let two = open(&f, &base, "two", vec![put("two.txt", "2")]).await;
-    let main = done(f.merge(&one.id, "one").await.unwrap());
+    let main = done(f.merge(&one.id, &one.head_commit, "one").await.unwrap());
     hub.with(|r| r.person_updates("ygg/two"));
     let info = f.get_pr(&two.id).await.unwrap();
     assert_eq!(info.base_commit, main);
     assert_eq!(f.pr_paths(&two.id).await.unwrap(), ["two.txt"]);
-    done(f.merge(&two.id, "two").await.unwrap());
+    done(f.merge(&two.id, &info.head_commit, "two").await.unwrap());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -261,18 +261,28 @@ async fn only_new_files_on_both_sides_merge() {
     let same = || vec![put("new", "1\n"), del("gone")];
     let one = open(&f, &base, "one", same()).await;
     let two = open(&f, &base, "two", same()).await;
-    done(f.merge(&one.id, "one").await.unwrap());
-    done(f.merge(&two.id, "two").await.unwrap());
+    done(f.merge(&one.id, &one.head_commit, "one").await.unwrap());
+    done(f.merge(&two.id, &two.head_commit, "two").await.unwrap());
     // Git could mix these lines, but nobody has reviewed the result.
     let three = open(&f, &base, "three", vec![put("f", text("b", "z"))]).await;
     let four = open(&f, &base, "four", vec![put("f", text("a", "y"))]).await;
-    done(f.merge(&three.id, "three").await.unwrap());
-    assert_eq!(f.merge(&four.id, "four").await.unwrap(), Merged::Conflict);
+    done(
+        f.merge(&three.id, &three.head_commit, "three")
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        f.merge(&four.id, &four.head_commit, "four").await.unwrap(),
+        Merged::Conflict
+    );
     // A file where the other side needs a folder.
     let five = open(&f, &base, "five", vec![put("x", "file")]).await;
     let six = open(&f, &base, "six", vec![put("x/y", "in a folder")]).await;
-    let main = done(f.merge(&five.id, "five").await.unwrap());
-    assert_eq!(f.merge(&six.id, "six").await.unwrap(), Merged::Conflict);
+    let main = done(f.merge(&five.id, &five.head_commit, "five").await.unwrap());
+    assert_eq!(
+        f.merge(&six.id, &six.head_commit, "six").await.unwrap(),
+        Merged::Conflict
+    );
     assert_eq!(f.head().await.unwrap(), Some(main));
     assert_eq!(f.get_pr(&six.id).await.unwrap().state, PrState::Open);
 }
@@ -292,10 +302,13 @@ async fn a_conflict_that_only_the_server_sees() {
         .collect();
     let one = open(&f, &base, "one", moved).await;
     let two = open(&f, &base, "two", vec![put("old/x", "added")]).await;
-    done(f.merge(&one.id, "one").await.unwrap());
+    done(f.merge(&one.id, &one.head_commit, "one").await.unwrap());
     // GitHub needs a moment to find out.
     hub.with(|r| r.checking = 1);
-    assert_eq!(f.merge(&two.id, "two").await.unwrap(), Merged::Conflict);
+    assert_eq!(
+        f.merge(&two.id, &two.head_commit, "two").await.unwrap(),
+        Merged::Conflict
+    );
     assert_eq!(f.get_pr(&two.id).await.unwrap().state, PrState::Open);
 }
 
@@ -336,7 +349,8 @@ async fn every_path_and_every_byte_survives() {
     for bad in ["../x", "/abs", "a//b", "a/.git/config", "", "a/./b", "a\0b"] {
         assert!(f.read("main", bad).await.unwrap().is_none(), "{bad:?}");
         assert!(matches!(
-            f.commit_to_pr(&p.id, vec![put(bad, "x")], "bad").await,
+            f.commit_to_pr(&p.id, &p.head_commit, vec![put(bad, "x")], "bad")
+                .await,
             Err(Error::Invalid(_))
         ));
     }
@@ -379,13 +393,13 @@ async fn long_lists_are_complete() {
     paths.sort();
     let p = open(&f, &base, "many", changes).await;
     assert_eq!(f.pr_paths(&p.id).await.unwrap(), paths);
-    done(f.merge(&p.id, "many").await.unwrap());
+    done(f.merge(&p.id, &p.head_commit, "many").await.unwrap());
     assert_eq!(f.list("main").await.unwrap().len(), 520 - 64);
 
     // More open pull requests than one page (100).
     hub.with(|r| {
         for i in 0..105 {
-            r.fork_pull(&format!("b-{i}"), "x");
+            r.person_pull(&format!("b-{i}"), "x");
         }
     });
     let open: Vec<String> = f
@@ -404,7 +418,12 @@ async fn a_pull_request_from_a_fork_never_touches_our_branches() {
     let (hub, f, base) = started().await;
     let ours = open(&f, &base, "ours", vec![put("a", "1")]).await;
     let (id, twin) = hub.with(|r| (r.fork_pull("main", "b"), r.fork_pull("ygg/ours", "c")));
-    let id = id.to_string();
+    let (id, twin) = (id.to_string(), twin.to_string());
+    // Everyone who can read the repository can make a fork. The merge bot must
+    // not work for them.
+    let listed = f.open_prs().await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, ours.id);
     let info = f.get_pr(&id).await.unwrap();
     assert_eq!(info.branch, "someone/tree:main");
     assert_eq!(info.base_commit, base);
@@ -412,11 +431,13 @@ async fn a_pull_request_from_a_fork_never_touches_our_branches() {
     assert!(f.find_pr("main").await.unwrap().is_none());
     assert_eq!(f.find_pr("ygg/ours").await.unwrap().unwrap().id, ours.id);
     assert!(matches!(
-        f.commit_to_pr(&id, vec![put("c", "3")], "no").await,
+        f.commit_to_pr(&id, &info.head_commit, vec![put("c", "3")], "no")
+            .await,
         Err(Error::Denied(_))
     ));
     f.close(&id).await.unwrap();
-    done(f.merge(&twin.to_string(), "from a fork").await.unwrap());
+    let theirs = f.get_pr(&twin).await.unwrap().head_commit;
+    done(f.merge(&twin, &theirs, "from a fork").await.unwrap());
     assert_eq!(hub.with(|r| r.branches()), ["main", "ygg/ours"]);
     assert_eq!(f.get_pr(&ours.id).await.unwrap().state, PrState::Open);
 }
@@ -425,11 +446,11 @@ async fn a_pull_request_from_a_fork_never_touches_our_branches() {
 async fn one_strange_pull_request_does_not_hide_the_others() {
     let (hub, f, base) = started().await;
     let one = open(&f, &base, "one", vec![put("a", "1")]).await;
-    // The owner of a fork replaces the branch with another history. Then
-    // GitHub cannot compare it with the main branch.
+    // A person replaces the branch with another history. Then GitHub cannot
+    // compare it with the main branch.
     let odd = hub.with(|r| {
-        let n = r.fork_pull("odd", "b");
-        r.replace_history(n);
+        let n = r.person_pull("odd", "b");
+        r.replace_history("odd");
         n.to_string()
     });
     let two = open(&f, &base, "two", vec![put("c", "1")]).await;
@@ -441,7 +462,7 @@ async fn one_strange_pull_request_does_not_hide_the_others() {
     // Alone, it is an error, and never an empty change.
     assert!(f.get_pr(&odd).await.is_err());
     assert!(f.pr_paths(&odd).await.is_err());
-    assert!(f.merge(&odd, "odd").await.is_err());
+    assert!(f.merge(&odd, &list[1].head_commit, "odd").await.is_err());
     f.close(&odd).await.unwrap();
     assert_eq!(f.get_pr(&odd).await.unwrap().state, PrState::Closed);
     // A limit is about all of them.
@@ -470,14 +491,14 @@ async fn a_lost_answer_does_not_break_or_repeat_the_work() {
     assert_eq!(f.open_prs().await.unwrap().len(), 1);
     hub.lose(Method::PATCH, "/git/refs/heads/ygg/one");
     let head = f
-        .commit_to_pr(&p.id, vec![put("b", "2")], "second")
+        .commit_to_pr(&p.id, &p.head_commit, vec![put("b", "2")], "second")
         .await
         .unwrap();
     assert_eq!(f.get_pr(&p.id).await.unwrap().head_commit, head);
 
     hub.lose(Method::PUT, "/merge");
     hub.lose(Method::DELETE, "/git/refs/heads/ygg/one");
-    let merged = done(f.merge(&p.id, "one").await.unwrap());
+    let merged = done(f.merge(&p.id, &head, "one").await.unwrap());
     assert_eq!(f.head().await.unwrap(), Some(merged));
     assert_eq!(hub.with(|r| r.branches()), ["main"]);
 }
@@ -486,23 +507,29 @@ async fn a_lost_answer_does_not_break_or_repeat_the_work() {
 async fn a_commit_that_the_caller_has_not_seen_does_not_merge() {
     let (hub, f, base) = started().await;
     let p = open(&f, &base, "one", vec![put("a", "1")]).await;
-    f.get_pr(&p.id).await.unwrap();
     // Someone pushes while the change is in review.
     hub.with(|r| r.person_commits("ygg/one", "sneaky", "x"));
     assert_eq!(f.pr_paths(&p.id).await.unwrap(), ["a", "sneaky"]);
     assert!(matches!(
-        f.merge(&p.id, "one").await,
+        f.merge(&p.id, &p.head_commit, "one").await,
         Err(Error::Conflict(_))
     ));
     let fix = || vec![put("a", "2")];
     assert!(matches!(
-        f.commit_to_pr(&p.id, fix(), "fix").await,
+        f.commit_to_pr(&p.id, &p.head_commit, fix(), "fix").await,
         Err(Error::Conflict(_))
     ));
     assert_eq!(f.head().await.unwrap(), Some(base));
-    assert_ne!(f.get_pr(&p.id).await.unwrap().head_commit, p.head_commit);
-    f.commit_to_pr(&p.id, fix(), "fix").await.unwrap();
-    done(f.merge(&p.id, "one").await.unwrap());
+    // The answer is the same when the caller has seen the new commit, but has
+    // reviewed the old one.
+    let theirs = f.get_pr(&p.id).await.unwrap().head_commit;
+    assert_ne!(theirs, p.head_commit);
+    assert!(matches!(
+        f.merge(&p.id, &p.head_commit, "one").await,
+        Err(Error::Conflict(_))
+    ));
+    let ours = f.commit_to_pr(&p.id, &theirs, fix(), "fix").await.unwrap();
+    done(f.merge(&p.id, &ours, "one").await.unwrap());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -514,7 +541,7 @@ async fn changes_during_the_work_are_seen() {
         r.person_commits("ygg/one", "sneaky", "x");
     });
     assert!(matches!(
-        f.merge(&one.id, "one").await,
+        f.merge(&one.id, &one.head_commit, "one").await,
         Err(Error::Conflict(_))
     ));
     assert_eq!(
@@ -523,12 +550,13 @@ async fn changes_during_the_work_are_seen() {
         "nothing is merged"
     );
     // The same while we add a commit: theirs is not lost.
-    f.get_pr(&one.id).await.unwrap();
+    let theirs = f.get_pr(&one.id).await.unwrap().head_commit;
     hub.before(Method::PATCH, "/git/refs/heads/ygg/one", |r| {
         r.person_commits("ygg/one", "again", "x");
     });
     assert!(matches!(
-        f.commit_to_pr(&one.id, vec![put("a", "2")], "fix").await,
+        f.commit_to_pr(&one.id, &theirs, vec![put("a", "2")], "fix")
+            .await,
         Err(Error::Conflict(_))
     ));
     assert_eq!(f.pr_paths(&one.id).await.unwrap(), ["a", "again", "sneaky"]);
@@ -542,13 +570,18 @@ async fn changes_during_the_work_are_seen() {
         "Base branch was modified. Review and try the merge again.",
     );
     hub.with(|r| r.person_commits("main", "other", "x"));
-    let main = done(f.merge(&two.id, "two").await.unwrap());
+    let main = done(f.merge(&two.id, &two.head_commit, "two").await.unwrap());
     assert!(f.read(&main, "other").await.unwrap().is_some());
     let three = open(&f, &base, "three", vec![put("c", "1")]).await;
     hub.before(Method::PUT, "/merge", |r| {
         r.person_commits("main", "c", "x");
     });
-    assert_eq!(f.merge(&three.id, "three").await.unwrap(), Merged::Conflict);
+    assert_eq!(
+        f.merge(&three.id, &three.head_commit, "three")
+            .await
+            .unwrap(),
+        Merged::Conflict
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -557,7 +590,7 @@ async fn rules_of_the_repository_are_not_a_conflict() {
     let p = open(&f, &base, "one", vec![put("a", "1")]).await;
     let message = "At least 1 approving review is required by reviewers with write access.";
     hub.refuse(Method::PUT, "/merge", 405, message);
-    let Err(Error::Denied(m)) = f.merge(&p.id, "one").await else {
+    let Err(Error::Denied(m)) = f.merge(&p.id, &p.head_commit, "one").await else {
         panic!("a rule is not a conflict")
     };
     assert!(m.contains(message));
@@ -568,7 +601,7 @@ async fn rules_of_the_repository_are_not_a_conflict() {
         "You have exceeded a secondary rate limit. Please wait a few minutes.",
     );
     assert!(matches!(
-        f.merge(&p.id, "one").await,
+        f.merge(&p.id, &p.head_commit, "one").await,
         Err(Error::RateLimited { .. })
     ));
     assert_eq!(f.get_pr(&p.id).await.unwrap().state, PrState::Open);
@@ -656,7 +689,10 @@ async fn a_conflict_counts_also_with_another_text() {
         405,
         "Pull Request has merge conflicts",
     );
-    assert_eq!(f.merge(&p.id, "one").await.unwrap(), Merged::Conflict);
+    assert_eq!(
+        f.merge(&p.id, &p.head_commit, "one").await.unwrap(),
+        Merged::Conflict
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

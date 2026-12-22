@@ -254,6 +254,8 @@ pub struct FlakyForge {
     pub lose_close_answers: AtomicUsize,
     /// Refuse to close the next pull requests.
     pub fail_closes: AtomicUsize,
+    /// Someone pushes these files to the branch right before the next merge.
+    pub push_at_merge: Mutex<Vec<FileChange>>,
     /// The server does not answer at all.
     pub down: AtomicBool,
 }
@@ -307,10 +309,11 @@ impl Forge for FlakyForge {
     async fn commit_to_pr(
         &self,
         id: &str,
+        head: &str,
         changes: Vec<FileChange>,
         message: &str,
     ) -> Result<String> {
-        self.inner.commit_to_pr(id, changes, message).await
+        self.inner.commit_to_pr(id, head, changes, message).await
     }
     async fn set_body(&self, id: &str, body: &str) -> Result<()> {
         self.inner.set_body(id, body).await
@@ -318,8 +321,13 @@ impl Forge for FlakyForge {
     async fn comment(&self, id: &str, text: &str) -> Result<()> {
         self.inner.comment(id, text).await
     }
-    async fn merge(&self, id: &str, message: &str) -> Result<Merged> {
-        self.inner.merge(id, message).await
+    async fn merge(&self, id: &str, head: &str, message: &str) -> Result<Merged> {
+        let pushed = std::mem::take(&mut *self.push_at_merge.lock().unwrap());
+        if !pushed.is_empty() {
+            let now = self.inner.get_pr(id).await?.head_commit;
+            self.inner.commit_to_pr(id, &now, pushed, "quick").await?;
+        }
+        self.inner.merge(id, head, message).await
     }
     async fn close(&self, id: &str) -> Result<()> {
         if take(&self.fail_closes) {
@@ -470,6 +478,7 @@ impl World {
             fail_opens: AtomicUsize::new(0),
             lose_close_answers: AtomicUsize::new(0),
             fail_closes: AtomicUsize::new(0),
+            push_at_merge: Mutex::default(),
             down: AtomicBool::new(false),
         });
         let engine = Arc::new(Engine::new(

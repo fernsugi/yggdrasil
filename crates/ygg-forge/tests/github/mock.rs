@@ -292,9 +292,17 @@ impl Repo {
         self.add_pull("someone/tree", branch, head, "main", "from a fork", "")
     }
 
-    /// The branch of a pull request gets a history that has nothing in
-    /// common with the main branch.
-    pub fn replace_history(&mut self, n: usize) {
+    /// A pull request that a person opens by hand, from a branch of ours.
+    pub fn person_pull(&mut self, branch: &str, path: &str) -> usize {
+        let main = self.tip("main").unwrap();
+        let head = self.commit_on(&main, path, "by hand");
+        self.set_tip(branch, Some(&head));
+        self.add_pull(REPO, branch, head, "main", "by hand", "")
+    }
+
+    /// A branch of ours gets a history that has nothing in common with the
+    /// main branch.
+    pub fn replace_history(&mut self, branch: &str) {
         let tree = self.write_tree(None, &[]).unwrap();
         let who = [
             "A Person",
@@ -302,7 +310,8 @@ impl Repo {
             "A Person",
             "person@example.com",
         ];
-        self.pulls[n - 1].head = self.write_commit(&tree, &[], "other", who);
+        let id = self.write_commit(&tree, &[], "other", who);
+        self.set_tip(branch, Some(&id));
     }
 
     fn add_pull(

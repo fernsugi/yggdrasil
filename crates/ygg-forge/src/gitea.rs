@@ -4,9 +4,9 @@
 //! Yggdrasil works for many people through this one account, so the id of the
 //! person goes into the author of each commit.
 
-use crate::local::check_path;
+use crate::local::{check_head, check_path};
 use crate::remote::{
-    self, Api, Entry, MERGE_LIMIT, MERGE_PATIENCE, Seen, Trees, author_of, by_path, check_branch,
+    self, Api, Entry, MERGE_LIMIT, MERGE_PATIENCE, Trees, author_of, by_path, check_branch,
     check_names, escape, identity, is_commit_id, is_status, number, split_message,
 };
 use async_trait::async_trait;
@@ -60,7 +60,6 @@ fn default_branch() -> String {
 pub struct GiteaForge {
     api: Api,
     config: GiteaConfig,
-    seen: Seen,
 }
 
 #[derive(Deserialize)]
@@ -254,8 +253,7 @@ impl GiteaForge {
             env,
             vec![("accept", "application/json")],
         )?;
-        let seen = Seen::default();
-        Ok(Self { api, config, seen })
+        Ok(Self { api, config })
     }
 
     /// Check that the repository exists and that the token can write to it.
@@ -684,7 +682,6 @@ impl GiteaForge {
         loop {
             let info = self.pull(id).await?.info();
             if let Some(commit) = info.merged_commit {
-                self.seen.forget(&info.id);
                 return Ok(Merged::Done(commit));
             }
             if Instant::now() >= deadline {
@@ -855,7 +852,7 @@ impl Forge for GiteaForge {
             }
         };
         match self.open_from(&new, &head).await {
-            Ok(pull) => Ok(self.seen.show(pull.info())),
+            Ok(pull) => Ok(pull.info()),
             Err(e) => {
                 self.undo_branch(&new.branch, &[&head]).await;
                 Err(clear(e))
@@ -868,14 +865,14 @@ impl Forge for GiteaForge {
             return Ok(None);
         }
         match self.pull_of(branch).await? {
-            Some(pull) => Ok(Some(self.seen.show(self.info(pull).await?))),
+            Some(pull) => Ok(Some(self.info(pull).await?)),
             None => Ok(None),
         }
     }
 
     async fn get_pr(&self, id: &str) -> Result<PrInfo> {
         let pull = self.pull(id).await?;
-        Ok(self.seen.show(self.info(pull).await?))
+        self.info(pull).await
     }
 
     async fn open_prs(&self) -> Result<Vec<PrInfo>> {
@@ -883,6 +880,7 @@ impl Forge for GiteaForge {
             .open_pulls()
             .await?
             .into_values()
+            .filter(Pull::own_branch)
             .map(Pull::info)
             .collect())
     }
@@ -897,6 +895,7 @@ impl Forge for GiteaForge {
     async fn commit_to_pr(
         &self,
         id: &str,
+        head: &str,
         changes: Vec<FileChange>,
         message: &str,
     ) -> Result<String> {
@@ -907,24 +906,21 @@ impl Forge for GiteaForge {
                 "pull request {id} has no branch in this repository"
             )));
         }
-        self.seen.check(&pull.number.to_string(), &pull.head.sha)?;
+        check_head(id, head, &pull.head.sha)?;
         let operations = self.operations(&pull.head.sha, changes).await?;
         if operations.is_empty() {
             // Only files to delete, and they are gone already.
             return Ok(pull.head.sha);
         }
         let author = self.author(pull.number).await?;
-        let head = self
-            .commit_files(
-                &pull.head.label,
-                Some(&pull.head.sha),
-                operations,
-                message,
-                author.as_deref(),
-            )
-            .await?;
-        self.seen.set(&pull.number.to_string(), &head);
-        Ok(head)
+        self.commit_files(
+            &pull.head.label,
+            Some(&pull.head.sha),
+            operations,
+            message,
+            author.as_deref(),
+        )
+        .await
     }
 
     async fn set_body(&self, id: &str, body: &str) -> Result<()> {
@@ -940,9 +936,9 @@ impl Forge for GiteaForge {
         Ok(())
     }
 
-    async fn merge(&self, id: &str, message: &str) -> Result<Merged> {
+    async fn merge(&self, id: &str, head: &str, message: &str) -> Result<Merged> {
         let pull = self.open_pull(id).await?;
-        self.seen.check(&pull.number.to_string(), &pull.head.sha)?;
+        check_head(id, head, &pull.head.sha)?;
         let (title, text) = split_message(message);
         let body = json!({
             "Do": "merge",
@@ -1023,7 +1019,6 @@ impl Forge for GiteaForge {
                 self.drop_branch(&pull.head.label).await;
             }
         }
-        self.seen.forget(&pull.number.to_string());
         Ok(())
     }
 }
