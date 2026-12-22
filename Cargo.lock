@@ -5445,16 +5445,16 @@ name = "ygg-forge"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "axum",
  "base64 0.23.1",
- "chrono",
  "gix",
- "reqwest",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
  "tracing",
  "ygg-core",
+ "ygg-http",
 ]
 
 [[package]]

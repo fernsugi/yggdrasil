@@ -130,7 +130,7 @@ fn tree_id_of(repo: &gix::Repository, commit: ObjectId) -> Result<ObjectId> {
         .detach())
 }
 
-fn check_path(path: &str) -> Result<()> {
+pub(crate) fn check_path(path: &str) -> Result<()> {
     let ok = !path.is_empty()
         && !path.starts_with('/')
         && path

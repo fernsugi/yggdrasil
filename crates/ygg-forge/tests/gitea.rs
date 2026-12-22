@@ -1,0 +1,913 @@
+//! [`GiteaForge`] against a real server.
+//!
+//! Set `YGG_TEST_GITEA_URL` and `YGG_TEST_GITEA_TOKEN` (and
+//! `YGG_TEST_GITEA_OWNER`, if the owner is not the user of the token). Each
+//! test makes its own repository and deletes it at the end. A Forgejo server
+//! works too.
+
+use axum::body::{Body, to_bytes};
+use axum::extract::Request;
+use axum::http::StatusCode;
+use axum::response::Response;
+use serde_json::{Value, json};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+use ygg_core::Error;
+use ygg_core::ports::{Forge, Merged, NewPr, PrInfo, PrState};
+use ygg_core::repo::FileChange;
+use ygg_forge::{GiteaConfig, GiteaForge, testkit};
+use ygg_http::reqwest::{self, Method};
+
+/// The API of the test server, for what a person would do in the web pages.
+#[derive(Clone)]
+struct Server {
+    url: String,
+    token: String,
+    owner: String,
+    http: reqwest::Client,
+}
+
+fn var(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.is_empty())
+}
+
+async fn server() -> Option<Server> {
+    let (url, token) = match (var("YGG_TEST_GITEA_URL"), var("YGG_TEST_GITEA_TOKEN")) {
+        (Some(url), Some(token)) => (url.trim_end_matches('/').to_string(), token),
+        (url, _) => {
+            let missing = if url.is_none() {
+                "YGG_TEST_GITEA_URL"
+            } else {
+                "YGG_TEST_GITEA_TOKEN"
+            };
+            assert!(
+                var("YGG_REQUIRE_INTEGRATION").as_deref() != Some("1"),
+                "{missing} is not set"
+            );
+            println!("skipped: {missing} is not set");
+            return None;
+        }
+    };
+    let mut s = Server {
+        url,
+        token,
+        owner: String::new(),
+        http: ygg_http::client(Duration::from_secs(60)),
+    };
+    s.owner = match var("YGG_TEST_GITEA_OWNER") {
+        Some(owner) => owner,
+        None => s.login().await,
+    };
+    Some(s)
+}
+
+impl Server {
+    async fn call(&self, method: Method, path: &str, body: Value) -> (u16, Value) {
+        let mut r = self
+            .http
+            .request(method, format!("{}/api/v1/{path}", self.url))
+            .header("authorization", format!("token {}", self.token));
+        if !body.is_null() {
+            r = r.json(&body);
+        }
+        let r = r.send().await.unwrap();
+        let status = r.status().as_u16();
+        let bytes = r.bytes().await.unwrap();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    async fn ok(&self, method: Method, path: &str, body: Value) -> Value {
+        let (status, v) = self.call(method.clone(), path, body).await;
+        assert!(
+            (200..300).contains(&status),
+            "{method} {path}: {status} {v}"
+        );
+        v
+    }
+
+    async fn login(&self) -> String {
+        let me = self.ok(Method::GET, "user", Value::Null).await;
+        me["login"].as_str().unwrap().to_string()
+    }
+
+    fn config(&self, repo: &str) -> GiteaConfig {
+        GiteaConfig {
+            url: self.url.clone(),
+            owner: self.owner.clone(),
+            repo: repo.into(),
+            token_env: "FORGE_TOKEN".into(),
+            branch: "main".into(),
+        }
+    }
+
+    fn forge(&self, config: GiteaConfig) -> GiteaForge {
+        let env = |name: &str| (name == "FORGE_TOKEN").then(|| self.token.clone());
+        GiteaForge::connect(config, env).unwrap()
+    }
+}
+
+/// An empty repository for one test.
+#[derive(Clone)]
+struct World {
+    server: Server,
+    repo: String,
+}
+
+impl World {
+    fn path(&self, rest: &str) -> String {
+        format!("repos/{}/{}{rest}", self.server.owner, self.repo)
+    }
+
+    async fn get(&self, rest: &str) -> Value {
+        self.server
+            .ok(Method::GET, &self.path(rest), Value::Null)
+            .await
+    }
+
+    fn forge(&self) -> Arc<GiteaForge> {
+        Arc::new(self.server.forge(self.server.config(&self.repo)))
+    }
+
+    /// A person commits to a branch in the web editor.
+    async fn person_commits(&self, branch: &str, path: &str, text: &str) {
+        use base64::Engine;
+        let content = base64::engine::general_purpose::STANDARD.encode(text);
+        self.server
+            .ok(
+                Method::POST,
+                &self.path(&format!("/contents/{path}")),
+                json!({
+                    "branch": branch, "content": content, "message": "by hand",
+                    "author": { "name": "A Person", "email": "person@example.com" },
+                }),
+            )
+            .await;
+    }
+
+    async fn branches(&self) -> Vec<String> {
+        let list = self.get("/branches").await;
+        let mut names: Vec<String> = list
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| b["name"].as_str().unwrap().to_string())
+            .collect();
+        names.sort();
+        names
+    }
+}
+
+fn unique(what: &str) -> String {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    format!(
+        "ygg-test-{what}-{}-{}-{}",
+        now.as_millis(),
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::SeqCst)
+    )
+}
+
+/// Run a test in a new empty repository. Deletes it also after a failure.
+async fn in_repo<F, Fut>(name: &str, test: F)
+where
+    F: FnOnce(World) -> Fut,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    let Some(server) = server().await else { return };
+    let repo = unique(name);
+    let place = if server.login().await == server.owner {
+        "user/repos".to_string()
+    } else {
+        format!("orgs/{}/repos", server.owner)
+    };
+    server
+        .ok(
+            Method::POST,
+            &place,
+            json!({ "name": repo, "auto_init": false, "private": true, "default_branch": "main" }),
+        )
+        .await;
+    let w = World {
+        server: server.clone(),
+        repo,
+    };
+    let path = w.path("");
+    let result = tokio::spawn(test(w)).await;
+    let (status, _) = server.call(Method::DELETE, &path, Value::Null).await;
+    if let Err(e) = result {
+        std::panic::resume_unwind(e.into_panic());
+    }
+    assert_eq!(status, 204, "the test repository must be deleted");
+}
+
+fn put(path: &str, text: impl AsRef<[u8]>) -> FileChange {
+    FileChange {
+        path: path.into(),
+        content: Some(text.as_ref().to_vec()),
+    }
+}
+
+fn del(path: &str) -> FileChange {
+    FileChange {
+        path: path.into(),
+        content: None,
+    }
+}
+
+fn pr(base: &str, name: &str, changes: Vec<FileChange>) -> NewPr {
+    NewPr {
+        branch: format!("ygg/{name}"),
+        base: base.into(),
+        title: name.into(),
+        body: format!("body of {name}"),
+        message: format!("{name}\n\nthe reason"),
+        author: Some("emp-123".into()),
+        changes,
+    }
+}
+
+async fn start(f: &GiteaForge) -> String {
+    f.init(vec![put("ygg.yaml", "format: 1\n")], "init")
+        .await
+        .unwrap()
+}
+
+fn done(m: Merged) -> String {
+    match m {
+        Merged::Done(commit) => commit,
+        Merged::Conflict => panic!("the merge must work"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn gitea_passes_the_forge_suite() {
+    in_repo("suite", |w| async move {
+        let f = w.forge();
+        testkit::run_all(f, "t1").await;
+        assert_eq!(
+            w.branches().await,
+            ["main"],
+            "finished branches are deleted"
+        );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn commits_carry_the_identity_and_the_message() {
+    in_repo("identity", |w| async move {
+        let f = w.forge();
+        let base = start(&f).await;
+        let p = f
+            .open_pr(pr(&base, "who", vec![put("a.txt", "1\n")]))
+            .await
+            .unwrap();
+        assert_eq!(
+            (p.title.as_str(), p.branch.as_str(), p.state),
+            ("who", "ygg/who", PrState::Open)
+        );
+        let url = p.url.clone().unwrap();
+        assert!(url.ends_with(&format!("/pulls/{}", p.id)), "{url}");
+
+        // A person adds a commit. The next one of ours is again for emp-123.
+        w.person_commits("ygg/who", "b.txt", "by hand\n").await;
+        let head = f
+            .commit_to_pr(&p.id, vec![put("a.txt", "2\n")], "fix it")
+            .await
+            .unwrap();
+        for (sha, message) in [(&p.head_commit, "who\n\nthe reason"), (&head, "fix it")] {
+            let c = w.get(&format!("/git/commits/{sha}")).await;
+            let c = &c["commit"];
+            assert_eq!(c["author"]["name"], "emp-123");
+            assert_eq!(c["author"]["email"], "emp-123@yggdrasil.invalid");
+            assert_eq!(c["committer"]["name"], "yggdrasil");
+            assert_eq!(c["message"].as_str().unwrap().trim(), message);
+        }
+
+        f.set_body(&p.id, "the new text").await.unwrap();
+        f.comment(&p.id, "looks good").await.unwrap();
+        let v = w.get(&format!("/pulls/{}", p.id)).await;
+        assert_eq!(v["body"], "the new text");
+        assert_eq!(v["title"], "who", "the title stays");
+        let v = w.get(&format!("/issues/{}/comments", p.id)).await;
+        assert_eq!(v[0]["body"], "looks good");
+
+        let merged = done(
+            f.merge(&p.id, "Merge 1: who\n\nLevel low.\n\nApproved by: x.")
+                .await
+                .unwrap(),
+        );
+        let c = w.get(&format!("/git/commits/{merged}")).await;
+        assert_eq!(
+            c["commit"]["message"].as_str().unwrap().trim(),
+            "Merge 1: who\n\nLevel low.\n\nApproved by: x."
+        );
+        let parents: Vec<&str> = c["parents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["sha"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            parents,
+            [base.as_str(), head.as_str()],
+            "a real merge commit"
+        );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merged_pull_request_keeps_its_base_and_paths() {
+    in_repo("base", |w| async move {
+        let f = w.forge();
+        let base = start(&f).await;
+        let one = f
+            .open_pr(pr(&base, "one", vec![put("one.txt", "1")]))
+            .await
+            .unwrap();
+        let two = f
+            .open_pr(pr(
+                &base,
+                "two",
+                vec![put("two.txt", "2"), del("no-such-file")],
+            ))
+            .await
+            .unwrap();
+        done(f.merge(&one.id, "one").await.unwrap());
+        done(f.merge(&two.id, "two").await.unwrap());
+        let info = f.get_pr(&two.id).await.unwrap();
+        assert_eq!(info.base_commit, base);
+        assert_eq!(info.head_commit, two.head_commit);
+        assert_eq!(f.pr_paths(&two.id).await.unwrap(), ["two.txt"]);
+        // The name is used up, although the branch is gone.
+        assert!(matches!(
+            f.open_pr(pr(&base, "two", vec![put("x", "y")])).await,
+            Err(Error::Conflict(_))
+        ));
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_branch_that_took_in_the_main_branch_shows_only_its_own_files() {
+    in_repo("update", |w| async move {
+        let f = w.forge();
+        let base = start(&f).await;
+        let one = f
+            .open_pr(pr(&base, "one", vec![put("one.txt", "1")]))
+            .await
+            .unwrap();
+        let two = f
+            .open_pr(pr(&base, "two", vec![put("two.txt", "2")]))
+            .await
+            .unwrap();
+        let main = done(f.merge(&one.id, "one").await.unwrap());
+        // The "update branch" button.
+        let path = w.path(&format!("/pulls/{}/update", two.id));
+        w.server.ok(Method::POST, &path, Value::Null).await;
+        // The server finds the new merge base in the background. Until then
+        // the list is longer, never shorter.
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            let paths = f.pr_paths(&two.id).await.unwrap();
+            assert!(paths.contains(&"two.txt".to_string()));
+            if paths == ["two.txt"] {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "{paths:?}");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        assert_eq!(f.get_pr(&two.id).await.unwrap().base_commit, main);
+        done(f.merge(&two.id, "two").await.unwrap());
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn both_sides_with_the_same_change_merge() {
+    in_repo("same", |w| async move {
+        let f = w.forge();
+        let base = f
+            .init(vec![put("a", "0\n"), put("gone", "x")], "init")
+            .await
+            .unwrap();
+        let change = || vec![put("a", "1\n"), del("gone")];
+        let one = f.open_pr(pr(&base, "one", change())).await.unwrap();
+        let two = f.open_pr(pr(&base, "two", change())).await.unwrap();
+        done(f.merge(&one.id, "one").await.unwrap());
+        done(f.merge(&two.id, "two").await.unwrap());
+        assert_eq!(f.list("main").await.unwrap().len(), 1);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lines_that_git_could_mix_are_a_conflict() {
+    in_repo("mix", |w| async move {
+        let f = w.forge();
+        let text = |first: &str, last: &str| {
+            let middle = "same\n".repeat(20);
+            format!("{first}\n{middle}{last}\n")
+        };
+        let base = f
+            .init(vec![put("f", text("a", "z"))], "init")
+            .await
+            .unwrap();
+        let one = f
+            .open_pr(pr(&base, "one", vec![put("f", text("b", "z"))]))
+            .await
+            .unwrap();
+        let two = f
+            .open_pr(pr(&base, "two", vec![put("f", text("a", "y"))]))
+            .await
+            .unwrap();
+        done(f.merge(&one.id, "one").await.unwrap());
+        assert_eq!(f.merge(&two.id, "two").await.unwrap(), Merged::Conflict);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_conflict_that_only_the_server_sees() {
+    in_repo("folder", |w| async move {
+        let f = w.forge();
+        let old = |i: usize| format!("old/{i}");
+        let text = |i: usize| format!("the text of file {i}\n");
+        let base = f
+            .init((0..4).map(|i| put(&old(i), text(i))).collect(), "init")
+            .await
+            .unwrap();
+        // Main moves a whole folder. The other side adds a file to the old
+        // one. No path is in both, but Git does not decide where it belongs.
+        let moved = (0..4)
+            .flat_map(|i| [del(&old(i)), put(&format!("new/{i}"), text(i))])
+            .collect();
+        let one = f.open_pr(pr(&base, "one", moved)).await.unwrap();
+        let two = f
+            .open_pr(pr(&base, "two", vec![put("old/x", "added")]))
+            .await
+            .unwrap();
+        let main = done(f.merge(&one.id, "one").await.unwrap());
+        assert_eq!(f.merge(&two.id, "two").await.unwrap(), Merged::Conflict);
+        assert_eq!(f.head().await.unwrap().as_ref(), Some(&main));
+        assert_eq!(f.get_pr(&two.id).await.unwrap().state, PrState::Open);
+
+        // A file where the other side needs a folder.
+        let three = f
+            .open_pr(pr(&main, "three", vec![put("x", "file")]))
+            .await
+            .unwrap();
+        let four = f
+            .open_pr(pr(&main, "four", vec![put("x/y", "in a folder")]))
+            .await
+            .unwrap();
+        done(f.merge(&three.id, "three").await.unwrap());
+        assert_eq!(f.merge(&four.id, "four").await.unwrap(), Merged::Conflict);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_path_and_every_byte_survives() {
+    in_repo("bytes", |w| async move {
+        let f = w.forge();
+        let base = start(&f).await;
+        let all: Vec<u8> = (0..=255).collect();
+        let big = vec![7u8; 11 << 20];
+        let files: Vec<(&str, Vec<u8>)> = vec![
+            ("tree/決定/カード.jsonl", "テキスト\n".into()),
+            ("tree/a b/100% #1 ?&+=.txt", b"odd".to_vec()),
+            ("tree/%2e%2e/%41.txt", b"escaped".to_vec()),
+            ("tree/بيانات.txt", "نص".into()),
+            ("empty", vec![]),
+            ("no-line-end\\back", b"a\r\nb".to_vec()),
+            ("bytes.bin", all),
+            ("big.bin", big),
+        ];
+        let p = f
+            .open_pr(pr(
+                &base,
+                "odd",
+                files.iter().map(|(p, b)| put(p, b)).collect(),
+            ))
+            .await
+            .unwrap();
+        for (path, bytes) in &files {
+            let got = f.read(&p.head_commit, path).await.unwrap();
+            assert!(got.as_ref() == Some(bytes), "{path}");
+        }
+        let mut names: Vec<&str> = files.iter().map(|(p, _)| *p).collect();
+        names.sort();
+        assert_eq!(f.pr_paths(&p.id).await.unwrap(), names);
+        let listed = f.list("ygg/odd").await.unwrap();
+        assert_eq!(listed.len(), files.len() + 1);
+        assert!(names.iter().all(|n| listed.iter().any(|(p, _)| p == n)));
+
+        // Change and delete them.
+        let changes = files
+            .iter()
+            .map(|(p, b)| if b.len() < 5 { del(p) } else { put(p, "new") })
+            .collect();
+        let head = f.commit_to_pr(&p.id, changes, "again").await.unwrap();
+        for (path, bytes) in &files {
+            let expected = (bytes.len() >= 5).then(|| b"new".to_vec());
+            assert_eq!(f.read(&head, path).await.unwrap(), expected, "{path}");
+        }
+        for bad in ["../x", "/abs", "a//b", "a/.git/config", "", "a/./b"] {
+            assert!(f.read(&head, bad).await.unwrap().is_none(), "{bad:?}");
+            assert!(matches!(
+                f.commit_to_pr(&p.id, vec![put(bad, "x")], "bad").await,
+                Err(Error::Invalid(_))
+            ));
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn long_lists_are_complete() {
+    in_repo("long", |w| async move {
+        // The proxy makes the pages small: 100 tree entries, 2 of all else.
+        let f = proxy(&w, "", "", false, None).await;
+        let mut files: Vec<FileChange> = (0..250)
+            .map(|i| {
+                put(
+                    &format!("tree/t/{:02x}/n-{i}/node.yaml", i % 256),
+                    format!("id: {i}\n"),
+                )
+            })
+            .collect();
+        files.push(put("ygg.yaml", "format: 1\n"));
+        let count = files.len();
+        let base = f.init(files, "init").await.unwrap();
+        let listed = f.list(&base).await.unwrap();
+        assert_eq!(listed.len(), count);
+
+        // A change of many folders.
+        let changes: Vec<FileChange> = (0..60)
+            .map(|i| {
+                let path = format!("tree/t/{:02x}/n-{i}/node.yaml", i % 256);
+                if i % 3 == 0 {
+                    del(&path)
+                } else {
+                    put(&path, "new\n")
+                }
+            })
+            .collect();
+        let mut paths: Vec<String> = changes.iter().map(|c| c.path.clone()).collect();
+        paths.sort();
+        let p = f.open_pr(pr(&base, "many", changes)).await.unwrap();
+        assert_eq!(f.pr_paths(&p.id).await.unwrap(), paths);
+        done(f.merge(&p.id, "many").await.unwrap());
+        assert_eq!(f.list("main").await.unwrap().len(), count - 20);
+
+        // More open pull requests than one page.
+        let main = f.head().await.unwrap().unwrap();
+        let mut ids = Vec::new();
+        for i in 0..5 {
+            let change = vec![put(&format!("f-{i}"), "x")];
+            let p = f.open_pr(pr(&main, &format!("p-{i}"), change)).await;
+            ids.push(p.unwrap().id);
+        }
+        // More commits than one page: the first one names the author.
+        for i in 0..3 {
+            w.person_commits("ygg/p-0", &format!("g-{i}"), "x").await;
+        }
+        let head = f
+            .commit_to_pr(&ids[0], vec![put("f-0", "y")], "fix")
+            .await
+            .unwrap();
+        let c = w.get(&format!("/git/commits/{head}")).await;
+        assert_eq!(c["commit"]["author"]["name"], "emp-123");
+        let open: Vec<String> = f
+            .open_prs()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|p| p.id)
+            .collect();
+
+        assert_eq!(open, ids);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn work_in_progress_titles_do_not_block_the_merge() {
+    in_repo("wip", |w| async move {
+        let f = w.forge();
+        let base = start(&f).await;
+        let mut new = pr(&base, "wip", vec![put("a", "1")]);
+        new.title = "WIP: limits are only a draft".into();
+        let p = f.open_pr(new).await.unwrap();
+        assert_eq!(p.title, "\"WIP: limits are only a draft\"");
+        done(f.merge(&p.id, "m").await.unwrap());
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pull_request_from_a_fork_never_touches_our_branches() {
+    in_repo("fork", |w| async move {
+        let f = w.forge();
+        let base = start(&f).await;
+        let ours = f
+            .open_pr(pr(&base, "ours", vec![put("a", "1")]))
+            .await
+            .unwrap();
+        let org = unique("org");
+        let s = &w.server;
+        s.ok(Method::POST, "orgs", json!({ "username": org })).await;
+        s.ok(
+            Method::POST,
+            &w.path("/forks"),
+            json!({ "organization": org }),
+        )
+        .await;
+        // The branches of the fork are called like ours.
+        let fork = World {
+            server: Server {
+                owner: org.clone(),
+                ..s.clone()
+            },
+            repo: w.repo.clone(),
+        };
+        fork.person_commits("main", "b", "2").await;
+        let v = s
+            .ok(
+                Method::POST,
+                &w.path("/pulls"),
+                json!({ "base": "main", "head": format!("{org}:main"), "title": "from a fork" }),
+            )
+            .await;
+        let id = v["number"].to_string();
+        let result = tokio::spawn(async move {
+            let info = f.get_pr(&id).await.unwrap();
+            assert_eq!(info.branch, format!("{org}/{}:main", w.repo));
+            assert_eq!(info.base_commit, base);
+            assert_eq!(f.pr_paths(&id).await.unwrap(), ["b"]);
+            assert_eq!(
+                f.read(&info.head_commit, "b").await.unwrap().as_deref(),
+                Some(b"2".as_slice())
+            );
+            assert!(f.find_pr("main").await.unwrap().is_none());
+            assert_eq!(f.open_prs().await.unwrap().len(), 2);
+            assert!(matches!(
+                f.commit_to_pr(&id, vec![put("c", "3")], "no").await,
+                Err(Error::Denied(_))
+            ));
+            f.close(&id).await.unwrap();
+            assert_eq!(f.get_pr(&id).await.unwrap().state, PrState::Closed);
+            assert_eq!(w.branches().await, ["main", "ygg/ours"]);
+            assert_eq!(f.get_pr(&ours.id).await.unwrap().state, PrState::Open);
+        })
+        .await;
+        fork.server
+            .ok(Method::DELETE, &fork.path(""), Value::Null)
+            .await;
+        fork.server
+            .ok(
+                Method::DELETE,
+                &format!("orgs/{}", fork.server.owner),
+                Value::Null,
+            )
+            .await;
+        result.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wrong_settings_and_unknown_things_give_clear_errors() {
+    in_repo("errors", |w| async move {
+        let f = w.forge();
+        f.check_access().await.unwrap();
+        assert!(f.head().await.unwrap().is_none(), "an empty repository");
+        let base = start(&f).await;
+        let nowhere = "0123456789".repeat(4);
+
+        assert!(matches!(
+            f.read(&nowhere, "a").await,
+            Err(Error::NotFound(_))
+        ));
+        assert!(matches!(
+            f.read("no/branch", "a").await,
+            Err(Error::NotFound(_))
+        ));
+        assert!(matches!(f.list(&nowhere).await, Err(Error::NotFound(_))));
+        assert!(matches!(f.list("no/branch").await, Err(Error::NotFound(_))));
+        assert!(matches!(
+            f.open_pr(pr(&nowhere, "x", vec![put("a", "1")])).await,
+            Err(Error::NotFound(_))
+        ));
+        assert!(matches!(
+            f.open_pr(pr(&base, "x", vec![del("not-there")])).await,
+            Err(Error::Invalid(_))
+        ));
+        // A file where a folder is needed: refused, and no branch stays.
+        assert!(matches!(
+            f.open_pr(pr(&base, "x", vec![put("ygg.yaml/a", "1")]))
+                .await,
+            Err(Error::Invalid(_))
+        ));
+        assert_eq!(w.branches().await, ["main"]);
+        for id in ["77", "abc", "-1", "", "1/merge"] {
+            assert!(
+                matches!(f.get_pr(id).await, Err(Error::NotFound(_))),
+                "{id:?}"
+            );
+            assert!(matches!(f.close(id).await, Err(Error::NotFound(_))));
+            assert!(matches!(f.comment(id, "x").await, Err(Error::NotFound(_))));
+            assert!(matches!(f.set_body(id, "x").await, Err(Error::NotFound(_))));
+        }
+
+        let mut c = w.server.config(&w.repo);
+        c.branch = "trunk".into();
+        assert!(matches!(
+            w.server.forge(c).head().await,
+            Err(Error::Invalid(_))
+        ));
+        let f = w.server.forge(w.server.config("no-such-repository"));
+        assert!(matches!(f.head().await, Err(Error::NotFound(_))));
+        assert!(matches!(f.check_access().await, Err(Error::NotFound(_))));
+        let f = GiteaForge::connect(w.server.config(&w.repo), |_| Some("wrong".into())).unwrap();
+        assert!(matches!(f.head().await, Err(Error::Denied(_))));
+    })
+    .await;
+}
+
+type Hook = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+
+/// A proxy in front of the server. For the first request that matches
+/// `method` and the end of the path it runs `before`, and when `lose` is
+/// set, it forwards the request but answers "bad gateway". It also makes the
+/// pages of all lists small.
+async fn proxy(w: &World, method: &str, end: &str, lose: bool, before: Option<Hook>) -> GiteaForge {
+    let (server, method, end) = (w.server.clone(), method.to_string(), end.to_string());
+    let hits = Arc::new(AtomicUsize::new(0));
+    let app = axum::Router::new().fallback(move |request: Request| {
+        let (server, before, hits) = (server.clone(), before.clone(), hits.clone());
+        let hit = request.method().as_str() == method && request.uri().path().ends_with(&end);
+        async move {
+            let first = hit && hits.fetch_add(1, Ordering::SeqCst) == 0;
+            if let (true, Some(hook)) = (first, before) {
+                hook().await;
+            }
+            let (parts, body) = request.into_parts();
+            // A server can have smaller pages than we ask for.
+            let uri = parts
+                .uri
+                .to_string()
+                .replace("limit=50", "limit=2")
+                .replace("per_page=1000", "per_page=100");
+            let answer = server
+                .http
+                .request(parts.method, format!("{}{uri}", server.url))
+                .headers(parts.headers)
+                .body(to_bytes(body, usize::MAX).await.unwrap())
+                .send()
+                .await
+                .unwrap();
+            let status = if first && lose {
+                assert!(answer.status().is_success(), "{}", answer.status());
+                StatusCode::BAD_GATEWAY
+            } else {
+                answer.status()
+            };
+            Response::builder()
+                .status(status)
+                .body(Body::from(answer.bytes().await.unwrap()))
+                .unwrap()
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let mut config = w.server.config(&w.repo);
+    config.url = format!("http://{addr}");
+    w.server.forge(config)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_answer_does_not_break_or_repeat_the_work() {
+    in_repo("lost", |w| async move {
+        let f = proxy(&w, "POST", "/contents", true, None).await;
+        let base = start(&f).await;
+        assert_eq!(f.head().await.unwrap().as_ref(), Some(&base));
+
+        let f = proxy(&w, "POST", "/contents", true, None).await;
+        let p: PrInfo = f
+            .open_pr(pr(&base, "one", vec![put("a", "1")]))
+            .await
+            .unwrap();
+        let f = proxy(&w, "POST", "/contents", true, None).await;
+        let head = f
+            .commit_to_pr(&p.id, vec![put("b", "2")], "second")
+            .await
+            .unwrap();
+        let commits = w.get(&format!("/pulls/{}/commits", p.id)).await;
+        assert_eq!(commits.as_array().unwrap().len(), 2);
+        assert_eq!(commits[0]["sha"], head.as_str());
+
+        let f = proxy(&w, "POST", "/pulls", true, None).await;
+        let q = f
+            .open_pr(pr(&base, "two", vec![put("c", "3")]))
+            .await
+            .unwrap();
+        assert_eq!(f.open_prs().await.unwrap().len(), 2);
+
+        let f = proxy(&w, "POST", "/merge", true, None).await;
+        let merged = done(f.merge(&p.id, "one").await.unwrap());
+        assert_eq!(f.head().await.unwrap(), Some(merged));
+        done(f.merge(&q.id, "two").await.unwrap());
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn changes_during_a_merge_are_seen() {
+    in_repo("race", |w| async move {
+        let f = w.forge();
+        let base = start(&f).await;
+        let open = |name: &'static str, path: &'static str| {
+            let (f, base) = (f.clone(), base.clone());
+            async move {
+                f.open_pr(pr(&base, name, vec![put(path, name)]))
+                    .await
+                    .unwrap()
+            }
+        };
+
+        // Someone pushes to the branch after our last look at it.
+        let one = open("one", "a").await;
+        let w2 = w.clone();
+        let push: Hook = Arc::new(move || {
+            let w = w2.clone();
+            Box::pin(async move { w.person_commits("ygg/one", "sneaky", "x").await })
+        });
+        let p = proxy(&w, "POST", "/merge", false, Some(push)).await;
+        assert!(matches!(
+            p.merge(&one.id, "one").await,
+            Err(Error::Conflict(_))
+        ));
+        assert_eq!(
+            f.head().await.unwrap().as_ref(),
+            Some(&base),
+            "nothing is merged"
+        );
+
+        // The main branch moves at the last moment: another file.
+        let two = open("two", "b").await;
+        let w2 = w.clone();
+        let push: Hook = Arc::new(move || {
+            let w = w2.clone();
+            Box::pin(async move { w.person_commits("main", "other", "x").await })
+        });
+        let p = proxy(&w, "POST", "/merge", false, Some(push)).await;
+        let main = done(p.merge(&two.id, "two").await.unwrap());
+        assert!(f.read(&main, "other").await.unwrap().is_some());
+        assert!(f.read(&main, "b").await.unwrap().is_some());
+
+        // And the same file.
+        let three = open("three", "c").await;
+        let w2 = w.clone();
+        let push: Hook = Arc::new(move || {
+            let w = w2.clone();
+            Box::pin(async move { w.person_commits("main", "c", "x").await })
+        });
+        let p = proxy(&w, "POST", "/merge", false, Some(push)).await;
+        assert_eq!(p.merge(&three.id, "three").await.unwrap(), Merged::Conflict);
+        assert_eq!(
+            f.read("main", "c").await.unwrap().as_deref(),
+            Some(b"x".as_slice())
+        );
+    })
+    .await;
+}
+
+#[test]
+fn the_config_is_strict() {
+    let parse = serde_json::from_value::<GiteaConfig>;
+    let good = json!({
+        "url": "https://git.example.com", "owner": "acme", "repo": "tree", "token_env": "FORGE_TOKEN",
+    });
+    let c = parse(good.clone()).unwrap();
+    assert_eq!(c.branch, "main");
+    let mut extra = good.clone();
+    extra["token"] = json!("never in a file");
+    assert!(parse(extra).is_err());
+    let Err(e) = GiteaForge::connect(c, |_| None) else {
+        panic!("a token is needed")
+    };
+    assert!(e.to_string().contains("FORGE_TOKEN"), "{e}");
+}
