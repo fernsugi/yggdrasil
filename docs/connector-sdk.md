@@ -15,8 +15,10 @@ is in [connectors.md](connectors.md).
 | is an AI tool with MCP | the MCP tool `log_decision` | nothing |
 
 All of them give events in one shape. All events take the same way through
-the pipeline: secrets are cut out, private and confidential parts are held
-back, duplicates are dropped. See [architecture.md](architecture.md).
+the pipeline. Small talk is dropped. An event with a credential or with something
+confidential is held as a whole, until its owner decides. An event that says the
+same as a card becomes one more source of this card. See
+[architecture.md](architecture.md).
 
 ## The event
 

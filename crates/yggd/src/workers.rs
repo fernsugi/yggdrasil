@@ -260,7 +260,7 @@ impl Watch {
             it.since
         };
         let minutes = (now - since).num_minutes();
-        let title = format!("The worker {worker} fails since {minutes} minutes: {error}");
+        let title = format!("The worker {worker} has failed for {minutes} minutes: {error}");
         self.tell("worker_failing", worker, title, since, Some(error))
             .await;
     }
@@ -1027,7 +1027,7 @@ mod tests {
         tokio::time::sleep(HOUR).await;
         assert_eq!(
             titles(),
-            ["The worker review fails since 5 minutes: external: the forge does not answer"]
+            ["The worker review has failed for 5 minutes: external: the forge does not answer"]
         );
         down.store(false, Ordering::SeqCst);
         tokio::time::sleep(HOUR).await;

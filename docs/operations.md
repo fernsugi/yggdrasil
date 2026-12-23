@@ -33,6 +33,20 @@ yggd serve --config config.yaml
 `init` needs an empty repository. It writes the top level of the tree and the
 policy files. To start with your own, use `--seed` and `--policy-dir`.
 
+A seed file is a list of nodes. Yggdrasil never renames or removes them, and it
+does not write their summaries. It makes the nodes below them itself. A node
+without `parent` is a top level. An `id` has only small letters, digits and `-`:
+
+```yaml
+- id: engineering
+  title: Engineering
+  summary: How we build and run our services.
+- id: payments
+  parent: engineering
+  title: Payments
+  summary: The payment API, its limits and its partners.
+```
+
 `serve` stops with one clear line when a part is missing or refuses the login.
 It never shows a secret.
 
@@ -107,7 +121,9 @@ does not.
 - Version 16 or newer, with the extension pgvector.
 - PGroonga gives fast word search in every language. Without it, yggd uses
   `pg_trgm`, which comes with PostgreSQL. Texts in Chinese, Japanese or Korean
-  need PGroonga for good results.
+  need PGroonga for good results. PGroonga has the PostgreSQL license. The
+  library that it needs, Groonga, has the LGPL 2.1. Both run only inside your
+  database server.
 - The user must be able to make the schema and the extensions. If it may not,
   let an admin make them before the first start. The log then shows the SQL that
   an admin must run once, to keep readers away from the text.
