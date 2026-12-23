@@ -170,6 +170,7 @@ connectors are allowed is policy (`config/connectors.yaml` in the tree repositor
 | `secrets.dir` | none | A folder with one file for each secret. It is asked first. |
 | `webhooks` | none | Sources that send to `/ingest/<source>`: `source`, `secret_env` (a list of one or two), `team`, `kind`, `people`, `max_body_bytes`, `max_events`, `window_seconds`. |
 | `folders` | none | Drop folders: `source`, `path`, `kind`, `team`, `people`, `settle_seconds`, `poll_seconds`, `max_file_bytes`, `max_events`, `on_success`, `keep_days` (30), `charset`. |
+| `mcp` | none | MCP servers that are read like a connector: `source`, `url`, `token_env` (the variable with the bearer token), `tool`, `arguments`, `items`, `next`, `fields` (`id`, `time`, `content`, `title`, `people`, `lang`, `team`, `link`), `kind`, `team`, `people`, `since`, `poll_seconds`, `max_pages`, `timeout_seconds`, `max_response_bytes`. [How it works](connector-sdk.md#use-an-mcp-server-that-exists). |
 | `limits` | see the example | Limits for one call into a WASM connector: `fuel`, `timeout`, `memory_bytes`, `max_events`, `max_requests` and more. |
 | `runner` | see the example | How the connectors run: `max_parallel`, `max_batches`, `max_backoff`, `webhook_per_minute` and more. |
 | `allow_http_loopback` | `false` | Lets connectors use plain HTTP to this machine. For tests only. |

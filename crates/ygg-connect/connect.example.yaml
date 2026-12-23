@@ -68,8 +68,8 @@ runner:
 #   X-Ygg-Timestamp: <unix seconds>
 #   X-Ygg-Signature: v1=<hex of HMAC-SHA256(secret, timestamp + "." + body)>
 #
-# Every source name here and under `folders` is there once, and no WASM
-# connector can have it.
+# Every source name here, under `folders` and under `mcp` is there once, and
+# no WASM connector can have it.
 webhooks:
   - source: acme-tickets
     # The variables with the signing secret (16 bytes or more). Two at once
@@ -126,3 +126,60 @@ folders:
     path: ./drop/legacy-wiki
     # The character set of old text files. The default is UTF-8.
     charset: shift_jis
+
+# Services that have an MCP server already. The server calls one tool of it
+# every few minutes. Each item in the result becomes an event. Nothing else
+# is called, and the MCP server cannot ask for anything.
+mcp:
+  - source: acme-wiki
+    # Streamable HTTP with https. http works only for this machine.
+    # Redirects are not followed.
+    url: https://mcp.example.com/mcp
+    # The variable with the bearer token (8 bytes or more). Leave it out for
+    # a server without sign-in.
+    token_env: YGG_MCP_ACME_WIKI
+    tool: list_pages
+    # The arguments of the tool. Two values are filled in, when they are the
+    # whole text: "{since}" is the newest time that was read so far (RFC 3339,
+    # UTC), "{cursor}" is the text for the next page. An argument is left out
+    # while there is no value for it.
+    arguments: { space: payments, updated_since: "{since}", cursor: "{cursor}" }
+    # The pointers here and in `fields` are JSON pointers. This one leads to
+    # the list in the result. Without it, the result itself is the list (or
+    # one item).
+    items: /pages
+    # The text for the next page. Leave it and "{cursor}" out when the tool
+    # has no pages.
+    next: /next_cursor
+    # Where the parts of an event are in an item: one pointer or a list. Only
+    # id, time and content are required. An item without them is skipped, and
+    # `health` counts it.
+    fields:
+      # Joined with "@". With a version, a changed page is read again.
+      id: [/id, /version]
+      # RFC 3339. The first one that is there counts, also for title, lang
+      # and team.
+      time: /updated_at
+      # Joined with an empty line.
+      content: [/summary, /text]
+      title: /title
+      # Each one is a text, a number or a list of these.
+      people: [/author, /editors]
+      lang: /lang
+      team: /team
+      link: /url
+    # The type of all events. This is the default.
+    kind: doc
+    # For items that name no team.
+    team: payments
+    # external or mapped, as for webhooks.
+    people: external
+    # Where the first run starts. Without it, the first run reads everything.
+    since: 2026-01-01T00:00:00Z
+    # The rest are the defaults. Time between the starts of two runs:
+    poll_seconds: 300
+    # Most pages in one run. The next run goes on after them.
+    max_pages: 20
+    # Longest time and largest answer of one call.
+    timeout_seconds: 60
+    max_response_bytes: 16777216

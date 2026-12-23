@@ -31,8 +31,9 @@ is missing.
   own classifiers, and stand-ins without a model for a trial. Speech to text with a
   self-hosted Whisper server. Requests are built for prompt caches. The tool `cost`
   shows tokens and money for each day and model.
-- **Sources:** signed WASM connectors in a sandbox, signed webhooks, drop folders.
-  Example connectors in Rust and Python. `yggd serve` runs them from the section
+- **Sources:** signed WASM connectors in a sandbox, signed webhooks, drop folders,
+  and MCP servers that a service has already: one of their tools is called every
+  few minutes. Example connectors in Rust and Python. `yggd serve` runs them from the section
   `connect` of its config. The allowlist knows your publishers and refuses names
   that only look like a known connector.
 - **`yggd`:** one program with `dev`, `init`, `serve`, `stdio`, `job`, `check`,

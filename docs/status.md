@@ -15,6 +15,7 @@ What is built, how it is tested, and what is missing. The
 | Queue: file, NATS JetStream | real server |
 | Forge: local Git, Gitea, Forgejo | real server |
 | Connectors: WASM sandbox, signed packages, signed webhooks, drop folders | real components in Rust and Python |
+| MCP servers of other services as sources | a real MCP server in Rust, servers with the official Python and TypeScript SDKs by hand |
 | The server program | the real program with real PostgreSQL, NATS and Gitea, also when it is killed or a server goes away |
 | ML tools: decision server, evaluation | tests with small stand-ins |
 
@@ -40,10 +41,10 @@ Everything that the design wants and the code does not do.
 
 | From the design | Now |
 |---|---|
-| Ready connectors for meetings, chat, tickets and mail | One real connector (merged pull requests on GitHub) and one example in Python. For everything else: signed webhooks, drop folders, or a small connector of your own. |
+| Ready connectors for meetings, chat, tickets and mail | One real connector (merged pull requests on GitHub) and one example in Python. For everything else: the MCP server of the service, signed webhooks, drop folders, or a small connector of your own. |
 | Notes and transcripts from Google Meet | Put the transcript or the recording into a drop folder. |
 | Reading a mailbox | `.eml` files in a drop folder. |
-| Existing MCP servers as sources | Write a small connector, or send events over HTTP. |
+| MCP servers as sources that want a sign-in in the browser, or that run only as a local program | The server needs HTTP, and a bearer token or no sign-in. |
 | SCIM | An admin maps account names to people (`map_identity`). A mapping counts for events that come after it. |
 | A registry of connectors with a mirror for each organization | Packages are files in a folder on each server. |
 | Scanners for packages | `yggd connector verify` checks signature, hash and contract, not what the code does. The reviewers of a new connector see its entry in the allowlist, not its code. |

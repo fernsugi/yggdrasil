@@ -66,9 +66,9 @@ pub struct RunnerConfig {
     /// `packages` of [`ConnectConfig`](crate::ConnectConfig), not a field here.
     #[serde(skip, default = "default_packages")]
     pub packages: PathBuf,
-    /// Source names of the webhooks and drop folders of this deployment. A
-    /// connector with one of these names is refused: the ids of its events
-    /// and its people would mix with those of the other source.
+    /// Source names of the webhooks, drop folders and MCP sources of this
+    /// deployment. A connector with one of these names is refused: the ids of
+    /// its events and its people would mix with those of the other source.
     /// [`Connect`](crate::Connect) sets it.
     #[serde(skip)]
     pub other_sources: BTreeSet<String>,
@@ -527,7 +527,7 @@ impl Runner {
     async fn load(&self, entry: &ConnectorEntry) -> Outcome {
         if self.config.other_sources.contains(&entry.name) {
             return Err(Refusal::final_(format!(
-                "a webhook or drop folder in the deployment config has the source name {:?} too: rename one of them",
+                "an MCP source, webhook or drop folder in the deployment config has the source name {:?} too: rename one of them",
                 entry.name
             )));
         }
@@ -742,25 +742,10 @@ impl Runner {
 
     async fn is_due(&self, entry: &ConnectorEntry) -> Result<bool> {
         let state = self.state(&entry.name).await?.unwrap_or_default();
-        let Some(last) = state.last_run else {
-            return Ok(true);
-        };
-        let wait = self.wait(entry.poll_seconds, state.failures);
-        let passed = self.engine.now() - last;
-        // A last run in the future means that the clock moved back.
-        Ok(passed < chrono::Duration::zero() || passed.to_std().is_ok_and(|p| p >= wait))
-    }
-
-    /// The time between the starts of two polls.
-    fn wait(&self, poll_seconds: u64, failures: u32) -> Duration {
-        let normal = Duration::from_secs(poll_seconds);
-        if failures == 0 {
-            return normal;
-        }
-        let backoff = FIRST_BACKOFF
-            .saturating_mul(1 << (failures - 1).min(20))
-            .min(self.config.max_backoff);
-        normal.max(backoff)
+        // The time between the starts of two polls.
+        let normal = Duration::from_secs(entry.poll_seconds);
+        let wait = normal.max(backoff(state.failures, self.config.max_backoff));
+        Ok(is_over(wait, state.last_run, self.engine.now()))
     }
 
     async fn poll(
@@ -1037,13 +1022,31 @@ fn joined_report(
     }
 }
 
-/// Run the work for one connector or folder. A panic becomes an error, so
+/// Run the work for one source. A panic becomes an error, so
 /// that it goes on record like every other failure and the lease comes back.
 pub(crate) async fn no_panic<T>(work: impl Future<Output = T>) -> Result<T> {
     AssertUnwindSafe(work)
         .catch_unwind()
         .await
         .map_err(|_| Error::internal("the server failed while it worked for this source"))
+}
+
+/// The wait after this number of failures in a row.
+pub(crate) fn backoff(failures: u32, max: Duration) -> Duration {
+    match failures {
+        0 => Duration::ZERO,
+        n => FIRST_BACKOFF.saturating_mul(1 << (n - 1).min(20)).min(max),
+    }
+}
+
+/// True when a wait that began at `start` is over. Without a start there is
+/// no wait.
+pub(crate) fn is_over(wait: Duration, start: Option<DateTime<Utc>>, now: DateTime<Utc>) -> bool {
+    start.is_none_or(|start| {
+        let passed = now - start;
+        // A start in the future means that the clock moved back.
+        passed < chrono::Duration::zero() || passed.to_std().is_ok_and(|p| p >= wait)
+    })
 }
 
 /// The store lease that a process holds while it polls a connector.

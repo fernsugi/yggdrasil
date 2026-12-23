@@ -10,6 +10,7 @@ is in [connectors.md](connectors.md).
 |---|---|---|
 | can send a signed HTTP request | [the webhook](#send-events-over-http) | a few lines in your system |
 | can only write files, or sends e-mail files | [a drop folder](#drop-files) | nothing |
+| has an MCP server already | [that server](#use-an-mcp-server-that-exists) | nothing. The operator says where the fields are |
 | has its own API or its own webhooks | [a WASM connector](#write-a-wasm-connector) | a small program in any language that compiles to a WebAssembly component |
 | is an AI tool with MCP | the MCP tool `log_decision` | nothing |
 
@@ -112,6 +113,81 @@ Recordings need a speech-to-text model on your own machines: the slot
 error, and the file is tried again after 1 minute, then 2, up to an hour. A file
 can have 25 MiB. For long meetings, set a larger `max_file_bytes`: the whole file
 is in the memory of `yggd` while the model works on it.
+
+## Use an MCP server that exists
+
+Many services have an MCP server. Then nobody has to write a connector. Every
+few minutes Yggdrasil calls one tool of that server, and each item in the
+result becomes an event. The operator names the tool and says where the
+fields of an event are:
+
+```yaml
+connect:
+  mcp:
+    - source: acme-wiki
+      url: https://mcp.example.com/mcp
+      token_env: YGG_MCP_ACME_WIKI
+      tool: list_pages
+      arguments: { space: payments, updated_since: "{since}", cursor: "{cursor}" }
+      items: /pages
+      next: /next_cursor
+      fields:
+        id: [/id, /version]
+        time: /updated_at
+        content: [/summary, /text]
+        title: /title
+        people: [/author, /editors]
+```
+
+This fits a tool with a result like this:
+
+```json
+{
+  "pages": [
+    {
+      "id": 17,
+      "version": 3,
+      "updated_at": "2026-12-05T10:00:00Z",
+      "title": "Timeouts of the card service",
+      "text": "We agreed to raise the timeout to 30 seconds, because ...",
+      "author": "u-17",
+      "editors": ["u-4", "u-9"]
+    }
+  ],
+  "next_cursor": "page-2"
+}
+```
+
+- `items`, `next` and the fields are JSON pointers. Only `id`, `time` and
+  `content` are required. One pointer or a list: the parts of an id are joined
+  with `@`, the texts with an empty line.
+- The same id is read only once. Join the id with a version or with the time,
+  so that a changed item is read again.
+- `"{since}"` becomes the newest time that was read so far, and `"{cursor}"`
+  the text for the next page. Each must be the whole value of an argument. The
+  argument is left out while there is no value for it.
+- With `"{since}"`, an item that shows up late with an older time is not read.
+  For such a service leave it out: then every run reads the whole list again.
+  Repeats are dropped, but the service has the work.
+- An item with a missing or bad field is skipped, and the others go on.
+- When a call fails, it is made again after 30 seconds, then after 1 minute, up
+  to an hour. The run goes on at the page that failed. Only after 6 failures with
+  the same page does it go back to the first page: a server can forget a page.
+- When you change the address, the tool, its arguments, a pointer or `since`,
+  the source starts again from the beginning.
+
+What the MCP server must be able to do:
+
+- It speaks Streamable HTTP. A server that only runs as a local program
+  (standard input and output) does not fit.
+- It needs a bearer token or no sign-in at all. A sign-in in the browser does
+  not fit. Use a token that can only read.
+- The tool gives JSON: as structured content or as text.
+
+Nothing in an answer changes what is called. The other server cannot ask for a
+model call or for input, and only its text for the next page goes back to it.
+All fields are in
+[`connect.example.yaml`](../crates/ygg-connect/connect.example.yaml).
 
 ## Write a WASM connector
 
@@ -231,7 +307,8 @@ prefix `YGG_SECRET_`: the secret `WIKI_TOKEN` is `YGG_SECRET_WIKI_TOKEN`.
 ### Is it running?
 
 The tool `health` shows each source with its state, the last error and the
-number of events:
+number of events. For an MCP server it also counts the skipped items, and
+`last_error` says what was wrong with the first one:
 
 | State | Meaning |
 |---|---|

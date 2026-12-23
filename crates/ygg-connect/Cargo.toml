@@ -24,6 +24,8 @@ getrandom.workspace = true
 hex.workspace = true
 hmac.workspace = true
 mail-parser.workspace = true
+# Only the client. The server is for the tests.
+rmcp = { version = "3.13", default-features = false, features = ["client", "transport-streamable-http-client-reqwest"] }
 serde.workspace = true
 serde_json.workspace = true
 serde_yaml_ng.workspace = true
@@ -39,6 +41,7 @@ wasmtime-wasi.workspace = true
 libc.workspace = true
 
 [dev-dependencies]
+rmcp.workspace = true
 sqlx.workspace = true
 tempfile.workspace = true
 tokio.workspace = true

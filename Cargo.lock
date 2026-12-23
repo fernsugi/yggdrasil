@@ -5657,6 +5657,7 @@ dependencies = [
  "hmac",
  "libc",
  "mail-parser",
+ "rmcp",
  "serde",
  "serde_json",
  "serde_yaml_ng",

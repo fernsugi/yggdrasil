@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use axum::Router;
+use futures::future::join_all;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::task::JoinSet;
@@ -19,6 +20,7 @@ use ygg_engine::{CONNECTOR_STATE, Engine};
 use crate::folder::{DropFolder, FOLDER, Folder, FolderReport, charset};
 use crate::ingest::RESERVED_SOURCES;
 use crate::limits::Limits;
+use crate::mcp::{MCP, McpReader, McpReport, McpSource};
 use crate::receiver::{Receiver, WEBHOOK, WebhookSource, signing_secrets};
 use crate::runner::{PollReport, Runner, RunnerConfig};
 use crate::sandbox::{Sandbox, SandboxConfig};
@@ -45,6 +47,8 @@ pub struct ConnectConfig {
     pub webhooks: Vec<WebhookSource>,
     /// Folders where files are dropped.
     pub folders: Vec<DropFolder>,
+    /// MCP servers that are read like a connector.
+    pub mcp: Vec<McpSource>,
 }
 
 impl Default for ConnectConfig {
@@ -58,6 +62,7 @@ impl Default for ConnectConfig {
             runner,
             webhooks: Vec::new(),
             folders: Vec::new(),
+            mcp: Vec::new(),
         }
     }
 }
@@ -117,8 +122,9 @@ impl ConnectConfig {
         }
         let hooks = self.webhooks.iter().map(|w| (&w.source, &w.team));
         let folders = self.folders.iter().map(|f| (&f.source, &f.team));
+        let mcp = self.mcp.iter().map(|m| (&m.source, &m.team));
         let mut names = BTreeSet::new();
-        for (source, team) in hooks.chain(folders) {
+        for (source, team) in hooks.chain(folders).chain(mcp) {
             if !is_slug(source) || RESERVED_SOURCES.contains(&source.as_str()) {
                 return bad(format!(
                     "the source {source:?} is reserved or is not a slug of a-z, 0-9, '-', '_' or '.'"
@@ -154,13 +160,20 @@ impl ConnectConfig {
                 return bad(format!("{} is used by two folders", f.path.display()));
             }
         }
+        for m in &self.mcp {
+            if let Err(e) = m.validate() {
+                return bad(format!("the MCP source {:?}: {e}", m.source));
+            }
+        }
         Ok(())
     }
 
     /// Check that the environment has the signing secrets of the webhook
-    /// sources. An error names the variable, never the value.
+    /// sources and the tokens of the MCP sources. An error names the
+    /// variable, never the value.
     pub fn check_secrets(&self, env: impl Fn(&str) -> Option<String>) -> Result<()> {
-        signing_secrets(&self.webhooks, env).map(|_| ())
+        signing_secrets(&self.webhooks, &env)?;
+        self.mcp.iter().try_for_each(|m| m.check_token(&env))
     }
 
     /// Make relative paths relative to `base`, for example the folder of
@@ -183,6 +196,7 @@ pub struct Connect {
     runner: Arc<Runner>,
     receiver: Arc<Receiver>,
     folders: Vec<Arc<Folder>>,
+    mcp: Vec<Arc<McpReader>>,
 }
 
 /// What one pass over everything did.
@@ -192,16 +206,19 @@ pub struct ConnectReport {
     pub connectors: Vec<PollReport>,
     /// The drop folders.
     pub folders: Vec<FolderReport>,
+    /// The MCP sources.
+    pub mcp: Vec<McpReport>,
 }
 
 impl Connect {
-    /// Build all parts. The signing secrets come from the environment.
+    /// Build all parts. The signing secrets and the tokens of the MCP
+    /// sources come from the environment.
     pub fn new(engine: Arc<Engine>, config: ConnectConfig) -> Result<Self> {
         Self::with_env(engine, config, |name| std::env::var(name).ok())
     }
 
     /// Like [`Connect::new`], with another way to look up the signing
-    /// secrets of the webhook sources.
+    /// secrets of the webhook sources and the tokens of the MCP sources.
     pub fn with_env(
         engine: Arc<Engine>,
         config: ConnectConfig,
@@ -217,18 +234,24 @@ impl Connect {
         )?;
         let hooks = config.webhooks.iter().map(|w| &w.source);
         let folders = config.folders.iter().map(|f| &f.source);
+        let mcp = config.mcp.iter().map(|m| &m.source);
         let runner = RunnerConfig {
             packages: config.packages,
-            other_sources: hooks.chain(folders).cloned().collect(),
+            other_sources: hooks.chain(folders).chain(mcp).cloned().collect(),
             ..config.runner
         };
         Ok(Self {
             runner: Runner::new(engine.clone(), Arc::new(sandbox), runner),
-            receiver: Arc::new(Receiver::new(engine.clone(), &config.webhooks, env)?),
+            receiver: Arc::new(Receiver::new(engine.clone(), &config.webhooks, &env)?),
             folders: config
                 .folders
                 .into_iter()
                 .map(|f| Folder::new(engine.clone(), f).map(Arc::new))
+                .collect::<Result<_>>()?,
+            mcp: config
+                .mcp
+                .into_iter()
+                .map(|m| McpReader::new(engine.clone(), m, &env).map(Arc::new))
                 .collect::<Result<_>>()?,
             engine,
         })
@@ -260,35 +283,41 @@ impl Connect {
         &self.runner
     }
 
-    /// One pass: poll every WASM connector that is due and look at every
-    /// folder once.
+    /// One pass: poll every WASM connector and MCP source that is due and
+    /// look at every folder once.
     pub async fn cycle(&self) -> ConnectReport {
         let mut report = ConnectReport {
             connectors: self.runner.cycle().await,
-            folders: Vec::new(),
+            ..Default::default()
         };
         let never = CancellationToken::new();
         for folder in &self.folders {
             report.folders.push(folder.cycle(&never).await);
         }
+        // At the same time: a slow server must not hold up the others.
+        report.mcp = join_all(self.mcp.iter().map(|m| m.cycle(&never))).await;
         report
     }
 
-    /// Show the webhook sources and folders of the config in `health`, and
-    /// drop the rows of the ones that are gone.
+    /// Show the webhook sources, folders and MCP sources of the config in
+    /// `health`, and drop the rows of the ones that are gone.
     async fn announce(&self) -> Result<()> {
         self.receiver.announce().await?;
         for folder in &self.folders {
             folder.announce().await?;
         }
+        for source in &self.mcp {
+            source.announce().await?;
+        }
         let known: BTreeSet<String> = self
             .receiver
             .keys()
             .chain(self.folders.iter().map(|f| f.key()))
+            .chain(self.mcp.iter().map(|m| m.key()))
             .collect();
         let store = &self.engine.store;
         for (key, row) in store.kv_list(CONNECTOR_STATE).await? {
-            let ours = [WEBHOOK, FOLDER]
+            let ours = [WEBHOOK, FOLDER, MCP]
                 .iter()
                 .any(|kind| row.get("type").and_then(Value::as_str) == Some(kind));
             if ours && !known.contains(&key) {
@@ -299,7 +328,8 @@ impl Connect {
     }
 
     /// Run until `cancel`. Each running call or file is finished first (a
-    /// poll of a WASM connector gets `runner.shutdown_grace`).
+    /// poll of a WASM connector gets `runner.shutdown_grace`). A call to an
+    /// MCP server is given up and made again after the next start.
     pub async fn run(&self, cancel: CancellationToken) {
         if let Err(e) = self.announce().await {
             tracing::warn!(error = %e, "cannot save the state of the sources");
@@ -309,6 +339,10 @@ impl Connect {
         for folder in &self.folders {
             let (folder, cancel) = (folder.clone(), cancel.clone());
             set.spawn(async move { folder.run(cancel).await });
+        }
+        for source in &self.mcp {
+            let (source, cancel) = (source.clone(), cancel.clone());
+            set.spawn(async move { source.run(cancel).await });
         }
         while let Some(ended) = set.join_next().await {
             if let Err(e) = ended {
@@ -330,7 +364,8 @@ pub struct Running {
 }
 
 /// Build all connector parts and run them in the background until `cancel`.
-/// Fails at once when the config is wrong or a signing secret is missing.
+/// Fails at once when the config is wrong or a signing secret or a token is
+/// missing.
 pub fn start(
     engine: Arc<Engine>,
     config: ConnectConfig,
@@ -369,9 +404,29 @@ mod tests {
         assert_eq!(c.webhooks[1].people, People::Mapped);
         assert_eq!(c.folders[0].settle_seconds, 5);
         assert_eq!(c.folders[1].charset.as_deref(), Some("shift_jis"));
+        let mcp = &c.mcp[0];
+        assert_eq!(mcp.arguments["updated_since"], "{since}");
+        assert_eq!(mcp.next.as_deref(), Some("/next_cursor"));
+        assert_eq!(mcp.fields.id.0, ["/id", "/version"]);
+        assert_eq!(mcp.fields.time.0, ["/updated_at"]);
+        assert_eq!(mcp.since.unwrap().timestamp(), 1_767_225_600);
         // The values in the example for whole sections are the defaults.
         assert_eq!(c.limits, Limits::default());
         assert_eq!(c.runner, RunnerConfig::default());
+        let short = "{ source: a, url: u, tool: t, fields: { id: /i, time: /t, content: /c } }";
+        let short: McpSource = serde_yaml_ng::from_str(short).unwrap();
+        assert_eq!(
+            McpSource {
+                kind: short.kind,
+                people: short.people,
+                poll_seconds: short.poll_seconds,
+                max_pages: short.max_pages,
+                timeout_seconds: short.timeout_seconds,
+                max_response_bytes: short.max_response_bytes,
+                ..mcp.clone()
+            },
+            *mcp
+        );
     }
 
     #[test]
@@ -384,6 +439,11 @@ mod tests {
             "runner: { packages: x }",
             "webhooks: [{ source: a, secret_env: [A], secret: x }]",
             "folders: [{ source: a, path: b, watch: true }]",
+            "mcp: [{ source: a, url: u, tool: t, fields: { id: /i, time: /t } }]",
+            "mcp: [{ source: a, url: u, tool: t, fields: { id: /i, time: /t, content: 5 } }]",
+            "mcp: [{ source: a, url: u, tool: t, fields: { id: /i, time: /t, content: /c, x: /x } }]",
+            "mcp: [{ source: a, url: u, tool: t, token: x, fields: { id: /i, time: /t, content: /c } }]",
+            "mcp: [{ source: a, url: u, tool: t, since: soon, fields: { id: /i, time: /t, content: /c } }]",
         ] {
             assert!(
                 serde_yaml_ng::from_str::<ConnectConfig>(text).is_err(),
@@ -428,6 +488,66 @@ mod tests {
             let e = c.validate().unwrap_err().to_string();
             assert!(e.contains(want), "{text}: {e}");
         }
+    }
+
+    #[test]
+    fn wrong_mcp_sources_are_refused_with_their_name() {
+        let good = "source: acme-wiki, url: 'https://mcp.example.com/mcp', tool: list_pages, \
+                    fields: { id: /id, time: /time, content: /text }";
+        for (from, to, want) in [
+            ("source: acme-wiki", "source: Wiki", "slug"),
+            ("source: acme-wiki", "source: harness", "reserved"),
+            ("tool: list_pages", "tool: t, team: A B", "team"),
+            ("https://", "http://", "https"),
+            ("https://", "http://localhost.", "https"),
+            ("https://", "ftp://", "https"),
+            ("https://", "", "url"),
+            ("https://", "https://me:pw@", "token_env"),
+            ("tool: list_pages", "tool: ''", "tool"),
+            ("tool: list_pages", "tool: t, poll_seconds: 0", "limit"),
+            ("tool: list_pages", "tool: t, max_pages: 0", "limit"),
+            ("tool: list_pages", "tool: t, timeout_seconds: 0", "limit"),
+            (
+                "tool: list_pages",
+                "tool: t, max_response_bytes: 0",
+                "limit",
+            ),
+            ("id: /id", "id: []", "fields.id"),
+            ("time: /time", "time: []", "fields.time"),
+            ("content: /text", "content: [/a, text]", "\"text\""),
+            ("tool: list_pages", "tool: t, items: pages", "\"pages\""),
+            ("tool: list_pages", "tool: t, next: /next", "{cursor}"),
+            (
+                "tool: list_pages",
+                "tool: t, arguments: { c: '{cursor}' }",
+                "next",
+            ),
+            ("tool: list_pages", "tool: t, since: 2026-01-01", "{since}"),
+        ] {
+            let text = format!("mcp: [{{ {} }}]", good.replacen(from, to, 1));
+            let c: ConnectConfig = serde_yaml_ng::from_str(&text).unwrap();
+            let e = c.validate().unwrap_err().to_string();
+            assert!(e.contains(want), "{text}: {e}");
+            assert!(e.contains(&c.mcp[0].source), "{text}: {e}");
+        }
+        for text in [
+            format!("mcp: [{{ {good} }}]"),
+            // `http` works to this machine.
+            format!("mcp: [{{ {good} }}]")
+                .replace("https://mcp.example.com", "http://127.0.0.1:8080"),
+            // The two values can be anywhere in the arguments.
+            format!(
+                "mcp: [{{ {good}, next: /n, since: 2026-01-01, \
+                 arguments: {{ filter: {{ from: '{{since}}' }}, page: ['{{cursor}}'] }} }}]"
+            ),
+        ] {
+            let c: ConnectConfig = serde_yaml_ng::from_str(&text).unwrap();
+            c.validate().unwrap();
+        }
+        let twice = "{ folders: [{ source: a, path: a }], mcp: [{ source: a, url: 'https://a.example.com', \
+                     tool: t, fields: { id: /id, time: /time, content: /text } }] }";
+        let c: ConnectConfig = serde_yaml_ng::from_str(twice).unwrap();
+        assert!(c.validate().unwrap_err().to_string().contains("twice"));
     }
 
     #[test]

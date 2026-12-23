@@ -189,7 +189,8 @@ async fn changed_embedder(engine: &Engine) -> Result<Option<String>> {
     }
 }
 
-/// The sources of the config: WASM connectors, webhooks and drop folders.
+/// The sources of the config: WASM connectors, webhooks, drop folders and
+/// MCP servers.
 fn sources(cfg: &Config, engine: &Arc<Engine>, env: Env<'_>) -> Result<Arc<Connect>> {
     let mut connect = cfg.connect.clone();
     // A running poll must end inside the time of the whole shutdown.
@@ -582,8 +583,8 @@ pub enum Job {
     Redteam,
     /// Bring the store in line with the main branch.
     Sync,
-    /// One look at every source: poll the connectors that are due and read the
-    /// drop folders.
+    /// One look at every source: poll the connectors and MCP servers that are
+    /// due and read the drop folders.
     Connect,
 }
 
@@ -812,6 +813,18 @@ pub fn check(cfg: &Config, env: Env<'_>) -> Result<String> {
         .map(|f| format!("{} ({})", f.source, f.path.display()))
         .collect();
     lines.push(format!("drop folders: {}", list(&folders)));
+    // Only the host: the rest of the URL can hold a key.
+    let host = |url: &str| {
+        let url = url::Url::parse(url).ok();
+        url.and_then(|u| u.host_str().map(String::from))
+            .unwrap_or_default()
+    };
+    let servers: Vec<String> = c
+        .mcp
+        .iter()
+        .map(|m| format!("{} ({} at {})", m.source, m.tool, host(&m.url)))
+        .collect();
+    lines.push(format!("MCP sources: {}", list(&servers)));
     let mut secrets = cfg.secret_envs();
     let mut warnings = cfg.warnings();
     for hook in &c.webhooks {

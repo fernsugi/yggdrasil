@@ -38,7 +38,7 @@ WRITE:  meeting / chat / IDE → connector or MCP → queue → AI workers → p
 READ:   IDE / agent → MCP → Git + DB
 ```
 
-- **Connectors** turn any service (meetings, chat, code hosting, tickets, docs) into one standard event format. Third-party connectors run in a WebAssembly sandbox. In-house systems send a signed HTTP request or drop a file.
+- **Connectors** turn any service (meetings, chat, code hosting, tickets, docs) into one standard event format. Third-party connectors run in a WebAssembly sandbox. A service that has an MCP server needs no connector. In-house systems send a signed HTTP request or drop a file.
 - **AI workers** filter, split and merge entries, find duplicates and conflicts, move the text to the DB and open a **pull request**.
 - **Git** holds the tree, pointers, PRs, permissions and history. **PostgreSQL** holds the text.
 - **Escalation levels** (configurable per organization) decide how each PR is merged: by default AI only, with stronger multi-model checks for riskier changes. Human approval is optional.

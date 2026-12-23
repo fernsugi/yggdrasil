@@ -153,7 +153,7 @@ impl std::fmt::Debug for Redactor {
 }
 
 impl Redactor {
-    fn add(&mut self, name: String, value: &str) {
+    pub(crate) fn add(&mut self, name: String, value: &str) {
         if !self.0.iter().any(|(n, _)| *n == name) {
             self.0.push((name, value.to_string()));
             // One value can be the start of another one: the longest first.
@@ -179,7 +179,7 @@ impl Redactor {
 
     /// The first `max` bytes of the cleaned text. A guest can write a text
     /// as large as its memory, so only the start of it is copied.
-    fn clean_start(&self, text: &str, max: usize) -> String {
+    pub(crate) fn clean_start(&self, text: &str, max: usize) -> String {
         let copied = max.saturating_mul(2).saturating_add(self.longest());
         if text.len() <= copied {
             return cut(&self.clean(text), max);

@@ -72,8 +72,8 @@ pub struct Config {
     /// Background workers.
     #[serde(default)]
     pub workers: WorkersConfig,
-    /// Where events come from: WASM connectors, signed webhooks and drop
-    /// folders.
+    /// Where events come from: WASM connectors, signed webhooks, drop folders
+    /// and MCP servers.
     #[serde(default)]
     pub connect: ConnectConfig,
     /// Logs.
@@ -593,6 +593,10 @@ impl Config {
         if let NotifierConfig::Webhook { secret_env, .. } = &self.notifier {
             out.push(("notifier.secret_env".into(), secret_env.clone()));
         }
+        for source in &self.connect.mcp {
+            let field = format!("connect.mcp ({}): token_env", source.source);
+            out.extend(source.token_env.iter().map(|n| (field.clone(), n.clone())));
+        }
         out
     }
 
@@ -693,7 +697,8 @@ impl Config {
         .map_err(|e| in_field("forge", e))
     }
 
-    /// The sources, and the signing secrets of the webhooks.
+    /// The sources, the signing secrets of the webhooks and the tokens for
+    /// the MCP servers.
     fn check_sources(&self, env: Env<'_>) -> Result<()> {
         self.connect.validate()?;
         for hook in &self.connect.webhooks {
@@ -1179,6 +1184,41 @@ mod tests {
         let err = parse(twice).unwrap().validate(Mode::Job, &no_env);
         let err = err.unwrap_err().to_string();
         assert!(err.starts_with("invalid: connect: "), "{err}");
+    }
+
+    #[test]
+    fn the_token_of_an_mcp_source_is_checked_before_the_start() {
+        let cfg = |token_env: &str| {
+            parse(&format!(
+                "auth: {{ dev_actor: dev }}\nconnect: {{ mcp: [{{ source: acme-wiki, url: 'https://mcp.example.com/mcp', token_env: '{token_env}', tool: list_pages, fields: {{ id: /id, time: /time, content: /text }} }}] }}"
+            ))
+            .unwrap()
+        };
+        let token = ["wiki", "words", "of", "acme"].join("-");
+        let env = |n: &str| match n {
+            "ACME_WIKI" => Some(token.clone()),
+            "ACME_SHORT" => Some("abc".to_string()),
+            _ => None,
+        };
+        cfg("ACME_WIKI").validate(Mode::Job, &env).unwrap();
+        let summary = crate::run::check(&cfg("ACME_WIKI"), &env).unwrap();
+        for line in [
+            "MCP sources: acme-wiki (list_pages at mcp.example.com)",
+            "secrets, all set: ACME_WIKI (connect.mcp (acme-wiki): token_env)",
+        ] {
+            assert!(summary.lines().any(|l| l == line), "{summary}");
+        }
+        assert!(!summary.contains(&token), "{summary}");
+        for (name, want) in [
+            ("ACME_NOT_SET", "ACME_NOT_SET"),
+            ("ACME_SHORT", "shorter"),
+            // The token itself, written into the file, does not get into the log.
+            (token.as_str(), "never the secret itself"),
+        ] {
+            let err = cfg(name).validate(Mode::Job, &env).unwrap_err().to_string();
+            assert!(err.contains("acme-wiki") && err.contains(want), "{err}");
+            assert!(!err.contains(&token) && !err.contains("abc"), "{err}");
+        }
     }
 
     #[test]

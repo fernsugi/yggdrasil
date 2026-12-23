@@ -1,14 +1,24 @@
-//! The sources of the config in a running yggd: signed webhooks, drop folders
-//! and WASM connectors.
+//! The sources of the config in a running yggd: signed webhooks, drop folders,
+//! MCP servers and WASM connectors.
 
 #[path = "../../ygg-connect/tests/common/guest.rs"]
 mod guest;
 
+use axum::extract::{Request, State};
+use axum::http::StatusCode;
+use axum::middleware::{Next, from_fn_with_state};
+use axum::response::{IntoResponse, Response};
 use guest::{GBatch, GEvent, Guest};
-use rmcp::ServiceExt;
-use rmcp::model::{CallToolRequestParams, ClientConfig};
+use rmcp::model::{
+    CallToolRequestParams, CallToolResponse, CallToolResult, ClientConfig, ErrorData,
+    ServerCapabilities, ServerConfig,
+};
+use rmcp::service::RequestContext;
 use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
+use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
+use rmcp::{RoleServer, ServerHandler, ServiceExt};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -20,6 +30,9 @@ use yggd::{Config, Job, Mode, WhenEmpty};
 
 /// The variable with the signing secret of the webhook source.
 const HOOK: &str = "ACME_TICKETS_SECRET";
+
+/// The variable with the token for the MCP server.
+const WIKI: &str = "ACME_WIKI_TOKEN";
 
 /// A deployment in a folder: the config, the packages and the drop folder.
 struct Site {
@@ -47,7 +60,27 @@ impl Site {
     }
 
     fn env(&self) -> impl Fn(&str) -> Option<String> + '_ {
-        |name| (name == HOOK).then(|| self.secret.clone())
+        |name| match name {
+            HOOK => Some(self.secret.clone()),
+            WIKI => Some(self.wiki_token()),
+            _ => None,
+        }
+    }
+
+    fn wiki_token(&self) -> String {
+        format!("wiki-{}", self.token)
+    }
+
+    /// The config with an MCP server as one more source.
+    fn config_with_wiki(&self, url: &str) -> Config {
+        let mut cfg = self.config();
+        let wiki = json!({
+            "source": "acme-wiki", "url": url, "token_env": WIKI, "tool": "list_pages",
+            "arguments": { "space": "platform" }, "items": "/pages", "team": "platform",
+            "fields": { "id": "/id", "time": "/updated_at", "content": "/text" },
+        });
+        cfg.connect.mcp = vec![serde_json::from_value(wiki).unwrap()];
+        cfg
     }
 
     fn config(&self) -> Config {
@@ -124,10 +157,60 @@ fn chat(id: &str, content: &str) -> Guest {
     })
 }
 
+/// An MCP server of a service. Its tool gives the pages of one space.
+#[derive(Clone)]
+struct Wiki;
+
+impl ServerHandler for Wiki {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        _: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        assert_eq!(request.name, "list_pages");
+        assert_eq!(request.arguments.unwrap()["space"], "platform");
+        let page = json!({
+            "id": "w-1", "updated_at": "2026-12-05T10:00:00Z",
+            "text": "We decided to store all backups in a second region.",
+        });
+        let pages = CallToolResult::structured(json!({ "pages": [page] }));
+        Ok(CallToolResponse::Complete(pages))
+    }
+}
+
+/// Let a request to the MCP server through when it has the token.
+async fn sign_in(State(token): State<String>, request: Request, next: Next) -> Response {
+    let sent = request.headers().get("authorization");
+    match sent.is_some_and(|v| *v == format!("Bearer {token}")) {
+        true => next.run(request).await,
+        false => StatusCode::UNAUTHORIZED.into_response(),
+    }
+}
+
+/// Start the MCP server. It answers only to its token. Gives its address.
+async fn wiki_server(token: String) -> String {
+    let service = StreamableHttpService::new(
+        || Ok(Wiki),
+        Arc::new(LocalSessionManager::default()),
+        StreamableHttpServerConfig::default(),
+    );
+    let app = axum::Router::new()
+        .route_service("/mcp", service)
+        .layer(from_fn_with_state(token, sign_in));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    url
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn every_kind_of_source_brings_a_card() {
     let site = Site::new();
-    let cfg = site.config();
+    let cfg = site.config_with_wiki(&wiki_server(site.wiki_token()).await);
     let entry = site
         .package(
             "acme-chat",
@@ -170,7 +253,7 @@ async fn every_kind_of_source_brings_a_card() {
 
     let store = running.engine.store.clone();
     let deadline = Instant::now() + Duration::from_secs(60);
-    while store.card_count().await.unwrap() < 3 {
+    while store.card_count().await.unwrap() < 4 {
         assert!(
             Instant::now() < deadline,
             "{} cards",
@@ -180,7 +263,7 @@ async fn every_kind_of_source_brings_a_card() {
     }
     assert!(!note.exists(), "the file is in done/");
 
-    // The admin sees the three sources.
+    // The admin sees the four sources.
     let transport = StreamableHttpClientTransportConfig::with_uri(running.mcp_url().to_string())
         .auth_header(site.token.clone());
     let client = ClientConfig::default()
@@ -193,6 +276,7 @@ async fn every_kind_of_source_brings_a_card() {
     for (row, kind) in [
         ("webhook/acme-tickets", "webhook"),
         ("folder/acme-notes", "folder"),
+        ("mcp/acme-wiki", "mcp"),
         ("acme-chat", "wasm"),
     ] {
         assert_eq!(rows[row]["type"], kind, "{rows}");
@@ -206,7 +290,7 @@ async fn every_kind_of_source_brings_a_card() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_job_looks_at_every_source_once() {
     let site = Site::new();
-    let cfg = site.config();
+    let cfg = site.config_with_wiki(&wiki_server(site.wiki_token()).await);
     let entry = site
         .package("acme-chat", &chat("m-1", "We decided to use one region."))
         .await;
@@ -228,10 +312,14 @@ async fn a_job_looks_at_every_source_once() {
             "folders": [{
                 "source": "acme-notes", "files": 1, "events": 1, "failed": 0, "error": null,
             }],
+            "mcp": [{
+                "source": "acme-wiki", "pages": 1, "events": 1, "skipped": 0,
+                "warning": null, "error": null,
+            }],
         })
     );
     let report: Value = yggd::run::job(&cfg, Job::Pipeline, &env).await.unwrap();
-    assert_eq!(report["events"], 2, "{report}");
+    assert_eq!(report["events"], 3, "{report}");
 }
 
 /// A server with a speech-to-text model that hears one sentence in every

@@ -18,6 +18,10 @@
 //! - [`folder`]: folders where files are dropped (JSON, YAML, e-mail, text).
 //! - [`standard`]: reads the standard event format for both.
 //!
+//! Services that have an MCP server need no connector either:
+//!
+//! - [`mcp`]: calls one tool of the server every few minutes.
+//!
 //! [`config`] has the one config type for all of this, and [`start`] runs it.
 //!
 //! The contract for connector authors is the WIT package in `wit/`.
@@ -28,6 +32,7 @@ pub mod fetch;
 pub mod folder;
 pub mod ingest;
 pub mod limits;
+pub mod mcp;
 pub mod package;
 pub mod receiver;
 pub mod record;
@@ -41,6 +46,7 @@ pub use config::{Connect, ConnectConfig, Running, start};
 pub use folder::{DropFolder, Folder, FolderReport};
 pub use ingest::{Ingest, People, Submitted};
 pub use limits::Limits;
+pub use mcp::{McpReader, McpReport, McpSource};
 pub use package::{KeyPair, Manifest, Verified};
 pub use receiver::{Receiver, WebhookSource};
 pub use record::SourceState;

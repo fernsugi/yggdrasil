@@ -131,7 +131,8 @@ pub enum JobArg {
     Redteam,
     /// Bring the store in line with the main branch.
     Sync,
-    /// One look at the sources: poll the connectors, read the drop folders.
+    /// One look at the sources: poll the connectors and MCP servers, read the
+    /// drop folders.
     Connect,
 }
 

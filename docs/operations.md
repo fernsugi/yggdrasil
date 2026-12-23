@@ -159,8 +159,8 @@ A common split:
 
 - two or more gateways with `workers.enabled: false`. They answer people and take
   signed webhooks.
-- one or two processes with workers. They also poll the connectors and read the
-  drop folders.
+- one or two processes with workers. They also poll the connectors, call the MCP
+  sources and read the drop folders.
 
 When a process is killed, its leases end after five minutes. Until then no
 other process merges. After a normal stop there is no wait.
@@ -173,7 +173,7 @@ yggd job review   --config config.yaml   # the merge bot
 yggd job upkeep   --config config.yaml   # tree, summaries, duplicates, cleanup
 yggd job redteam  --config config.yaml   # attack texts against the checks
 yggd job sync     --config config.yaml   # the store follows the main branch
-yggd job connect  --config config.yaml   # one look at the connectors and drop folders
+yggd job connect  --config config.yaml   # one look at the connectors, MCP sources and drop folders
 ```
 
 Each prints a report as JSON.

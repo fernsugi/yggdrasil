@@ -1,6 +1,6 @@
-//! What operators see about webhook sources and drop folders. The rows live
-//! in the same place as the state of the WASM connectors, and `health`
-//! shows them.
+//! What operators see about webhook sources, drop folders and MCP sources.
+//! The rows live in the same place as the state of the WASM connectors, and
+//! `health` shows them.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,30 +29,35 @@ const MAX_ERROR_BYTES: usize = 500;
 /// Trouble with the signature of a call. Anyone can cause it.
 pub(crate) const SIGNATURE: &str = "signature";
 
-/// Trouble with a whole folder.
-const FOLDER: &str = "folder";
+/// Items of an MCP source that were left out.
+const ITEMS: &str = "items";
 
-/// The state of a webhook source or a drop folder.
+/// The state of a webhook source, a drop folder or an MCP source.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SourceState {
-    /// `webhook` or `folder`.
+    /// `webhook`, `folder` or `mcp`.
     #[serde(rename = "type")]
     pub kind: String,
-    /// `ok`, or `error` when the last pass or file of a folder failed. A
-    /// refused webhook call does not change it: anyone can send one.
+    /// `ok`, or `error` when the last pass or file of a folder or the last
+    /// run of an MCP source failed. A refused webhook call does not change
+    /// it: anyone can send one.
     pub state: RunState,
-    /// The last time that events came in.
+    /// The last time that events came in. For an MCP source, the last run
+    /// that worked, also when nothing was new.
     pub last_success: Option<DateTime<Utc>>,
-    /// The last error since then.
+    /// The last error since then, or why items were skipped.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
-    /// What the last error is about, for example `file`, `folder`,
-    /// `events` or `signature`.
+    /// What the last error is about, for example `file`, `folder`, `mcp`,
+    /// `items`, `events` or `signature`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_error_in: Option<String>,
     /// Events submitted so far.
     pub events: u64,
+    /// Items with missing or bad fields so far. Only an MCP source skips
+    /// them: a webhook and a folder refuse the whole request or file.
+    pub skipped: u64,
 }
 
 impl SourceState {
@@ -71,7 +76,7 @@ pub(crate) struct Recorder {
     changing: tokio::sync::Mutex<()>,
     /// The last text and its time in the audit log, for each kind of trouble.
     noted: Mutex<BTreeMap<&'static str, (String, DateTime<Utc>)>>,
-    /// The row can say that the folder is broken: from this process, or from
+    /// The row can say that the source is broken: from this process, or from
     /// the one before.
     maybe_broken: AtomicBool,
 }
@@ -129,11 +134,32 @@ impl Recorder {
         .await;
     }
 
+    /// Events came in, but the run did not get to its end.
+    pub(crate) async fn count(&self, events: usize) {
+        if events > 0 {
+            self.change(|s| s.events += events as u64).await;
+        }
+    }
+
+    /// The source works, but some of its items were left out.
+    pub(crate) async fn skipped(&self, items: usize, why: &Error) {
+        let text = cut(&why.to_string(), MAX_ERROR_BYTES);
+        if self.due(ITEMS, &text) {
+            self.note(ITEMS, &text, why).await;
+        }
+        self.change(|s| {
+            s.skipped += items as u64;
+            s.last_error = Some(text);
+            s.last_error_in = Some(ITEMS.into());
+        })
+        .await;
+    }
+
     /// The folder works. This ends an earlier [`Recorder::broken`].
     pub(crate) async fn works(&self) {
         if self.maybe_broken.swap(false, Ordering::Relaxed) {
             self.change(|s| {
-                if s.last_error_in.as_deref() == Some(FOLDER) {
+                if s.last_error_in.as_deref() == Some(self.kind) {
                     s.good();
                 }
             })
@@ -141,14 +167,14 @@ impl Recorder {
         }
     }
 
-    /// The folder does not work now.
+    /// The whole folder or the MCP source does not work now.
     pub(crate) async fn broken(&self, e: &Error) {
         self.maybe_broken.store(true, Ordering::Relaxed);
         let text = cut(&e.to_string(), MAX_ERROR_BYTES);
-        if self.due(FOLDER, &text) {
-            self.note(FOLDER, &text, e).await;
+        if self.due(self.kind, &text) {
+            self.note(self.kind, &text, e).await;
         }
-        self.failed(FOLDER, text).await;
+        self.failed(self.kind, text).await;
     }
 
     /// A call was refused or the store did not work. The source stays `ok`.
