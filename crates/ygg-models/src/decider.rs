@@ -158,15 +158,21 @@ impl Decider for LlmDecider {
             .iter()
             .map(|q| json!({ "id": q.id, "options": q.options }))
             .collect();
-        let user = format!(
-            "Questions (JSON):\n{}\n\nThe options:\n{}\n\nThe state:\n{}",
+        // The same questions come with many states: the filters for every
+        // event, and the top of the tree for every event and every search.
+        let shared = format!(
+            "Questions (JSON):\n{}\n\nThe options:\n{}\n\n",
             serde_json::to_string_pretty(&qs).unwrap_or_default(),
             data_block("options", &json!(options)),
+        );
+        let state = format!(
+            "The state:\n{}",
             data_block("state", &json!({ "text": state }))
         );
         let request = ChatRequest {
             system: format!("{DECIDER_SYSTEM}\n\n{DATA_RULE}"),
-            messages: vec![ChatMessage::user(user)],
+            shared,
+            messages: vec![ChatMessage::user(state)],
             schema_name: "decide".into(),
             schema: decide_schema(),
         };

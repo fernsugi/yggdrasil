@@ -53,8 +53,12 @@ impl OpenAiChat {
             ));
         }
         let mut messages = vec![json!({ "role": "system", "content": system })];
+        // These servers keep the start of a prompt by themselves.
+        let mut shared = request.shared.as_str();
         for m in &request.messages {
-            messages.push(json!({ "role": m.role.as_str(), "content": m.content }));
+            let content = format!("{shared}{}", m.content);
+            messages.push(json!({ "role": m.role.as_str(), "content": content }));
+            shared = "";
         }
         let mut body = json!({ "model": self.config.model, "messages": messages });
         match self.config.json_mode {
@@ -111,6 +115,8 @@ impl ChatModel for OpenAiChat {
         .await?;
         let (input, output) = usage_of(&answer);
         self.meter.record(input, output);
+        let cached = &answer["usage"]["prompt_tokens_details"]["cached_tokens"];
+        self.meter.record_cached(cached.as_u64().unwrap_or(0));
 
         let choice = &answer["choices"][0];
         let message = &choice["message"];

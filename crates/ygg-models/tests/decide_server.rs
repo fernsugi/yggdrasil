@@ -155,6 +155,7 @@ async fn http_decider_works_with_the_python_reference_server() {
                 calls: n as u64 + 1,
                 // The demo backend has no model and counts no tokens.
                 input_tokens: 0,
+                cached_tokens: 0,
                 output_tokens: 0
             }
         );

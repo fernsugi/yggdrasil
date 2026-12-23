@@ -10,6 +10,10 @@
 //!   `output_config.format` with a JSON schema.
 //! * The server-side refusal fallback (`fallbacks: "default"` with its beta
 //!   header) for the models that support it, unless it is turned off.
+//! * One `cache_control` mark at the end of the part that many requests have
+//!   in common. The API keeps that part for 5 minutes, and a second request
+//!   pays much less for it. A part that is too short is not kept, and costs
+//!   nothing extra.
 
 use crate::chat::{ChatModel, ChatRequest, Secret, UsageMeter, head, http_client, post_json};
 use crate::config::{AnthropicConfig, Fallbacks};
@@ -50,11 +54,22 @@ impl AnthropicChat {
 
     /// The JSON body of a request.
     pub fn body(&self, request: &ChatRequest) -> Value {
-        let messages: Vec<Value> = request
+        let mut messages: Vec<Value> = request
             .messages
             .iter()
             .map(|m| json!({ "role": m.role.as_str(), "content": m.content }))
             .collect();
+        let mark = json!({ "type": "ephemeral" });
+        let mut system = json!({ "type": "text", "text": request.system });
+        match messages.first_mut() {
+            Some(first) if !request.shared.is_empty() => {
+                first["content"] = json!([
+                    { "type": "text", "text": request.shared, "cache_control": mark },
+                    { "type": "text", "text": first["content"] },
+                ]);
+            }
+            _ => system["cache_control"] = mark,
+        }
         let mut output_config = json!({
             "format": { "type": "json_schema", "schema": request.schema }
         });
@@ -64,7 +79,7 @@ impl AnthropicChat {
         let mut body = json!({
             "model": self.config.model,
             "max_tokens": self.config.max_tokens,
-            "system": request.system,
+            "system": [system],
             "messages": messages,
             "output_config": output_config,
         });
@@ -92,11 +107,12 @@ impl AnthropicChat {
             }
         })
         .await?;
-        let usage = &answer["usage"];
-        self.meter.record(
-            usage["input_tokens"].as_u64().unwrap_or(0),
-            usage["output_tokens"].as_u64().unwrap_or(0),
-        );
+        let usage = |field: &str| answer["usage"][field].as_u64().unwrap_or(0);
+        let cached = usage("cache_read_input_tokens");
+        // `input_tokens` has only the tokens that are not in the cache.
+        let input = usage("input_tokens") + usage("cache_creation_input_tokens") + cached;
+        self.meter.record(input, usage("output_tokens"));
+        self.meter.record_cached(cached);
         Ok(answer)
     }
 }

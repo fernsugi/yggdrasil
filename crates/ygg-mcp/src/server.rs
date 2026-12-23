@@ -334,7 +334,7 @@ fn tool_defs() -> Vec<ToolDef> {
             "health",
             Scope::Admin,
             true,
-            "The state of the system: queue, pull requests, holds, switches, model use and cost, setup warnings, recent errors.",
+            "The state of the system: queue, pull requests, holds, switches, model calls and tokens, setup warnings, recent errors.",
             object(json!({}), &[]),
         ),
         def(

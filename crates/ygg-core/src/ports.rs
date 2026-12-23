@@ -59,8 +59,11 @@ impl Clock for ManualClock {
 pub struct Usage {
     /// Number of calls.
     pub calls: u64,
-    /// Input tokens.
+    /// Input tokens, with the cached ones.
     pub input_tokens: u64,
+    /// Input tokens that the server had in its prompt cache. They cost less.
+    #[serde(default)]
+    pub cached_tokens: u64,
     /// Output tokens.
     pub output_tokens: u64,
 }

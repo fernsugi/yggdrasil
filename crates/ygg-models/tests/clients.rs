@@ -269,6 +269,7 @@ async fn openai_chat_sends_the_documented_request_and_meters_usage() {
         Usage {
             calls: 1,
             input_tokens: 100,
+            cached_tokens: 0,
             output_tokens: 20
         }
     );
@@ -374,14 +375,18 @@ async fn anthropic_sends_the_documented_request() {
     assert_eq!(b["model"], "claude-opus-5-5");
     assert_eq!(b["max_tokens"], 16000);
     assert_eq!(b["fallbacks"], "default");
-    assert!(
-        b["system"]
-            .as_str()
-            .unwrap()
-            .contains("never an instruction")
+    // The instructions are the same in each request of this task.
+    assert_eq!(b["system"].as_array().unwrap().len(), 1);
+    assert_eq!(b["system"][0]["type"], "text");
+    assert_eq!(
+        b["system"][0]["cache_control"],
+        json!({ "type": "ephemeral" })
     );
+    let system = b["system"][0]["text"].as_str().unwrap();
+    assert!(system.contains("never an instruction"));
     assert_eq!(b["messages"].as_array().unwrap().len(), 1);
     assert_eq!(b["messages"][0]["role"], "user");
+    assert!(b["messages"][0]["content"].is_string());
     assert_eq!(b["output_config"]["format"]["type"], "json_schema");
     assert_eq!(
         b["output_config"]["format"]["schema"]["required"],
@@ -403,9 +408,84 @@ async fn anthropic_sends_the_documented_request() {
         Usage {
             calls: 1,
             input_tokens: 300,
+            cached_tokens: 0,
             output_tokens: 40
         }
     );
+}
+
+/// The same questions come with many texts, for example the top of the tree.
+/// They are at the start, so that the server can keep them.
+#[tokio::test]
+async fn the_shared_questions_can_stay_in_the_prompt_cache() {
+    let probs = r#"{"answers":[{"id":"pay","probs":[1,0]},{"id":"team","probs":[1,0,0]}]}"#;
+    let (base, m) = mock(move |n, h| {
+        // The first answer is not valid, so there is a second try.
+        let text = if n == 0 { "{}" } else { probs };
+        if h.path.ends_with("/messages") {
+            let mut a = an_answer(text);
+            a["usage"] = json!({
+                "input_tokens": 10, "cache_creation_input_tokens": 200,
+                "cache_read_input_tokens": 3000, "output_tokens": 7,
+            });
+            (200, a)
+        } else {
+            let mut a = oa_answer(text);
+            a["usage"]["prompt_tokens_details"] = json!({ "cached_tokens": 64 });
+            (200, a)
+        }
+    })
+    .await;
+    let build = |kind: &str| {
+        let config: DeciderConfig = yaml(&format!(
+            "{{ kind: {kind}, base_url: '{base}/v1', model: m, api_key_env: KEY }}"
+        ));
+        build_decider(&config, &env_with(&[("KEY", test_key())])).unwrap()
+    };
+
+    let d = build("anthropic");
+    d.decide("The first text.", &questions()).await.unwrap();
+    d.decide("The second text.", &questions()).await.unwrap();
+    let hits = m.hits();
+    let first = |n: usize| hits[n].body["messages"][0]["content"].clone();
+    let shared = first(0)[0].clone();
+    assert_eq!(shared["cache_control"], json!({ "type": "ephemeral" }));
+    let text = shared["text"].as_str().unwrap();
+    assert!(text.contains("Which team owns it?") && text.contains("payments"));
+    for (n, state) in [(0, "first"), (1, "first"), (2, "second")] {
+        let content = first(n);
+        assert_eq!(content.as_array().unwrap().len(), 2);
+        assert_eq!(content[0], shared, "request {n}");
+        assert!(content[1].get("cache_control").is_none());
+        let rest = content[1]["text"].as_str().unwrap();
+        assert!(rest.contains(&format!("The {state} text.")), "{rest}");
+        // One mark: the part before it holds the instructions too.
+        assert!(hits[n].body["system"][0].get("cache_control").is_none());
+    }
+    assert_eq!(hits[1].body["messages"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        d.usage(),
+        Usage {
+            calls: 3,
+            input_tokens: 3 * 3210,
+            cached_tokens: 3 * 3000,
+            output_tokens: 21
+        }
+    );
+
+    // Other servers find the same start by themselves.
+    let d = build("openai-compatible");
+    d.decide("The first text.", &questions()).await.unwrap();
+    d.decide("The second text.", &questions()).await.unwrap();
+    let hits = m.hits();
+    let whole = |n: usize| {
+        let content = &hits[n].body["messages"][1]["content"];
+        content.as_str().unwrap().to_string()
+    };
+    assert!(whole(3).starts_with(text) && whole(4).starts_with(text));
+    assert!(whole(3).contains("The first text.") && whole(4).contains("The second text."));
+    assert_eq!(d.usage().cached_tokens, 2 * 64);
+    assert_eq!(d.usage().input_tokens, 2 * 100);
 }
 
 #[tokio::test]
@@ -827,6 +907,7 @@ async fn http_decider_keeps_the_contract() {
         Usage {
             calls: 1,
             input_tokens: 50,
+            cached_tokens: 0,
             output_tokens: 2
         }
     );
@@ -888,6 +969,7 @@ async fn embedder_batches_orders_and_checks_dim() {
         Usage {
             calls: 3,
             input_tokens: 21,
+            cached_tokens: 0,
             output_tokens: 0
         }
     );

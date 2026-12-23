@@ -61,6 +61,10 @@ impl ChatMessage {
 pub struct ChatRequest {
     /// The system prompt.
     pub system: String,
+    /// The start of the first message, when many requests have the same one.
+    /// Then a server can keep it in its prompt cache. Empty when there is
+    /// no such part.
+    pub shared: String,
     /// The messages. The last one is always from the user.
     pub messages: Vec<ChatMessage>,
     /// A short name for the answer schema (letters, digits, `_` and `-`).
@@ -73,7 +77,10 @@ pub struct ChatRequest {
 impl ChatRequest {
     /// The texts that no error may show: everything after the system prompt.
     pub(crate) fn texts(&self) -> Vec<&str> {
-        self.messages.iter().map(|m| m.content.as_str()).collect()
+        let messages = self.messages.iter().map(|m| m.content.as_str());
+        std::iter::once(self.shared.as_str())
+            .chain(messages)
+            .collect()
     }
 }
 
@@ -232,6 +239,7 @@ fn repeats(message: &str, texts: &[&str]) -> bool {
 pub struct UsageMeter {
     calls: AtomicU64,
     input_tokens: AtomicU64,
+    cached_tokens: AtomicU64,
     output_tokens: AtomicU64,
 }
 
@@ -243,11 +251,16 @@ impl UsageMeter {
         self.output_tokens
             .fetch_add(output_tokens, Ordering::Relaxed);
     }
+    /// Record how many of the input tokens came from the prompt cache.
+    pub fn record_cached(&self, tokens: u64) {
+        self.cached_tokens.fetch_add(tokens, Ordering::Relaxed);
+    }
     /// The counts so far.
     pub fn get(&self) -> Usage {
         Usage {
             calls: self.calls.load(Ordering::Relaxed),
             input_tokens: self.input_tokens.load(Ordering::Relaxed),
+            cached_tokens: self.cached_tokens.load(Ordering::Relaxed),
             output_tokens: self.output_tokens.load(Ordering::Relaxed),
         }
     }
@@ -400,12 +413,14 @@ mod tests {
     fn meter_counts_and_secret_hides() {
         let m = UsageMeter::default();
         m.record(10, 3);
+        m.record_cached(4);
         m.record(5, 1);
         assert_eq!(
             m.get(),
             Usage {
                 calls: 2,
                 input_tokens: 15,
+                cached_tokens: 4,
                 output_tokens: 4
             }
         );

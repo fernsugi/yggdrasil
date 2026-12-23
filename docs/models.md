@@ -214,7 +214,12 @@ model of that slot: do not give real confidential texts to a hosted model.
 
 ## Cost and speed
 
-- `health` and the address `/metrics` show the calls and tokens of each model.
+- `health` and the address `/metrics` show the calls and tokens of each model
+  since the start of the process. Multiply them with the prices of your provider.
+- Each question to a decision model starts with the part that is always the same:
+  the filters, or the branches of the tree. A server with a prompt cache reads that
+  part once and then takes it from the cache. The Anthropic client marks it. Other
+  servers find it by themselves. `cached_tokens` says how much came from the cache.
 - `batch.parallel` in `config/settings.yaml` says how many texts go to the models
   at the same time (default 8). Lower it for a small server or a low rate limit.
 - The search waits 3 seconds for a model, then it answers without it

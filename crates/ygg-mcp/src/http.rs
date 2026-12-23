@@ -234,6 +234,10 @@ async fn metrics(
                         u.input_tokens as f64,
                     ),
                     (
+                        format!("{{slot=\"{}\",kind=\"cached_input\"}}", label(s)),
+                        u.cached_tokens as f64,
+                    ),
+                    (
                         format!("{{slot=\"{}\",kind=\"output\"}}", label(s)),
                         u.output_tokens as f64,
                     ),

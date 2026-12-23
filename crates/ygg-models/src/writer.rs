@@ -241,6 +241,7 @@ impl LlmWriter {
     ) -> Result<T> {
         let request = ChatRequest {
             system: format!("{BASE_SYSTEM}\n\n{DATA_RULE}\n\n{task}"),
+            shared: String::new(),
             messages: vec![ChatMessage::user(user)],
             schema_name: task_name.to_string(),
             schema,

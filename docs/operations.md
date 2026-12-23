@@ -193,7 +193,7 @@ the newest errors. Let an agent ask it once a day.
 | `ygg_holds` | it grows: owners do not answer |
 | `ygg_stopped{switch}` | it is there: somebody pulled the emergency stop |
 | `ygg_setup_warnings` | it is more than 0: ask `health` |
-| `ygg_model_calls{slot}`, `ygg_model_tokens{slot,kind}` | cost |
+| `ygg_model_calls{slot}`, `ygg_model_tokens{slot,kind}` | cost. The kinds are `input`, `cached_input` (a part of `input`) and `output` |
 | `ygg_cards`, `ygg_nodes` | size |
 
 Model numbers count from the start of the process, and each process counts its

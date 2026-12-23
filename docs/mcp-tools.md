@@ -245,7 +245,7 @@ Read the audit log, newest first.
 
 ### `health`
 
-The state of the system: queue, pull requests, holds, switches, model use and cost, setup warnings, recent errors.
+The state of the system: queue, pull requests, holds, switches, model calls and tokens, setup warnings, recent errors.
 
 No arguments.
 
