@@ -114,6 +114,9 @@ pub struct Engine {
     pub clock: Arc<dyn Clock>,
     /// Name of this process, for leases.
     pub instance: String,
+    /// What the models cost, when the operator says it.
+    pub prices: crate::cost::Prices,
+    pub(crate) meter: tokio::sync::Mutex<crate::cost::Meter>,
     loaded: RwLock<Arc<Loaded>>,
     /// When an event last went through the pipeline of this process, in
     /// milliseconds since 1970. 0: not yet.
@@ -220,6 +223,8 @@ impl Engine {
             notifier,
             clock,
             instance: format!("ygg-{}", uuid::Uuid::new_v4().simple()),
+            prices: Default::default(),
+            meter: Default::default(),
             loaded: RwLock::new(Arc::new(Loaded {
                 policy,
                 scanner,

@@ -471,16 +471,10 @@ pub async fn build(cfg: &Config, env: Env<'_>, clock: Arc<dyn Clock>) -> Result<
             )?)
         }
     };
-    let engine = Arc::new(Engine::new(
-        store,
-        queue,
-        forge,
-        models,
-        notifier.notifier(),
-        clock,
-    ));
+    let mut engine = Engine::new(store, queue, forge, models, notifier.notifier(), clock);
+    engine.prices = cfg.models.prices.clone().unwrap_or_default();
     Ok(Slots {
-        engine,
+        engine: Arc::new(engine),
         memory,
         postgres: database,
         nats: remote_queue,

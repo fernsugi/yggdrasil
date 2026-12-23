@@ -7,6 +7,7 @@ pub mod admin;
 mod again;
 mod ask;
 mod asked;
+mod cost;
 mod describe;
 pub mod engine;
 pub mod find;
@@ -21,6 +22,7 @@ pub mod walk;
 
 pub use actor::{Actor, Scope};
 pub use admin::{Health, PUBLIC_REPOSITORY, ReviewQueue};
+pub use cost::{Cost, DayCost, KEEP_DAYS, ModelCost, Price, Prices};
 pub use engine::{CONNECTOR_STATE, Engine, Models, Reviewer, default_seed};
 pub use find::{Browse, FindOptions, FindResult, Found};
 pub use people::check_person;

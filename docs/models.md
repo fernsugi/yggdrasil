@@ -214,8 +214,26 @@ model of that slot: do not give real confidential texts to a hosted model.
 
 ## Cost and speed
 
-- `health` and the address `/metrics` show the calls and tokens of each model
-  since the start of the process. Multiply them with the prices of your provider.
+- The tool `cost` (permission `admin`) says what the models used on each day, for
+  all processes together. It shows money when the config has your prices:
+
+  ```yaml
+  models:
+    prices:
+      currency: EUR
+      per_million:            # tokens
+        example-writer: { input: 4, cached_input: 0.4, output: 20 }
+        example-embedder: { input: 0.02 }
+  ```
+
+  Use the names of the fields `model`. Without `cached_input`, tokens from the
+  prompt cache cost the same as other input. When your provider takes more for
+  writing to its cache, the real price is a little higher. Keep the price of a model
+  that you do not use any more: its old days need it. Days are in UTC, and 400 days
+  stay in the store. Each process writes its numbers once a minute and when it
+  stops.
+- `health` and the address `/metrics` show the calls and tokens of one process
+  since its start.
 - Each question to a decision model starts with the part that is always the same:
   the filters, or the branches of the tree. A server with a prompt cache reads that
   part once and then takes it from the cache. The Anthropic client marks it. Other

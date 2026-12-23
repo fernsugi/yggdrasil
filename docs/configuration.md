@@ -108,6 +108,9 @@ Each slot has a `kind` and its own fields: [models.md](models.md).
 | `auditor` | none. Then nobody checks a sample of the merges again. |
 | `transcriber` | none. Then recordings in drop folders are not read. |
 
+`prices` is no slot: it says what the models cost, for the tool `cost`. See
+[Cost and speed](models.md#cost-and-speed).
+
 ## `auth`
 
 | Field | Default | Meaning |

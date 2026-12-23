@@ -183,6 +183,7 @@ fn table() -> Vec<(&'static str, Vec<Scope>, Value)> {
             json!({ "actor": "ops", "action": "admin.", "target": "77", "since": "2026-01-01T00:00:00Z", "limit": 5 }),
         ),
         ("health", vec![Admin], json!({})),
+        ("cost", vec![Admin], json!({ "days": 7 })),
         (
             "map_identity",
             vec![Admin],

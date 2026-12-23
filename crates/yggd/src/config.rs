@@ -219,6 +219,9 @@ pub struct ModelsConfig {
     /// are not read.
     #[serde(default)]
     pub transcriber: Option<TranscriberConfig>,
+    /// What the models cost. Only for the tool `cost`.
+    #[serde(default)]
+    pub prices: Option<ygg_engine::Prices>,
 }
 
 fn baseline_decider() -> DeciderConfig {
@@ -256,6 +259,7 @@ impl Default for ModelsConfig {
             reviewers: default_reviewers(),
             auditor: None,
             transcriber: None,
+            prices: None,
         }
     }
 }
@@ -627,6 +631,9 @@ impl Config {
             .map_err(|e| in_field("models.confidential", e))?;
         if let Some(transcriber) = &self.models.transcriber {
             check_transcriber(transcriber).map_err(|e| in_field("models.transcriber", e))?;
+        }
+        if let Some(prices) = &self.models.prices {
+            prices.check().map_err(|e| in_field("models.prices", e))?;
         }
         for (field, name) in self.secret_envs() {
             resolve_secret(env, &field, &name)?;
@@ -2019,6 +2026,10 @@ mod tests {
             (
                 "transcriber: { kind: openai-compatible, base_url: 'http://m.internal/v1', model: '', self_hosted: true }",
                 "models.transcriber: transcriber: model is empty",
+            ),
+            (
+                "prices: { currency: EUR, per_million: { m: { input: -1 } } }",
+                "models.prices: per_million.m: a price",
             ),
         ] {
             let err = serve_error(&format!("models: {{ {slot} }}"));

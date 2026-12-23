@@ -426,10 +426,13 @@ async fn finish(mut workers: JoinSet<()>, slots: &Slots, times: StopTimes) -> Re
     // A database that is away must not hold the process up. It gets half of
     // the time that is left, so that the notices have some too.
     let half = times.notices.saturating_duration_since(Instant::now()) / 2;
-    if tokio::time::timeout(half, slots.engine.release_leases())
-        .await
-        .is_err()
-    {
+    let last = async {
+        if let Err(e) = slots.engine.record_usage().await {
+            tracing::warn!(error = %e, "cannot write down what the models used");
+        }
+        slots.engine.release_leases().await
+    };
+    if tokio::time::timeout(half, last).await.is_err() {
         tracing::warn!(
             "the store does not answer; the leases of this process run out by themselves"
         );

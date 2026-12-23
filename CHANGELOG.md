@@ -19,7 +19,7 @@ is missing.
   confidential text always runs inside your organization.
 - **Duplicates and conflicts.** Four checks against repeated cards. Cards that
   contradict each other are marked and explained.
-- **28 MCP tools** over HTTP and standard input and output: find, read, log,
+- **29 MCP tools** over HTTP and standard input and output: find, read, log,
   update, review and administration. Sign-in with tokens or OpenID Connect.
 - **"Off the record", deletion, quarantine and an emergency stop.**
 - **Upkeep:** splits and merges branches of the tree, writes summaries, finds
@@ -29,7 +29,8 @@ is missing.
   repository, Gitea, Forgejo, GitHub.
 - **Models:** OpenAI-compatible servers, Anthropic, a small HTTP contract for your
   own classifiers, and stand-ins without a model for a trial. Speech to text with a
-  self-hosted Whisper server. Requests are built for prompt caches.
+  self-hosted Whisper server. Requests are built for prompt caches. The tool `cost`
+  shows tokens and money for each day and model.
 - **Sources:** signed WASM connectors in a sandbox, signed webhooks, drop folders.
   Example connectors in Rust and Python. `yggd serve` runs them from the section
   `connect` of its config. The allowlist knows your publishers and refuses names

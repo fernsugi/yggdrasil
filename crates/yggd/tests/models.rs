@@ -165,6 +165,7 @@ models:
     main: {{ vendor: a, writer: {main} }}
     judge: {{ vendor: b, writer: {judge} }}
     judge-2: {{ vendor: c, writer: {judge2} }}
+  prices: {{ currency: EUR, per_million: {{ mock-writer: {{ input: 1000000, output: 2000000 }} }} }}
 workers: {{ pipeline_seconds: 1, review_seconds: 1, upkeep_seconds: 0, redteam_seconds: 0, shutdown_seconds: 20 }}
 ",
         writer = chat("mock-writer"),
@@ -296,6 +297,34 @@ async fn model_servers_turn_events_into_cards() {
             "{slot}: {health}"
         );
     }
+    let calls = health["usage"]["writer:openai-compatible/mock-writer"]["calls"].clone();
+    client.cancel().await.unwrap();
+    running.shutdown().await.unwrap();
+
+    // The next process knows what the last one used. A call of the mock is 7
+    // tokens in and 3 out.
+    let running = start(&config(dir.path(), &api, &decider)).await;
+    let client = connect(&running).await;
+    let health = call(&client, "health", json!({})).await;
+    let counted = |v: &Value| v["calls"].as_u64().unwrap();
+    assert!(
+        health["usage"]
+            .as_object()
+            .unwrap()
+            .values()
+            .all(|u| counted(u) == 0)
+    );
+    let cost = call(&client, "cost", json!({})).await;
+    let models = cost["models"].as_array().unwrap();
+    let writer = models.iter().find(|m| m["slot"] == "writer").unwrap();
+    assert_eq!(writer["calls"], calls, "{cost}");
+    assert_eq!(writer["cost"], json!(counted(writer) as f64 * 13.0));
+    assert_eq!(
+        (&cost["total"], &cost["currency"]),
+        (&writer["cost"], &json!("EUR"))
+    );
+    let note = cost["notes"][0].as_str().unwrap();
+    assert!(note.contains("openai-compatible/mock-embedder"), "{note}");
     client.cancel().await.unwrap();
     running.shutdown().await.unwrap();
 }

@@ -36,6 +36,9 @@ const RECHECK: Duration = Duration::from_secs(60);
 /// How often a process without a merge bot interval looks for a merge.
 const REFRESH: Duration = Duration::from_secs(30);
 
+/// How often a process writes down what its models used.
+const USAGE: Duration = Duration::from_secs(60);
+
 /// The longest wait after a failed run of a job with a long interval.
 const RETRY: Duration = Duration::from_secs(15 * 60);
 
@@ -313,7 +316,8 @@ struct Plan {
 
 /// Start the workers. They stop when `cancel` fires; wait for the returned
 /// set to let them finish their current pass. With `workers.enabled: false`
-/// only the flush of the memory store and the refresh of the tree run.
+/// only the flush of the memory store, the refresh of the tree and the count of
+/// the model use run.
 pub fn spawn(slots: &Slots, cfg: &WorkersConfig, cancel: &CancellationToken) -> JoinSet<()> {
     let mut set = JoinSet::new();
     let engine = slots.engine.clone();
@@ -341,6 +345,13 @@ pub fn spawn(slots: &Slots, cfg: &WorkersConfig, cancel: &CancellationToken) -> 
         });
         set.spawn(every_interval(every, cancel.clone(), pass));
     }
+    // The search uses models too.
+    let e = engine.clone();
+    let pass = watched(&watch, "usage", move || {
+        let e = e.clone();
+        async move { e.record_usage().await }
+    });
+    set.spawn(every_interval(USAGE, cancel.clone(), pass));
     if !cfg.enabled {
         tracing::info!("workers are turned off: gateway only");
         return set;

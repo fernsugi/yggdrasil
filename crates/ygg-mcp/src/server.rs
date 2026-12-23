@@ -19,7 +19,7 @@ use ygg_core::ids::{CardId, NodeId};
 use ygg_core::ports::AuditQuery;
 use ygg_core::tree::NodeMeta;
 use ygg_core::{Error, Result};
-use ygg_engine::{Actor, Engine, FindOptions, Scope, check_person};
+use ygg_engine::{Actor, Engine, FindOptions, KEEP_DAYS, Scope, check_person};
 
 const INSTRUCTIONS: &str = "Yggdrasil is the memory of this organization: its work decisions and why they were made. \
 Call `find` before you change something that looks odd: there may be a decision behind it. \
@@ -353,6 +353,18 @@ fn tool_defs() -> Vec<ToolDef> {
             true,
             "The state of the system: queue, pull requests, holds, switches, model calls and tokens, setup warnings, recent errors.",
             object(json!({}), &[]),
+        ),
+        def(
+            "cost",
+            Scope::Admin,
+            true,
+            "What the models cost: calls and tokens for each model and day. Also money, when the config of the server has the prices.",
+            object(
+                json!({
+                    "days": { "type": "integer", "minimum": 1, "maximum": KEEP_DAYS, "description": "Days to look back, with today (default 30)" }
+                }),
+                &[],
+            ),
         ),
         def(
             "map_identity",
@@ -834,6 +846,17 @@ impl YggServer {
             }
             // It repeats error texts of other systems.
             "health" => data(serde_json::to_value(e.health(actor).await?)?),
+            "cost" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct A {
+                    days: Option<u32>,
+                }
+                let x: A = args(a)?;
+                plain(serde_json::to_value(
+                    e.cost(actor, x.days.unwrap_or(30)).await?,
+                )?)
+            }
             "map_identity" => {
                 #[derive(Deserialize)]
                 #[serde(deny_unknown_fields)]

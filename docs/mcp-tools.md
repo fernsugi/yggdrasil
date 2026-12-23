@@ -251,6 +251,14 @@ The state of the system: queue, pull requests, holds, switches, model calls and 
 
 No arguments.
 
+### `cost`
+
+What the models cost: calls and tokens for each model and day. Also money, when the config of the server has the prices.
+
+| Argument | Type | Meaning |
+|---|---|---|
+| `days` | integer, 1 to 400 | Days to look back, with today (default 30) |
+
 ### `map_identity`
 
 Record that an account in a source system belongs to a person id.

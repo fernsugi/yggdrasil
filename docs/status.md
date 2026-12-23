@@ -10,7 +10,7 @@ What is built, how it is tested, and what is missing. The
 | Part | Tested with |
 |---|---|
 | Engine: filters, extraction, four duplicate checks, conflicts, placement, merge bot with levels, votes, audit samples, quarantine, trust, "off the record", deletion, upkeep of the tree, red team | several hundred tests, with slots that fail on purpose and processes that stop in the middle |
-| MCP gateway: 28 tools, tokens, OpenID Connect, limits, audit, metrics | an MCP client in Rust, the official Python client by hand |
+| MCP gateway: 29 tools, tokens, OpenID Connect, limits, audit, metrics | an MCP client in Rust, the official Python client by hand |
 | Content store: memory, PostgreSQL with pgvector, PGroonga or pg_trgm | real server (PostgreSQL 16 and 17) |
 | Queue: file, NATS JetStream | real server |
 | Forge: local Git, Gitea, Forgejo | real server |
@@ -73,7 +73,6 @@ Everything that the design wants and the code does not do.
 |---|---|
 | Batch API of the model providers | Every call is a single call. The shared start of a request can come from the prompt cache. |
 | Jev as the decision model | No adapter. Put a small bridge with the [`http-decide`](models.md) contract before it. |
-| Cost | `health` counts calls and tokens of one process since its start, not money. |
 | Audit samples as training data | Write the cases by hand. |
 
 **Tree**
