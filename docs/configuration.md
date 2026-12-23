@@ -106,6 +106,7 @@ Each slot has a `kind` and its own fields: [models.md](models.md).
 | `decider`, `confidential`, `writer`, `embedder` | `{ kind: baseline }`, a stand-in that compares words |
 | `reviewers` | `main`, `judge` and `judge-2`, all `baseline`. The names are the ones in `config/levels.yaml`. |
 | `auditor` | none. Then nobody checks a sample of the merges again. |
+| `transcriber` | none. Then recordings in drop folders are not read. |
 
 ## `auth`
 

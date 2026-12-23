@@ -15,8 +15,8 @@ use ygg_connect::ConnectConfig;
 use ygg_core::{Error, Result};
 use ygg_forge::{GitHubConfig, GitHubForge, GiteaConfig, GiteaForge};
 use ygg_mcp::{Auth, AuthConfig};
-use ygg_models::config::check_confidential;
-pub use ygg_models::config::{DeciderConfig, EmbedderConfig, WriterConfig};
+pub use ygg_models::config::{DeciderConfig, EmbedderConfig, TranscriberConfig, WriterConfig};
+use ygg_models::config::{check_confidential, check_transcriber};
 use ygg_queue::NatsConfig;
 use ygg_store::PgConfig;
 
@@ -213,6 +213,12 @@ pub struct ModelsConfig {
     /// The independent auditor. None turns the sample check off.
     #[serde(default)]
     pub auditor: Option<ReviewerConfig>,
+    /// Speech to text, for the recordings in drop folders. It hears raw
+    /// speech, so it must be self-hosted
+    /// ([`ygg_models::config::check_transcriber`]). Without it, recordings
+    /// are not read.
+    #[serde(default)]
+    pub transcriber: Option<TranscriberConfig>,
 }
 
 fn baseline_decider() -> DeciderConfig {
@@ -249,6 +255,7 @@ impl Default for ModelsConfig {
             embedder: baseline_embedder(),
             reviewers: default_reviewers(),
             auditor: None,
+            transcriber: None,
         }
     }
 }
@@ -286,6 +293,9 @@ impl ModelsConfig {
         }
         if let Some(r) = &self.auditor {
             slots.push(("auditor.writer".to_string(), writer(&r.writer)));
+        }
+        if let Some(TranscriberConfig::OpenaiCompatible(c)) = &self.transcriber {
+            slots.push(("transcriber".to_string(), c.api_key_env.as_deref()));
         }
         slots
             .into_iter()
@@ -612,14 +622,18 @@ impl Config {
     /// Check the config before a start. Each problem gives a message that
     /// says what to change.
     pub fn validate(&self, mode: Mode, env: Env<'_>) -> Result<()> {
-        // First: this problem must not hide behind a missing key.
+        // First: these problems must not hide behind a missing key.
         check_confidential(&self.models.confidential)
             .map_err(|e| in_field("models.confidential", e))?;
+        if let Some(transcriber) = &self.models.transcriber {
+            check_transcriber(transcriber).map_err(|e| in_field("models.transcriber", e))?;
+        }
         for (field, name) in self.secret_envs() {
             resolve_secret(env, &field, &name)?;
         }
         // Building the clients checks their URLs, limits and keys. It opens no connection.
         crate::slots::models(self, env)?;
+        crate::slots::transcriber(self, env)?;
         self.check_servers(env)?;
         self.check_local_files()?;
         self.check_notifier()?;
@@ -2002,6 +2016,10 @@ mod tests {
                 "reviewers: { judge: { vendor: v, writer: { kind: anthropic, effort: low } } }",
                 "models.reviewers.judge.writer: the kind anthropic needs the field model",
             ),
+            (
+                "transcriber: { kind: openai-compatible, base_url: 'http://m.internal/v1', model: '', self_hosted: true }",
+                "models.transcriber: transcriber: model is empty",
+            ),
         ] {
             let err = serve_error(&format!("models: {{ {slot} }}"));
             assert!(err.contains(why), "{slot}: {err}");
@@ -2061,5 +2079,35 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// It hears the raw speech, so the same rule holds.
+    #[test]
+    fn the_speech_slot_refuses_hosted_models() {
+        for (more, why) in [
+            ("base_url: 'http://models.internal/v1'", "self_hosted: true"),
+            (
+                "base_url: 'https://api.openai.com/v1', self_hosted: true",
+                "hosted API host",
+            ),
+            (
+                "base_url: 'http://models.internal/v1', self_hosted: true",
+                "variable K (from models.transcriber.api_key_env)",
+            ),
+        ] {
+            let slot = format!("{{ kind: openai-compatible, model: m, api_key_env: K, {more} }}");
+            let cfg = parse(&format!("models: {{ transcriber: {slot} }}")).unwrap();
+            let err = cfg.validate(Mode::Job, &no_env).unwrap_err().to_string();
+            assert!(
+                err.contains("models.transcriber") && err.contains(why),
+                "{slot}: {err}"
+            );
+        }
+        let cfg = parse(&format!(
+            "auth: {{ tokens: [ {{ sha256: '{}', id: svc, scopes: [read] }} ] }}",
+            "ab".repeat(32)
+        ));
+        let summary = crate::run::check(&cfg.unwrap(), &no_env).unwrap();
+        assert!(summary.contains("speech to text: off"), "{summary}");
     }
 }

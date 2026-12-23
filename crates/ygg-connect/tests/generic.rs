@@ -4,8 +4,8 @@
 mod common;
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use common::flaky::Faults;
@@ -17,7 +17,7 @@ use ygg_connect::{Connect, ConnectConfig, FolderReport, RunState};
 use ygg_core::Error;
 use ygg_core::event::{Event, EventKind};
 use ygg_core::ids::sha256_hex;
-use ygg_core::ports::{AuditQuery, Clock, ManualClock, Store};
+use ygg_core::ports::{AuditQuery, Clock, ManualClock, Recording, Store, Transcriber, Transcript};
 use ygg_engine::{Actor, CONNECTOR_STATE, Engine, default_seed};
 use ygg_http::reqwest;
 use ygg_queue::EmbeddedQueue;
@@ -1086,6 +1086,242 @@ async fn strangers_cannot_hide_the_errors_of_a_source() {
     let state = w.state("webhook/acme-tickets").await;
     let error = state["last_error"].as_str().unwrap();
     assert!(error.contains("not JSON"), "{error}");
+}
+
+// ----------------------------------------------------------------- recordings
+
+type Heard = futures::future::BoxFuture<'static, ygg_core::Result<Transcript>>;
+
+/// A speech-to-text model that answers what the test says.
+struct Ear {
+    calls: Mutex<Vec<Recording>>,
+    answer: Box<dyn Fn(Recording) -> Heard + Send + Sync>,
+}
+
+#[async_trait::async_trait]
+impl Transcriber for Ear {
+    fn id(&self) -> String {
+        "test/ear".into()
+    }
+    async fn transcribe(&self, recording: Recording) -> ygg_core::Result<Transcript> {
+        self.calls.lock().unwrap().push(recording.clone());
+        (self.answer)(recording).await
+    }
+}
+
+impl Ear {
+    fn new(answer: impl Fn(Recording) -> Heard + Send + Sync + 'static) -> Arc<Self> {
+        Arc::new(Self {
+            calls: Mutex::default(),
+            answer: Box::new(answer),
+        })
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.lock().unwrap().len()
+    }
+}
+
+/// The recording is the text that the model hears in it.
+fn words(recording: &Recording) -> Transcript {
+    Transcript {
+        text: String::from_utf8_lossy(&recording.bytes).into_owned(),
+        lang: Some("de".into()),
+    }
+}
+
+fn heard(answer: ygg_core::Result<Transcript>) -> Heard {
+    Box::pin(std::future::ready(answer))
+}
+
+impl World {
+    /// Like [`World::folder`], with a speech-to-text model.
+    fn listening(&self, more: Value, ear: &Arc<Ear>) -> Connect {
+        let ear: Arc<dyn Transcriber> = ear.clone();
+        self.folder(more).with_transcriber(&ear)
+    }
+}
+
+#[tokio::test]
+async fn a_recording_becomes_an_event() {
+    let w = World::new().await;
+    let ear = Ear::new(|r| heard(Ok(words(&r))));
+    let c = w.listening(json!({ "team": "payments" }), &ear);
+    w.put("Weekly sync.MP3", "We raise the timeout.");
+    w.put("later.txt", "A note.");
+    let report = pass(&c).await;
+    assert_eq!((report.files, report.failed), (2, 0), "{report:?}");
+    assert_eq!(ear.calls.lock().unwrap()[0].format, "mp3");
+    let events = w.take().await;
+    // Texts do not wait for a recording.
+    assert_eq!(events[0].kind, EventKind::Doc);
+    let e = &events[1];
+    assert_eq!(e.kind, EventKind::Voice);
+    assert_eq!(e.content, "We raise the timeout.");
+    assert_eq!(e.id, sha256_hex("We raise the timeout."));
+    assert_eq!(e.title.as_deref(), Some("Weekly sync.MP3"));
+    assert_eq!(e.lang.as_deref(), Some("de"));
+    assert_eq!(e.team.as_deref(), Some("payments"));
+    assert_eq!(
+        names(&w.drop_dir().join("done")),
+        ["Weekly sync.MP3", "later.txt"]
+    );
+
+    // The kind of the folder wins.
+    let c = w.listening(json!({ "kind": "meeting" }), &ear);
+    w.put("b.wav", "Another meeting.");
+    pass(&c).await;
+    assert_eq!(w.take().await[0].kind, EventKind::Meeting);
+}
+
+#[tokio::test]
+async fn a_recording_that_cannot_be_read_is_a_bad_file() {
+    let w = World::new().await;
+    let reason = |name: &str| {
+        let path = w.drop_dir().join(format!("failed/{name}.error.txt"));
+        std::fs::read_to_string(path).unwrap()
+    };
+    w.put("a.mp3", "x");
+    assert_eq!(pass(&w.folder(json!({}))).await.failed, 1);
+    assert!(reason("a.mp3").contains("models.transcriber"));
+
+    let ear = Ear::new(|r| {
+        heard(match r.bytes.as_slice() {
+            b"silence" => Ok(Transcript::default()),
+            _ => Err(Error::invalid("this is no sound file")),
+        })
+    });
+    let c = w.listening(json!({ "max_file_bytes": 100 }), &ear);
+    w.put("silence.ogg", "silence");
+    w.put("broken.wav", "RIFF");
+    w.put("long.flac", "x".repeat(101));
+    let report = pass(&c).await;
+    assert_eq!((report.files, report.failed), (0, 3), "{report:?}");
+    assert!(reason("silence.ogg").contains("nobody speaks"));
+    assert!(reason("broken.wav").contains("no sound file"));
+    assert!(reason("long.flac").contains("larger than 100 bytes"));
+    assert_eq!(ear.calls(), 2);
+    assert!(w.take().await.is_empty());
+}
+
+/// The model is away for a while. Nothing is lost, and it is not asked all
+/// the time.
+#[tokio::test(start_paused = true)]
+async fn a_recording_waits_for_its_model() {
+    let w = World::new().await;
+    let up = Arc::new(AtomicBool::new(false));
+    let is_up = up.clone();
+    let ear = Ear::new(move |r| {
+        heard(if is_up.load(Ordering::SeqCst) {
+            Ok(words(&r))
+        } else {
+            Err(Error::external("no connection"))
+        })
+    });
+    let c = w.listening(json!({}), &ear);
+    w.put("a.mp3", "We raise the timeout.");
+    let error = pass(&c).await.error.unwrap();
+    assert!(error.contains("a.mp3") && error.contains("no connection"));
+    // Other files go on. The health row shows the error as long as the
+    // recording waits.
+    w.put("b.txt", "A note.");
+    for files in [1, 0, 0] {
+        let report = pass(&c).await;
+        assert_eq!((report.files, report.error.as_ref()), (files, Some(&error)));
+        assert_eq!(ear.calls(), 1);
+        assert_eq!(w.state("folder/notes").await["state"], "error");
+    }
+    assert_eq!(errors(&w).await.len(), 1);
+    tokio::time::advance(Duration::from_secs(61)).await;
+    assert!(pass(&c).await.error.is_some());
+    assert_eq!(ear.calls(), 2);
+    // The second wait is longer.
+    tokio::time::advance(Duration::from_secs(61)).await;
+    assert!(pass(&c).await.error.is_some());
+    assert_eq!(ear.calls(), 2);
+    up.store(true, Ordering::SeqCst);
+    tokio::time::advance(Duration::from_secs(60)).await;
+    let report = pass(&c).await;
+    assert_eq!((report.files, report.error), (1, None));
+    assert_eq!(w.state("folder/notes").await["state"], "ok");
+    let texts: Vec<String> = w.take().await.into_iter().map(|e| e.content).collect();
+    assert_eq!(texts, ["A note.", "We raise the timeout."]);
+}
+
+/// The model needs much longer than a lease lasts.
+#[tokio::test(start_paused = true)]
+async fn a_long_recording_keeps_the_folder() {
+    let w = World::new().await;
+    let (clock, store) = (w.clock.clone(), w.store.clone());
+    let ear = Ear::new(move |r| {
+        let (clock, store) = (clock.clone(), store.clone());
+        Box::pin(async move {
+            for _ in 0..20 {
+                tokio::time::sleep(Duration::from_secs(40)).await;
+                clock.advance(chrono::TimeDelta::seconds(40));
+                let minute = Duration::from_secs(60);
+                let other = store.try_lease("folder/notes", "another process", minute);
+                assert!(!other.await.unwrap(), "the lease is gone");
+            }
+            Ok(words(&r))
+        })
+    });
+    let c = w.listening(json!({}), &ear);
+    w.put("long.mp3", "A long meeting.");
+    let report = pass(&c).await;
+    assert_eq!((report.files, report.error), (1, None));
+    assert_eq!(w.take().await.len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_shutdown_does_not_wait_for_a_recording() {
+    let w = World::new().await;
+    let cancel = CancellationToken::new();
+    let stop = cancel.clone();
+    let ear = Ear::new(move |r| {
+        if stop.is_cancelled() {
+            return heard(Ok(words(&r)));
+        }
+        stop.cancel();
+        Box::pin(std::future::pending())
+    });
+    let c = w.listening(json!({}), &ear);
+    w.put("a.mp3", "A long meeting.");
+    c.run(cancel).await;
+    assert_eq!(names(&w.drop_dir()), ["a.mp3", "done", "failed"]);
+    assert!(w.take().await.is_empty());
+    // The next process reads it from the start.
+    assert_eq!(pass(&c).await.files, 1);
+    assert_eq!((ear.calls(), w.take().await.len()), (2, 1));
+}
+
+/// A row of recordings in the background: a text that comes meanwhile is
+/// read before the next recording.
+#[tokio::test]
+async fn texts_come_between_two_recordings() {
+    let w = World::new().await;
+    let dir = w.drop_dir();
+    let ear = Ear::new(move |r| {
+        if r.bytes == b"One." {
+            std::fs::write(dir.join("note.txt"), "Two.").unwrap();
+        }
+        heard(Ok(words(&r)))
+    });
+    let c = w.listening(json!({ "poll_seconds": 1 }), &ear);
+    w.put("1.mp3", "One.");
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    w.put("2.mp3", "Three.");
+    let cancel = CancellationToken::new();
+    let running = c.spawn(cancel.clone());
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !w.drop_dir().join("done/2.mp3").exists() {
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    cancel.cancel();
+    running.task.await.unwrap();
+    let texts: Vec<String> = w.take().await.into_iter().map(|e| e.content).collect();
+    assert_eq!(texts, ["One.", "Two.", "Three."]);
 }
 
 // ------------------------------------------------------------- hostile files

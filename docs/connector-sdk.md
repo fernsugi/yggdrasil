@@ -99,11 +99,19 @@ The operator names a folder. Then each file that lands in it becomes events:
 | `.jsonl` | One event for each line. |
 | `.eml` | One event of the type `email`. The people are the addresses in lower case. |
 | `.txt`, `.md` | One event. The title is the file name, the time is the time of the file. |
+| `.mp3`, `.m4a`, `.wav`, `.flac`, `.ogg`, `.oga`, `.opus`, `.webm`, `.mp4`, `.mpeg`, `.mpga` | One event of the type `voice` with the words of the recording. |
 
 A good file goes to `done/`. A bad file goes to `failed/`, with a text file
 next to it that says why. Write a file under a name that starts with a dot
 or ends with `.tmp`, and rename it when it is complete. Files that change are
 left alone until they rest for 5 seconds.
+
+Recordings need a speech-to-text model on your own machines: the slot
+[`transcriber`](models.md#openai-compatible). Without one, a recording goes to
+`failed/`. When the model does not answer, the file stays, `health` shows the
+error, and the file is tried again after 1 minute, then 2, up to an hour. A file
+can have 25 MiB. For long meetings, set a larger `max_file_bytes`: the whole file
+is in the memory of `yggd` while the model works on it.
 
 ## Write a WASM connector
 

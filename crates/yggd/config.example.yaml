@@ -125,6 +125,7 @@ forge:
 #   confidential  baseline, or a self-hosted openai-compatible or http-decide
 #   writer        baseline, openai-compatible, anthropic
 #   embedder      baseline, openai-compatible
+#   transcriber   a self-hosted openai-compatible, or none
 # Two complete examples with real models are below.
 models:
   decider: { kind: baseline }
@@ -143,6 +144,9 @@ models:
   # The independent auditor that checks a sample of AI-only merges again.
   # Leave it out to turn the check off.
   auditor: { vendor: baseline, writer: { kind: baseline } }
+  # Speech to text, for recordings in drop folders. It has no stand-in: leave
+  # it out when you have no such model.
+  transcriber: null
 
 # To use one of the two examples: take the "# " away and remove the `models`
 # section above. The host names and the model names are made up.
@@ -194,6 +198,16 @@ models:
 #   auditor:
 #     vendor: team-b
 #     writer: { kind: openai-compatible, base_url: "http://judge.internal:8000/v1", model: example-judge }
+#   # A Whisper model behind /audio/transcriptions: vLLM, LocalAI, whisper.cpp.
+#   # It hears raw speech before any filter, so it must be self-hosted too.
+#   transcriber:
+#     kind: openai-compatible
+#     base_url: http://speech.internal:8000/v1
+#     model: example-whisper
+#     self_hosted: true
+#     # language: ja               # default: the model finds it out
+#     # prompt: "Acme Pay, Acme Ledger"   # names that the model should know
+#     timeout_secs: 1800           # a long meeting takes many minutes
 # --- end
 
 # --- example: API keys, and only the confidential filter on your own machines

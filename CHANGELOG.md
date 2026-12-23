@@ -28,7 +28,8 @@ is missing.
   or pg_trgm. **Queues:** a file, NATS JetStream. **Forges:** a local Git
   repository, Gitea, Forgejo, GitHub.
 - **Models:** OpenAI-compatible servers, Anthropic, a small HTTP contract for your
-  own classifiers, and stand-ins without a model for a trial.
+  own classifiers, and stand-ins without a model for a trial. Speech to text with a
+  self-hosted Whisper server.
 - **Sources:** signed WASM connectors in a sandbox, signed webhooks, drop folders.
   Example connectors in Rust and Python. `yggd serve` runs them from the section
   `connect` of its config.

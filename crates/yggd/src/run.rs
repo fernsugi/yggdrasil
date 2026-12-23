@@ -195,7 +195,11 @@ fn sources(cfg: &Config, engine: &Arc<Engine>, env: Env<'_>) -> Result<Arc<Conne
     // A running poll must end inside the time of the whole shutdown.
     let half = Duration::from_secs(cfg.workers.shutdown_seconds) / 2;
     connect.runner.shutdown_grace = connect.runner.shutdown_grace.min(half);
-    Connect::with_env(engine.clone(), connect, env).map(Arc::new)
+    let mut connect = Connect::with_env(engine.clone(), connect, env)?;
+    if let Some(transcriber) = slots::transcriber(cfg, env)? {
+        connect = connect.with_transcriber(&transcriber);
+    }
+    Ok(Arc::new(connect))
 }
 
 /// Read the sources in the background, unless the workers are turned off.
@@ -753,6 +757,10 @@ pub fn check(cfg: &Config, env: Env<'_>) -> Result<String> {
                 .as_ref()
                 .map(|r| format!("{} ({})", r.vendor, r.writer.id()))
                 .unwrap_or_else(|| "off".into())
+        ),
+        format!(
+            "speech to text: {}",
+            slots::transcriber(cfg, env)?.map_or("off".into(), |t| t.id())
         ),
     ];
     let mut auth = Vec::new();

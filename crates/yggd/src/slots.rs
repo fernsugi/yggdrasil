@@ -12,13 +12,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use ygg_core::ports::{
-    Clock, Delivery, Forge, LogNotifier, Merged, NewPr, Notifier, PrInfo, Queue, Store,
+    Clock, Delivery, Forge, LogNotifier, Merged, NewPr, Notifier, PrInfo, Queue, Store, Transcriber,
 };
 use ygg_core::repo::FileChange;
 use ygg_core::{Error, Result};
 use ygg_engine::{Engine, Models, Reviewer};
 use ygg_forge::{GitHubConfig, GitHubForge, GiteaConfig, GiteaForge, LocalForge};
-use ygg_models::config::{build_decider, build_embedder, build_writer};
+use ygg_models::config::{build_decider, build_embedder, build_transcriber, build_writer};
 use ygg_queue::{EmbeddedQueue, NatsConfig, NatsQueue};
 use ygg_store::{MemoryStore, PgConfig, PgStore};
 
@@ -288,6 +288,13 @@ pub fn models(cfg: &Config, env: Env<'_>) -> Result<Models> {
             .map(|r| reviewer("auditor", "auditor", r, env))
             .transpose()?,
     })
+}
+
+/// Build the speech-to-text model, when the config has one.
+pub fn transcriber(cfg: &Config, env: Env<'_>) -> Result<Option<Arc<dyn Transcriber>>> {
+    let config = cfg.models.transcriber.as_ref();
+    let built = config.map(|c| build_transcriber(c, env)).transpose();
+    built.map_err(|e| in_field("models.transcriber", e))
 }
 
 /// Put the name of a part in front of an error at the start, and what to do

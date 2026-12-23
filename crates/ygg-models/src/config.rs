@@ -29,10 +29,11 @@ use crate::chat::{ChatModel, Secret};
 use crate::decider::{HttpDecider, LlmDecider};
 use crate::embedder::ApiEmbedder;
 use crate::openai::{OpenAiChat, OpenAiEmbeddings};
+use crate::speech::OpenAiSpeech;
 use crate::writer::LlmWriter;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use ygg_core::ports::{Decider, Embedder, Writer};
+use ygg_core::ports::{Decider, Embedder, Transcriber, Writer};
 use ygg_core::{Error, Result};
 
 /// Reads an environment variable. Use [`process_env`] in production and a
@@ -281,8 +282,58 @@ impl OpenAiEmbedConfig {
     }
 }
 
+/// Settings of an OpenAI-compatible speech-to-text model.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenAiSpeechConfig {
+    /// The API root with its version path, for example `http://localhost:8002/v1`.
+    pub base_url: String,
+    /// The model name the server knows.
+    pub model: String,
+    /// Name of the environment variable with the bearer key. No key when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_env: Option<String>,
+    /// The language code of all recordings. The model finds it out when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    /// Words that the model should know, for example names of products.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    /// Timeout of one request, in seconds. A long meeting takes many minutes.
+    #[serde(default = "default_speech_timeout")]
+    pub timeout_secs: u64,
+    /// The operator states that this server runs inside the organization.
+    /// Required (see [`check_transcriber`]).
+    #[serde(default)]
+    pub self_hosted: bool,
+}
+
+impl OpenAiSpeechConfig {
+    /// Check the values.
+    pub fn check(&self) -> Result<()> {
+        check_base_url(&self.base_url)?;
+        if self.model.trim().is_empty() {
+            return Err(Error::invalid("transcriber: model is empty"));
+        }
+        let code = |l: &String| {
+            !l.is_empty()
+                && l.len() <= 16
+                && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        };
+        if !self.language.as_ref().is_none_or(code) {
+            return Err(Error::invalid(
+                "transcriber: language must be a language code of letters, digits and '-'",
+            ));
+        }
+        Ok(())
+    }
+}
+
 fn default_chat_timeout() -> u64 {
     300
+}
+fn default_speech_timeout() -> u64 {
+    1800
 }
 fn default_anthropic_url() -> String {
     "https://api.anthropic.com/v1".into()
@@ -349,6 +400,16 @@ pub enum EmbedderConfig {
     /// An embeddings model behind an OpenAI-compatible API.
     #[serde(rename = "openai-compatible")]
     OpenaiCompatible(OpenAiEmbedConfig),
+}
+
+/// The speech-to-text slot. There is no stand-in: without a model, recordings
+/// cannot be read.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum TranscriberConfig {
+    /// A model behind an OpenAI-compatible transcription API.
+    #[serde(rename = "openai-compatible")]
+    OpenaiCompatible(OpenAiSpeechConfig),
 }
 
 /// Check that a URL is an absolute http or https URL without credentials.
@@ -457,6 +518,20 @@ pub fn build_embedder(config: &EmbedderConfig, env: EnvLookup<'_>) -> Result<Arc
     })
 }
 
+/// Build the speech-to-text model of a config.
+pub fn build_transcriber(
+    config: &TranscriberConfig,
+    env: EnvLookup<'_>,
+) -> Result<Arc<dyn Transcriber>> {
+    check_transcriber(config)?;
+    Ok(match config {
+        TranscriberConfig::OpenaiCompatible(c) => {
+            let key = read_optional_key(c.api_key_env.as_deref(), env)?;
+            Arc::new(OpenAiSpeech::new(c.clone(), key)?)
+        }
+    })
+}
+
 /// Hosts of well-known hosted model APIs. A host matches when it is one of
 /// these or a subdomain of one.
 pub const HOSTED_API_HOSTS: &[&str] = &[
@@ -529,19 +604,35 @@ pub fn check_confidential(config: &DeciderConfig) -> Result<()> {
         }
         DeciderConfig::HttpDecide(c) => ("http-decide", c.url.as_str(), c.self_hosted),
     };
-    let host = check_url("the URL of the confidential filter", url)?
+    check_self_hosted("the confidential filter", kind, url, self_hosted)
+}
+
+/// Check the config of the speech-to-text model with the same rule: it hears
+/// the raw speech before the confidential filter has run.
+pub fn check_transcriber(config: &TranscriberConfig) -> Result<()> {
+    let TranscriberConfig::OpenaiCompatible(c) = config;
+    check_self_hosted(
+        "the speech-to-text model",
+        "openai-compatible",
+        &c.base_url,
+        c.self_hosted,
+    )
+}
+
+fn check_self_hosted(part: &str, kind: &str, url: &str, self_hosted: bool) -> Result<()> {
+    let host = check_url(&format!("the URL of {part}"), url)?
         .host_str()
         .unwrap_or_default()
         .trim_end_matches('.')
         .to_ascii_lowercase();
     if is_hosted_api(&host) {
         return Err(Error::invalid(format!(
-            "the confidential filter must be self-hosted, but {kind} points to the hosted API host {host}"
+            "{part} must be self-hosted, but {kind} points to the hosted API host {host}"
         )));
     }
     if !self_hosted {
         return Err(Error::invalid(format!(
-            "the confidential filter must be self-hosted: set self_hosted: true on the {kind} \
+            "{part} must be self-hosted: set self_hosted: true on the {kind} \
              config to state that {host} runs inside the organization"
         )));
     }

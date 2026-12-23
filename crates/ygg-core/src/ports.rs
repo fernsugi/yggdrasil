@@ -253,6 +253,65 @@ pub trait Embedder: Send + Sync {
     }
 }
 
+/// A sound or video file with speech in it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Recording {
+    /// The file type: the ending of its name in lower case, such as `mp3`.
+    pub format: String,
+    /// The file.
+    pub bytes: Vec<u8>,
+}
+
+impl Recording {
+    /// The file types that a recording can have, with their media types. The
+    /// model finds out the real format from the data.
+    pub const FORMATS: &[(&str, &str)] = &[
+        ("flac", "audio/flac"),
+        ("m4a", "audio/mp4"),
+        ("mp3", "audio/mpeg"),
+        ("mp4", "video/mp4"),
+        ("mpeg", "video/mpeg"),
+        ("mpga", "audio/mpeg"),
+        ("oga", "audio/ogg"),
+        ("ogg", "audio/ogg"),
+        ("opus", "audio/ogg"),
+        ("wav", "audio/wav"),
+        ("webm", "video/webm"),
+    ];
+
+    /// The media type of a file type. `None` when it is not a recording.
+    pub fn media_type(format: &str) -> Option<&'static str> {
+        let known = Self::FORMATS.iter().find(|(f, _)| *f == format);
+        known.map(|(_, media_type)| *media_type)
+    }
+}
+
+impl std::fmt::Debug for Recording {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Recording({}, {} bytes)", self.format, self.bytes.len())
+    }
+}
+
+/// The words of a recording.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Transcript {
+    /// The text, in the language that was spoken.
+    pub text: String,
+    /// The language code, when it is known.
+    pub lang: Option<String>,
+}
+
+/// A speech-to-text model. It hears raw speech before any filter has run, so
+/// it must be self-hosted, like the confidential filter.
+#[async_trait]
+pub trait Transcriber: Send + Sync {
+    /// Model id.
+    fn id(&self) -> String;
+    /// Write down what is said. This can take many minutes.
+    /// [`crate::Error::Invalid`] means that this file can never be read.
+    async fn transcribe(&self, recording: Recording) -> Result<Transcript>;
+}
+
 // -------------------------------------------------------------------- store
 
 /// Which versions a search reads.

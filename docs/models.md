@@ -11,6 +11,7 @@ can change a slot without a change to the code, and mix vendors.
 | `embedder` | turns text into vectors, for the search by meaning | yes |
 | `reviewers` | check each change before the merge: `main`, `judge`, `judge-2` | yes |
 | `auditor` | checks a small sample of merged changes again | yes |
+| `transcriber` | writes down what is said in recordings (optional) | **no**, always self-hosted |
 
 ## What leaves your organization
 
@@ -18,6 +19,9 @@ can change a slot without a change to the code, and mix vendors.
 2. The `confidential` model reads the text. It must run inside your organization.
    `yggd` does not start when this slot points to a well-known hosted API.
 3. Only text that passes goes to the other models.
+
+A recording first goes to the `transcriber`. It hears everything that is said, so
+the same rule holds: it must run inside your organization.
 
 When all slots are self-hosted, no text leaves your organization.
 
@@ -39,7 +43,7 @@ The tool `health` shows a warning for each slot that still is a stand-in.
 | Kind | For the slots |
 |---|---|
 | `baseline` | all |
-| `openai-compatible` | all |
+| `openai-compatible` | all, and `transcriber` |
 | `anthropic` | `decider`, `writer`, `reviewers`, `auditor` |
 | `http-decide` | `confidential`, `decider` |
 
@@ -77,6 +81,21 @@ An `embedder` has these fields too:
 
 Each model spreads its similarities in another way. Measure both thresholds on
 your own cards.
+
+A `transcriber` uses `/audio/transcriptions` of such a server, for example vLLM,
+LocalAI or whisper.cpp. Start the server of whisper.cpp with
+`--inference-path /v1/audio/transcriptions --convert`. Without `--convert` it reads
+only `.wav`. The slot has the fields `base_url`, `model`, `api_key_env` and
+`self_hosted`, and these:
+
+| Field | Default | Meaning |
+|---|---|---|
+| `language` | the model finds it out | The language code of all recordings, for example `ja`. |
+| `prompt` | none | Words that the model should know, for example names of your products. |
+| `timeout_secs` | 1800 | Longest wait for one recording. |
+
+It reads the recordings in [drop folders](connector-sdk.md#drop-files). The text
+does not say who speaks. When your meeting tool can write a transcript, use that.
 
 ### `anthropic`
 
@@ -136,6 +155,12 @@ models:
     judge-2:
       vendor: team-c
       writer: { kind: openai-compatible, base_url: "http://judge2.internal:8000/v1", model: example-judge-2 }
+  # Only when you have recordings.
+  transcriber:
+    kind: openai-compatible
+    base_url: http://speech.internal:8000/v1
+    model: example-whisper
+    self_hosted: true
 ```
 
 `crates/yggd/config.example.yaml` has a second example with API keys, where only

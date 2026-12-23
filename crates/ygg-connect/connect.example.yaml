@@ -94,23 +94,26 @@ webhooks:
     people: mapped
 
 # Folders where people or programs drop files: .json, .jsonl, .yaml, .yml
-# (events), .eml (e-mail), .txt and .md (text). The folder must exist. Taken
-# files go to done/, refused files go to failed/ with a text file that says
-# why.
+# (events), .eml (e-mail), .txt and .md (text), and recordings such as .mp3
+# when the config has a model for them (models.transcriber). The folder must
+# exist. Taken files go to done/, refused files go to failed/ with a text file
+# that says why.
 #
 # The people of an e-mail are its addresses in lower case: map the identity
 # sam@example.com, not Sam@Example.com.
 folders:
   - source: meeting-notes
     path: ./drop/meeting-notes
-    # The kind of text files and of events that have no type.
+    # The kind of text files, recordings, and events that have no type.
+    # Without this, a recording is `voice` and the others are `doc`.
     kind: meeting
     team: payments
     # Take a file when it has not changed for this time, in seconds.
     settle_seconds: 5
     # Time between two looks at the folder, in seconds.
     poll_seconds: 10
-    # A YAML file can have 4 MiB at most. Use JSON for more.
+    # A YAML file can have 4 MiB at most. Use JSON for more. One hour of
+    # sound can have 60 MB: set more here when you drop recordings.
     max_file_bytes: 26214400
     max_events: 10000
     # move (to done/) or delete.

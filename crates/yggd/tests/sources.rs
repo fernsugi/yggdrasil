@@ -11,6 +11,7 @@ use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use serde_json::{Value, json};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use ygg_connect::package::{ABI, generate_key, pack};
 use ygg_connect::{Manifest, receiver};
@@ -231,6 +232,55 @@ async fn a_job_looks_at_every_source_once() {
     );
     let report: Value = yggd::run::job(&cfg, Job::Pipeline, &env).await.unwrap();
     assert_eq!(report["events"], 2, "{report}");
+}
+
+/// A server with a speech-to-text model that hears one sentence in every
+/// recording. Gives its address and the names of the files it got.
+async fn speech_server(sentence: &'static str) -> (String, Arc<Mutex<Vec<String>>>) {
+    let forms = Arc::new(Mutex::new(Vec::new()));
+    let seen = forms.clone();
+    let hear = async move |body: axum::body::Bytes| {
+        let form = String::from_utf8_lossy(&body).into_owned();
+        seen.lock().unwrap().push(form);
+        axum::Json(json!({ "text": sentence }))
+    };
+    let app = axum::Router::new().route("/v1/audio/transcriptions", axum::routing::post(hear));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (base, forms)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recording_becomes_a_card() {
+    let site = Site::new();
+    let mut cfg = site.config();
+    let (base, forms) = speech_server("We decided to keep the audit logs for 400 days.").await;
+    let speech = json!({
+        "kind": "openai-compatible", "base_url": base, "model": "example-whisper",
+        "self_hosted": true,
+    });
+    cfg.models.transcriber = Some(serde_json::from_value(speech).unwrap());
+    site.init(&cfg, String::new()).await;
+    let summary = yggd::run::check(&cfg, &site.env()).unwrap();
+    let line = "speech to text: openai-compatible/example-whisper";
+    assert!(summary.lines().any(|l| l == line), "{summary}");
+
+    let recording = site.path("drop/Weekly meeting.mp3");
+    std::fs::write(&recording, [0xff, 0xfb, 0x90, 0x00]).unwrap();
+    let running = site.start(&cfg).await;
+    let store = running.engine.store.clone();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while store.card_count().await.unwrap() < 1 {
+        assert!(Instant::now() < deadline, "there is no card");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(!recording.exists(), "the file is in done/");
+    let forms = forms.lock().unwrap().clone();
+    assert_eq!(forms.len(), 1);
+    // The name of the file can say what the meeting was about.
+    assert!(!forms[0].contains("Weekly"), "{}", forms[0]);
+    running.shutdown().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

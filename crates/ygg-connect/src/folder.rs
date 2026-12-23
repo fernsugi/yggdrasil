@@ -8,6 +8,9 @@
 //! * `.eml`: an e-mail.
 //! * `.txt`, `.md`: plain text. The id is the sha256 of the content, the
 //!   time is the time of the file, the title is the file name.
+//! * `.mp3`, `.m4a`, `.wav` and more ([`Recording::FORMATS`]): recordings. The
+//!   speech-to-text model writes down what is said. The rest is like a plain
+//!   text.
 //!
 //! A file is taken when it has not changed for a while. Hidden and
 //! temporary files (a leading dot, or the endings `~`, `.tmp` and `.part`)
@@ -31,15 +34,17 @@ use std::fs::{File, Metadata};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 use chrono::{DateTime, Datelike, SecondsFormat, TimeDelta, Utc};
 use encoding_rs::{Encoding, UTF_8};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use ygg_core::event::{Event, EventKind};
 use ygg_core::ids::sha256_hex;
+use ygg_core::ports::{Recording, Transcriber};
 use ygg_core::{Error, Result};
 use ygg_engine::Engine;
 
@@ -78,6 +83,13 @@ const LEASE: Duration = Duration::from_secs(120);
 /// Time between two looks for old files in `done/` and `failed/`.
 const CLEAN_EVERY: TimeDelta = TimeDelta::hours(1);
 
+/// Wait before the speech-to-text model gets the same recording again. The
+/// time doubles after each failure.
+const FIRST_WAIT: Duration = Duration::from_secs(60);
+
+/// The longest wait before the model gets the same recording again.
+const LONGEST_WAIT: Duration = Duration::from_secs(3600);
+
 /// What happens to a file after its events are submitted.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -97,9 +109,10 @@ pub struct DropFolder {
     pub source: String,
     /// The folder. It must exist.
     pub path: PathBuf,
-    /// The kind of plain text files, and of events that have no `type`.
-    #[serde(default = "default_kind")]
-    pub kind: EventKind,
+    /// The kind of plain text files, of recordings, and of events that have
+    /// no `type`. Without it, a recording is `voice` and the others are `doc`.
+    #[serde(default)]
+    pub kind: Option<EventKind>,
     /// The team for events that name none.
     #[serde(default)]
     pub team: Option<String>,
@@ -132,9 +145,6 @@ pub struct DropFolder {
     pub charset: Option<String>,
 }
 
-fn default_kind() -> EventKind {
-    EventKind::Doc
-}
 fn default_settle() -> u32 {
     5
 }
@@ -242,6 +252,16 @@ struct Look {
     /// Set when the file was handled but could not be moved: only the move
     /// is tried again.
     handled: Option<Target>,
+    /// Set when the speech-to-text model did not work for this file.
+    wait: Option<Wait>,
+}
+
+/// A recording waits before its model gets it again.
+struct Wait {
+    time: Duration,
+    until: Instant,
+    /// What went wrong the last time.
+    error: String,
 }
 
 /// Why a file gave no events.
@@ -252,6 +272,8 @@ enum NotTaken {
     Bad(String),
     /// It cannot be read now. Other files can still work.
     Unreadable(Error),
+    /// The speech-to-text model does not work now.
+    NotHeard(Error),
     /// The store or the queue does not work now.
     Later(Error),
 }
@@ -287,6 +309,7 @@ pub struct Folder {
     charset: &'static Encoding,
     ingest: Ingest,
     recorder: Recorder,
+    transcriber: Option<Arc<dyn Transcriber>>,
     looks: Mutex<BTreeMap<OsString, Look>>,
     /// The last look for old files.
     cleaned: Mutex<Option<DateTime<Utc>>>,
@@ -299,11 +322,17 @@ impl Folder {
             charset: charset(config.charset.as_deref())?,
             ingest: Ingest::new(engine.clone(), &config.source)?.with_people(config.people),
             recorder: Recorder::new(engine.clone(), FOLDER, &config.source),
+            transcriber: None,
             looks: Mutex::default(),
             cleaned: Mutex::default(),
             engine,
             config,
         })
+    }
+
+    /// The model that reads recordings. Without it they are bad files.
+    pub fn set_transcriber(&mut self, transcriber: Arc<dyn Transcriber>) {
+        self.transcriber = Some(transcriber);
     }
 
     /// The settings.
@@ -326,7 +355,9 @@ impl Folder {
     pub async fn run(&self, cancel: CancellationToken) {
         let pause = Duration::from_secs(u64::from(self.config.poll_seconds.max(1)));
         while !cancel.is_cancelled() {
-            self.cycle(&cancel).await;
+            // A recording takes minutes. New texts should not wait for a row
+            // of them.
+            self.look(&cancel, 1).await;
             tokio::select! {
                 () = cancel.cancelled() => {}
                 () = tokio::time::sleep(pause) => {}
@@ -335,14 +366,20 @@ impl Folder {
     }
 
     /// One pass: take every file that is ready. `cancel` ends the pass after
-    /// the current file.
+    /// the current file. It ends a recording at once: its text is written
+    /// down again in the next pass.
     pub async fn cycle(&self, cancel: &CancellationToken) -> FolderReport {
+        self.look(cancel, usize::MAX).await
+    }
+
+    /// A pass with this many recordings at most.
+    async fn look(&self, cancel: &CancellationToken, recordings: usize) -> FolderReport {
         let mut report = FolderReport {
             source: self.config.source.clone(),
             ..Default::default()
         };
         // A panic in one pass must not end the worker.
-        let result = no_panic(self.pass(cancel, &mut report)).await;
+        let result = no_panic(self.pass(cancel, recordings, &mut report)).await;
         match result.and_then(|r| r) {
             Ok(true) => self.recorder.works().await,
             Ok(false) => {}
@@ -354,8 +391,13 @@ impl Folder {
         report
     }
 
-    async fn pass(&self, cancel: &CancellationToken, report: &mut FolderReport) -> Result<bool> {
-        let worked = self.new_files(cancel, report).await;
+    async fn pass(
+        &self,
+        cancel: &CancellationToken,
+        recordings: usize,
+        report: &mut FolderReport,
+    ) -> Result<bool> {
+        let worked = self.new_files(cancel, recordings, report).await;
         let cleaned = self.clean_up().await;
         worked.and_then(|w| cleaned.map(|()| w))
     }
@@ -390,22 +432,35 @@ impl Folder {
     async fn new_files(
         &self,
         cancel: &CancellationToken,
+        recordings: usize,
         report: &mut FolderReport,
     ) -> Result<bool> {
-        let (ready, gone) = self.ready().await?;
+        let Ready {
+            mut files,
+            waiting,
+            gone,
+        } = self.ready().await?;
         for name in gone {
             let _ = self.engine.store.kv_delete(HANDLED, &self.row(&name)).await;
         }
-        if ready.is_empty() {
-            return Ok(true);
+        // The recordings are at the end.
+        let mut left = recordings;
+        files.retain(|(name, _)| {
+            let take = left > 0 || !is_recording(name);
+            left -= usize::from(take && is_recording(name));
+            take
+        });
+        if !files.is_empty() {
+            if self.stopped().await? || !self.lease(LEASE).await? {
+                return Ok(false);
+            }
+            let result = self.files(files, cancel, report).await;
+            // Give the lease back: it ends now.
+            let _ = self.lease(Duration::ZERO).await;
+            result?;
         }
-        if self.stopped().await? || !self.lease(LEASE).await? {
-            return Ok(false);
-        }
-        let result = self.files(ready, cancel, report).await.map(|()| true);
-        // Give the lease back: it ends now.
-        let _ = self.lease(Duration::ZERO).await;
-        result
+        // The folder is not well as long as a recording cannot be read.
+        waiting.map_or(Ok(true), |error| Err(Error::External(error)))
     }
 
     /// Take the files that are ready, one after the other.
@@ -424,7 +479,7 @@ impl Folder {
             }
             // One file that cannot be read or moved must not stop the files
             // behind it.
-            let handled = no_panic(self.file(&name, stamp, report)).await;
+            let handled = no_panic(self.file(&name, stamp, cancel, report)).await;
             let handled = handled.unwrap_or_else(|error| {
                 Err(Trouble {
                     error,
@@ -459,16 +514,14 @@ impl Folder {
         self.looks.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The files that are ready, the oldest first, and the files that could
-    /// not be moved and that somebody else took away.
-    async fn ready(&self) -> Result<(Vec<(OsString, Stamp)>, Vec<OsString>)> {
+    async fn ready(&self) -> Result<Ready> {
         let dir = self.config.path.clone();
         let found = blocking(move || list(&dir)).await?;
         let settle = Duration::from_secs(u64::from(self.config.settle_seconds));
         let (now, clock) = (Instant::now(), SystemTime::now());
         let mut looks = self.looks();
         let mut old = std::mem::take(&mut *looks);
-        let mut ready = Vec::new();
+        let (mut files, mut waiting) = (Vec::new(), None);
         for (name, stamp) in found {
             let look = match old.remove(&name) {
                 Some(look) if look.stamp == stamp => look,
@@ -476,19 +529,27 @@ impl Folder {
                     stamp,
                     since: now,
                     handled: None,
+                    wait: None,
                 },
             };
             // The file system knows it at the first look. The own clock
             // helps when the file system has another time.
             let age = stamp.changed.and_then(|c| clock.duration_since(c).ok());
-            if now - look.since >= settle || age.is_some_and(|a| a >= settle) {
-                ready.push((name.clone(), stamp));
+            if let Some(wait) = look.wait.as_ref().filter(|w| now < w.until) {
+                waiting = Some(wait.error.clone());
+            } else if now - look.since >= settle || age.is_some_and(|a| a >= settle) {
+                files.push((name.clone(), stamp));
             }
             looks.insert(name, look);
         }
-        ready.sort_by(|a, b| (a.1.modified, &a.0).cmp(&(b.1.modified, &b.0)));
+        files
+            .sort_by_cached_key(|(name, stamp)| (is_recording(name), stamp.modified, name.clone()));
         let gone = old.into_iter().filter(|(_, look)| look.handled.is_some());
-        Ok((ready, gone.map(|(name, _)| name).collect()))
+        Ok(Ready {
+            files,
+            waiting,
+            gone: gone.map(|(name, _)| name).collect(),
+        })
     }
 
     /// Make sure that files can go to `done/` and `failed/` before anything
@@ -510,6 +571,7 @@ impl Folder {
         &self,
         name: &OsStr,
         stamp: Stamp,
+        cancel: &CancellationToken,
         report: &mut FolderReport,
     ) -> std::result::Result<(), Trouble> {
         let trouble = |error, for_all| Err(Trouble { error, for_all });
@@ -528,7 +590,7 @@ impl Folder {
         let known = known.or(saved.filter(|h| h.mark == mark).map(|h| h.target));
         let target = match known {
             Some(target) => target,
-            None => match self.take(name, stamp).await {
+            None => match self.take(name, stamp, cancel).await {
                 Ok(events) => {
                     report.files += 1;
                     report.events += events;
@@ -537,6 +599,19 @@ impl Folder {
                 }
                 Err(NotTaken::Changed) => return Ok(()),
                 Err(NotTaken::Unreadable(e)) => return trouble(e, false),
+                Err(NotTaken::NotHeard(e)) => {
+                    let error = format!("{}: {e}", name.to_string_lossy());
+                    if let Some(look) = self.looks().get_mut(name) {
+                        let last = look.wait.as_ref();
+                        let time = last.map_or(FIRST_WAIT, |w| (w.time * 2).min(LONGEST_WAIT));
+                        look.wait = Some(Wait {
+                            time,
+                            until: Instant::now() + time,
+                            error: error.clone(),
+                        });
+                    }
+                    return trouble(Error::External(error), false);
+                }
                 Err(NotTaken::Later(e)) => return trouble(e, true),
                 Err(NotTaken::Bad(reason)) => {
                     report.failed += 1;
@@ -597,8 +672,13 @@ impl Folder {
     }
 
     /// Read a file and submit its events.
-    async fn take(&self, name: &OsStr, stamp: Stamp) -> std::result::Result<usize, NotTaken> {
-        let Content { events, lines } = self.events(name, stamp).await?;
+    async fn take(
+        &self,
+        name: &OsStr,
+        stamp: Stamp,
+        cancel: &CancellationToken,
+    ) -> std::result::Result<usize, NotTaken> {
+        let Content { events, lines } = self.events(name, stamp, cancel).await?;
         let count = events.len();
         match self.ingest.submit_prepared(events).await {
             Ok(_) => Ok(count),
@@ -619,18 +699,25 @@ impl Folder {
         }
     }
 
-    async fn events(&self, name: &OsStr, stamp: Stamp) -> std::result::Result<Content, NotTaken> {
+    async fn events(
+        &self,
+        name: &OsStr,
+        stamp: Stamp,
+        cancel: &CancellationToken,
+    ) -> std::result::Result<Content, NotTaken> {
         let title = clean(&name.to_string_lossy());
-        let kind = Path::new(name)
-            .extension()
-            .map(|e| e.to_string_lossy().to_ascii_lowercase())
-            .and_then(|e| FileKind::of(&e))
-            .ok_or_else(|| {
-                NotTaken::Bad(
-                    "this file type is not known; use .json, .jsonl, .yaml, .yml, .eml, .txt or .md"
-                        .into(),
-                )
-            })?;
+        let kind = FileKind::of(&ending(name)).ok_or_else(|| {
+            NotTaken::Bad(
+                "this file type is not known; use .json, .jsonl, .yaml, .yml, .eml, .txt, .md or a recording such as .mp3"
+                    .into(),
+            )
+        })?;
+        if kind == FileKind::Recording && self.transcriber.is_none() {
+            return Err(NotTaken::Bad(
+                "this is a recording, and there is no speech-to-text model (models.transcriber in the config)"
+                    .into(),
+            ));
+        }
         let max = match kind {
             FileKind::Yaml => self.config.max_file_bytes.min(MAX_YAML_BYTES),
             _ => self.config.max_file_bytes,
@@ -644,15 +731,20 @@ impl Folder {
             .and_then(file_time)
             .unwrap_or_else(|| self.engine.now());
         let charset = self.charset;
-        let default_kind = self.config.kind;
-        let parsed = tokio::task::spawn_blocking(move || {
-            parse(kind, &bytes, charset, time, default_kind, title)
-        })
-        .await
-        // The parser stopped with a panic: it would do so every time.
-        .unwrap_or_else(|_| Err("the file cannot be read as this file type".into()));
+        let default_kind = self.config.kind.unwrap_or(EventKind::Doc);
+        let parsed = if kind == FileKind::Recording {
+            let raw = self.hear(name, bytes, time, title, cancel).await?;
+            Ok(Parsed::One(raw))
+        } else {
+            tokio::task::spawn_blocking(move || {
+                parse(kind, &bytes, charset, time, default_kind, title)
+            })
+            .await
+            // The parser stopped with a panic: it would do so every time.
+            .unwrap_or_else(|_| Err("the file cannot be read as this file type".into()))
+        };
         let defaults = Defaults {
-            kind: Some(self.config.kind),
+            kind: Some(default_kind),
             team: self.config.team.clone(),
         };
         match parsed.map_err(NotTaken::Bad)? {
@@ -690,6 +782,72 @@ impl Folder {
             }
         }
     }
+}
+
+impl Folder {
+    /// Let the speech-to-text model write down a recording. It can take many
+    /// minutes, so the folder is kept for this process meanwhile.
+    async fn hear(
+        &self,
+        name: &OsStr,
+        bytes: Vec<u8>,
+        time: DateTime<Utc>,
+        title: String,
+        cancel: &CancellationToken,
+    ) -> std::result::Result<RawEvent, NotTaken> {
+        let Some(transcriber) = &self.transcriber else {
+            return Err(NotTaken::Bad("there is no speech-to-text model".into()));
+        };
+        let kind = self.config.kind.unwrap_or(EventKind::Voice);
+        let mut raw = one_text(kind, &bytes, time, title, String::new());
+        let mut work = transcriber.transcribe(Recording {
+            format: ending(name),
+            bytes,
+        });
+        let heard = loop {
+            tokio::select! {
+                heard = &mut work => break heard,
+                () = cancel.cancelled() => return Err(NotTaken::Changed),
+                () = tokio::time::sleep(LEASE / 4) => {
+                    // Another process has the folder now, or the emergency
+                    // stop is on: this text would not be used.
+                    let stopped = self.stopped().await.map_err(NotTaken::Later)?;
+                    if stopped || !self.lease(LEASE).await.map_err(NotTaken::Later)? {
+                        return Err(NotTaken::Changed);
+                    }
+                }
+            }
+        };
+        let said = heard.map_err(|e| match e {
+            Error::Invalid(reason) => NotTaken::Bad(reason),
+            e => NotTaken::NotHeard(e),
+        })?;
+        if said.text.trim().is_empty() {
+            return Err(NotTaken::Bad("nobody speaks in this recording".into()));
+        }
+        (raw.content, raw.lang) = (said.text, said.lang);
+        Ok(raw)
+    }
+}
+
+/// The files of one look at the folder.
+struct Ready {
+    /// Files to take: the oldest first, and recordings after all others.
+    files: Vec<(OsString, Stamp)>,
+    /// The error of a recording that waits because its model did not work.
+    waiting: Option<String>,
+    /// Files that could not be moved and that somebody else took away.
+    gone: Vec<OsString>,
+}
+
+/// The ending of a name in lower case, without the dot.
+fn ending(name: &OsStr) -> String {
+    let ending = Path::new(name).extension().unwrap_or_default();
+    ending.to_string_lossy().to_ascii_lowercase()
+}
+
+fn is_recording(name: &OsStr) -> bool {
+    FileKind::of(&ending(name)) == Some(FileKind::Recording)
 }
 
 /// The time of a file. A program can set any time. `None` when it is not a
@@ -937,6 +1095,7 @@ enum FileKind {
     Yaml,
     Email,
     Text,
+    Recording,
 }
 
 impl FileKind {
@@ -947,6 +1106,7 @@ impl FileKind {
             "yaml" | "yml" => Self::Yaml,
             "eml" => Self::Email,
             "txt" | "md" => Self::Text,
+            other if Recording::media_type(other).is_some() => Self::Recording,
             _ => return None,
         })
     }
@@ -1009,17 +1169,30 @@ fn parse(
             }
             Ok(Parsed::Standard { items, lines })
         }
-        FileKind::Text | FileKind::Email => Ok(Parsed::One(RawEvent {
-            kind,
-            id: sha256_hex(bytes),
-            time: time.to_rfc3339_opts(SecondsFormat::Secs, true),
-            people: Vec::new(),
-            lang: None,
-            team: None,
-            title: Some(title),
-            content: text,
-            links: Vec::new(),
-        })),
+        FileKind::Text | FileKind::Email | FileKind::Recording => {
+            Ok(Parsed::One(one_text(kind, bytes, time, title, text)))
+        }
+    }
+}
+
+/// The event of a file that is one text: a note, or the words of a recording.
+fn one_text(
+    kind: EventKind,
+    file: &[u8],
+    time: DateTime<Utc>,
+    title: String,
+    text: String,
+) -> RawEvent {
+    RawEvent {
+        kind,
+        id: sha256_hex(file),
+        time: time.to_rfc3339_opts(SecondsFormat::Secs, true),
+        people: Vec::new(),
+        lang: None,
+        team: None,
+        title: Some(title),
+        content: text,
+        links: Vec::new(),
     }
 }
 

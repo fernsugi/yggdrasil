@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
+use ygg_core::ports::Transcriber;
 use ygg_core::{Error, Result};
 use ygg_engine::{CONNECTOR_STATE, Engine};
 
@@ -231,6 +232,17 @@ impl Connect {
                 .collect::<Result<_>>()?,
             engine,
         })
+    }
+
+    /// Read recordings in the drop folders with this speech-to-text model.
+    /// Without one they are bad files.
+    pub fn with_transcriber(mut self, transcriber: &Arc<dyn Transcriber>) -> Self {
+        for folder in &mut self.folders {
+            if let Some(folder) = Arc::get_mut(folder) {
+                folder.set_transcriber(transcriber.clone());
+            }
+        }
+        self
     }
 
     /// The routes `POST /ingest/{source}` and

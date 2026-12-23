@@ -26,6 +26,8 @@ What is built, how it is tested, and what is missing. The
   them: [`ml/README.md`](../ml/README.md).
 - **GitHub.** The GitHub forge and the example connector for GitHub are tested
   against a copy of the GitHub API only.
+- **Speech to text.** The client is tested against a copy of the API, not with a
+  real speech model.
 - **Size.** The largest test had 30,000 cards. The design wants a million.
 - **LoRA training** is a template. It was never run.
 - **Nobody has used it** in a real organization yet.

@@ -60,6 +60,7 @@ your own computer. The program refuses it on a public address.
 
 | Step | Who reads the text |
 |---|---|
+| speech to text, only for recordings | the `transcriber` model: self-hosted, always |
 | credential patterns, keywords | code on your machine |
 | confidential filter | the `confidential` model: self-hosted, always |
 | relevance, tree walk, level | the `decider` model |
