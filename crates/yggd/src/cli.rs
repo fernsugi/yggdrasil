@@ -131,6 +131,8 @@ pub enum JobArg {
     Redteam,
     /// Bring the store in line with the main branch.
     Sync,
+    /// One look at the sources: poll the connectors, read the drop folders.
+    Connect,
 }
 
 impl From<JobArg> for Job {
@@ -141,6 +143,7 @@ impl From<JobArg> for Job {
             JobArg::Upkeep => Job::Upkeep,
             JobArg::Redteam => Job::Redteam,
             JobArg::Sync => Job::Sync,
+            JobArg::Connect => Job::Connect,
         }
     }
 }

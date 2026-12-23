@@ -18,7 +18,7 @@ use ygg_engine::{CONNECTOR_STATE, Engine};
 use crate::folder::{DropFolder, FOLDER, Folder, FolderReport, charset};
 use crate::ingest::RESERVED_SOURCES;
 use crate::limits::Limits;
-use crate::receiver::{Receiver, WEBHOOK, WebhookSource};
+use crate::receiver::{Receiver, WEBHOOK, WebhookSource, signing_secrets};
 use crate::runner::{PollReport, Runner, RunnerConfig};
 use crate::sandbox::{Sandbox, SandboxConfig};
 use crate::secrets::{ChainSecrets, DEFAULT_ENV_PREFIX, DirSecrets, EnvSecrets, SecretSource};
@@ -147,6 +147,12 @@ impl ConnectConfig {
         Ok(())
     }
 
+    /// Check that the environment has the signing secrets of the webhook
+    /// sources. An error names the variable, never the value.
+    pub fn check_secrets(&self, env: impl Fn(&str) -> Option<String>) -> Result<()> {
+        signing_secrets(&self.webhooks, env).map(|_| ())
+    }
+
     /// Make relative paths relative to `base`, for example the folder of
     /// the config file.
     pub fn resolve_paths(&mut self, base: &Path) {
@@ -170,7 +176,7 @@ pub struct Connect {
 }
 
 /// What one pass over everything did.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct ConnectReport {
     /// WASM connectors that ran or were refused.
     pub connectors: Vec<PollReport>,

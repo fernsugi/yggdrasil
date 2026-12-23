@@ -139,7 +139,7 @@ fn default_events() -> usize {
 }
 
 /// What one pass over a folder did.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct FolderReport {
     /// The source.
     pub source: String,

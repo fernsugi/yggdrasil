@@ -30,7 +30,8 @@ is missing.
 - **Models:** OpenAI-compatible servers, Anthropic, a small HTTP contract for your
   own classifiers, and stand-ins without a model for a trial.
 - **Sources:** signed WASM connectors in a sandbox, signed webhooks, drop folders.
-  Example connectors in Rust and Python.
+  Example connectors in Rust and Python. `yggd serve` runs them from the section
+  `connect` of its config.
 - **`yggd`:** one program with `dev`, `init`, `serve`, `stdio`, `job`, `check`,
   `ask`, `connector` and `token-hash`.
 - **ML tools:** a decision server, an evaluation for the filters and checks, and a

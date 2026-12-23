@@ -170,7 +170,7 @@ pub struct ConnectorState {
 }
 
 /// The result of one run of one connector.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct PollReport {
     /// Connector name.
     pub connector: String,

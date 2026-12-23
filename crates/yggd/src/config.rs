@@ -11,6 +11,7 @@ use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::filter::LevelFilter;
+use ygg_connect::ConnectConfig;
 use ygg_core::{Error, Result};
 use ygg_forge::{GitHubConfig, GitHubForge, GiteaConfig, GiteaForge};
 use ygg_mcp::{Auth, AuthConfig};
@@ -71,6 +72,10 @@ pub struct Config {
     /// Background workers.
     #[serde(default)]
     pub workers: WorkersConfig,
+    /// Where events come from: WASM connectors, signed webhooks and drop
+    /// folders.
+    #[serde(default)]
+    pub connect: ConnectConfig,
     /// Logs.
     #[serde(default)]
     pub log: LogConfig,
@@ -397,13 +402,15 @@ pub struct LogConfig {
     /// `text` or `json`.
     #[serde(default)]
     pub format: LogFormat,
-    /// A filter such as `info` or `info,ygg_engine=debug`. `RUST_LOG` wins.
+    /// A filter such as `info,rmcp=warn` (the default) or
+    /// `info,ygg_engine=debug`. `RUST_LOG` wins.
     #[serde(default = "default_level")]
     pub level: String,
 }
 
 fn default_level() -> String {
-    "info".into()
+    // The MCP library writes three lines for each call at `info`.
+    "info,rmcp=warn".into()
 }
 
 impl Default for LogConfig {
@@ -492,11 +499,14 @@ impl Config {
     /// The zero-setup config of `yggd dev`: local files, baseline models,
     /// one open identity, fast workers.
     pub fn dev(data_dir: impl Into<PathBuf>, listen: impl Into<String>, actor: &str) -> Self {
+        let data_dir = data_dir.into();
+        let mut connect = ConnectConfig::default();
+        connect.resolve_paths(&data_dir);
         Self {
             listen: listen.into(),
             public_url: None,
             allowed_hosts: Vec::new(),
-            data_dir: data_dir.into(),
+            data_dir,
             store: StoreConfig::default(),
             queue: QueueConfig::default(),
             forge: ForgeConfig::default(),
@@ -511,12 +521,13 @@ impl Config {
                 review_seconds: 2,
                 ..Default::default()
             },
+            connect,
             log: LogConfig::default(),
         }
     }
 
-    /// Parse config text. `base` is the folder that a relative `data_dir`
-    /// and a relative `queue.creds_file` are read from.
+    /// Parse config text. `base` is the folder that every relative path starts
+    /// at: `data_dir`, `queue.creds_file` and the paths in `connect`.
     pub fn parse(text: &str, base: &Path) -> Result<Self> {
         let mut cfg: Config =
             serde_yaml_ng::from_str(text).map_err(|e| Error::invalid(format!("config: {e}")))?;
@@ -529,6 +540,7 @@ impl Config {
         {
             *file = base.join(&*file);
         }
+        cfg.connect.resolve_paths(base);
         Ok(cfg)
     }
 
@@ -612,6 +624,7 @@ impl Config {
         self.check_local_files()?;
         self.check_notifier()?;
         self.check_times()?;
+        self.check_sources(env)?;
         for name in self.models.reviewers.keys() {
             if name.trim().is_empty() {
                 return Err(Error::invalid("models.reviewers: a reviewer needs a name"));
@@ -659,6 +672,20 @@ impl Config {
         .map_err(|e| in_field("forge", e))
     }
 
+    /// The sources, and the signing secrets of the webhooks.
+    fn check_sources(&self, env: Env<'_>) -> Result<()> {
+        self.connect.validate()?;
+        for hook in &self.connect.webhooks {
+            let field = format!("connect.webhooks ({}): secret_env", hook.source);
+            for name in &hook.secret_env {
+                check_env_name(&field, name)?;
+            }
+        }
+        self.connect
+            .check_secrets(env)
+            .map_err(|e| in_field("connect", e))
+    }
+
     /// What works, but is a risk. For `yggd check` and the log at the start.
     pub fn warnings(&self) -> Vec<String> {
         let mut addresses = Vec::new();
@@ -682,13 +709,24 @@ impl Config {
                 && host.contains(['.', '['])
                 && !is_local_host(host)
         };
-        addresses
+        let logins = addresses
             .into_iter()
             .filter(|(_, url, _)| open(url))
             .map(|(field, url, scheme)| {
                 format!("{field}: the login can go over the network in clear text to {url}. Use {scheme}:// when the server is on another machine")
-            })
-            .collect()
+            });
+        let gone = self.connect.folders.iter().filter(|f| !f.path.is_dir());
+        let folders = gone.map(|f| {
+            format!(
+                "connect.folders ({}): there is no folder {}. Nothing is read from it until you make it",
+                f.source,
+                f.path.display()
+            )
+        });
+        let loopback = self.connect.allow_http_loopback.then(|| {
+            "connect.allow_http_loopback is on: connectors can reach every server on this machine without TLS. Use it only for tests".to_string()
+        });
+        logins.chain(folders).chain(loopback).collect()
     }
 
     /// The vector length of the configured embedder.
@@ -879,21 +917,27 @@ const MAX_QUEUE: usize = 1_000_000;
 /// Read a secret from the environment. A missing or blank variable is an
 /// error that names the variable (never a value).
 pub fn resolve_secret(env: Env<'_>, field: &str, name: &str) -> Result<String> {
-    // The secret itself, written here by mistake, must not reach the logs.
-    let plain = !name.is_empty()
-        && !name.starts_with(|c: char| c.is_ascii_digit())
-        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-    if !plain {
-        return Err(Error::invalid(format!(
-            "{field} must be the name of an environment variable (letters, digits and _), never the secret itself"
-        )));
-    }
+    check_env_name(field, name)?;
     match env(name) {
         Some(v) if !v.trim().is_empty() => Ok(v),
         _ => Err(Error::invalid(format!(
             "the environment variable {name} (from {field}) is not set or empty"
         ))),
     }
+}
+
+/// Check that a value is the name of an environment variable. The secret
+/// itself, written there by mistake, must not reach the logs.
+fn check_env_name(field: &str, name: &str) -> Result<()> {
+    let plain = !name.is_empty()
+        && !name.starts_with(|c: char| c.is_ascii_digit())
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if plain {
+        return Ok(());
+    }
+    Err(Error::invalid(format!(
+        "{field} must be the name of an environment variable (letters, digits and _), never the secret itself"
+    )))
 }
 
 /// Check that a value is an absolute http or https URL.
@@ -1065,12 +1109,55 @@ mod tests {
             "notifier: { kind: webhook, url: 'https://example.com', secret_env: X, secret: plain }",
             "notifier: { kind: log, url: x }",
             "workers: { pipeline_minutes: 3 }",
+            "connect: { webhook: [] }",
+            "connect: { folders: [{ source: a, path: b, watch: true }] }",
             "log: { format: xml }",
             "log: { colour: true }",
         ] {
             let err = parse(text).err().unwrap_or_else(|| panic!("{text} parsed"));
             assert!(err.to_string().starts_with("invalid: config:"), "{err}");
         }
+    }
+
+    #[test]
+    fn the_sources_are_checked_and_their_paths_start_at_the_config_file() {
+        let cfg = parse(
+            "connect: { packages: pkg, folders: [{ source: notes, path: drop }], webhooks: [{ source: tickets, secret_env: [ACME_NEW, ACME_OLD] }] }",
+        )
+        .unwrap();
+        assert_eq!(cfg.connect.packages, PathBuf::from("/srv/ygg/pkg"));
+        assert_eq!(cfg.connect.folders[0].path, PathBuf::from("/srv/ygg/drop"));
+        assert_eq!(
+            parse("{}").unwrap().connect.packages,
+            PathBuf::from("/srv/ygg/packages")
+        );
+        let dev = Config::dev("/data", DEFAULT_LISTEN, "dev");
+        assert_eq!(dev.connect.packages, PathBuf::from("/data/packages"));
+
+        // One of the two secrets is enough, so that it can be changed.
+        let value = ["signing", "words", "of", "acme"].join("-");
+        let old = |n: &str| (n == "ACME_OLD").then(|| value.clone());
+        cfg.validate(Mode::Job, &old).unwrap();
+        let err = cfg.validate(Mode::Job, &no_env).unwrap_err().to_string();
+        assert!(
+            err.contains("tickets") && err.contains("ACME_NEW or ACME_OLD"),
+            "{err}"
+        );
+        // A folder that is not there is no reason to stop.
+        let warnings = cfg.warnings();
+        assert!(warnings[0].contains("/srv/ygg/drop"), "{warnings:?}");
+
+        // The secret itself, written into the file, does not get into the log.
+        let mut wrong = cfg.clone();
+        wrong.connect.webhooks[0].secret_env = vec![value.clone()];
+        let err = wrong.validate(Mode::Job, &old).unwrap_err().to_string();
+        assert!(err.contains("never the secret itself"), "{err}");
+        assert!(!err.contains(&value), "{err}");
+
+        let twice = "connect: { folders: [{ source: a, path: b }, { source: a, path: c }] }";
+        let err = parse(twice).unwrap().validate(Mode::Job, &no_env);
+        let err = err.unwrap_err().to_string();
+        assert!(err.starts_with("invalid: connect: "), "{err}");
     }
 
     #[test]

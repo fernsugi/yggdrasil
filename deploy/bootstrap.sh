@@ -33,7 +33,7 @@ load() { set -a; . ./.env; set +a; }
 load
 
 # docker makes a folder when a mounted file is missing, so the file comes first.
-mkdir -p local
+mkdir -p local/packages
 [ -f local/config.yaml ] || cp config.template.yaml local/config.yaml
 
 say "Images (the first build takes several minutes)"
@@ -67,7 +67,7 @@ sed -i.bak -e "s/__ADMIN_TOKEN_SHA256__/$hash/" -e "s/__PORT__/$YGG_PORT/" \
   -e "s/__PIPELINE_SECONDS__/$pipeline_seconds/" local/config.yaml
 rm -f local/config.yaml.bak
 # The server runs as another user. The file holds no secret, only a hash.
-chmod 755 local
+chmod 755 local local/packages
 chmod 644 local/config.yaml
 docker compose run --rm -T --no-deps yggd check --config /etc/yggd/config.yaml
 

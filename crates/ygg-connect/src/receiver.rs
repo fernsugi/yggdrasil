@@ -132,6 +132,58 @@ struct Source {
     room: Semaphore,
 }
 
+fn fault(source: &str, text: impl std::fmt::Display) -> Error {
+    Error::invalid(format!("webhook source {source:?}: {text}"))
+}
+
+/// The signing secrets of each source. `env` gives the value of an environment
+/// variable. Fails when a source has no secret, a short secret, or the secret
+/// of another source. The error names the variable, never the value.
+pub(crate) fn signing_secrets(
+    configs: &[WebhookSource],
+    env: impl Fn(&str) -> Option<String>,
+) -> Result<Vec<Vec<Vec<u8>>>> {
+    let mut used: BTreeMap<Vec<u8>, &str> = BTreeMap::new();
+    let mut out = Vec::new();
+    for config in configs {
+        let name = &config.source;
+        if config.secret_env.is_empty() || config.secret_env.len() > 2 {
+            return Err(fault(name, "secret_env needs one or two variable names"));
+        }
+        let mut secrets = Vec::new();
+        for variable in &config.secret_env {
+            let Some(value) = env(variable).filter(|v| !v.is_empty()) else {
+                continue;
+            };
+            if value.len() < MIN_SECRET_BYTES {
+                return Err(fault(
+                    name,
+                    format!("the secret in {variable} is shorter than {MIN_SECRET_BYTES} bytes"),
+                ));
+            }
+            let value = value.into_bytes();
+            if let Some(other) = used.insert(value.clone(), name)
+                && other != name
+            {
+                // A request for one source would be good for the other.
+                return Err(fault(
+                    name,
+                    format!("the secret in {variable} is also the secret of {other:?}"),
+                ));
+            }
+            secrets.push(value);
+        }
+        if secrets.is_empty() {
+            return Err(fault(
+                name,
+                format!("no signing secret: set {}", config.secret_env.join(" or ")),
+            ));
+        }
+        out.push(secrets);
+    }
+    Ok(out)
+}
+
 /// Why a body was not read.
 enum Unread {
     TooLarge,
@@ -148,49 +200,22 @@ pub struct Receiver {
 
 impl Receiver {
     /// Make the receiver. `env` gives the value of an environment variable.
-    /// Fails when a source has no secret, a short secret, or the secret of
-    /// another source. The error names the variable, never the value.
+    /// Fails like [`signing_secrets`].
     pub fn new(
         engine: Arc<Engine>,
         configs: &[WebhookSource],
         env: impl Fn(&str) -> Option<String>,
     ) -> Result<Self> {
         let mut sources = BTreeMap::new();
-        let mut used: BTreeMap<Vec<u8>, String> = BTreeMap::new();
-        for config in configs {
+        for (config, secrets) in configs.iter().zip(signing_secrets(configs, env)?) {
             let name = &config.source;
-            let fail = |text: String| Error::invalid(format!("webhook source {name:?}: {text}"));
-            if config.secret_env.is_empty() || config.secret_env.len() > 2 {
-                return Err(fail("secret_env needs one or two variable names".into()));
-            }
-            let mut secrets = Vec::new();
-            for variable in &config.secret_env {
-                let Some(value) = env(variable).filter(|v| !v.is_empty()) else {
-                    // One of two can be missing while a secret is changed.
-                    tracing::warn!(source = %name, variable, "the variable for a signing secret is not set");
-                    continue;
-                };
-                if value.len() < MIN_SECRET_BYTES {
-                    return Err(fail(format!(
-                        "the secret in {variable} is shorter than {MIN_SECRET_BYTES} bytes"
-                    )));
-                }
-                if let Some(other) = used.get(value.as_bytes())
-                    && other != name
-                {
-                    // A request for one source would be good for the other.
-                    return Err(fail(format!(
-                        "the secret in {variable} is also the secret of {other:?}"
-                    )));
-                }
-                used.insert(value.clone().into_bytes(), name.clone());
-                secrets.push(value.into_bytes());
-            }
-            if secrets.is_empty() {
-                return Err(fail(format!(
-                    "no signing secret: set {}",
-                    config.secret_env.join(" or ")
-                )));
+            if secrets.len() < config.secret_env.len() {
+                // One of two can be missing while a secret is changed.
+                tracing::warn!(
+                    source = %name,
+                    variables = %config.secret_env.join(", "),
+                    "one of the variables for the signing secret is not set"
+                );
             }
             let source = Source {
                 ingest: Ingest::new(engine.clone(), name)?.with_people(config.people),
@@ -200,7 +225,7 @@ impl Receiver {
                 secrets,
             };
             if sources.insert(name.clone(), source).is_some() {
-                return Err(fail("it is there twice".into()));
+                return Err(fault(name, "it is there twice"));
             }
         }
         Ok(Self { engine, sources })

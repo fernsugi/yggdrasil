@@ -2,23 +2,27 @@
 //!
 //! Each worker waits, runs one pass, logs an error if there is one, and
 //! waits again. An error never stops a worker, and a panic in a pass ends
-//! only that pass. At shutdown a worker ends its wait at once, but it always
-//! finishes a pass that has started.
+//! only that pass. When a worker keeps failing, the admins get a notice. At
+//! shutdown a worker ends its wait at once, but it always finishes a pass that
+//! has started.
 
 use crate::config::WorkersConfig;
 use crate::slots::Slots;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use futures::FutureExt;
+use futures::future::BoxFuture;
 use serde_json::json;
+use std::collections::BTreeMap;
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 use ygg_core::Result;
 use ygg_core::policy::Settings;
-use ygg_core::ports::Clock;
+use ygg_core::ports::{Clock, Notice, Notifier};
 use ygg_engine::Engine;
 
 /// Key-value namespace in the store for the scheduler's own state.
@@ -31,6 +35,13 @@ const RECHECK: Duration = Duration::from_secs(60);
 
 /// How often a process without a merge bot interval looks for a merge.
 const REFRESH: Duration = Duration::from_secs(30);
+
+/// The longest wait after a failed run of a job with a long interval.
+const RETRY: Duration = Duration::from_secs(15 * 60);
+
+/// How long a worker can fail before the admins hear about it. Shorter
+/// trouble, such as a restart of the database, ends by itself.
+const TELL_AFTER: Duration = Duration::from_secs(5 * 60);
 
 /// The pipeline interval for the current policy. `None` means the
 /// pipeline does not run now.
@@ -164,27 +175,131 @@ async fn wait(cancel: &CancellationToken, d: Duration) -> bool {
     }
 }
 
-/// Run one pass and log how it ended. The pass runs in its own task, so that
-/// a panic in it does not end the worker. When the worker is aborted (the
-/// hard limit at shutdown), its pass is aborted too.
-async fn run_pass<T, Fut>(worker: &str, pass: Fut) -> Option<T>
+/// Knows which workers fail. Tells the admins when one keeps failing, and when
+/// it works again.
+struct Watch {
+    notifier: Arc<dyn Notifier>,
+    clock: Arc<dyn Clock>,
+    /// The name of this process.
+    process: String,
+    failing: Mutex<BTreeMap<&'static str, Failing>>,
+}
+
+/// A worker whose last pass failed.
+struct Failing {
+    since: DateTime<Utc>,
+    told: bool,
+}
+
+impl Watch {
+    fn new(engine: &Engine) -> Arc<Self> {
+        Arc::new(Self {
+            notifier: engine.notifier.clone(),
+            clock: engine.clock.clone(),
+            process: engine.instance.clone(),
+            failing: Mutex::default(),
+        })
+    }
+
+    /// Run one pass and log how it ended. The pass runs in its own task, so
+    /// that a panic in it does not end the worker. When the worker is aborted
+    /// (the hard limit at shutdown), its pass is aborted too.
+    async fn run<T, Fut>(&self, worker: &'static str, pass: Fut) -> Option<T>
+    where
+        T: std::fmt::Debug + Send + 'static,
+        Fut: Future<Output = Result<T>> + Send + 'static,
+    {
+        let error = match AbortOnDropHandle::new(tokio::spawn(pass)).await {
+            Ok(Ok(report)) => {
+                tracing::debug!(worker, ?report, "pass done");
+                self.worked(worker).await;
+                return Some(report);
+            }
+            Ok(Err(e)) => {
+                tracing::error!(worker, error = %e, "pass failed; the worker goes on");
+                e.to_string()
+            }
+            Err(e) => {
+                tracing::error!(worker, error = %e, "pass crashed; the worker goes on");
+                "the pass crashed; the log has the details".to_string()
+            }
+        };
+        self.failed(worker, &error).await;
+        None
+    }
+
+    fn failing(&self) -> std::sync::MutexGuard<'_, BTreeMap<&'static str, Failing>> {
+        self.failing.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    async fn worked(&self, worker: &'static str) {
+        let was = self.failing().remove(worker);
+        if let Some(Failing { since, told: true }) = was {
+            let title = format!("The worker {worker} works again");
+            self.tell("worker_works_again", worker, title, since, None)
+                .await;
+        }
+    }
+
+    async fn failed(&self, worker: &'static str, error: &str) {
+        let now = self.clock.now();
+        let since = {
+            let mut failing = self.failing();
+            let it = failing.entry(worker).or_insert(Failing {
+                since: now,
+                told: false,
+            });
+            let long = (now - it.since).to_std().is_ok_and(|d| d >= TELL_AFTER);
+            if it.told || !long {
+                return;
+            }
+            it.told = true;
+            it.since
+        };
+        let minutes = (now - since).num_minutes();
+        let title = format!("The worker {worker} fails since {minutes} minutes: {error}");
+        self.tell("worker_failing", worker, title, since, Some(error))
+            .await;
+    }
+
+    async fn tell(
+        &self,
+        kind: &str,
+        worker: &str,
+        title: String,
+        since: DateTime<Utc>,
+        error: Option<&str>,
+    ) {
+        let mut detail = json!({ "worker": worker, "since": since, "process": self.process });
+        if let Some(error) = error {
+            detail["error"] = json!(error);
+        }
+        self.notifier
+            .notify(Notice {
+                kind: kind.into(),
+                to: "admin".into(),
+                title,
+                detail,
+            })
+            .await;
+    }
+}
+
+/// A function that runs one watched pass of `worker` with each call.
+fn watched<T, F, Fut>(
+    watch: &Arc<Watch>,
+    worker: &'static str,
+    pass: F,
+) -> impl Fn() -> BoxFuture<'static, Option<T>> + Send + 'static
 where
     T: std::fmt::Debug + Send + 'static,
+    F: Fn() -> Fut + Send + 'static,
     Fut: Future<Output = Result<T>> + Send + 'static,
 {
-    match AbortOnDropHandle::new(tokio::spawn(pass)).await {
-        Ok(Ok(report)) => {
-            tracing::debug!(worker, ?report, "pass done");
-            Some(report)
-        }
-        Ok(Err(e)) => {
-            tracing::error!(worker, error = %e, "pass failed; the worker goes on");
-            None
-        }
-        Err(e) => {
-            tracing::error!(worker, error = %e, "pass crashed; the worker goes on");
-            None
-        }
+    let watch = watch.clone();
+    move || {
+        let (watch, pass) = (watch.clone(), pass());
+        Box::pin(async move { watch.run(worker, pass).await })
     }
 }
 
@@ -201,37 +316,35 @@ struct Plan {
 /// only the flush of the memory store and the refresh of the tree run.
 pub fn spawn(slots: &Slots, cfg: &WorkersConfig, cancel: &CancellationToken) -> JoinSet<()> {
     let mut set = JoinSet::new();
+    let engine = slots.engine.clone();
+    let watch = Watch::new(&engine);
     // Not a pass: a gateway changes the store too, so it saves in every case.
     if cfg.flush_seconds > 0
         && let Some(memory) = slots.memory.clone()
     {
         let every = Duration::from_secs(cfg.flush_seconds);
-        set.spawn(every_interval(every, cancel.clone(), move || {
+        let pass = watched(&watch, "flush", move || {
             let memory = memory.clone();
             async move {
-                run_pass("flush", async move {
-                    tokio::task::spawn_blocking(move || memory.flush())
-                        .await
-                        .unwrap_or_else(|e| Err(ygg_core::Error::internal(e)))
-                })
-                .await;
+                tokio::task::spawn_blocking(move || memory.flush())
+                    .await
+                    .unwrap_or_else(|e| Err(ygg_core::Error::internal(e)))
             }
-        }));
+        });
+        set.spawn(every_interval(every, cancel.clone(), pass));
     }
     if let Some(every) = refresh_interval(cfg) {
-        let e = slots.engine.clone();
-        set.spawn(every_interval(every, cancel.clone(), move || {
+        let e = engine.clone();
+        let pass = watched(&watch, "refresh", move || {
             let e = e.clone();
-            async move {
-                run_pass("refresh", async move { e.refresh().await }).await;
-            }
-        }));
+            async move { e.refresh().await }
+        });
+        set.spawn(every_interval(every, cancel.clone(), pass));
     }
     if !cfg.enabled {
         tracing::info!("workers are turned off: gateway only");
         return set;
     }
-    let engine = slots.engine.clone();
     let plan = Plan {
         clock: engine.clock.clone(),
         starts: engine.clone(),
@@ -243,53 +356,49 @@ pub fn spawn(slots: &Slots, cfg: &WorkersConfig, cancel: &CancellationToken) -> 
             move || e.loaded().policy.settings.clone()
         };
         let e = engine.clone();
-        set.spawn(pipeline(plan.clone(), cfg.clone(), settings, move || {
+        let pass = watched(&watch, "pipeline", move || {
             let e = e.clone();
-            async move {
-                run_pass("pipeline", async move { e.run_pipeline().await })
-                    .await
-                    .map(|report| report.events)
-            }
+            async move { e.run_pipeline().await }
+        });
+        set.spawn(pipeline(plan.clone(), cfg.clone(), settings, move || {
+            pass().map(|report| Some(report?.events))
         }));
     }
     if cfg.review_seconds > 0 {
         let every = Duration::from_secs(cfg.review_seconds);
         let e = engine.clone();
-        set.spawn(every_interval(every, cancel.clone(), move || {
+        let pass = watched(&watch, "review", move || {
             let e = e.clone();
-            async move {
-                run_pass("review", async move { e.run_review().await }).await;
-            }
-        }));
+            async move { e.run_review().await }
+        });
+        set.spawn(every_interval(every, cancel.clone(), pass));
     }
     if cfg.upkeep_seconds > 0 {
         let every = Duration::from_secs(cfg.upkeep_seconds);
         let e = engine.clone();
-        set.spawn(due_based(plan.clone(), "upkeep", every, move || {
+        let pass = watched(&watch, "upkeep", move || {
             let e = e.clone();
-            async move {
-                run_pass("upkeep", async move { e.run_upkeep().await }).await;
-            }
-        }));
+            async move { e.run_upkeep().await }
+        });
+        set.spawn(due_based(plan.clone(), "upkeep", every, pass));
     }
     if cfg.redteam_seconds > 0 {
         let every = Duration::from_secs(cfg.redteam_seconds);
-        let e = engine.clone();
-        set.spawn(due_based(plan, "redteam", every, move || {
-            let e = e.clone();
+        let pass = watched(&watch, "redteam", move || {
+            let e = engine.clone();
             async move {
-                let report = run_pass("redteam", async move { e.run_redteam().await }).await;
-                if let Some(report) = report
-                    && !(report.missed.is_empty() && report.false_alarms.is_empty())
-                {
+                let report = e.run_redteam().await?;
+                if !(report.missed.is_empty() && report.false_alarms.is_empty()) {
                     tracing::warn!(
                         missed = report.missed.len(),
                         false_alarms = report.false_alarms.len(),
                         "the red team found gaps in the filters"
                     );
                 }
+                Ok(report)
             }
-        }));
+        });
+        set.spawn(due_based(plan, "redteam", every, pass));
     }
     set
 }
@@ -349,7 +458,7 @@ where
 async fn every_interval<F, Fut>(every: Duration, cancel: CancellationToken, pass: F)
 where
     F: Fn() -> Fut,
-    Fut: Future<Output = ()>,
+    Fut: Future,
 {
     while !wait(&cancel, every).await {
         pass().await;
@@ -357,16 +466,23 @@ where
 }
 
 /// A worker with a long interval that counts from its last start, also
-/// across restarts.
-async fn due_based<F, Fut>(plan: Plan, job: &'static str, interval: Duration, pass: F)
+/// across restarts. `pass` gives `None` when it failed: then the next one comes
+/// sooner.
+async fn due_based<F, Fut, T>(plan: Plan, job: &'static str, interval: Duration, pass: F)
 where
     F: Fn() -> Fut,
-    Fut: Future<Output = ()>,
+    Fut: Future<Output = Option<T>>,
 {
     // Kept here too: when the store cannot take the time, the job must not
     // run again and again.
     let mut started_here = None;
+    let mut failed = false;
     loop {
+        let interval = if failed {
+            interval.min(RETRY)
+        } else {
+            interval
+        };
         let now = plan.clock.now();
         let d = match plan.starts.last(job).await {
             Ok(stored) => until_due(
@@ -404,15 +520,13 @@ where
         }
         started_here = Some(now);
         record(&*plan.starts, job, now).await;
-        pass().await;
+        failed = pass().await.is_none();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeMap;
-    use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
     use ygg_core::Error;
     use ygg_core::ports::ManualClock;
@@ -593,7 +707,7 @@ mod tests {
         let r = runs.clone();
         let task = tokio::spawn(due_based(plan.clone(), "upkeep", every, move || {
             r.fetch_add(1, Ordering::SeqCst);
-            async {}
+            async { Some(()) }
         }));
         (runs, task)
     }
@@ -798,22 +912,22 @@ mod tests {
         let runs = Arc::new(AtomicUsize::new(0));
         let good = Arc::new(AtomicUsize::new(0));
         let (r, g) = (runs.clone(), good.clone());
+        let (watch, _) = watch(&plan(&Arc::default()));
         let task = tokio::spawn(every_interval(
             Duration::from_secs(1),
             cancel.clone(),
             move || {
                 let n = r.fetch_add(1, Ordering::SeqCst);
-                let g = g.clone();
+                let (g, watch) = (g.clone(), watch.clone());
                 async move {
-                    let done = run_pass("test", async move {
+                    let pass = watch.run("test", async move {
                         match n {
                             0 => Err(Error::external("the model server is down")),
                             1 => panic!("a bug in a pass"),
                             _ => Ok(n),
                         }
-                    })
-                    .await;
-                    if done.is_some() {
+                    });
+                    if pass.await.is_some() {
                         g.fetch_add(1, Ordering::SeqCst);
                     }
                 }
@@ -831,25 +945,115 @@ mod tests {
         let cancel = CancellationToken::new();
         let finished = Arc::new(AtomicUsize::new(0));
         let f = finished.clone();
-        let task = tokio::spawn(every_interval(
-            Duration::from_secs(1),
-            cancel.clone(),
-            move || {
-                let f = f.clone();
-                async move {
-                    run_pass("test", async move {
-                        tokio::time::sleep(Duration::from_secs(30)).await;
-                        f.fetch_add(1, Ordering::SeqCst);
-                        Ok(())
-                    })
-                    .await;
-                }
-            },
-        ));
+        let (watch, _) = watch(&plan(&Arc::default()));
+        let pass = watched(&watch, "test", move || {
+            let f = f.clone();
+            async move {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                f.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        });
+        let every = Duration::from_secs(1);
+        let task = tokio::spawn(every_interval(every, cancel.clone(), pass));
         tokio::time::sleep(Duration::from_secs(2)).await;
         cancel.cancel();
         task.await.unwrap();
         assert_eq!(finished.load(Ordering::SeqCst), 1, "the pass was finished");
+    }
+
+    /// Keeps the notices.
+    #[derive(Default)]
+    struct Notices(Mutex<Vec<Notice>>);
+
+    #[async_trait]
+    impl Notifier for Notices {
+        async fn notify(&self, notice: Notice) {
+            self.0.lock().unwrap().push(notice);
+        }
+    }
+
+    fn watch(plan: &Plan) -> (Arc<Watch>, Arc<Notices>) {
+        let notices = Arc::new(Notices::default());
+        let watch = Watch {
+            notifier: notices.clone(),
+            clock: plan.clock.clone(),
+            process: "process-1".into(),
+            failing: Mutex::default(),
+        };
+        (Arc::new(watch), notices)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_admins_hear_once_about_a_worker_that_keeps_failing() {
+        let p = plan(&Arc::default());
+        let (watch, notices) = watch(&p);
+        let down = Arc::new(AtomicBool::new(true));
+        let d = down.clone();
+        let pass = watched(&watch, "review", move || {
+            let down = d.load(Ordering::SeqCst);
+            async move {
+                if down {
+                    return Err(Error::external("the forge does not answer"));
+                }
+                Ok(())
+            }
+        });
+        let every = Duration::from_secs(30);
+        let task = tokio::spawn(every_interval(every, p.cancel.clone(), pass));
+        let titles = || -> Vec<String> {
+            let notices = notices.0.lock().unwrap();
+            assert!(notices.iter().all(|n| n.to == "admin"));
+            notices.iter().map(|n| n.title.clone()).collect()
+        };
+        // Two minutes: a restart of a server is no news.
+        tokio::time::sleep(Duration::from_secs(2 * 60)).await;
+        down.store(false, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_secs(10 * 60)).await;
+        assert_eq!(titles(), Vec::<String>::new());
+        // An hour: one notice, and one when it is over.
+        down.store(true, Ordering::SeqCst);
+        tokio::time::sleep(HOUR).await;
+        assert_eq!(
+            titles(),
+            ["The worker review fails since 5 minutes: external: the forge does not answer"]
+        );
+        down.store(false, Ordering::SeqCst);
+        tokio::time::sleep(HOUR).await;
+        assert_eq!(titles()[1..], ["The worker review works again"]);
+        let last = notices.0.lock().unwrap().pop().unwrap();
+        assert_eq!(last.kind, "worker_works_again");
+        assert_eq!(last.detail["process"], "process-1");
+        p.cancel.cancel();
+        task.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_weekly_job_that_failed_does_not_wait_a_week() {
+        let p = plan(&Arc::default());
+        let (watch, notices) = watch(&p);
+        let runs = Arc::new(AtomicUsize::new(0));
+        let r = runs.clone();
+        let pass = watched(&watch, "redteam", move || {
+            let n = r.fetch_add(1, Ordering::SeqCst);
+            async move {
+                match n {
+                    0 | 1 => Err(Error::external("the model does not answer")),
+                    _ => Ok(()),
+                }
+            }
+        });
+        let task = tokio::spawn(due_based(p.clone(), "redteam", HOUR * 24 * 7, pass));
+        tokio::time::sleep(HOUR / 3).await;
+        assert_eq!(runs.load(Ordering::SeqCst), 2, "again after 15 minutes");
+        assert_eq!(notices.0.lock().unwrap().len(), 1);
+        tokio::time::sleep(HOUR).await;
+        assert_eq!(runs.load(Ordering::SeqCst), 3);
+        // It worked: the next one is a week later.
+        tokio::time::sleep(HOUR * 24 * 6).await;
+        assert_eq!(runs.load(Ordering::SeqCst), 3);
+        p.cancel.cancel();
+        task.await.unwrap();
     }
 
     /// An engine of one process.

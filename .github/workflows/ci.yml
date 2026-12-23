@@ -185,6 +185,30 @@ jobs:
           docker compose up -d --wait yggd
           set -a; . ./.env; set +a
           python smoke_test.py --url "http://127.0.0.1:$YGG_PORT/mcp" --token-env YGG_ADMIN_TOKEN --timeout 180
+      - name: A signed event of a webhook source becomes a card
+        working-directory: deploy
+        run: |
+          SECRET=$(openssl rand -hex 24)
+          echo "YGG_INGEST_ACME_TICKETS=$SECRET" > local/secrets.env
+          sed -i 's/^  webhooks: \[\]$/  webhooks: [{ source: acme-tickets, secret_env: [YGG_INGEST_ACME_TICKETS], team: payments }]/' local/config.yaml
+          grep -q acme-tickets local/config.yaml
+          docker compose up -d --wait --force-recreate yggd
+          set -a; . ./.env; set +a
+          # These lines are the ones of docs/connector-sdk.md.
+          body='{"id":"T-17","type":"ticket","time":"2026-12-05T10:00:00Z","people":["u-17"],"content":"We agreed to raise the timeout to 30 seconds."}'
+          time=$(date +%s)
+          sign=$(printf '%s.%s' "$time" "$body" | openssl dgst -sha256 -hmac "$SECRET" | sed 's/^.* //')
+          curl -fsS -X POST "http://127.0.0.1:$YGG_PORT/ingest/acme-tickets" \
+            -H "X-Ygg-Timestamp: $time" -H "X-Ygg-Signature: v1=$sign" \
+            --data-binary "$body"
+          for _ in $(seq 60); do
+            docker compose exec -T postgres psql -U yggdrasil -At \
+              -c "select doc from ygg_sources where key = 'acme-tickets:T-17'" > source.json
+            grep -q '"carded"' source.json && exit 0
+            sleep 2
+          done
+          cat source.json
+          exit 1
       - name: Logs of the stack
         if: failure()
         working-directory: deploy

@@ -150,14 +150,17 @@ enough for about 7 open pull requests at a time. For more, set
 
 ## More than one process
 
-When all three parts are servers, you can run several processes with the same
-config. They share the work through the queue and through leases in the
-database: only one of them merges at a time.
+When all three parts are servers, you can run several processes. They share the
+work through the queue and through leases in the database: only one of them
+merges at a time, and only one reads a source. Give all of them the same config
+(only `listen` and `workers` can differ).
 
 A common split:
 
-- two or more gateways with `workers.enabled: false`. They answer people.
-- one or two processes with workers.
+- two or more gateways with `workers.enabled: false`. They answer people and take
+  signed webhooks.
+- one or two processes with workers. They also poll the connectors and read the
+  drop folders.
 
 When a process is killed, its leases end after five minutes. Until then no
 other process merges. After a normal stop there is no wait.
@@ -170,6 +173,7 @@ yggd job review   --config config.yaml   # the merge bot
 yggd job upkeep   --config config.yaml   # tree, summaries, duplicates, cleanup
 yggd job redteam  --config config.yaml   # attack texts against the checks
 yggd job sync     --config config.yaml   # the store follows the main branch
+yggd job connect  --config config.yaml   # one look at the connectors and drop folders
 ```
 
 Each prints a report as JSON.
@@ -209,6 +213,8 @@ names its receiver: a team, a person or `admin`.
 | `audit_failed` | the second check of a merge found a mistake |
 | `bulk_read` | somebody read more cards than the limit of a day |
 | `pipeline_stuck` | events fail again and again |
+| `worker_failing` | a background worker fails for 5 minutes or more, for example because a server is away |
+| `worker_works_again` | the end of `worker_failing` |
 | `missing_content` | the main branch has cards without a text in the store |
 | `redteam` | attack texts got past the checks |
 | `emergency_stop` | somebody turned a switch |
@@ -219,7 +225,7 @@ in the same way as `/ingest`: `X-Ygg-Signature` is `v1=` and the HMAC-SHA256 of
 message or a mail.
 
 **Logs** go to standard error, as text or JSON. They hold no card text and no
-secrets. `RUST_LOG=info,rmcp=warn` leaves out the lines of the MCP library.
+secrets.
 
 ## Backup
 

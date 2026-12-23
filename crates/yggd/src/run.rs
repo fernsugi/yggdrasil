@@ -16,6 +16,7 @@ use std::time::Duration;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
+use ygg_connect::Connect;
 use ygg_core::policy::POLICY_FILES;
 use ygg_core::ports::Forge;
 use ygg_core::ports::SystemClock;
@@ -185,6 +186,28 @@ async fn changed_embedder(engine: &Engine) -> Result<Option<String>> {
     }
 }
 
+/// The sources of the config: WASM connectors, webhooks and drop folders.
+fn sources(cfg: &Config, engine: &Arc<Engine>, env: Env<'_>) -> Result<Arc<Connect>> {
+    let mut connect = cfg.connect.clone();
+    // A running poll must end inside the time of the whole shutdown.
+    let half = Duration::from_secs(cfg.workers.shutdown_seconds) / 2;
+    connect.runner.shutdown_grace = connect.runner.shutdown_grace.min(half);
+    Connect::with_env(engine.clone(), connect, env).map(Arc::new)
+}
+
+/// Read the sources in the background, unless the workers are turned off.
+fn run_sources(
+    cfg: &Config,
+    connect: &Arc<Connect>,
+    workers: &mut JoinSet<()>,
+    cancel: &CancellationToken,
+) {
+    if cfg.workers.enabled {
+        let (connect, cancel) = (connect.clone(), cancel.child_token());
+        workers.spawn(async move { connect.run(cancel).await });
+    }
+}
+
 /// A running gateway with its workers.
 pub struct Running {
     /// The address the gateway listens on (with the real port when the
@@ -228,6 +251,7 @@ pub async fn start(
         allowed_hosts = local_hosts(&cfg.listen, addr);
     }
     let cancel = CancellationToken::new();
+    let connect = sources(cfg, &slots.engine, env)?;
     let app = ygg_mcp::router(
         slots.engine.clone(),
         auth,
@@ -236,14 +260,17 @@ pub async fn start(
             public_url: cfg.public_url.clone(),
         },
         cancel.child_token(),
-    );
+    )
+    // Outside the sign-in: the signature of a webhook is its sign-in.
+    .merge(connect.router());
     let stop = cancel.clone();
     let server = tokio::spawn(async move {
         axum::serve(listener, app)
             .with_graceful_shutdown(stop.cancelled_owned())
             .await
     });
-    let workers = workers::spawn(&slots, &cfg.workers, &cancel);
+    let mut workers = workers::spawn(&slots, &cfg.workers, &cancel);
+    run_sources(cfg, &connect, &mut workers, &cancel);
     tracing::info!(%addr, "the gateway is listening");
     let base = match &cfg.public_url {
         Some(url) => url.trim_end_matches('/').to_string(),
@@ -514,8 +541,13 @@ pub async fn stdio(cfg: &Config, actor: &str, env: Env<'_>, when_empty: &WhenEmp
         r = prepare(cfg, Mode::Stdio, env, when_empty, false) => r?,
         () = stop.recv() => return Ok(()),
     };
+    if !cfg.connect.webhooks.is_empty() {
+        tracing::warn!("yggd stdio opens no port, so the sources in connect.webhooks get nothing");
+    }
+    let connect = sources(cfg, &slots.engine, env)?;
     let cancel = CancellationToken::new();
-    let workers = workers::spawn(&slots, &cfg.workers, &cancel);
+    let mut workers = workers::spawn(&slots, &cfg.workers, &cancel);
+    run_sources(cfg, &connect, &mut workers, &cancel);
     tracing::info!(actor, "serving MCP on standard input and output");
     let served = tokio::select! {
         r = ygg_mcp::serve_stdio(slots.engine.clone(), Actor::system(actor)) => r,
@@ -540,6 +572,9 @@ pub enum Job {
     Redteam,
     /// Bring the store in line with the main branch.
     Sync,
+    /// One look at every source: poll the connectors that are due and read the
+    /// drop folders.
+    Connect,
 }
 
 /// `yggd job`: one pass. Returns the report as JSON.
@@ -564,6 +599,10 @@ pub async fn job(cfg: &Config, which: Job, env: Env<'_>) -> Result<Value> {
                 "missing": r.missing.iter().map(|c| c.as_str()).collect::<Vec<_>>(),
             })
         }),
+        Job::Connect => match sources(cfg, e, env) {
+            Ok(connect) => to_json(connect.cycle().await),
+            Err(e) => Err(e),
+        },
     };
     let times = StopTimes::from_now(Duration::from_secs(cfg.workers.shutdown_seconds));
     let finished = finish(JoinSet::new(), &slots, times).await;
@@ -749,13 +788,35 @@ pub fn check(cfg: &Config, env: Env<'_>) -> Result<String> {
     } else {
         "workers: off (gateway only)".to_string()
     });
-    let secrets: Vec<String> = cfg
-        .secret_envs()
+    let c = &cfg.connect;
+    lines.push(format!("connector packages: {}", c.packages.display()));
+    let hooks: Vec<String> = c.webhooks.iter().map(|w| w.source.clone()).collect();
+    lines.push(format!("webhook sources: {}", list(&hooks)));
+    let folders: Vec<String> = c
+        .folders
+        .iter()
+        .map(|f| format!("{} ({})", f.source, f.path.display()))
+        .collect();
+    lines.push(format!("drop folders: {}", list(&folders)));
+    let mut secrets = cfg.secret_envs();
+    let mut warnings = cfg.warnings();
+    for hook in &c.webhooks {
+        let field = format!("connect.webhooks, {}", hook.source);
+        for name in &hook.secret_env {
+            // One of the two can be missing.
+            if env(name).is_some_and(|v| !v.is_empty()) {
+                secrets.push((field.clone(), name.clone()));
+            } else {
+                warnings.push(format!("{field}: {name} is not set"));
+            }
+        }
+    }
+    let secrets: Vec<String> = secrets
         .into_iter()
         .map(|(field, name)| format!("{name} ({field})"))
         .collect();
     lines.push(format!("secrets, all set: {}", list(&secrets)));
-    lines.extend(cfg.warnings().into_iter().map(|w| format!("warning: {w}")));
+    lines.extend(warnings.into_iter().map(|w| format!("warning: {w}")));
     Ok(lines.join("\n"))
 }
 
@@ -893,6 +954,29 @@ mod tests {
         }
         assert!(!summary.contains(&value), "{summary}");
         assert!(!summary.contains("db.example.com"), "{summary}");
+    }
+
+    #[test]
+    fn check_shows_the_sources_and_no_signing_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("drop")).unwrap();
+        let cfg = Config::parse(
+            "auth: { dev_actor: dev }\nconnect: { folders: [{ source: notes, path: drop }], webhooks: [{ source: tickets, secret_env: [ACME_NEW, ACME_OLD] }] }",
+            dir.path(),
+        )
+        .unwrap();
+        let value = ["signing", "words", "of", "acme"].join("-");
+        let summary = check(&cfg, &|n: &str| (n == "ACME_NEW").then(|| value.clone())).unwrap();
+        for part in [
+            "webhook sources: tickets",
+            "drop folders: notes (",
+            "ACME_NEW (connect.webhooks, tickets)",
+            "warning: connect.webhooks, tickets: ACME_OLD is not set",
+        ] {
+            assert!(summary.contains(part), "{part}: {summary}");
+        }
+        assert_eq!(summary.matches("warning").count(), 1, "{summary}");
+        assert!(!summary.contains(&value), "{summary}");
     }
 
     #[test]

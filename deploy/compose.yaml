@@ -78,8 +78,15 @@ services:
       YGG_POSTGRES_URL: postgres://yggdrasil:${YGG_POSTGRES_PASSWORD}@postgres:5432/yggdrasil
       YGG_NATS_TOKEN: ${YGG_NATS_TOKEN}
       YGG_GITEA_TOKEN: ${YGG_GITEA_TOKEN:-}
+    # Your own secrets, one NAME=value in each line: keys of model servers,
+    # signing secrets of webhook sources, YGG_SECRET_<NAME> for connectors.
+    env_file:
+      - path: ./local/secrets.env
+        required: false
     volumes:
       - ./local/config.yaml:/etc/yggd/config.yaml:ro
+      # Packages (*.wasm) of the WASM connectors.
+      - ./local/packages:/etc/yggd/packages:ro
       - yggd:/data
     ports:
       - "127.0.0.1:${YGG_PORT:-7878}:7878"

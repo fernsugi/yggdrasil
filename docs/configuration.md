@@ -145,7 +145,7 @@ An interval of 0 turns that worker off.
 
 | Field | Default | Meaning |
 |---|---|---|
-| `enabled` | `true` | `false` makes a gateway without workers. |
+| `enabled` | `true` | `false` makes a gateway without workers. It still takes signed webhooks. |
 | `pipeline_seconds` | from the policy | Time between two passes of the pipeline. Without it, `settings.batch.window_minutes` of the policy counts. |
 | `idle_seconds` | 5 | The same, when that policy value is 0. |
 | `review_seconds` | 30 | Time between two passes of the merge bot. A gateway looks for merged changes in this interval. |
@@ -161,7 +161,7 @@ connectors are allowed is policy (`config/connectors.yaml` in the tree repositor
 
 | Field | Default | Meaning |
 |---|---|---|
-| `packages` | `packages` | The folder with the package files (`*.wasm`). |
+| `packages` | `packages`, next to the config file | The folder with the package files (`*.wasm`). |
 | `secrets.env_prefix` | `YGG_SECRET_` | The secret `NAME` of a connector is in the variable `<prefix>NAME`. |
 | `secrets.dir` | none | A folder with one file for each secret. It is asked first. |
 | `webhooks` | none | Sources that send to `/ingest/<source>`: `source`, `secret_env` (a list of one or two), `team`, `kind`, `people`, `max_body_bytes`, `max_events`, `window_seconds`. |
@@ -178,7 +178,7 @@ shows every field.
 | Field | Default | Meaning |
 |---|---|---|
 | `format` | `text` | `text` or `json`. |
-| `level` | `info` | A filter, for example `info,ygg_engine=debug`. The variable `RUST_LOG` wins. |
+| `level` | `info,rmcp=warn` | A filter, for example `info,ygg_engine=debug`. The variable `RUST_LOG` wins. |
 
 ## Environment variables
 

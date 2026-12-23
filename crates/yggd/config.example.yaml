@@ -284,7 +284,19 @@ workers:
   # TimeoutStopSec, or the 10 seconds of Docker).
   shutdown_seconds: 25
 
+# Where events come from, besides the MCP tools. All of it is optional.
+# crates/ygg-connect/connect.example.yaml has an example of every field.
+connect:
+  # The folder with the packages (*.wasm) of the WASM connectors. Which of them
+  # run is policy: config/connectors.yaml in the tree repository.
+  packages: /etc/yggd/packages
+  # Systems that send signed events to POST /ingest/<source>.
+  webhooks: []
+  # Folders where people or programs drop files.
+  folders: []
+
 # Logs always go to standard error. RUST_LOG overrides the level.
 log:
   format: json
-  level: info
+  # The MCP library writes three lines for each call at the level info.
+  level: info,rmcp=warn

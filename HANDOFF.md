@@ -4,10 +4,11 @@ A working file for the AI or person that continues the implementation.
 Keep it current: update it each time you stop. Remove it (or move what is
 still useful into `docs/`) before the implementation pull request is merged.
 
-- Last update: 2026-12-22 (fourth session)
+- Last update: 2026-12-23 (fifth session)
 - Branch: `feat/implementation`, made from `main` at `a52ad0e`
-- State of the branch: all eight CI jobs are green. 576 Rust tests and 87 Python
-  tests pass, and the adapter tests pass against real servers.
+- State of the branch: all eight CI jobs are green. One of them starts the whole
+  compose stack and sends a decision through it. More than 630 Rust tests and
+  111 Python tests pass, and the adapter tests pass against real servers.
 
 ## 1. The job
 
@@ -52,12 +53,12 @@ How this is read (the owner agreed):
 | Memory store, PostgreSQL store, conformance suite | `crates/ygg-store` | done |
 | Embedded queue, NATS queue, conformance suite | `crates/ygg-queue` | done |
 | Local, Gitea/Forgejo and GitHub forges, conformance suite | `crates/ygg-forge` | done |
-| Engine | `crates/ygg-engine` | done; a second review runs |
+| Engine | `crates/ygg-engine` | works; the second review found about 80 gaps, which are being closed |
 | MCP gateway | `crates/ygg-mcp` | done |
-| Connectors: WASM sandbox, packages, webhooks, drop folders | `crates/ygg-connect`, `connectors/` | done, not yet part of `yggd serve` |
-| Server binary | `crates/yggd` | done for the local parts and models |
+| Connectors: WASM sandbox, packages, webhooks, drop folders | `crates/ygg-connect`, `connectors/` | done |
+| Server binary | `crates/yggd` | done |
 | ML tools | `ml/` | done |
-| Deploy files, CI, docs | `deploy/`, `.github/`, `docs/` | done; the compose stack was never started as a whole |
+| Deploy files, CI, docs | `deploy/`, `.github/`, `docs/` | done; the docs need a last check against the code |
 
 ### Work in progress
 
@@ -67,10 +68,11 @@ still here and the worktree is gone, build that part again.
 
 | Part | Worktree and branch |
 |---|---|
-| PostgreSQL, NATS, Gitea and GitHub as kinds in the `yggd` config; several processes; `yggd ask` for the evaluation; tests with real servers and `kill -9` | `.claude/worktrees/wire`, `wip/wire` |
 | Existing MCP servers as sources (`connect.mcp`) | `.claude/worktrees/mcpsrc`, `wip/mcpsrc` |
-| Second review of the engine: crashes, privacy, merge rules, graph state. Its tests come as `crates/ygg-engine/tests/{crash,privacy,rules,graph}.rs` | `.claude/worktrees/review`, `wip/review` |
-| Read-only comparison of the design with the code, for `docs/status.md` | no worktree |
+| Engine repairs, planning and tree state: time order of decisions, several updates and conflicts at once, quarantine that is refused, three or more duplicates. Tests: `tests/graph.rs`, `tests/histories.rs` | `.claude/worktrees/graph`, `wip/graph` |
+| Engine repairs, review rules: reviewers see everything that merges, levels, filters read links and people, drop patterns, broken policy files. Tests: `tests/rules.rs` | `.claude/worktrees/rules`, `wip/rules` |
+| Engine repairs, privacy: copies that stay after a deletion, reminders for held items, a check of the stored text against its hash. Tests: `tests/privacy.rs` | `.claude/worktrees/privacy`, `wip/privacy` |
+| The tests of the reviewers in their first form, also `tests/crash.rs` (a stop or an error at each step) | `.claude/worktrees/review`, `wip/review` |
 
 How a part is landed: a second agent reviews it as an attacker and fixes what
 it can prove. Then the lead brings the diff to `feat/implementation` as one
@@ -106,15 +108,14 @@ step small, commit often, push after each finished part.
 
 ## 5. Next steps, in order
 
-1. Land the rows of "Work in progress".
-2. Let `yggd` run the connectors: config field `connect` (`ConnectConfig`), the
-   webhook routes outside the sign-in, `yggd job connect`, a clean stop.
-3. Small points that are known:
-   - The MCP library writes three log lines for each call.
-   - Admins get no notice when a worker fails again and again.
-4. CI: start the compose stack with `deploy/bootstrap.sh` and run
-   `deploy/smoke_test.py` against it.
-5. Check the docs against the final code. Write `CHANGELOG.md`.
+1. Land the rows of "Work in progress": MCP sources, then graph, rules, privacy.
+2. Run `tests/crash.rs` of `wip/review` on the result and close what it finds.
+3. The rest of the comparison between design and code: people read the text of a
+   draft before it merges, a tool that shows the current policy, `browse` shows
+   the owner and `fixed`, a connector event that is too large must not stop the
+   others, a warning when the tree repository is public.
+4. Write what is not built into `docs/status.md`, all of it.
+5. Check the docs against the final code.
 6. Verify everything once more: all tests with real servers, clippy, fmt,
    `cargo deny check`, the official Python MCP client, answer time and size
    (target: less than 1 s, less than 2,000 tokens), the audit of section 9.

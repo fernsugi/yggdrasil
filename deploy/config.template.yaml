@@ -57,6 +57,13 @@ workers:
   # be done before that. With a longer stop_grace_period you can wait longer.
   shutdown_seconds: 8
 
+# Sources that bring events in: crates/ygg-connect/connect.example.yaml has an
+# example of each kind. Their secrets go into local/secrets.env.
+connect:
+  packages: /etc/yggd/packages      # local/packages on this machine
+  webhooks: []
+  folders: []
+
 log:
   format: json
-  level: info
+  level: info,rmcp=warn

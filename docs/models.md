@@ -44,7 +44,9 @@ The tool `health` shows a warning for each slot that still is a stand-in.
 | `http-decide` | `confidential`, `decider` |
 
 Keys are never in the config. `api_key_env` is the name of an environment
-variable that holds the key.
+variable that holds the key. In the Docker stack, put your variables into
+`deploy/local/secrets.env`, one `NAME=value` in each line, and run
+`docker compose up -d` again.
 
 ### `openai-compatible`
 
