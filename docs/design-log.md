@@ -1,6 +1,7 @@
 # Yggdrasil — Design Log
 
 Status: DRAFT (design phase). Started 2026-12-05.
+This is the plan. What is built and what is not: [status.md](status.md).
 Tags: **AGREED** = confirmed by the maintainer. **PROPOSED** = suggestion, not yet confirmed. **OPEN** = not decided.
 
 ---

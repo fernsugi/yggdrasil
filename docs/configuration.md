@@ -123,7 +123,7 @@ Each slot has a `kind` and its own fields: [models.md](models.md).
 | `issuer` | | The address of the identity provider. |
 | `audience` | | The value of `aud` that a token must have. |
 | `jwks_uri` | from the provider | Where the public keys are. |
-| `id_claim` | `sub` | The claim with the person id. |
+| `id_claim` | `sub` | The claim with the person id. This id gets onto cards, so do not take the e-mail address. |
 | `groups_claim` | `groups` | The claim with the groups. |
 | `admin_groups` | none | Groups with the permission `admin`. |
 | `emergency_groups` | none | Groups with the permission `emergency`. |

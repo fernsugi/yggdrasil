@@ -1,126 +1,15 @@
 //! The gateway over real HTTP, called by the MCP SDK's own client.
 
+mod common;
+
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
-use rmcp::ServiceExt;
-use rmcp::model::{CallToolRequestParams, CallToolResult, ClientConfig};
-use rmcp::service::{RoleClient, RunningService};
-use rmcp::transport::StreamableHttpClientTransport;
-use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+use common::{call, connect, gateway, text, token};
+use rmcp::model::CallToolRequestParams;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::time::Duration;
-use tokio_util::sync::CancellationToken;
-use ygg_core::ports::{LogNotifier, SystemClock, Writer};
-use ygg_engine::{Engine, Models, Reviewer, Scope, default_seed};
-use ygg_forge::LocalForge;
-use ygg_mcp::{Auth, AuthConfig, HttpConfig, OidcConfig, TokenConfig, token_hash};
-use ygg_models::{BaselineDecider, BaselineWriter, HashEmbedder};
-use ygg_queue::EmbeddedQueue;
-use ygg_store::MemoryStore;
-
-struct Gateway {
-    engine: Arc<Engine>,
-    url: String,
-    _dir: tempfile::TempDir,
-}
-
-async fn engine() -> (Arc<Engine>, tempfile::TempDir) {
-    let dir = tempfile::tempdir().unwrap();
-    let clock = Arc::new(SystemClock);
-    let reviewers: BTreeMap<String, Reviewer> = ["main", "judge", "judge-2"]
-        .into_iter()
-        .map(|n| {
-            (
-                n.to_string(),
-                Reviewer {
-                    name: n.into(),
-                    vendor: "baseline".into(),
-                    writer: Arc::new(BaselineWriter) as Arc<dyn Writer>,
-                },
-            )
-        })
-        .collect();
-    let models = Models {
-        decider: Arc::new(BaselineDecider),
-        confidential: Arc::new(BaselineDecider),
-        writer: Arc::new(BaselineWriter),
-        embedder: Arc::new(HashEmbedder),
-        reviewers,
-        auditor: None,
-    };
-    let engine = Arc::new(Engine::new(
-        Arc::new(MemoryStore::new(clock.clone())),
-        Arc::new(EmbeddedQueue::in_memory()),
-        Arc::new(LocalForge::open(dir.path().join("forge")).unwrap()),
-        models,
-        Arc::new(LogNotifier),
-        clock,
-    ));
-    engine.init_repo("Test Org", default_seed()).await.unwrap();
-    (engine, dir)
-}
-
-async fn gateway(auth: AuthConfig, public_url: Option<String>) -> Gateway {
-    let (engine, dir) = engine().await;
-    let auth = Arc::new(Auth::new(auth, ygg_http::client(Duration::from_secs(5))).unwrap());
-    let app = ygg_mcp::router(
-        engine.clone(),
-        auth,
-        HttpConfig {
-            allowed_hosts: vec![],
-            public_url,
-        },
-        CancellationToken::new(),
-    );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    Gateway {
-        engine,
-        url,
-        _dir: dir,
-    }
-}
-
-fn token(raw: &str, id: &str, scopes: &[Scope]) -> TokenConfig {
-    TokenConfig {
-        sha256: token_hash(raw),
-        id: id.into(),
-        groups: vec![],
-        scopes: scopes.to_vec(),
-    }
-}
-
-async fn connect(url: &str, bearer: &str) -> RunningService<RoleClient, ClientConfig> {
-    let cfg = StreamableHttpClientTransportConfig::with_uri(format!("{url}/mcp"))
-        .auth_header(bearer.to_string());
-    ClientConfig::default()
-        .serve(StreamableHttpClientTransport::from_config(cfg))
-        .await
-        .expect("the MCP handshake works")
-}
-
-async fn call(
-    client: &RunningService<RoleClient, ClientConfig>,
-    tool: &str,
-    args: Value,
-) -> CallToolResult {
-    let params = CallToolRequestParams::new(tool.to_string())
-        .with_arguments(args.as_object().cloned().unwrap());
-    client
-        .call_tool(params)
-        .await
-        .expect("the call reaches the server")
-}
-
-fn text(result: &CallToolResult) -> String {
-    serde_json::to_value(&result.content).unwrap()[0]["text"]
-        .as_str()
-        .unwrap_or_default()
-        .to_string()
-}
+use ygg_engine::Scope;
+use ygg_mcp::{Auth, AuthConfig, OidcConfig, TokenConfig};
 
 #[tokio::test]
 async fn tools_work_over_http_with_token_sign_in() {

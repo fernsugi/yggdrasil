@@ -14,7 +14,8 @@ pub enum Scope {
     Write,
     /// Submit raw events for any source system (connectors).
     Ingest,
-    /// Admin tools: review queue, policy, connectors, deletion, audit log.
+    /// Admin tools: policy, tree nodes, quarantine, health, audit log. Also
+    /// everything that the owner of a card or a held item can do.
     Admin,
     /// The emergency stop and instant quarantine.
     Emergency,

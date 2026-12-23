@@ -11,7 +11,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use ygg_core::event::{Event, HintAction, Hints, Link, parse_time};
 use ygg_core::{Error, Result};
-use ygg_engine::{Actor, Engine, Scope};
+use ygg_engine::{Actor, Engine, Scope, check_person};
 
 use crate::sandbox::RawEvent;
 
@@ -26,9 +26,6 @@ pub const RESERVED_LINKS: [&str; 2] = ["source", "confirmed-by"];
 /// Most people and most links of one event.
 pub(crate) const MAX_PEOPLE: usize = 500;
 const MAX_LINKS: usize = 200;
-
-/// Longest person id, in bytes.
-const MAX_PERSON_BYTES: usize = 128;
 
 /// What the people ids in the events of a source are.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -195,18 +192,7 @@ impl Ingest {
         let ids = match self.people {
             People::External => self.engine.resolve_people(&self.source, given).await?,
             People::Mapped => {
-                let bad = |p: &&String| {
-                    p.trim().is_empty()
-                        || p.len() > MAX_PERSON_BYTES
-                        || p.contains('@')
-                        || p.chars().any(char::is_control)
-                };
-                if given.iter().any(|p| bad(&p)) {
-                    // The text does not repeat the id: it can be an address.
-                    return Err(Error::invalid(
-                        "people must be person ids, not e-mail addresses or empty text",
-                    ));
-                }
+                given.iter().try_for_each(|p| check_person(p))?;
                 given.to_vec()
             }
         };

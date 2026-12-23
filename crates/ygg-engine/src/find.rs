@@ -58,6 +58,9 @@ pub struct Found {
     pub context: Option<String>,
     /// The owner.
     pub owner: String,
+    /// Who took part or confirmed it. Only when one card is read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub people: Vec<String>,
     /// Language of the text.
     pub lang: String,
     /// Titles of the tree nodes from the top level down to the card.
@@ -103,6 +106,7 @@ impl Found {
             decided: c.decided,
             context: c.context,
             owner: c.owner,
+            people: Vec::new(),
             lang: c.lang,
             path: tree.path_titles(&node),
             node,
@@ -483,7 +487,27 @@ impl Engine {
         self.read_count(actor, 1).await?;
         self.audit(&actor.id, "read.get_card", id.as_str(), json!({}))
             .await;
-        Ok(Found::from_record(card, &self.loaded().tree, 1.0))
+        let people = card.content.people.clone();
+        Ok(Found {
+            people,
+            ..Found::from_record(card, &self.loaded().tree, 1.0)
+        })
+    }
+
+    /// Fail unless the card exists and the caller can see it, before the
+    /// caller writes about it. This is no read: it gives no text and counts
+    /// for no limit.
+    pub async fn check_card(&self, actor: &Actor, id: &CardId) -> Result<()> {
+        actor.require(Scope::Write)?;
+        let card = self.store.get_card(id).await?;
+        let seen = card.is_some_and(|c| {
+            actor.is_admin() || !(c.hidden || c.pointer.status == CardStatus::Quarantined)
+        });
+        if seen {
+            Ok(())
+        } else {
+            Err(Error::not_found(format!("card {id}")))
+        }
     }
 
     /// List what is right below a node (or below the root).

@@ -842,44 +842,4 @@ impl Engine {
             recent_errors: self.store.audit_query(&errors).await?,
         })
     }
-
-    /// Record that an id in a source system belongs to a person.
-    pub async fn map_identity(
-        &self,
-        actor: &Actor,
-        source: &str,
-        external: &str,
-        person: &str,
-    ) -> Result<()> {
-        actor.require(Scope::Admin)?;
-        self.store
-            .kv_put("identity", &format!("{source}:{external}"), json!(person))
-            .await?;
-        self.audit(
-            &actor.id,
-            "admin.map_identity",
-            source,
-            json!({ "person": person }),
-        )
-        .await;
-        Ok(())
-    }
-
-    /// Turn ids of a source system into person ids. An unknown id becomes an
-    /// opaque `ext-` id, so that raw account names and email addresses never
-    /// get into cards.
-    pub async fn resolve_people(&self, source: &str, externals: &[String]) -> Result<Vec<String>> {
-        let mut out = Vec::with_capacity(externals.len());
-        for ext in externals {
-            let known = self
-                .store
-                .kv_get("identity", &format!("{source}:{ext}"))
-                .await?
-                .and_then(|v| v.as_str().map(str::to_string));
-            out.push(known.unwrap_or_else(|| {
-                format!("ext-{}", &sha256_hex(format!("{source}:{ext}"))[..12])
-            }));
-        }
-        Ok(out)
-    }
 }

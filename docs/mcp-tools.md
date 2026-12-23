@@ -196,7 +196,7 @@ For connectors: submit one event in the standard event format.
 
 | Argument | Type | Meaning |
 |---|---|---|
-| `event` (required) | object | source, type, id, time, people, lang, team, title, content, links |
+| `event` (required) | object | source, type, id, time, people, lang, team, title, content, links. `people` are person ids, or accounts that `map_identity` knows. An e-mail address becomes an opaque id. |
 
 ## Permission `admin`
 
@@ -225,6 +225,8 @@ Propose changes to tree nodes, for example the fixed top levels. Becomes a pull 
 ### `quarantine`
 
 Hide a card at once and open the pull request that quarantines it.
+
+The permission `emergency` is enough too.
 
 | Argument | Type | Meaning |
 |---|---|---|
