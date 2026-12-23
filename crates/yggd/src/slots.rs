@@ -173,6 +173,9 @@ impl Forge for SaveBeforeMerge {
     async fn head(&self) -> Result<Option<String>> {
         self.forge.head().await
     }
+    async fn is_public(&self) -> Result<Option<bool>> {
+        self.forge.is_public().await
+    }
     async fn init(&self, files: Vec<FileChange>, message: &str) -> Result<String> {
         self.forge.init(files, message).await
     }

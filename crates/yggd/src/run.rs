@@ -119,6 +119,9 @@ async fn prepare(
         tracing::warn!("{warning}");
     }
     let slots = slots::build(cfg, env, Arc::new(SystemClock)).await?;
+    if let Ok(Some(true)) = slots.engine.forge.is_public().await {
+        tracing::warn!("{}", ygg_engine::PUBLIC_REPOSITORY);
+    }
     let head = slots.engine.forge.head().await?;
     match check_store(&slots.engine, head.as_deref()).await {
         // Dev mode has one store and one repository in one folder.

@@ -709,6 +709,9 @@ async fn the_main_branch_can_have_another_name() {
 async fn wrong_settings_and_unknown_things_give_clear_errors() {
     let (hub, f) = empty().await;
     f.check_access().await.unwrap();
+    assert_eq!(f.is_public().await.unwrap(), Some(false));
+    hub.with(|r| r.private = false);
+    assert_eq!(f.is_public().await.unwrap(), Some(true));
     assert!(f.head().await.unwrap().is_none());
     let base = f.init(vec![put("ygg.yaml", "1")], "init").await.unwrap();
     let nowhere = "0123456789".repeat(4);

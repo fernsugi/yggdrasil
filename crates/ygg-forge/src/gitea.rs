@@ -66,6 +66,10 @@ pub struct GiteaForge {
 struct Repo {
     #[serde(default)]
     empty: bool,
+    private: Option<bool>,
+    /// Only for people who are signed in.
+    #[serde(default)]
+    internal: bool,
     permissions: Option<Permissions>,
 }
 
@@ -826,6 +830,11 @@ impl Trees for GiteaForge {
 
 #[async_trait]
 impl Forge for GiteaForge {
+    async fn is_public(&self) -> Result<Option<bool>> {
+        let repo = self.repo().await?;
+        Ok(repo.private.map(|private| !private && !repo.internal))
+    }
+
     async fn head(&self) -> Result<Option<String>> {
         if let Some(id) = self.tip(&self.config.branch).await? {
             return Ok(Some(id));

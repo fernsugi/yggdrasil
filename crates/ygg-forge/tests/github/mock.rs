@@ -53,6 +53,7 @@ pub struct Repo {
     dir: std::path::PathBuf,
     pub default_branch: String,
     pub push: bool,
+    pub private: bool,
     pub pulls: Vec<PullRequest>,
     /// Entries in one answer of the tree API. The real limit is 100 000.
     pub tree_limit: usize,
@@ -430,7 +431,7 @@ impl Repo {
             ("GET", []) => Ok((
                 200,
                 json!({
-                    "full_name": REPO, "default_branch": self.default_branch,
+                    "full_name": REPO, "default_branch": self.default_branch, "private": self.private,
                     "permissions": { "admin": false, "push": self.push, "pull": true },
                 }),
             )),
@@ -883,6 +884,7 @@ impl Hub {
             dir: dir.path().join("tree.git"),
             default_branch: "main".into(),
             push: true,
+            private: true,
             pulls: vec![],
             tree_limit: 100_000,
             checking: 0,

@@ -216,6 +216,8 @@ fn quoted(value: &str) -> String {
 pub struct Batch {
     /// New items.
     pub events: Vec<RawEvent>,
+    /// Items that are too large: their id and the reason.
+    pub refused: Vec<(String, String)>,
     /// The next cursor. `None` keeps the old one.
     pub cursor: Option<String>,
     /// True when more items wait.
@@ -249,6 +251,8 @@ pub struct WebhookReply {
     pub body: Option<Vec<u8>>,
     /// Items the call carried.
     pub events: Vec<RawEvent>,
+    /// Items that are too large, like in [`Batch`].
+    pub refused: Vec<(String, String)>,
     /// The secrets that the call read, like in [`Batch`].
     pub secrets: Redactor,
 }
@@ -439,9 +443,10 @@ impl Sandbox {
                 grant.name
             )));
         }
-        let events = check_events(grant, &limits, batch.events, &secrets)?;
+        let (events, refused) = check_events(grant, &limits, batch.events, &secrets)?;
         Ok(Batch {
             events,
+            refused,
             cursor: batch.cursor,
             more: batch.more,
             secrets,
@@ -489,12 +494,13 @@ impl Sandbox {
                 grant.name, limits.max_request_bytes
             )));
         }
-        let events = check_events(grant, &limits, reply.events, &secrets)?;
+        let (events, refused) = check_events(grant, &limits, reply.events, &secrets)?;
         Ok(WebhookReply {
             status: reply.status,
             content_type: reply.content_type,
             body: reply.body,
             events,
+            refused,
             secrets,
         })
     }
@@ -587,13 +593,16 @@ fn kind_of(k: wit::EventKind) -> EventKind {
     }
 }
 
-/// Apply the event caps and the declared data types.
+/// Apply the event caps and the declared data types. An event that is too
+/// large is only left out: the next poll would give it again, and it would
+/// block the source for ever.
+#[allow(clippy::type_complexity)]
 fn check_events(
     grant: &Grant,
     limits: &Limits,
     events: Vec<wit::Event>,
     secrets: &Redactor,
-) -> Result<Vec<RawEvent>> {
+) -> Result<(Vec<RawEvent>, Vec<(String, String)>)> {
     if events.len() > limits.max_events {
         return Err(Error::invalid(format!(
             "{}: {} events in one answer; the limit is {}",
@@ -603,6 +612,7 @@ fn check_events(
         )));
     }
     let mut out = Vec::with_capacity(events.len());
+    let mut refused = Vec::new();
     for e in events {
         let raw = RawEvent {
             kind: kind_of(e.kind),
@@ -625,17 +635,13 @@ fn check_events(
             )));
         }
         if raw.bytes() > limits.max_event_bytes {
-            return Err(Error::invalid(format!(
-                "{}: the event {:?} has {} bytes; the limit is {}",
-                grant.name,
-                id(),
-                raw.bytes(),
-                limits.max_event_bytes
-            )));
+            let (bytes, limit) = (raw.bytes(), limits.max_event_bytes);
+            refused.push((id(), format!("it has {bytes} bytes; the limit is {limit}")));
+            continue;
         }
         out.push(raw);
     }
-    Ok(out)
+    Ok((out, refused))
 }
 
 // ---------------------------------------------------------------- host side

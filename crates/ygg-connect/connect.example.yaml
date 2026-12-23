@@ -115,6 +115,9 @@ folders:
     max_events: 10000
     # move (to done/) or delete.
     on_success: move
+    # Files in done/ and failed/ hold the raw text. They are deleted after
+    # this many days. 0 keeps them.
+    keep_days: 30
 
   - source: legacy-wiki
     path: ./drop/legacy-wiki

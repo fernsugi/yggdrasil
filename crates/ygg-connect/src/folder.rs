@@ -21,6 +21,9 @@
 //! When the store does not work or ingestion is stopped, the files stay
 //! where they are. A file that was handled but cannot be moved stays too.
 //! The store remembers it, so its events are not submitted again.
+//!
+//! The files in `done/` and `failed/` hold the raw text. They are deleted
+//! after `keep_days`.
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
@@ -30,7 +33,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
-use chrono::{DateTime, Datelike, SecondsFormat, Utc};
+use chrono::{DateTime, Datelike, SecondsFormat, TimeDelta, Utc};
 use encoding_rs::{Encoding, UTF_8};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -71,6 +74,9 @@ const NOTE: &str = ".error.txt";
 
 /// How long a pass keeps the folder for itself after its last file.
 const LEASE: Duration = Duration::from_secs(120);
+
+/// Time between two looks for old files in `done/` and `failed/`.
+const CLEAN_EVERY: TimeDelta = TimeDelta::hours(1);
 
 /// What happens to a file after its events are submitted.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -116,6 +122,10 @@ pub struct DropFolder {
     /// What happens to a file after its events are submitted.
     #[serde(default)]
     pub on_success: OnSuccess,
+    /// Days that files stay in `done/` and `failed/`. With 0 they stay until
+    /// somebody deletes them.
+    #[serde(default = "default_keep")]
+    pub keep_days: u32,
     /// The character set of text files that do not say it themselves, for
     /// example `shift_jis`. The default is UTF-8. A byte order mark wins.
     #[serde(default)]
@@ -130,6 +140,9 @@ fn default_settle() -> u32 {
 }
 fn default_poll() -> u32 {
     10
+}
+fn default_keep() -> u32 {
+    30
 }
 fn default_file_bytes() -> u64 {
     25 * 1024 * 1024
@@ -275,6 +288,8 @@ pub struct Folder {
     ingest: Ingest,
     recorder: Recorder,
     looks: Mutex<BTreeMap<OsString, Look>>,
+    /// The last look for old files.
+    cleaned: Mutex<Option<DateTime<Utc>>>,
 }
 
 impl Folder {
@@ -285,6 +300,7 @@ impl Folder {
             ingest: Ingest::new(engine.clone(), &config.source)?.with_people(config.people),
             recorder: Recorder::new(engine.clone(), FOLDER, &config.source),
             looks: Mutex::default(),
+            cleaned: Mutex::default(),
             engine,
             config,
         })
@@ -338,9 +354,44 @@ impl Folder {
         report
     }
 
+    async fn pass(&self, cancel: &CancellationToken, report: &mut FolderReport) -> Result<bool> {
+        let worked = self.new_files(cancel, report).await;
+        let cleaned = self.clean_up().await;
+        worked.and_then(|w| cleaned.map(|()| w))
+    }
+
+    /// Delete the files in `done/` and `failed/` that are older than
+    /// `keep_days`. Nothing is deleted during the emergency stop: somebody
+    /// can need these files to find out what happened.
+    async fn clean_up(&self) -> Result<()> {
+        let now = self.engine.now();
+        {
+            let mut last = self.cleaned.lock().unwrap_or_else(PoisonError::into_inner);
+            let early = last.is_some_and(|t| t <= now && now - t < CLEAN_EVERY);
+            if self.config.keep_days == 0 || early {
+                return Ok(());
+            }
+            *last = Some(now);
+        }
+        if self.stopped().await? {
+            return Ok(());
+        }
+        let limit = now - TimeDelta::days(i64::from(self.config.keep_days));
+        let dir = self.config.path.clone();
+        let files = blocking(move || delete_older(&dir, limit.into())).await?;
+        if files > 0 {
+            tracing::info!(source = %self.config.source, files, "deleted old files of the drop folder");
+        }
+        Ok(())
+    }
+
     /// False when this process did not work on the folder: ingestion is
     /// stopped or another process has it.
-    async fn pass(&self, cancel: &CancellationToken, report: &mut FolderReport) -> Result<bool> {
+    async fn new_files(
+        &self,
+        cancel: &CancellationToken,
+        report: &mut FolderReport,
+    ) -> Result<bool> {
         let (ready, gone) = self.ready().await?;
         for name in gone {
             let _ = self.engine.store.kv_delete(HANDLED, &self.row(&name)).await;
@@ -692,6 +743,32 @@ fn list(dir: &Path) -> Result<Vec<(OsString, Stamp)>> {
         }
     }
     Ok(out)
+}
+
+/// Delete the files in `done/` and `failed/` that came there before `limit`.
+/// Gives their number. Links, subfolders and hidden files stay.
+fn delete_older(dir: &Path, limit: SystemTime) -> Result<usize> {
+    let mut deleted = 0;
+    for sub in [DONE, FAILED] {
+        let path = dir.join(sub);
+        // A link could show another folder.
+        if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
+            continue;
+        }
+        for (name, stamp) in list(&path)? {
+            // The move into the folder counts as a change of the file.
+            let since = stamp.changed.or(stamp.modified);
+            if since.is_none_or(|t| t >= limit) {
+                continue;
+            }
+            match std::fs::remove_file(path.join(name)) {
+                Ok(()) => deleted += 1,
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(io("cannot delete an old file")(e)),
+            }
+        }
+    }
+    Ok(deleted)
 }
 
 fn is_temporary(name: &str) -> bool {

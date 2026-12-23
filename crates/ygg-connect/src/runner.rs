@@ -154,7 +154,7 @@ pub struct ConnectorState {
     pub failures: u32,
     /// Events submitted so far.
     pub events: u64,
-    /// Events with bad fields so far. They are not submitted.
+    /// Events so far that are too large or have bad fields. They are not submitted.
     pub refused_events: u64,
     /// The last webhook call that worked.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -178,7 +178,7 @@ pub struct PollReport {
     pub batches: u32,
     /// Events that were submitted.
     pub events: usize,
-    /// Events with bad fields.
+    /// Events that are too large or have bad fields.
     pub refused_events: usize,
     /// Why it failed or was refused.
     pub error: Option<String>,
@@ -837,7 +837,7 @@ impl Runner {
                 .sandbox
                 .poll(&ready.compiled, &ready.grant, cursor.as_deref())
                 .await?;
-            let submitted = match ready.ingest.submit(batch.events).await {
+            let mut submitted = match ready.ingest.submit(batch.events).await {
                 Ok(s) => s,
                 Err(Error::Unavailable(_))
                     if self.engine.flag("stop.ingest").await.unwrap_or(false) =>
@@ -846,6 +846,7 @@ impl Runner {
                 }
                 Err(e) => return Err(e),
             };
+            submitted.refused.extend(batch.refused);
             report.batches += 1;
             report.events += submitted.accepted;
             report.refused_events += submitted.refused.len();
@@ -875,7 +876,7 @@ impl Runner {
         Ok(Ended::Done)
     }
 
-    /// Put events with bad fields on record: one line for each batch.
+    /// Put refused events on record: one line for each batch.
     async fn note_refused_events(
         &self,
         name: &str,
@@ -885,7 +886,7 @@ impl Runner {
         let (id, reason) = submitted.refused.first()?;
         let (id, reason) = (secrets.clean(id), secrets.clean(reason));
         let text = short(&format!(
-            "{} events have bad fields and were not submitted; the first is {id:?}: {reason}",
+            "{} events are too large or have bad fields and were not submitted; the first is {id:?}: {reason}",
             submitted.refused.len()
         ));
         self.note_error(name, "events", &Error::Invalid(text.clone()))
@@ -959,11 +960,12 @@ impl Runner {
                 .map_err(|e| (WebhookError::Failed, e))?;
             // The service gets its answer only after the events are safe, so
             // it sends the call again when this fails.
-            let submitted = ready
+            let mut submitted = ready
                 .ingest
                 .submit(std::mem::take(&mut reply.events))
                 .await
                 .map_err(|e| (WebhookError::Unavailable, e))?;
+            submitted.refused.append(&mut reply.refused);
             Ok((reply, submitted))
         };
         let outcome = no_panic(outcome)

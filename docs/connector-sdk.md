@@ -127,6 +127,8 @@ of the two examples:
 - The server saves the cursor after it has the whole batch. After a crash you
   get the old cursor again and give the same items again. That is fine,
   because repeats are dropped by their id.
+- An item that is too large, or has a wrong field, is left out and counted. The
+  other items of the batch go on.
 - Return an error when something fails. The server keeps the cursor and tries
   again at the next poll. After each further failure it waits longer, at most
   one hour (`runner.max_backoff`).

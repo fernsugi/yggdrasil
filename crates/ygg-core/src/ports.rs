@@ -735,6 +735,12 @@ pub trait Forge: Send + Sync {
     async fn merge(&self, id: &str, head: &str, message: &str) -> Result<Merged>;
     /// Close a pull request without a merge.
     async fn close(&self, id: &str) -> Result<()>;
+    /// True when people who are not members can read the repository. `None`
+    /// when this forge cannot tell. The answer only gives a warning: every
+    /// card and every draft is in this repository.
+    async fn is_public(&self) -> Result<Option<bool>> {
+        Ok(None)
+    }
 }
 
 // ----------------------------------------------------------------- notifier

@@ -679,6 +679,56 @@ async fn waiting_files_links_and_subfolders_are_left_alone() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn old_files_are_deleted() {
+    let w = World::new().await;
+    let real_now = chrono::Utc::now();
+    let c = w.folder(json!({ "keep_days": 7 }));
+    w.put("good.txt", "Same text.");
+    w.put("bad.pdf", "x");
+    pass(&c).await;
+    let left = || {
+        let dir = w.drop_dir();
+        (names(&dir.join("done")), names(&dir.join("failed")))
+    };
+    // Hidden files, subfolders and the drop folder itself are not touched.
+    let done = w.drop_dir().join("done");
+    std::fs::write(done.join(".gitkeep"), "").unwrap();
+    std::fs::create_dir(done.join("mine")).unwrap();
+    let all = (
+        vec![".gitkeep".to_string(), "good.txt".into(), "mine".into()],
+        vec!["bad.pdf".to_string(), "bad.pdf.error.txt".into()],
+    );
+    let at = |time| w.clock.advance(time - w.clock.now());
+    at(real_now + chrono::TimeDelta::days(6));
+    pass(&c).await;
+    assert_eq!(left(), all);
+    // Not during the emergency stop.
+    w.stop(true).await;
+    at(real_now + chrono::TimeDelta::days(8));
+    pass(&c).await;
+    assert_eq!(left(), all);
+    w.stop(false).await;
+    // The next look comes one hour later.
+    pass(&c).await;
+    assert_eq!(left(), all);
+    at(real_now + chrono::TimeDelta::days(8) + chrono::TimeDelta::hours(1));
+    let report = pass(&c).await;
+    assert_eq!(report.error, None);
+    assert_eq!(left(), (vec![".gitkeep".into(), "mine".into()], vec![]));
+
+    // 0 keeps them.
+    let c = w.folder(json!({ "keep_days": 0 }));
+    w.put("other.txt", "Other text.");
+    pass(&c).await;
+    at(real_now + chrono::TimeDelta::days(9000));
+    pass(&c).await;
+    assert!(left().0.contains(&"other.txt".to_string()));
+    let forever = json!({ "folders": [{ "source": "a", "path": "drop", "keep_days": 40000 }] });
+    let err = w.try_connect(forever).err().unwrap().to_string();
+    assert!(err.contains("0 keeps the files"), "{err}");
+}
+
+#[tokio::test]
 async fn done_cannot_be_a_link_to_another_place() {
     let w = World::new().await;
     let c = w.folder(json!({}));

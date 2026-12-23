@@ -23,6 +23,9 @@ use ygg_core::repo::Op;
 use ygg_core::tree::{NodeMeta, config_file};
 use ygg_core::{Error, Result};
 
+/// The warning when [`ygg_core::ports::Forge::is_public`] says yes.
+pub const PUBLIC_REPOSITORY: &str = "the repository of the tree is public: everyone who reaches the forge can read every card, every draft and all old versions. Make it private";
+
 /// A pull request that waits, as shown in the review queue.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Waiting {
@@ -798,6 +801,11 @@ impl Engine {
             warnings.push(
                 "no auditor model is configured: the sample audit of AI merges is off".into(),
             );
+        }
+        // Without an answer there is no warning: other parts say that the
+        // forge is away.
+        if let Ok(Some(true)) = self.forge.is_public().await {
+            warnings.push(PUBLIC_REPOSITORY.into());
         }
         let mut connectors: BTreeMap<String, Value> = l
             .policy

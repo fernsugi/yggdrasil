@@ -134,7 +134,7 @@ An event stays in the queue until its pull request exists.
 ## The Git forge
 
 - Make one service account and one private repository for it. Nobody else needs
-  to push to it.
+  to push to it. `health` and the log warn when the repository is public.
 - **Gitea and Forgejo:** the token needs `write:repository` and `write:issue`.
 - **GitHub:** a fine-grained token for this one repository with "contents" and
   "pull requests" (read and write).

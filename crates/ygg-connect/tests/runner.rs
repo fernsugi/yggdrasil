@@ -432,9 +432,10 @@ async fn one_bad_event_does_not_block_the_others() {
         ..GEvent::chat("f", "text")
     };
     let empty = GEvent::chat("e", " ");
+    let huge = GEvent::chat("h", &"x".repeat(ygg_core::event::MAX_EVENT_BYTES));
     let w = World::new(|p| {
         let guest = Guest::fixed(GBatch {
-            events: vec![bad_time, forged, empty, GEvent::chat("good", "text")],
+            events: vec![bad_time, forged, empty, huge, GEvent::chat("good", "text")],
             cursor: Some("c1".into()),
             more: false,
         });
@@ -443,12 +444,14 @@ async fn one_bad_event_does_not_block_the_others() {
     .await;
     let r = w.runner();
     let reports = r.cycle().await;
-    assert_eq!((reports[0].events, reports[0].refused_events), (1, 3));
+    assert_eq!((reports[0].events, reports[0].refused_events), (1, 4));
     assert_eq!(ids(&w.take().await), ["good"]);
     assert_eq!(w.cursor("acme-chat").await.as_deref(), Some("c1"));
     let s = state(&r, "acme-chat").await;
-    assert_eq!((s.state, s.refused_events), (RunState::Ok, 3));
-    assert!(s.last_error.unwrap().contains("not RFC 3339"));
+    assert_eq!((s.state, s.refused_events), (RunState::Ok, 4));
+    let error = s.last_error.unwrap();
+    assert!(error.starts_with("4 events are too large or"), "{error}");
+    assert!(error.contains("not RFC 3339"), "{error}");
     // One line in the audit log, not one for each event.
     assert_eq!(w.audits("error.connector").await.len(), 1);
 }

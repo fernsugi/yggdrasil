@@ -157,6 +157,7 @@ struct Comparison {
 
 #[derive(Deserialize)]
 struct Repo {
+    private: Option<bool>,
     permissions: Option<Permissions>,
 }
 
@@ -324,8 +325,7 @@ impl GitHubForge {
     /// Check that the repository exists and that the token can write to it.
     /// Call it at the start, to show a wrong setting early.
     pub async fn check_access(&self) -> Result<()> {
-        let repo: Repo = self.get("read the repository", self.url(&[], &[])).await?;
-        match repo.permissions {
+        match self.repo().await?.permissions {
             Some(p) if !p.push => Err(Error::Denied(format!(
                 "the forge account has no write access to {}/{}",
                 self.config.owner, self.config.repo
@@ -338,6 +338,10 @@ impl GitHubForge {
         let mut all = vec!["repos", &self.config.owner, &self.config.repo];
         all.extend_from_slice(parts);
         self.api.url(&all, query)
+    }
+
+    async fn repo(&self) -> Result<Repo> {
+        self.get("read the repository", self.url(&[], &[])).await
     }
 
     async fn get<T: DeserializeOwned>(&self, what: &str, url: Url) -> Result<T> {
@@ -884,6 +888,10 @@ impl Trees for GitHubForge {
 
 #[async_trait]
 impl Forge for GitHubForge {
+    async fn is_public(&self) -> Result<Option<bool>> {
+        Ok(self.repo().await?.private.map(|private| !private))
+    }
+
     async fn head(&self) -> Result<Option<String>> {
         if let Some(id) = self.tip(&self.config.branch).await? {
             if !self.started.load(Ordering::Relaxed) {

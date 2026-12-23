@@ -96,6 +96,9 @@ impl SecretsConfig {
     }
 }
 
+/// Longest time that files of a drop folder can stay, about 27 years.
+const MAX_KEEP_DAYS: u32 = 10_000;
+
 /// The same form that events need for their source and their team.
 fn is_slug(s: &str) -> bool {
     !s.is_empty()
@@ -136,6 +139,12 @@ impl ConnectConfig {
         }
         let mut paths = BTreeSet::new();
         for f in &self.folders {
+            if f.keep_days > MAX_KEEP_DAYS {
+                return bad(format!(
+                    "keep_days of the folder {:?} can be {MAX_KEEP_DAYS} at most; 0 keeps the files",
+                    f.source
+                ));
+            }
             if f.max_file_bytes == 0 || f.max_events == 0 {
                 return bad(format!("a limit of the folder {:?} is 0", f.source));
             }

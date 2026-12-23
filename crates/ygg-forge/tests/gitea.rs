@@ -1116,6 +1116,11 @@ async fn wrong_settings_and_unknown_things_give_clear_errors() {
     in_repo("errors", |w| async move {
         let f = w.forge();
         f.check_access().await.unwrap();
+        assert_eq!(f.is_public().await.unwrap(), Some(false));
+        w.server
+            .ok(Method::PATCH, &w.path(""), json!({ "private": false }))
+            .await;
+        assert_eq!(f.is_public().await.unwrap(), Some(true));
         assert!(f.head().await.unwrap().is_none(), "an empty repository");
         let base = start(&f).await;
         let nowhere = "0123456789".repeat(4);

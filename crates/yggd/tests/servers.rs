@@ -792,7 +792,17 @@ async fn a_decision_lives_through_an_update_and_a_restart() {
         assert_eq!(merged.len(), 2, "{merged:?}");
         server.stop().await;
 
-        // Everything is still there.
+        // Everything is still there. Now everyone can read the repository.
+        let public = |health: &Value| {
+            let warnings = health["warnings"].as_array().unwrap().iter();
+            warnings
+                .filter(|w| w.as_str().unwrap().contains("is public"))
+                .count()
+        };
+        assert_eq!(public(&before), 0, "{before}");
+        let path = format!("repos/{}/{}", w.gitea.owner, w.gitea.repo);
+        let body = json!({ "private": false });
+        w.gitea.ok(Method::PATCH, &path, body).await;
         let server = w.serve(&config).await;
         let found = server.find("payment API timeout").await;
         let titles: Vec<&Value> = found.iter().map(|c| &c["title"]).collect();
@@ -807,6 +817,7 @@ async fn a_decision_lives_through_an_update_and_a_restart() {
         .await;
         w.job("pipeline", &config).await;
         w.job("review", &config).await;
+        assert_eq!(public(&after), 1, "{after}");
         assert_eq!(after["cards"], before["cards"]);
         assert_eq!(after["head"], before["head"]);
         assert_eq!(after["recent_errors"], json!([]), "{after}");

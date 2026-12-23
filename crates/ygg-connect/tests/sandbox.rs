@@ -604,7 +604,8 @@ async fn a_secret_in_an_event_field_never_reaches_an_error() {
     });
     let mut g = grant("leaky-id", &[]);
     let guest = Guest::SecretId("API_TOKEN".into());
-    let too_large = poll(&s, &g, &guest).await.unwrap_err().to_string();
+    let too_large = format!("{:?}", poll(&s, &g, &guest).await.unwrap());
+    assert!(too_large.contains("the limit is 10"), "{too_large}");
     g.data_types = vec![EventKind::Doc];
     let undeclared = poll(&s, &g, &guest).await.unwrap_err().to_string();
     for err in [too_large, undeclared] {
@@ -729,7 +730,7 @@ async fn stdout_goes_to_the_log_with_a_cap() {
 // ------------------------------------------------------------ events and traps
 
 #[tokio::test]
-async fn too_many_or_too_large_events_are_refused() {
+async fn too_many_events_are_refused_and_too_large_ones_are_left_out() {
     let s = sandbox(Limits {
         max_events: 3,
         max_event_bytes: 100,
@@ -751,8 +752,23 @@ async fn too_many_or_too_large_events_are_refused() {
             .contains("4 events in one answer; the limit is 3"),
         "{err}"
     );
-    let err = poll(&s, &g, &batch(1, &"x".repeat(100))).await.unwrap_err();
-    assert!(err.to_string().contains("the limit is 100"), "{err}");
+    // One item that is too large does not hold up the others.
+    let mixed = Guest::fixed(GBatch {
+        events: vec![
+            GEvent::chat("e-0", "ok"),
+            GEvent::chat("e-1", &"x".repeat(100)),
+            GEvent::chat("e-2", "ok"),
+        ],
+        cursor: Some("next".into()),
+        ..Default::default()
+    });
+    let got = poll(&s, &g, &mixed).await.unwrap();
+    let ids: Vec<&str> = got.events.iter().map(|e| e.id.as_str()).collect();
+    assert_eq!(ids, ["e-0", "e-2"]);
+    assert_eq!(got.cursor.as_deref(), Some("next"));
+    let (id, reason) = &got.refused[0];
+    assert_eq!((got.refused.len(), id.as_str()), (1, "e-1"));
+    assert!(reason.contains("the limit is 100"), "{reason}");
 }
 
 #[tokio::test]
