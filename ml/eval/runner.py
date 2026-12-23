@@ -1,4 +1,4 @@
-"""Load cases, call the endpoint, build the report, check gates."""
+"""Load cases, call the endpoint or read saved replies, build the report, check gates."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from .metrics import Item
 
 
 class EvalError(RuntimeError):
-    """Bad case file or a broken endpoint. The command exits with 2."""
+    """Bad case file, a broken endpoint or bad saved replies. The command exits with 2."""
 
 
 def _lines(fh, path: str):
@@ -133,9 +133,59 @@ def check_answers(case: dict, reply: dict) -> dict[str, list[float]]:
 
 
 def collect(url: str, cases: list[dict], api_key: str | None, timeout: float = 60.0) -> list[Item]:
+    return _items(cases, (call_endpoint(url, case, api_key, timeout) for case in cases))
+
+
+def load_replies(path: str, cases: list[dict]) -> list[tuple[dict, float]]:
+    """The saved replies of `yggd ask`, in the order of the cases: (reply, ms).
+
+    One JSON object per line: {"case": <number, from 1>, "answers": [...], "ms": <number>}
+    or {"case": <number>, "error": "..."}. The lines may come in any order. Every
+    case has one good line, else there is no report: a report about a part of the
+    cases would look better than the model is.
+    """
+    found: dict[int, tuple[dict, float]] = {}
+    with open(path, encoding="utf-8") as fh:
+        for n, line in enumerate(_lines(fh, path), 1):
+            if not line.strip():
+                continue
+            where = f"{path}:{n}"
+            try:
+                r = json.loads(line)
+            except (ValueError, RecursionError) as e:
+                raise EvalError(f"{where}: bad JSON ({e})") from None
+            number = r.get("case") if isinstance(r, dict) else None
+            if not isinstance(number, int) or isinstance(number, bool):
+                raise EvalError(f"{where}: 'case' (a number from 1) is required")
+            if not 1 <= number <= len(cases):
+                raise EvalError(f"{where}: case {number} does not exist, there are {len(cases)} cases")
+            if number in found:
+                raise EvalError(f"{where}: case {number} is there twice")
+            if "error" in r:
+                raise EvalError(f"{where}: case {number} has no answer: {r['error']}")
+            ms = r.get("ms")
+            if not isinstance(ms, (int, float)) or isinstance(ms, bool) or not 0 <= ms < math.inf:
+                raise EvalError(f"{where}: case {number}: 'ms' must be a number, 0 or more")
+            try:
+                check_answers(cases[number - 1], r)
+            except EvalError as e:
+                raise EvalError(f"{where}: case {number}: {e}") from None
+            found[number] = (r, float(ms))
+    missing = [n for n in range(1, len(cases) + 1) if n not in found]
+    if missing:
+        more = f" (and {len(missing) - 1} more)" if len(missing) > 1 else ""
+        raise EvalError(f"{path}: case {missing[0]}{more} is missing")
+    return [found[n] for n in range(1, len(cases) + 1)]
+
+
+def collect_replies(path: str, cases: list[dict]) -> list[Item]:
+    """The same as `collect`, from saved replies."""
+    return _items(cases, load_replies(path, cases))
+
+
+def _items(cases: list[dict], replies) -> list[Item]:
     items = []
-    for idx, case in enumerate(cases):
-        reply, ms = call_endpoint(url, case, api_key, timeout)
+    for idx, (case, (reply, ms)) in enumerate(zip(cases, replies)):
         probs = check_answers(case, reply)
         for q in case["questions"]:
             items.append(

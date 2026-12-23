@@ -1,10 +1,12 @@
 //! The command line.
 
+use crate::ask;
 use crate::config::{Config, DEFAULT_LISTEN, LogConfig, Mode, process_env};
 use crate::connector::{self, ConnectorCommand};
 use crate::run::{self, Job, WhenEmpty};
 use clap::{Parser, Subcommand, ValueEnum};
 use std::io::Read;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -83,6 +85,29 @@ pub enum Command {
     /// Make, sign and check packages of WASM connectors.
     #[command(subcommand)]
     Connector(ConnectorCommand),
+    /// Ask the configured decision model labelled cases and write its answers.
+    ///
+    /// The texts of the cases go to the model of the slot. One JSON line for
+    /// each case comes back, for `python -m eval run --replies` in the folder
+    /// ml. The exit code is 1 when a case has no answer.
+    Ask {
+        /// The deployment config.
+        #[arg(long)]
+        config: PathBuf,
+        /// Which model slot.
+        #[arg(long)]
+        slot: ask::Slot,
+        /// The cases, one JSON object in each line.
+        #[arg(long, value_name = "FILE")]
+        cases: PathBuf,
+        /// Write the answers to this file. Default: standard output.
+        #[arg(long, value_name = "FILE")]
+        out: Option<PathBuf>,
+        /// How many cases to ask at the same time. More than 1 is faster, but
+        /// the measured times then include the load.
+        #[arg(long, value_name = "N", default_value = "1")]
+        parallel: NonZeroUsize,
+    },
     /// Read a token on standard input and print its SHA-256 for auth.tokens.
     TokenHash,
     /// Check a config and print a summary (never a secret value).
@@ -159,6 +184,16 @@ fn execute(cli: Cli) -> Result<ExitCode> {
             print!("{}", done.text);
             return Ok(done.code());
         }
+        Command::Ask {
+            config,
+            slot,
+            cases,
+            out,
+            parallel,
+        } => {
+            let cfg = load(&config)?;
+            return ask_cases(&cfg, slot, &cases, out.as_deref(), parallel.get());
+        }
         Command::TokenHash => {
             let mut input = String::new();
             std::io::stdin()
@@ -234,6 +269,37 @@ fn execute(cli: Cli) -> Result<ExitCode> {
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// `yggd ask`. The last line on standard error says how it went.
+fn ask_cases(
+    cfg: &Config,
+    slot: ask::Slot,
+    cases: &Path,
+    out: Option<&Path>,
+    parallel: usize,
+) -> Result<ExitCode> {
+    // Everything that can be wrong is found before the output file is touched.
+    let model = ask::model(cfg, slot, &process_env)?;
+    let list = ask::load_cases(cases)?;
+    let mut out = ask::open_out(out, cases)?;
+    if !model.semantic() {
+        eprintln!(
+            "yggd: {} is a stand-in that compares words: \
+             these answers say nothing about a real model.",
+            model.id()
+        );
+    }
+    let tally = block_on(ask::ask(model.as_ref(), &list, parallel, out.as_mut()))?;
+    eprintln!(
+        "yggd: cases: {}, without an answer: {}",
+        tally.cases, tally.failed
+    );
+    Ok(if tally.failed == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
 }
 
 /// The hash for `auth.tokens` of a token read from input. The line break

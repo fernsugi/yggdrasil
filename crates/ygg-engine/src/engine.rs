@@ -331,9 +331,29 @@ impl Engine {
     }
 
     /// The commit of the main branch that the store was last in line with.
-    pub(crate) async fn synced(&self) -> Result<Option<String>> {
+    /// `None` for a store that has seen no tree yet.
+    pub async fn synced(&self) -> Result<Option<String>> {
         let commit = self.store.kv_get(ns::SYNC, "main").await?;
         Ok(commit.and_then(|v| v.as_str().map(str::to_string)))
+    }
+
+    /// Load the commit that the store was last brought in line with, when this
+    /// process has another one. True when it loaded something.
+    ///
+    /// Several processes can share one store. Only the one that runs the merge
+    /// bot sees each merge. The others call this from time to time, so that new
+    /// tree nodes and new policy reach them. It is one small read when nothing
+    /// changed.
+    pub async fn refresh(&self) -> Result<bool> {
+        let Some(commit) = self.synced().await? else {
+            return Ok(false);
+        };
+        if commit == self.loaded().head {
+            return Ok(false);
+        }
+        self.reload(&commit, true).await?;
+        tracing::info!(head = %commit, "loaded the tree and the policy that another process merged");
+        Ok(true)
     }
 
     /// Give back the leases of the passes ([`Engine::run_review`],

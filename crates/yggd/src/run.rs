@@ -1,6 +1,9 @@
 //! Entry points: dev, serve, stdio, job, init, check.
 
-use crate::config::{Config, Env, Kind, LogConfig, LogFormat, Mode, NotifierConfig};
+use crate::config::{
+    Config, Env, ForgeConfig, Kind, LogConfig, LogFormat, Mode, NotifierConfig, QueueConfig,
+    StoreConfig,
+};
 use crate::slots::{self, DataLock, Slots};
 use crate::workers;
 use serde_json::{Value, json};
@@ -14,11 +17,13 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use ygg_core::policy::POLICY_FILES;
+use ygg_core::ports::Forge;
 use ygg_core::ports::SystemClock;
-use ygg_core::tree::NodeMeta;
+use ygg_core::tree::{MARKER_FILE, NodeMeta};
 use ygg_core::{Error, Result};
 use ygg_engine::{Actor, Engine, default_seed};
 use ygg_mcp::{Auth, HttpConfig};
+use ygg_store::WordSearch;
 
 /// Set up logging. Logs always go to standard error, because standard
 /// output is the MCP channel of `yggd stdio` and the report of `yggd job`.
@@ -55,13 +60,52 @@ pub enum WhenEmpty {
     Refuse,
 }
 
+/// The error for a repository that holds files, but no tree of ours. Every
+/// tree has the marker file since its first commit.
+async fn check_tree(forge: &dyn Forge, head: &str) -> Result<()> {
+    if forge.read(head, MARKER_FILE).await?.is_some() {
+        return Ok(());
+    }
+    Err(Error::invalid(format!(
+        "forge: the repository has files, but no Yggdrasil tree ({MARKER_FILE} is missing at {head}). Use an empty repository and run yggd init, or correct the forge section of the config"
+    )))
+}
+
+/// Check that the store belongs to this tree: the repository has the commit
+/// that the store was last brought in line with. `head` is the newest commit.
+///
+/// Two deployments on one store, each with its own repository, would undo the
+/// work of each other in every pass, and mix up their pull requests.
+async fn check_store(engine: &Engine, head: Option<&str>) -> Result<()> {
+    let Some(synced) = engine.synced().await? else {
+        return Ok(());
+    };
+    let known = match head {
+        None => false,
+        Some(head) if head == synced => true,
+        Some(_) => match engine.forge.read(&synced, MARKER_FILE).await {
+            Ok(marker) => marker.is_some(),
+            Err(Error::NotFound(_)) => false,
+            Err(e) => return Err(e),
+        },
+    };
+    if known {
+        return Ok(());
+    }
+    Err(Error::Conflict(format!(
+        "store: it belongs to another tree: the commit that it knows, {synced}, is not in the repository. Each deployment needs a store and a repository of its own, so correct the store or the forge section of the config (for a new tree: an empty store). If this repository was restored from an old backup, run yggd job sync --config <file> once"
+    )))
+}
+
 /// Check the config, lock the data directory, build the slots, and load the
-/// tree. Every process that runs the engine starts here.
+/// tree. Every process that runs the engine starts here. `any_store` takes a
+/// store that was in line with another tree.
 async fn prepare(
     cfg: &Config,
     mode: Mode,
     env: Env<'_>,
     when_empty: &WhenEmpty,
+    any_store: bool,
 ) -> Result<(Slots, Option<DataLock>)> {
     ygg_http::install_crypto();
     cfg.validate(mode, env)?;
@@ -70,9 +114,32 @@ async fn prepare(
     } else {
         None
     };
-    let slots = slots::build(cfg, env, Arc::new(SystemClock))?;
-    if slots.engine.forge.head().await?.is_none() {
-        match when_empty {
+    for warning in cfg.warnings() {
+        tracing::warn!("{warning}");
+    }
+    let slots = slots::build(cfg, env, Arc::new(SystemClock)).await?;
+    let head = slots.engine.forge.head().await?;
+    match check_store(&slots.engine, head.as_deref()).await {
+        // Dev mode has one store and one repository in one folder.
+        Err(e @ Error::Conflict(_))
+            if any_store || matches!(when_empty, WhenEmpty::Initialize { .. }) =>
+        {
+            tracing::warn!(error = %e, "going on: the store takes over this tree");
+        }
+        checked => checked?,
+    }
+    let new_store = slots.engine.synced().await?.is_none();
+    match head {
+        Some(head) => {
+            check_tree(&*slots.engine.forge, &head).await?;
+            // Only one process at a time works with a local repository.
+            if new_store && !matches!(cfg.forge, ForgeConfig::Local { .. }) {
+                tracing::warn!(
+                    "this store sees the tree for the first time. When another yggd with another store works on the same repository, stop one of the two: each closes the pull requests of the other"
+                );
+            }
+        }
+        None => match when_empty {
             WhenEmpty::Initialize { organization } => {
                 let commit = slots.engine.init_repo(organization, default_seed()).await?;
                 tracing::info!(commit = %commit, organization = %organization, "initialized a new tree");
@@ -82,7 +149,7 @@ async fn prepare(
                     "the tree repository is empty: run yggd init --config <file> --organization <name> first",
                 ));
             }
-        }
+        },
     }
     slots.engine.start().await?;
     if let Some(old) = changed_embedder(&slots.engine).await? {
@@ -142,7 +209,7 @@ pub async fn start(
     env: Env<'_>,
     when_empty: &WhenEmpty,
 ) -> Result<Running> {
-    let (slots, lock) = prepare(cfg, mode, env, when_empty).await?;
+    let (slots, lock) = prepare(cfg, mode, env, when_empty, false).await?;
     let auth = Arc::new(Auth::new(
         cfg.auth.clone(),
         ygg_http::client(Duration::from_secs(10)),
@@ -256,10 +323,10 @@ impl Running {
     /// pass, drain the notifier, flush the store. `workers.shutdown_seconds`
     /// limits the wait.
     pub async fn shutdown(mut self) -> Result<()> {
-        let deadline = Instant::now() + self.limit;
+        let times = StopTimes::from_now(self.limit);
         self.cancel.cancel();
         if let Some(mut server) = self.server.take() {
-            match tokio::time::timeout_at(deadline, &mut server).await {
+            match tokio::time::timeout_at(times.passes, &mut server).await {
                 Ok(Ok(Ok(()))) => {}
                 Ok(Ok(Err(e))) => tracing::warn!(error = %e, "the server ended with an error"),
                 Ok(Err(e)) => tracing::warn!(error = %e, "the server task failed"),
@@ -269,13 +336,42 @@ impl Running {
                 }
             }
         }
-        finish(self.workers, &self.slots, deadline).await
+        finish(self.workers, &self.slots, times).await
     }
 }
 
-/// Wait for the workers, drain the notifier and flush the store, until `deadline`.
-async fn finish(mut workers: JoinSet<()>, slots: &Slots, deadline: Instant) -> Result<()> {
-    let waited = tokio::time::timeout_at(deadline, async {
+/// The times of a shutdown. All steps together stay inside
+/// `workers.shutdown_seconds`: a supervisor with a longer limit never ends the
+/// process hard.
+#[derive(Clone, Copy, Debug)]
+struct StopTimes {
+    /// Until then the requests and the passes can finish.
+    passes: Instant,
+    /// Until then the store gets the leases back, and the notices go out.
+    notices: Instant,
+    /// Then the connections are closed, or left alone.
+    end: Instant,
+}
+
+impl StopTimes {
+    /// The longest time for the steps after the passes.
+    const LAST_STEPS: Duration = Duration::from_secs(3);
+
+    fn from_now(limit: Duration) -> Self {
+        let last = (limit / 4).min(Self::LAST_STEPS);
+        let end = Instant::now() + limit;
+        Self {
+            passes: end - last,
+            notices: end - last / 3,
+            end,
+        }
+    }
+}
+
+/// Wait for the workers, give the leases back, drain the notifier, flush the
+/// store and close the connections, inside `times`.
+async fn finish(mut workers: JoinSet<()>, slots: &Slots, times: StopTimes) -> Result<()> {
+    let waited = tokio::time::timeout_at(times.passes, async {
         while let Some(r) = workers.join_next().await {
             if let Err(e) = r {
                 tracing::warn!(error = %e, "a worker task failed");
@@ -291,20 +387,36 @@ async fn finish(mut workers: JoinSet<()>, slots: &Slots, deadline: Instant) -> R
         workers.abort_all();
         // An aborted task ends at its next wait. Give it a moment.
         let ended = async { while workers.join_next().await.is_some() {} };
-        let _ = tokio::time::timeout(Duration::from_millis(500), ended).await;
+        let _ = tokio::time::timeout((times.notices - times.passes) / 4, ended).await;
     }
-    slots.engine.release_leases().await;
+    // A database that is away must not hold the process up. It gets half of
+    // the time that is left, so that the notices have some too.
+    let half = times.notices.saturating_duration_since(Instant::now()) / 2;
+    if tokio::time::timeout(half, slots.engine.release_leases())
+        .await
+        .is_err()
+    {
+        tracing::warn!(
+            "the store does not answer; the leases of this process run out by themselves"
+        );
+    }
     // Save first: whoever stops this process can end it hard while the
     // notifier still waits for a receiver that does not answer.
     if let Err(e) = slots.flush().await {
         tracing::warn!(error = %e, "cannot write the snapshot; trying again after the notices");
     }
-    let left = deadline.saturating_duration_since(Instant::now());
+    let left = times.notices.saturating_duration_since(Instant::now());
     slots
         .notifier
         .drain(left.max(Duration::from_millis(100)))
         .await;
     slots.flush().await?;
+    if tokio::time::timeout_at(times.end, slots.close())
+        .await
+        .is_err()
+    {
+        tracing::warn!("the connections did not close before the shutdown limit");
+    }
     tracing::info!("stopped");
     Ok(())
 }
@@ -380,7 +492,9 @@ pub async fn serve(cfg: &Config, mode: Mode, env: Env<'_>, when_empty: &WhenEmpt
             "  Sign-in: none (dev mode); every request acts as {actor:?}"
         ));
     }
-    lines.push(format!("  Data: {}", cfg.data_dir.display()));
+    if cfg.uses_local_files() {
+        lines.push(format!("  Data: {}", cfg.data_dir.display()));
+    }
     lines.push(
         "Add the MCP endpoint to your AI tool as a streamable HTTP server. Stop with Ctrl-C."
             .to_string(),
@@ -397,7 +511,7 @@ pub async fn stdio(cfg: &Config, actor: &str, env: Env<'_>, when_empty: &WhenEmp
     }
     let mut stop = StopSignal::watch()?;
     let (slots, _lock) = tokio::select! {
-        r = prepare(cfg, Mode::Stdio, env, when_empty) => r?,
+        r = prepare(cfg, Mode::Stdio, env, when_empty, false) => r?,
         () = stop.recv() => return Ok(()),
     };
     let cancel = CancellationToken::new();
@@ -408,8 +522,8 @@ pub async fn stdio(cfg: &Config, actor: &str, env: Env<'_>, when_empty: &WhenEmp
         () = stop.recv() => Ok(()),
     };
     cancel.cancel();
-    let deadline = Instant::now() + Duration::from_secs(cfg.workers.shutdown_seconds);
-    let finished = finish(workers, &slots, deadline).await;
+    let times = StopTimes::from_now(Duration::from_secs(cfg.workers.shutdown_seconds));
+    let finished = finish(workers, &slots, times).await;
     served.and(finished)
 }
 
@@ -430,7 +544,8 @@ pub enum Job {
 
 /// `yggd job`: one pass. Returns the report as JSON.
 pub async fn job(cfg: &Config, which: Job, env: Env<'_>) -> Result<Value> {
-    let (slots, _lock) = prepare(cfg, Mode::Job, env, &WhenEmpty::Refuse).await?;
+    let (slots, _lock) =
+        prepare(cfg, Mode::Job, env, &WhenEmpty::Refuse, which == Job::Sync).await?;
     let e = &slots.engine;
     let out = match which {
         Job::Pipeline => e.run_pipeline().await.and_then(to_json),
@@ -450,8 +565,8 @@ pub async fn job(cfg: &Config, which: Job, env: Env<'_>) -> Result<Value> {
             })
         }),
     };
-    let deadline = Instant::now() + Duration::from_secs(cfg.workers.shutdown_seconds);
-    let finished = finish(JoinSet::new(), &slots, deadline).await;
+    let times = StopTimes::from_now(Duration::from_secs(cfg.workers.shutdown_seconds));
+    let finished = finish(JoinSet::new(), &slots, times).await;
     let out = out?;
     finished?;
     Ok(out)
@@ -534,18 +649,21 @@ pub async fn init(
     } else {
         None
     };
-    let slots = slots::build(cfg, env, Arc::new(SystemClock))?;
-    if let Some(head) = slots.engine.forge.head().await? {
+    let slots = slots::build(cfg, env, Arc::new(SystemClock)).await?;
+    let head = slots.engine.forge.head().await?;
+    if let Some(head) = &head {
+        check_tree(&*slots.engine.forge, head).await?;
         return Err(Error::Conflict(format!(
-            "the tree repository is not empty (main is at {head}); yggd init runs only once"
+            "the tree repository is not empty: it has a tree already (main is at {head}); yggd init runs only once"
         )));
     }
+    check_store(&slots.engine, None).await?;
     let commit = slots
         .engine
         .init_repo_with(organization, seed, policy)
         .await;
-    let deadline = Instant::now() + Duration::from_secs(cfg.workers.shutdown_seconds);
-    let finished = finish(JoinSet::new(), &slots, deadline).await;
+    let times = StopTimes::from_now(Duration::from_secs(cfg.workers.shutdown_seconds));
+    let finished = finish(JoinSet::new(), &slots, times).await;
     let commit = commit?;
     finished?;
     Ok(commit)
@@ -564,10 +682,14 @@ pub fn check(cfg: &Config, env: Env<'_>) -> Result<String> {
             cfg.public_url.as_deref().unwrap_or("(none)")
         ),
         format!("allowed_hosts: {}", list(&cfg.allowed_hosts)),
-        format!("data_dir: {}", cfg.data_dir.display()),
-        format!("store: {}", kind(&cfg.store)),
-        format!("queue: {}", kind(&cfg.queue)),
-        format!("forge: {}", kind(&cfg.forge)),
+        if cfg.uses_local_files() {
+            format!("data_dir: {}", cfg.data_dir.display())
+        } else {
+            "data_dir: (not used)".to_string()
+        },
+        store_line(&cfg.store),
+        queue_line(&cfg.queue),
+        forge_line(&cfg.forge),
         format!("decider: {}", models.decider.id()),
         format!("confidential filter: {}", models.confidential.id()),
         format!("writer: {}", models.writer.id()),
@@ -633,6 +755,7 @@ pub fn check(cfg: &Config, env: Env<'_>) -> Result<String> {
         .map(|(field, name)| format!("{name} ({field})"))
         .collect();
     lines.push(format!("secrets, all set: {}", list(&secrets)));
+    lines.extend(cfg.warnings().into_iter().map(|w| format!("warning: {w}")));
     Ok(lines.join("\n"))
 }
 
@@ -644,8 +767,58 @@ fn list(items: &[String]) -> String {
     }
 }
 
-fn kind(v: &impl Kind) -> &'static str {
-    v.kind()
+/// The store in the summary. The URL of the database can hold a password, so
+/// only the name of its variable is shown.
+fn store_line(store: &StoreConfig) -> String {
+    let kind = store.kind();
+    match store {
+        StoreConfig::Memory { .. } => format!("store: {kind}"),
+        StoreConfig::Postgres(c) => format!(
+            "store: {kind}, URL in {}, schema {}, word search {}, at most {} connections",
+            c.url_env,
+            c.schema.as_deref().unwrap_or("(default)"),
+            match c.word_search {
+                WordSearch::Auto => "auto",
+                WordSearch::Pgroonga => "pgroonga",
+                WordSearch::Trgm => "trgm",
+            },
+            c.max_connections
+        ),
+    }
+}
+
+/// The queue in the summary. The config checks refuse a login in the URL.
+fn queue_line(queue: &QueueConfig) -> String {
+    let kind = queue.kind();
+    match queue {
+        QueueConfig::Embedded { .. } => format!("queue: {kind}"),
+        QueueConfig::Nats(c) => format!(
+            "queue: {kind} at {}, stream {}, consumer {}, login {}",
+            c.url,
+            c.stream,
+            c.consumer,
+            if c.token_env.is_some() {
+                "with a token".to_string()
+            } else if c.user_env.is_some() {
+                "with user and password".to_string()
+            } else if let Some(file) = &c.creds_file {
+                format!("with {}", file.display())
+            } else {
+                "none".to_string()
+            }
+        ),
+    }
+}
+
+/// The forge in the summary. The config checks refuse a login in the URL.
+fn forge_line(forge: &ForgeConfig) -> String {
+    let kind = forge.kind();
+    let (url, owner, repo, branch) = match forge {
+        ForgeConfig::Local { .. } => return format!("forge: {kind}"),
+        ForgeConfig::Gitea(c) => (&c.url, &c.owner, &c.repo, &c.branch),
+        ForgeConfig::GitHub(c) => (&c.api_url, &c.owner, &c.repo, &c.branch),
+    };
+    format!("forge: {kind} {owner}/{repo} at {url}, branch {branch}")
 }
 
 #[cfg(test)]
@@ -691,6 +864,35 @@ mod tests {
         assert!(!summary.contains(&"0".repeat(16)), "no token hashes either");
         let err = check(&cfg, &no_env).unwrap_err().to_string();
         assert!(err.contains("YGG_WEBHOOK_SECRET"), "{err}");
+    }
+
+    #[test]
+    fn check_shows_the_servers_and_no_login() {
+        let cfg = Config::parse(
+            "auth: { dev_actor: dev }\nstore: { kind: postgres, url_env: ACME_DB, schema: memory }\nqueue: { kind: nats, url: 'tls://nats.example.com', token_env: ACME_NATS }\nforge: { kind: gitea, url: 'https://git.example.com', owner: acme, repo: tree, token_env: ACME_GIT }",
+            Path::new("/srv"),
+        )
+        .unwrap();
+        let value = ["very", "secret", "value"].join("-");
+        let env = |n: &str| {
+            Some(if n == "ACME_DB" {
+                format!("postgres://ygg:{value}@db.example.com/ygg")
+            } else {
+                value.clone()
+            })
+        };
+        let summary = check(&cfg, &env).unwrap();
+        for part in [
+            "data_dir: (not used)",
+            "store: postgres, URL in ACME_DB, schema memory, word search auto, at most 10 connections",
+            "queue: nats at tls://nats.example.com, stream YGG_EVENTS, consumer ygg-pipeline, login with a token",
+            "forge: gitea acme/tree at https://git.example.com, branch main",
+            "ACME_DB (store.url_env), ACME_NATS (queue.token_env), ACME_GIT (forge.token_env)",
+        ] {
+            assert!(summary.contains(part), "{part}: {summary}");
+        }
+        assert!(!summary.contains(&value), "{summary}");
+        assert!(!summary.contains("db.example.com"), "{summary}");
     }
 
     #[test]
@@ -769,7 +971,7 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("not empty"), "{err}");
         // The policy from the folder is in the tree: a job sees it.
-        let (slots, _lock) = prepare(&cfg, Mode::Job, &no_env, &WhenEmpty::Refuse)
+        let (slots, _lock) = prepare(&cfg, Mode::Job, &no_env, &WhenEmpty::Refuse, false)
             .await
             .unwrap();
         assert_eq!(
@@ -795,7 +997,9 @@ mod tests {
         ] {
             let text = format!("models: {models}");
             cfg.models = Config::parse(&text, dir.path()).unwrap().models;
-            let (slots, _lock) = prepare(&cfg, Mode::Dev, &no_env, &acme).await.unwrap();
+            let (slots, _lock) = prepare(&cfg, Mode::Dev, &no_env, &acme, false)
+                .await
+                .unwrap();
             let old = changed_embedder(&slots.engine).await.unwrap();
             assert_eq!(old.is_some(), changed, "{models}: {old:?}");
             assert!(old.is_none_or(|o| o.contains("baseline/hash-embedder")));

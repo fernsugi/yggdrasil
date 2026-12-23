@@ -184,6 +184,8 @@ impl Engine {
     pub async fn run_review(&self) -> Result<ReviewReport> {
         let mut report = ReviewReport::default();
         let Some(lease) = Lease::take(self.store.clone(), "review", &self.instance).await? else {
+            // Another process merges. This one follows it.
+            self.refresh().await?;
             return Ok(report);
         };
         // Someone merged in the forge, or pushed: bring the store in line first.
@@ -191,6 +193,8 @@ impl Engine {
         if head.is_some() && head != self.synced().await? {
             self.sync().await?;
         }
+        // Another process can have merged since the last pass of this one.
+        self.refresh().await?;
         self.adopt_unknown().await?;
         self.clean_off_record().await?;
         // An earlier pass can have stopped before it sent them.

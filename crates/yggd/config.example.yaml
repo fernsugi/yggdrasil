@@ -17,7 +17,13 @@ public_url: https://ygg.example.com
 # Host names that clients use. The gateway refuses other Host headers.
 allowed_hosts: [ygg.example.com]
 # Folder for local files. A relative path starts at the folder of this file.
+# Only one process can use it at a time. When the store, the queue and the
+# forge are all servers, yggd keeps no local files: then this folder is not
+# made, and several processes can run at the same time.
 data_dir: /var/lib/yggdrasil
+
+# The three parts below are local files here: good for a trial and for a small
+# team on one machine. Examples with servers come right after them.
 
 # Content store. `memory` keeps everything in memory and writes a snapshot
 # file under data_dir. `snapshot: null` keeps it in memory only.
@@ -38,6 +44,79 @@ forge:
   kind: local
   folder: forge
 
+# To use one of the two examples: take the "# " away and remove the `store`,
+# `queue` and `forge` sections above. The host names are made up.
+#
+# Each deployment needs a database schema, a NATS server (or NATS account) and
+# a repository of its own. All processes of one deployment share the three.
+# Never point two deployments at the same one: yggd refuses a store that
+# belongs to another repository, but it cannot see everything. Two stores on
+# one repository close the pull requests of each other. Two deployments on one
+# stream each get only a part of the events.
+
+# --- example: PostgreSQL, NATS and a Gitea or Forgejo server
+# store:
+#   kind: postgres
+#   # The variable that holds the address of the database, with the password:
+#   #   postgres://user:password@db.example.com:5432/yggdrasil
+#   # Write special characters in the password as %XX (/ is %2F, ? is %3F).
+#   # Add ?sslmode=verify-full when the database is on another machine. The
+#   # database needs the extension pgvector. Without the right to make
+#   # extensions and schemas, let an admin make both before the first start. The
+#   # user then needs only USAGE and CREATE on the schema.
+#   url_env: YGG_POSTGRES_URL
+#   max_connections: 10            # the most connections of this process
+#   schema: yggdrasil              # made when it is missing; default: the schema of the user
+#   word_search: auto              # PGroonga when the server has it, else pg_trgm.
+#                                  # Or insist on one: pgroonga, trgm
+# queue:
+#   kind: nats
+#   # tls:// insists on TLS. Use it when the server is on another machine.
+#   # Several servers of a cluster: put commas between them.
+#   url: tls://nats.example.com:4222
+#   # One way to log in: this one, or user_env with password_env (see the next
+#   # example), or creds_file, the path of a NATS credentials file. A relative
+#   # path starts at the folder of this file. Without a login: leave all out.
+#   # An account with limited rights must publish to $JS.API.>, $JS.ACK.> and
+#   # ygg.events.>, and subscribe to _INBOX.>.
+#   token_env: YGG_NATS_TOKEN
+#   stream: YGG_EVENTS             # name of the stream; made when it is missing
+#   consumer: ygg-pipeline         # the same name for all yggd processes
+#   # A taken message that is not acknowledged in this time comes back. So this
+#   # is the longest wait for its events after a worker was killed.
+#   visibility_seconds: 300
+#   dedup_window_seconds: 86400    # an event sent twice in this time counts once
+#   replicas: 1                    # copies in a NATS cluster; 3 survive the loss of a server
+# forge:
+#   kind: gitea                    # also for Forgejo
+#   url: https://git.example.com   # without /api/v1
+#   # An empty repository for `yggd init`, and only for Yggdrasil.
+#   owner: acme
+#   repo: memory
+#   # The variable that holds the access token of a service account. The token
+#   # needs the scopes write:repository and write:issue (for comments).
+#   token_env: YGG_GITEA_TOKEN
+#   branch: main                   # the main branch
+# --- end
+
+# --- example: PostgreSQL, NATS with a user and a password, and GitHub
+# store: { kind: postgres, url_env: YGG_POSTGRES_URL }
+# queue:
+#   kind: nats
+#   url: tls://nats.example.com:4222
+#   user_env: YGG_NATS_USER
+#   password_env: YGG_NATS_PASSWORD
+# forge:
+#   kind: github
+#   # Only for GitHub Enterprise Server: https://<host>/api/v3
+#   api_url: https://api.github.com
+#   owner: acme
+#   repo: memory
+#   # The token needs "contents" and "pull requests" (read and write).
+#   token_env: YGG_GITHUB_TOKEN
+#   branch: main
+# --- end
+
 # Model slots. `baseline` models are offline word-overlap stand-ins: good
 # for trying Yggdrasil, not for real quality.
 #
@@ -53,7 +132,8 @@ models:
   confidential: { kind: baseline }
   writer: { kind: baseline }
   # Choose the embedder before the first real card. Vectors of two models do
-  # not fit together: after a change, old cards are found by words only.
+  # not fit together: after a change, old cards are found by words only. A
+  # PostgreSQL store refuses a model with another vector length.
   embedder: { kind: baseline }
   # AI reviewers by the names that config/levels.yaml uses.
   reviewers:
@@ -131,6 +211,7 @@ models:
 #     self_hosted: true
 #   writer:
 #     kind: anthropic
+#     model: example-writer        # the model id, exactly as the API lists it
 #     api_key_env: ANTHROPIC_API_KEY
 #     effort: high                 # low, medium, high, xhigh, max
 #     fallbacks: default           # or off
@@ -145,7 +226,7 @@ models:
 #   reviewers:
 #     main:
 #       vendor: anthropic
-#       writer: { kind: anthropic, api_key_env: ANTHROPIC_API_KEY }
+#       writer: { kind: anthropic, model: example-writer, api_key_env: ANTHROPIC_API_KEY }
 #     judge:
 #       vendor: example
 #       writer: { kind: openai-compatible, base_url: "https://api.example.com/v1", model: example-large, api_key_env: EXAMPLE_API_KEY }
@@ -184,17 +265,23 @@ notifier:
 
 # Background workers. An interval of 0 turns that worker off.
 workers:
-  # false: a gateway only. It still writes the memory store to its file.
+  # false: a gateway only. It answers MCP calls and leaves the work to another
+  # process. It looks for merged changes of the tree and the policy every
+  # review_seconds. It still writes the memory store to its file.
   enabled: true
   # Leave pipeline_seconds out to follow the policy value
   # settings.batch.window_minutes (every idle_seconds when it is 0).
   idle_seconds: 5
+  # The merge bot. After a kill -9, another process takes over within about
+  # five minutes; after a normal stop, at once.
   review_seconds: 30
   upkeep_seconds: 3600
   redteam_seconds: 604800
   flush_seconds: 10
-  # The longest wait at shutdown. Keep it below the limit of your supervisor
-  # (for example terminationGracePeriodSeconds, or TimeoutStopSec).
+  # The longest time for a shutdown. Work that has started gets all of it but
+  # the last seconds; those are for saving and closing. Keep it below the limit
+  # of your supervisor (for example terminationGracePeriodSeconds,
+  # TimeoutStopSec, or the 10 seconds of Docker).
   shutdown_seconds: 25
 
 # Logs always go to standard error. RUST_LOG overrides the level.

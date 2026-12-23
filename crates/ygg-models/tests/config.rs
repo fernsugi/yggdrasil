@@ -2,8 +2,8 @@
 
 use ygg_core::Error;
 use ygg_models::config::{
-    AnthropicConfig, DeciderConfig, Effort, EmbedderConfig, Fallbacks, JsonMode, WriterConfig,
-    build_decider, build_embedder, build_writer, check_confidential,
+    DeciderConfig, Effort, EmbedderConfig, Fallbacks, JsonMode, WriterConfig, build_decider,
+    build_embedder, build_writer, check_confidential,
 };
 
 fn yaml<T: serde::de::DeserializeOwned>(s: &str) -> Result<T, serde_yaml_ng::Error> {
@@ -15,7 +15,7 @@ fn no_env(_: &str) -> Option<String> {
 }
 
 const OPENAI: &str = "kind: openai-compatible\nbase_url: http://localhost:8000/v1\nmodel: m\n";
-const ANTHROPIC: &str = "kind: anthropic\n";
+const ANTHROPIC: &str = "kind: anthropic\nmodel: claude-opus-5-5\n";
 const HTTP: &str = "kind: http-decide\nurl: http://decider.internal:9000/decide\n";
 const EMBED: &str =
     "kind: openai-compatible\nbase_url: http://localhost:8001/v1\nmodel: e\ndim: 8\n";
@@ -47,7 +47,6 @@ fn every_kind_parses() {
     let DeciderConfig::Anthropic(a) = yaml::<DeciderConfig>(ANTHROPIC).unwrap() else {
         panic!("anthropic")
     };
-    assert_eq!(a, AnthropicConfig::default());
     assert_eq!(a.model, "claude-opus-5-5");
     assert_eq!(a.base_url, "https://api.anthropic.com/v1");
     assert_eq!(a.api_key_env, "ANTHROPIC_API_KEY");
@@ -62,7 +61,7 @@ fn every_kind_parses() {
     };
     assert_eq!(w.effort, Some(Effort::Xhigh));
     assert_eq!(w.fallbacks(), Fallbacks::Off);
-    let w = yaml::<WriterConfig>("kind: anthropic\nfallbacks: off").unwrap();
+    let w = yaml::<WriterConfig>(&format!("{ANTHROPIC}fallbacks: off")).unwrap();
     let WriterConfig::Anthropic(w) = w else {
         panic!()
     };
@@ -157,11 +156,12 @@ fn builders_read_keys_through_the_lookup() {
     let env = move |name: &str| (name == "ANTHROPIC_API_KEY").then(|| s.clone());
     let w = build_writer(&yaml::<WriterConfig>(ANTHROPIC).unwrap(), &env).unwrap();
     assert_eq!(w.id(), "anthropic/claude-opus-5-5");
-    let client = ygg_models::AnthropicChat::new(
-        AnthropicConfig::default(),
-        ygg_models::chat::Secret::new(secret.clone()),
-    )
-    .unwrap();
+    let WriterConfig::Anthropic(config) = yaml(ANTHROPIC).unwrap() else {
+        panic!("anthropic")
+    };
+    let client =
+        ygg_models::AnthropicChat::new(config, ygg_models::chat::Secret::new(secret.clone()))
+            .unwrap();
     let debug = format!("{client:?}");
     assert!(debug.contains("claude-opus-5-5"));
     assert!(
@@ -206,9 +206,31 @@ fn builders_check_values() {
     assert!(build_embedder(&yaml::<EmbedderConfig>(&zero_dim).unwrap(), &no_env).is_err());
     let bad_threshold = format!("{EMBED}duplicate_threshold: 1.5\n");
     assert!(build_embedder(&yaml::<EmbedderConfig>(&bad_threshold).unwrap(), &no_env).is_err());
-    let no_model = "kind: anthropic\nmodel: ''\n";
+}
+
+#[test]
+fn the_anthropic_kind_has_no_default_model() {
     let env = |_: &str| Some("k".to_string());
-    assert!(build_writer(&yaml::<WriterConfig>(no_model).unwrap(), &env).is_err());
+    for text in [
+        "kind: anthropic",
+        "kind: anthropic\nmodel: ''",
+        "kind: anthropic\nmodel: '  '",
+    ] {
+        // Also when the key is missing: the model comes first.
+        for env in [&env as &dyn Fn(&str) -> Option<String>, &no_env] {
+            for e in [
+                build_writer(&yaml(text).unwrap(), env).err(),
+                build_decider(&yaml(text).unwrap(), env).err(),
+            ] {
+                let e = e.expect("a missing model is refused");
+                assert!(
+                    matches!(&e, Error::Invalid(m) if m.contains("needs the field model")),
+                    "{e}"
+                );
+            }
+        }
+    }
+    assert!(build_decider(&yaml(ANTHROPIC).unwrap(), &env).is_ok());
 }
 
 #[test]
@@ -254,7 +276,7 @@ fn a_url_with_credentials_is_refused_and_never_shown() {
         let chat = format!("kind: openai-compatible\nbase_url: {url}\nmodel: m\n");
         let embed = format!("{chat}dim: 8\n");
         let http = format!("kind: http-decide\nurl: {url}\nself_hosted: true\n");
-        let anthropic = format!("kind: anthropic\nbase_url: {url}\n");
+        let anthropic = format!("{ANTHROPIC}base_url: {url}\n");
         let errors = [
             build_decider(&yaml(&chat).unwrap(), &env).err(),
             build_decider(&yaml(&http).unwrap(), &env).err(),
@@ -282,7 +304,7 @@ fn a_base_url_must_be_a_plain_root() {
             build_embedder(&yaml(&embed).unwrap(), &env).is_err(),
             "{tail}"
         );
-        let anthropic = format!("kind: anthropic\nbase_url: 'http://example.com/v1{tail}'\n");
+        let anthropic = format!("{ANTHROPIC}base_url: 'http://example.com/v1{tail}'\n");
         assert!(
             build_writer(&yaml(&anthropic).unwrap(), &env).is_err(),
             "{tail}"

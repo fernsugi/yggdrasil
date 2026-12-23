@@ -12,7 +12,7 @@
 //!   header) for the models that support it, unless it is turned off.
 
 use crate::chat::{ChatModel, ChatRequest, Secret, UsageMeter, head, http_client, post_json};
-use crate::config::{AnthropicConfig, Fallbacks, check_base_url};
+use crate::config::{AnthropicConfig, Fallbacks};
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use ygg_core::ports::Usage;
@@ -38,13 +38,7 @@ pub struct AnthropicChat {
 impl AnthropicChat {
     /// Make a client with its API key.
     pub fn new(config: AnthropicConfig, key: Secret) -> Result<Self> {
-        check_base_url(&config.base_url)?;
-        if config.model.trim().is_empty() {
-            return Err(Error::invalid("anthropic: model is empty"));
-        }
-        if config.max_tokens == 0 {
-            return Err(Error::invalid("anthropic: max_tokens must be above 0"));
-        }
+        config.check()?;
         let http = http_client(config.timeout_secs)?;
         Ok(Self {
             config,

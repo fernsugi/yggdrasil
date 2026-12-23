@@ -80,7 +80,7 @@ your own cards.
 
 | Field | Default | Meaning |
 |---|---|---|
-| `model` | `claude-opus-5-5` | The model id, exactly as the API lists it. |
+| `model` | | The model id, exactly as the API lists it. `yggd` does not start without it. |
 | `api_key_env` | `ANTHROPIC_API_KEY` | Name of the environment variable with the key. |
 | `effort` | model default | `low`, `medium`, `high`, `xhigh` or `max`. More thinking costs more time and tokens. |
 | `fallbacks` | `default` for models that support it | When the model refuses a text for safety reasons, the API asks another model in the same call. `off` turns this off. |
@@ -171,7 +171,19 @@ most:
   stored and can be read by everybody.
 - **relevance filter:** how many work texts does it keep? A miss is lost.
 
-[`ml/README.md`](../ml/README.md) has the commands and the thresholds.
+`yggd ask` puts the cases to the model in your config, with its real client and
+settings. Then `ml/eval` makes the report:
+
+```bash
+yggd ask --config config.yaml --slot confidential \
+  --cases ml/eval/cases/confidential.jsonl --out replies.jsonl
+cd ml && python -m eval run --cases eval/cases/confidential.jsonl --replies ../replies.jsonl
+```
+
+Use `--slot decider` with the other case files. The texts of the cases go to the
+model of that slot: do not give real confidential texts to a hosted model.
+
+[`ml/README.md`](../ml/README.md) has the gates and the thresholds.
 
 ## Cost and speed
 

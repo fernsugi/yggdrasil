@@ -352,12 +352,13 @@ async fn the_shutdown_limit_ends_a_pass_that_hangs() {
     }
     client.cancel().await.unwrap();
 
-    // The model never answers. The shutdown waits one second, not for ever.
+    // The model never answers. The pass gets three quarters of the second. The
+    // rest is for giving up, saving and closing.
     let started = Instant::now();
     running.shutdown().await.unwrap();
     let took = started.elapsed();
-    assert!(took >= Duration::from_millis(900), "{took:?}: it waits");
-    assert!(took < Duration::from_secs(10), "{took:?}: it gives up");
+    assert!(took >= Duration::from_millis(700), "{took:?}: it waits");
+    assert!(took < Duration::from_secs(5), "{took:?}: it gives up");
     assert!(cfg.data_dir.join("store.json").is_file(), "it saves");
 
     // The event was not finished, so it comes back.

@@ -33,6 +33,7 @@ mod words;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use schema::Prepared;
+pub use schema::check_vector_length;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sqlx::postgres::{PgConnectOptions, PgConnection, PgPool, PgPoolOptions};
@@ -132,6 +133,68 @@ impl PgConfig {
         }
         Ok(())
     }
+
+    /// Check the connection URL (the value of the variable `url_env`) without
+    /// a connection. The error never repeats the URL.
+    pub fn check_url(&self, url: &str) -> Result<()> {
+        connect_options(url).map(|_| ())
+    }
+}
+
+/// The settings that a connection URL can have after the `?`.
+const URL_SETTINGS: [&str; 18] = [
+    "sslmode",
+    "ssl-mode",
+    "sslrootcert",
+    "ssl-root-cert",
+    "ssl-ca",
+    "sslcert",
+    "ssl-cert",
+    "sslkey",
+    "ssl-key",
+    "statement-cache-capacity",
+    "host",
+    "hostaddr",
+    "port",
+    "dbname",
+    "user",
+    "password",
+    "application_name",
+    "options",
+];
+
+/// Read a connection URL. The driver takes every scheme and only logs a
+/// setting that it does not know, with its value. So look at both here.
+fn connect_options(url: &str) -> Result<PgConnectOptions> {
+    let bad = |why: String| Error::invalid(format!("the PostgreSQL URL is not valid: {why}"));
+    let url = url.trim();
+    if !(url.starts_with("postgres://") || url.starts_with("postgresql://")) {
+        return Err(bad(
+            "it must look like postgres://user:password@host:5432/database".into(),
+        ));
+    }
+    let parsed = url::Url::parse(url).map_err(|e| bad(e.to_string()))?;
+    // A / ? or # in the password ends the host part too early: the rest of the
+    // password looks like a database or a setting, and must not be shown.
+    let unknown = |name: &str| !URL_SETTINGS.contains(&name) && !name.starts_with("options[");
+    let query = parsed.query().unwrap_or_default();
+    if parsed.fragment().is_some()
+        || parsed.path().contains('@')
+        || (query.contains('@') && parsed.query_pairs().any(|(name, _)| unknown(&name)))
+    {
+        return Err(bad(
+            "write the special characters in the user and the password as %XX, for example / as %2F, ? as %3F and # as %23".into(),
+        ));
+    }
+    for (name, _) in parsed.query_pairs() {
+        if unknown(&name) {
+            return Err(bad(format!(
+                "the setting {name:?} after the ? is not known"
+            )));
+        }
+    }
+    let options: PgConnectOptions = url.parse().map_err(|e: sqlx::Error| bad(e.to_string()))?;
+    Ok(options.application_name("yggdrasil"))
 }
 
 /// The PostgreSQL store.
@@ -153,10 +216,7 @@ impl PgStore {
         dim: usize,
     ) -> Result<Self> {
         config.validate()?;
-        let options: PgConnectOptions = url
-            .parse::<PgConnectOptions>()
-            .map_err(|e| Error::invalid(format!("the PostgreSQL URL is not valid: {e}")))?
-            .application_name("yggdrasil");
+        let options = connect_options(url)?;
         let mut conn = tokio::time::timeout(ACQUIRE_TIMEOUT, PgConnection::connect_with(&options))
             .await
             .map_err(|_| Error::external("PostgreSQL does not answer"))?

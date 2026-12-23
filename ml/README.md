@@ -22,6 +22,8 @@ Tested (run `python -m pytest ml/tests -q` from the repository root):
 - the openai-logprobs backend, against a mock server written with the standard library
 - every metric, against numbers computed by hand in the test
 - the command line end to end (server in a thread, eval against it, report, gates)
+- `eval run --replies` with the output of the real `yggd ask` and the baseline model
+  (`crates/yggd/tests/ask.rs`)
 - the Rust client `HttpDecider` against this server, with the overlap backend
   (`crates/ygg-models/tests/decide_server.rs`)
 
@@ -103,8 +105,34 @@ Gates make the exit code 1 when they fail (use them in CI). Each is
 choice tasks), `--max-ece`, `--max-brier`, `--max-p95-ms`. The recall, precision,
 specificity and F1 gates can look at one threshold: `TASK@THRESHOLD=NUMBER`. A
 gate on an unknown task, or a metric the task does not have, fails. Exit code 2
-means a bad case file, a bad option, or an endpoint that failed or broke the
-contract.
+means a bad case file, a bad option, an endpoint that failed or broke the
+contract, or saved replies that are not complete.
+
+### Measure the model that you use
+
+`--endpoint` asks a server of the decide contract. To measure the model in your
+`yggd` config, of any kind, with its real client and settings, let `yggd` ask it:
+
+    yggd ask --config config.yaml --slot confidential \
+        --cases ml/eval/cases/confidential.jsonl --out replies.jsonl
+    cd ml
+    python -m eval run --cases eval/cases/confidential.jsonl \
+        --replies ../replies.jsonl --min-recall filter.confidential:any@0.35=0.98
+
+The slot is `decider` or `confidential`. `yggd ask` writes one line for each case:
+
+    {"case": 1, "answers": [{"id": "insider", "probs": [0.9, 0.1]}], "ms": 412.5}
+    {"case": 2, "error": "..."}
+
+- `case` counts the cases in the file from 1. Use the same case file in both
+  commands.
+- The exit code is 1 when a case has no answer. `eval` gives no report then.
+- It asks one case at a time, so that the times are honest. `--parallel N` is faster.
+- The texts go only to the model of the slot. They are not in the output or in a
+  log. With `--slot decider` that model can be outside your organization: do not
+  give it real confidential texts.
+- The engine cuts a long text into pieces of 6000 characters and asks about each
+  piece. `yggd ask` sends the text of a case as it is. Keep it below that length.
 
 ### What to measure
 

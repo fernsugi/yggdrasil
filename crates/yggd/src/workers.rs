@@ -29,6 +29,9 @@ pub const KV_NS: &str = "yggd.workers";
 /// noticed within this time.
 const RECHECK: Duration = Duration::from_secs(60);
 
+/// How often a process without a merge bot interval looks for a merge.
+const REFRESH: Duration = Duration::from_secs(30);
+
 /// The pipeline interval for the current policy. `None` means the
 /// pipeline does not run now.
 ///
@@ -42,6 +45,16 @@ pub fn pipeline_interval(cfg: &WorkersConfig, settings: &Settings) -> Option<Dur
         None => cfg.idle_seconds,
     };
     (seconds > 0).then(|| Duration::from_secs(seconds))
+}
+
+/// How often a process without the merge bot looks for a merge of another
+/// process. `None` when it runs the merge bot, which does the same.
+pub fn refresh_interval(cfg: &WorkersConfig) -> Option<Duration> {
+    match cfg.review_seconds {
+        0 => Some(REFRESH),
+        s if !cfg.enabled => Some(Duration::from_secs(s)),
+        _ => None,
+    }
 }
 
 /// True when a pipeline pass took a full batch, so more events may wait:
@@ -98,6 +111,10 @@ fn latest_start(
 trait Starts: Send + Sync {
     async fn last(&self, job: &str) -> Result<Option<DateTime<Utc>>>;
     async fn record(&self, job: &str, at: DateTime<Utc>) -> Result<()>;
+    /// True when this process may start a job that is due. When several
+    /// processes see it at the same moment, only one of them may. The others
+    /// look at the start time again after [`RECHECK`].
+    async fn claim(&self, job: &str) -> Result<bool>;
 }
 
 #[async_trait]
@@ -109,6 +126,14 @@ impl Starts for Engine {
     async fn record(&self, job: &str, at: DateTime<Utc>) -> Result<()> {
         self.store
             .kv_put(KV_NS, job, json!({ "started": at }))
+            .await
+    }
+
+    async fn claim(&self, job: &str) -> Result<bool> {
+        // Shorter than RECHECK: the process that takes the job writes its start
+        // time at once, so the others need this only for a moment.
+        self.store
+            .try_lease(&format!("{KV_NS}.{job}"), &self.instance, RECHECK / 2)
             .await
     }
 }
@@ -173,7 +198,7 @@ struct Plan {
 
 /// Start the workers. They stop when `cancel` fires; wait for the returned
 /// set to let them finish their current pass. With `workers.enabled: false`
-/// only the flush of the memory store runs.
+/// only the flush of the memory store and the refresh of the tree run.
 pub fn spawn(slots: &Slots, cfg: &WorkersConfig, cancel: &CancellationToken) -> JoinSet<()> {
     let mut set = JoinSet::new();
     // Not a pass: a gateway changes the store too, so it saves in every case.
@@ -190,6 +215,15 @@ pub fn spawn(slots: &Slots, cfg: &WorkersConfig, cancel: &CancellationToken) -> 
                         .unwrap_or_else(|e| Err(ygg_core::Error::internal(e)))
                 })
                 .await;
+            }
+        }));
+    }
+    if let Some(every) = refresh_interval(cfg) {
+        let e = slots.engine.clone();
+        set.spawn(every_interval(every, cancel.clone(), move || {
+            let e = e.clone();
+            async move {
+                run_pass("refresh", async move { e.refresh().await }).await;
             }
         }));
     }
@@ -264,7 +298,9 @@ pub fn spawn(slots: &Slots, cfg: &WorkersConfig, cancel: &CancellationToken) -> 
 /// events it took, or `None` when it failed.
 ///
 /// The interval counts from the end of the last pass. A long window also
-/// counts across a restart, through the start time in the store.
+/// counts across a restart, through the start time in the store. After a pass
+/// that failed (the database, the queue or the forge is away) the next one
+/// comes soon, not a whole window later.
 async fn pipeline<S, F, Fut>(plan: Plan, cfg: WorkersConfig, settings: S, pass: F)
 where
     S: Fn() -> Settings,
@@ -277,6 +313,7 @@ where
         None
     });
     let mut again_now = false;
+    let mut failed = false;
     loop {
         // Read the policy on every cycle: a merge can change it.
         let settings = settings();
@@ -284,7 +321,10 @@ where
         let d = match interval {
             None => RECHECK,
             Some(_) if again_now => Duration::ZERO,
-            Some(every) => until_due(last, every, plan.clock.now(), RECHECK),
+            Some(every) => {
+                let every = if failed { every.min(RECHECK) } else { every };
+                until_due(last, every, plan.clock.now(), RECHECK)
+            }
         };
         if !d.is_zero() {
             if wait(&plan.cancel, d).await {
@@ -299,6 +339,7 @@ where
             record(&*plan.starts, JOB, plan.clock.now()).await;
         }
         let events = pass().await;
+        failed = events.is_none();
         again_now = events.is_some_and(|n| took_full_batch(n, &settings));
         last = Some(plan.clock.now());
     }
@@ -348,6 +389,18 @@ where
         }
         if plan.cancel.is_cancelled() {
             return;
+        }
+        match plan.starts.claim(job).await {
+            Ok(true) => {}
+            Ok(false) => {
+                if wait(&plan.cancel, RECHECK).await {
+                    return;
+                }
+                continue;
+            }
+            Err(e) => {
+                tracing::warn!(job, error = %e, "cannot ask if another process starts this job")
+            }
         }
         started_here = Some(now);
         record(&*plan.starts, job, now).await;
@@ -499,6 +552,8 @@ mod tests {
         times: Mutex<BTreeMap<String, DateTime<Utc>>>,
         broken_read: AtomicBool,
         broken_write: AtomicBool,
+        /// Another process starts the job at this moment.
+        claimed: AtomicBool,
     }
 
     #[async_trait]
@@ -515,6 +570,9 @@ mod tests {
             }
             self.times.lock().unwrap().insert(job.into(), at);
             Ok(())
+        }
+        async fn claim(&self, _: &str) -> Result<bool> {
+            Ok(!self.claimed.load(Ordering::SeqCst))
         }
     }
 
@@ -583,6 +641,84 @@ mod tests {
         starts.broken_write.store(false, Ordering::SeqCst);
         tokio::time::sleep(HOUR / 2).await;
         assert_eq!(runs.load(Ordering::SeqCst), 2);
+        p.cancel.cancel();
+        task.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_job_that_another_process_starts_does_not_run_twice() {
+        let starts = Arc::new(TestStarts::default());
+        let p = plan(&starts);
+        starts.claimed.store(true, Ordering::SeqCst);
+        let (runs, task) = count_due(&p, HOUR);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
+        // The other process wrote its start time.
+        starts.record("upkeep", p.clock.now()).await.unwrap();
+        starts.claimed.store(false, Ordering::SeqCst);
+        tokio::time::sleep(HOUR / 2).await;
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
+        tokio::time::sleep(HOUR).await;
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        p.cancel.cancel();
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn only_one_process_gets_a_job() {
+        let clock = Arc::new(ManualClock::new(at("2026-12-10T08:00:00Z")));
+        let store = Arc::new(ygg_store::MemoryStore::new(clock.clone()));
+        let dir = tempfile::tempdir().unwrap();
+        let a = engine_on(store.clone(), clock.clone(), dir.path());
+        let b = engine_on(store, clock.clone(), dir.path());
+        assert!(a.claim("redteam").await.unwrap());
+        assert!(!b.claim("redteam").await.unwrap());
+        assert!(b.claim("upkeep").await.unwrap(), "each job by itself");
+        // The first one stopped before it wrote its start time.
+        clock.advance(chrono::Duration::seconds(31));
+        assert!(b.claim("redteam").await.unwrap());
+    }
+
+    #[test]
+    fn a_process_without_the_merge_bot_looks_for_merges() {
+        let with = |enabled, review_seconds| {
+            refresh_interval(&WorkersConfig {
+                enabled,
+                review_seconds,
+                ..Default::default()
+            })
+        };
+        assert_eq!(with(true, 15), None);
+        assert_eq!(with(false, 15), Some(Duration::from_secs(15)));
+        assert_eq!(with(false, 0), Some(Duration::from_secs(30)));
+        assert_eq!(with(true, 0), Some(Duration::from_secs(30)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_pipeline_pass_does_not_cost_a_whole_window() {
+        let starts = Arc::new(TestStarts::default());
+        let p = plan(&starts);
+        let down = Arc::new(AtomicBool::new(true));
+        let runs = Arc::new(AtomicUsize::new(0));
+        let (d, r) = (down.clone(), runs.clone());
+        let task = tokio::spawn(pipeline(
+            p.clone(),
+            WorkersConfig::default(),
+            || settings(60, 10),
+            move || {
+                r.fetch_add(1, Ordering::SeqCst);
+                let down = d.load(Ordering::SeqCst);
+                async move { (!down).then_some(0) }
+            },
+        ));
+        tokio::time::sleep(Duration::from_secs(150)).await;
+        assert_eq!(runs.load(Ordering::SeqCst), 3, "one try per minute");
+        down.store(false, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(runs.load(Ordering::SeqCst), 4);
+        // It worked: back to one pass per window.
+        tokio::time::sleep(Duration::from_secs(55 * 60)).await;
+        assert_eq!(runs.load(Ordering::SeqCst), 4);
         p.cancel.cancel();
         task.await.unwrap();
     }
@@ -716,20 +852,29 @@ mod tests {
         assert_eq!(finished.load(Ordering::SeqCst), 1, "the pass was finished");
     }
 
+    /// An engine of one process.
+    fn engine_on(
+        store: Arc<ygg_store::MemoryStore>,
+        clock: Arc<ManualClock>,
+        dir: &std::path::Path,
+    ) -> Engine {
+        let cfg = crate::config::Config::dev(dir, "127.0.0.1:0", "dev");
+        Engine::new(
+            store,
+            Arc::new(ygg_queue::EmbeddedQueue::in_memory()),
+            Arc::new(ygg_forge::LocalForge::open(dir).unwrap()),
+            crate::slots::models(&cfg, &|_: &str| None).unwrap(),
+            Arc::new(ygg_core::ports::LogNotifier),
+            clock,
+        )
+    }
+
     #[tokio::test]
     async fn the_last_start_survives_in_the_store() {
-        use ygg_core::ports::LogNotifier;
         let clock = Arc::new(ManualClock::new(at("2026-12-10T08:00:00Z")));
         let dir = tempfile::tempdir().unwrap();
-        let cfg = crate::config::Config::dev(dir.path(), "127.0.0.1:0", "dev");
-        let engine = Engine::new(
-            Arc::new(ygg_store::MemoryStore::new(clock.clone())),
-            Arc::new(ygg_queue::EmbeddedQueue::in_memory()),
-            Arc::new(ygg_forge::LocalForge::open(dir.path()).unwrap()),
-            crate::slots::models(&cfg, &|_: &str| None).unwrap(),
-            Arc::new(LogNotifier),
-            clock.clone(),
-        );
+        let store = Arc::new(ygg_store::MemoryStore::new(clock.clone()));
+        let engine = engine_on(store, clock.clone(), dir.path());
         assert_eq!(last_start(&engine, "upkeep").await.unwrap(), None);
         record_start(&engine, "upkeep").await;
         assert_eq!(

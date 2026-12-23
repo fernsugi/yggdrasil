@@ -1069,6 +1069,70 @@ async fn token_and_password_logins_work() {
     works(&c, &env).await;
 }
 
+/// The server does not answer a request without the right to it. The error
+/// must say more than "no answer".
+#[tokio::test]
+async fn a_missing_right_of_the_account_is_named() {
+    let Some(program) = program() else { return };
+    let secret = format!("s3cret-{}", 40 + 2);
+    let env = |name: &str| match name {
+        "Q_SECRET" => Some(secret.clone()),
+        "Q_USER" => Some("worker".to_string()),
+        _ => None,
+    };
+    let folder = tempfile::tempdir().unwrap();
+    let file = folder.path().join("server.conf");
+    let all = ["$JS.API.>", "$JS.ACK.>", "ygg.events.>"];
+    // The rights that the docs name are enough, and each one is needed.
+    for missing in [
+        None,
+        Some(all[0]),
+        Some(all[1]),
+        Some(all[2]),
+        Some("_INBOX.>"),
+    ] {
+        let rights: Vec<&str> = all.into_iter().filter(|r| Some(*r) != missing).collect();
+        let inbox = if missing == Some("_INBOX.>") {
+            "other.>"
+        } else {
+            "_INBOX.>"
+        };
+        let user = json!({
+            "user": "worker", "password": secret,
+            "permissions": { "publish": rights, "subscribe": [inbox] },
+        });
+        std::fs::write(
+            &file,
+            json!({ "authorization": { "users": [user] } }).to_string(),
+        )
+        .unwrap();
+        let server = Server::start(&program, &["-c", file.to_str().unwrap()]).await;
+        let mut c = config(&server.url(), 60);
+        c.user_env = Some("Q_USER".into());
+        c.password_env = Some("Q_SECRET".into());
+        let Some(missing) = missing else {
+            works(&c, &env).await;
+            continue;
+        };
+        let start = Instant::now();
+        let problem = async {
+            let q = NatsQueue::connect(&c, &env).await?;
+            q.publish(SUBJECT, b"x", None).await?;
+            let got = pull_all(&q, 1).await;
+            q.ack(&got[0]).await
+        };
+        match problem.await {
+            Err(Error::Denied(e)) => {
+                let subject = missing.trim_end_matches('>');
+                assert!(e.contains(&format!("\"{subject}")), "{missing}: {e}");
+                assert!(!e.contains(&secret));
+            }
+            other => panic!("{missing}: {other:?}"),
+        }
+        println!("{missing}: {:?}", start.elapsed());
+    }
+}
+
 fn denied(result: ygg_core::Result<NatsQueue>, secret: &str) {
     match result {
         Err(Error::Denied(e)) => assert!(!e.contains(secret)),
@@ -1289,4 +1353,17 @@ async fn a_tls_address_never_sends_the_login_without_tls() {
         let heard = heard.await.unwrap();
         assert!(heard.is_empty(), "{:?}", String::from_utf8_lossy(&heard));
     }
+}
+
+#[tokio::test]
+async fn a_closed_queue_leaves_the_server() {
+    let Some(w) = World::new().await else { return };
+    let q = open(&w.config(60)).await;
+    q.publish(SUBJECT, b"one", None).await.unwrap();
+    q.close().await;
+    fails_fast("publish", q.publish(SUBJECT, b"two", None)).await;
+    // A second call does nothing.
+    q.close().await;
+    let again = open(&w.config(60)).await;
+    assert_eq!(again.depth().await.unwrap(), 1);
 }

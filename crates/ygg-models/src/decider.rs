@@ -256,9 +256,16 @@ impl Decider for HttpDecider {
             return Ok(vec![]);
         }
         let body = json!({ "state": state, "questions": questions });
+        // One text, because a short option such as "no" alone is in every error.
+        let asked: Vec<&str> = questions
+            .iter()
+            .flat_map(|q| std::iter::once(&q.prompt).chain(&q.options))
+            .map(String::as_str)
+            .collect();
+        let asked = asked.join("\n");
         let mut problem = String::new();
         for attempt in 0..2 {
-            let answer = post_json(&self.id, &[state], || {
+            let answer = post_json(&self.id, &[state, &asked], || {
                 let b = self.http.post(&self.config.url).json(&body);
                 match &self.key {
                     Some(k) => b.bearer_auth(k.expose()),

@@ -339,6 +339,9 @@ impl Forge for FlakyForge {
         self.inner.init(files, message).await
     }
     async fn read(&self, rev: &str, path: &str) -> Result<Option<Vec<u8>>> {
+        if self.down.load(Ordering::SeqCst) {
+            return Err(ygg_core::Error::external("the forge does not answer"));
+        }
         self.inner.read(rev, path).await
     }
     async fn list(&self, rev: &str) -> Result<Vec<(String, String)>> {

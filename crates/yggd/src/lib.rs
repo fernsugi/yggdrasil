@@ -9,8 +9,10 @@
 //! * [`workers`]: the scheduler of the background passes.
 //! * [`notify`]: the webhook notifier.
 //! * [`run`]: the entry points (dev, serve, stdio, job, init, check).
+//! * [`ask`]: asks a decision model labelled cases, to measure it.
 //! * [`connector`]: makes, signs and checks packages of WASM connectors.
 
+pub mod ask;
 pub mod cli;
 pub mod config;
 pub mod connector;

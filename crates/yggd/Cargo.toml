@@ -33,6 +33,7 @@ async-trait.workspace = true
 axum.workspace = true
 chrono.workspace = true
 clap.workspace = true
+futures.workspace = true
 hex.workspace = true
 hmac.workspace = true
 rustls.workspace = true
@@ -48,6 +49,7 @@ url.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+sqlx.workspace = true
 tempfile.workspace = true
 wat.workspace = true
 wit-component.workspace = true

@@ -12,9 +12,12 @@ use std::time::Duration;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::filter::LevelFilter;
 use ygg_core::{Error, Result};
+use ygg_forge::{GitHubConfig, GitHubForge, GiteaConfig, GiteaForge};
 use ygg_mcp::{Auth, AuthConfig};
 use ygg_models::config::check_confidential;
 pub use ygg_models::config::{DeciderConfig, EmbedderConfig, WriterConfig};
+use ygg_queue::NatsConfig;
+use ygg_store::PgConfig;
 
 /// Reads an environment variable. Tests pass their own lookup, so that no
 /// test changes the process environment.
@@ -44,7 +47,7 @@ pub struct Config {
     #[serde(default)]
     pub allowed_hosts: Vec<String>,
     /// Folder for local files. A relative path is read from the folder of
-    /// the config file.
+    /// the config file. Not used when no part keeps local files.
     #[serde(default = "default_data_dir")]
     pub data_dir: PathBuf,
     /// Content store.
@@ -90,6 +93,8 @@ pub enum StoreConfig {
         #[serde(default = "default_snapshot")]
         snapshot: Option<PathBuf>,
     },
+    /// PostgreSQL with pgvector. Several processes can use one database.
+    Postgres(PgConfig),
 }
 
 fn default_snapshot() -> Option<PathBuf> {
@@ -118,6 +123,8 @@ pub enum QueueConfig {
         #[serde(default = "default_visibility")]
         visibility_seconds: u64,
     },
+    /// NATS JetStream. Several processes can use one stream.
+    Nats(NatsConfig),
 }
 
 fn default_queue_folder() -> PathBuf {
@@ -146,6 +153,11 @@ pub enum ForgeConfig {
         #[serde(default = "default_forge_folder")]
         folder: PathBuf,
     },
+    /// A repository on a Gitea or Forgejo server.
+    Gitea(GiteaConfig),
+    /// A repository on GitHub or GitHub Enterprise Server.
+    #[serde(rename = "github")]
+    GitHub(GitHubConfig),
 }
 
 fn default_forge_folder() -> PathBuf {
@@ -333,7 +345,8 @@ pub struct WorkersConfig {
     /// Seconds between writes of the memory store's snapshot file.
     #[serde(default = "default_flush")]
     pub flush_seconds: u64,
-    /// Longest wait for the workers and the waiting notices at shutdown.
+    /// The longest time for the whole shutdown: the passes that run, the waiting
+    /// notices, and closing the connections.
     /// Must be above 0.
     #[serde(default = "default_shutdown")]
     pub shutdown_seconds: u64,
@@ -423,6 +436,7 @@ impl Kind for StoreConfig {
     fn kind(&self) -> &'static str {
         match self {
             Self::Memory { .. } => "memory",
+            Self::Postgres(_) => "postgres",
         }
     }
 }
@@ -430,6 +444,7 @@ impl Kind for QueueConfig {
     fn kind(&self) -> &'static str {
         match self {
             Self::Embedded { .. } => "embedded",
+            Self::Nats(_) => "nats",
         }
     }
 }
@@ -437,6 +452,8 @@ impl Kind for ForgeConfig {
     fn kind(&self) -> &'static str {
         match self {
             Self::Local { .. } => "local",
+            Self::Gitea(_) => "gitea",
+            Self::GitHub(_) => "github",
         }
     }
 }
@@ -499,12 +516,18 @@ impl Config {
     }
 
     /// Parse config text. `base` is the folder that a relative `data_dir`
-    /// is read from.
+    /// and a relative `queue.creds_file` are read from.
     pub fn parse(text: &str, base: &Path) -> Result<Self> {
         let mut cfg: Config =
             serde_yaml_ng::from_str(text).map_err(|e| Error::invalid(format!("config: {e}")))?;
         if cfg.data_dir.is_relative() {
             cfg.data_dir = base.join(&cfg.data_dir);
+        }
+        if let QueueConfig::Nats(nats) = &mut cfg.queue
+            && let Some(file) = &mut nats.creds_file
+            && file.is_relative()
+        {
+            *file = base.join(&*file);
         }
         Ok(cfg)
     }
@@ -524,6 +547,23 @@ impl Config {
     /// The environment variables that hold secrets: (config field, variable name).
     pub fn secret_envs(&self) -> Vec<(String, String)> {
         let mut out = self.models.key_envs();
+        if let StoreConfig::Postgres(pg) = &self.store {
+            out.push(("store.url_env".into(), pg.url_env.clone()));
+        }
+        if let QueueConfig::Nats(nats) = &self.queue {
+            for (field, name) in [
+                ("queue.token_env", &nats.token_env),
+                ("queue.user_env", &nats.user_env),
+                ("queue.password_env", &nats.password_env),
+            ] {
+                out.extend(name.iter().map(|n| (field.to_string(), n.clone())));
+            }
+        }
+        match &self.forge {
+            ForgeConfig::Local { .. } => {}
+            ForgeConfig::Gitea(c) => out.push(("forge.token_env".into(), c.token_env.clone())),
+            ForgeConfig::GitHub(c) => out.push(("forge.token_env".into(), c.token_env.clone())),
+        }
         if let NotifierConfig::Webhook { secret_env, .. } = &self.notifier {
             out.push(("notifier.secret_env".into(), secret_env.clone()));
         }
@@ -537,18 +577,22 @@ impl Config {
             StoreConfig::Memory { snapshot } => {
                 out.extend(snapshot.as_deref().map(|p| ("store.snapshot", p)));
             }
+            StoreConfig::Postgres(_) => {}
         }
         match &self.queue {
             QueueConfig::Embedded { folder, .. } => out.push(("queue.folder", folder)),
+            QueueConfig::Nats(_) => {}
         }
         match &self.forge {
             ForgeConfig::Local { folder } => out.push(("forge.folder", folder)),
+            ForgeConfig::Gitea(_) | ForgeConfig::GitHub(_) => {}
         }
         out
     }
 
     /// True when a part keeps its data in local files under `data_dir`.
-    /// Such a process locks the folder.
+    /// Such a process locks the folder. Without local files nothing is
+    /// locked, and several processes can run at the same time.
     pub fn uses_local_files(&self) -> bool {
         !self.local_paths().is_empty()
     }
@@ -564,6 +608,7 @@ impl Config {
         }
         // Building the clients checks their URLs, limits and keys. It opens no connection.
         crate::slots::models(self, env)?;
+        self.check_servers(env)?;
         self.check_local_files()?;
         self.check_notifier()?;
         self.check_times()?;
@@ -589,6 +634,68 @@ impl Config {
             self.check_listener(mode)?;
         }
         Ok(())
+    }
+
+    /// The settings of the parts that are servers, as far as they can be
+    /// checked without a connection.
+    fn check_servers(&self, env: Env<'_>) -> Result<()> {
+        if let StoreConfig::Postgres(pg) = &self.store {
+            pg.validate().map_err(|e| in_field("store", e))?;
+            let url = resolve_secret(env, "store.url_env", &pg.url_env)?;
+            let field = format!("store.url_env ({})", pg.url_env);
+            pg.check_url(&url).map_err(|e| in_field(&field, e))?;
+            ygg_store::postgres::check_vector_length(self.vector_length(env)?)
+                .map_err(|e| in_field("models.embedder", e))?;
+        }
+        if let QueueConfig::Nats(nats) = &self.queue {
+            nats.check(env).map_err(|e| in_field("queue", e))?;
+        }
+        // Making the client reads the token and checks the address and the names.
+        match &self.forge {
+            ForgeConfig::Local { .. } => Ok(()),
+            ForgeConfig::Gitea(c) => GiteaForge::connect(c.clone(), env).map(|_| ()),
+            ForgeConfig::GitHub(c) => GitHubForge::connect(c.clone(), env).map(|_| ()),
+        }
+        .map_err(|e| in_field("forge", e))
+    }
+
+    /// What works, but is a risk. For `yggd check` and the log at the start.
+    pub fn warnings(&self) -> Vec<String> {
+        let mut addresses = Vec::new();
+        match &self.forge {
+            ForgeConfig::Gitea(c) => addresses.push(("forge.url", c.url.as_str(), "https")),
+            ForgeConfig::GitHub(c) => addresses.push(("forge.api_url", &c.api_url, "https")),
+            ForgeConfig::Local { .. } => {}
+        }
+        if let QueueConfig::Nats(c) = &self.queue
+            && (c.token_env.is_some() || c.user_env.is_some())
+        {
+            addresses.extend(c.url.split(',').map(|url| ("queue.url", url.trim(), "tls")));
+        }
+        let open = |url: &str| {
+            // Without a scheme, the NATS client takes nats://.
+            let (scheme, rest) = url.split_once("://").unwrap_or(("nats", url));
+            let host = rest.split('/').next().unwrap_or_default();
+            // A name without a dot is one of a container network or of the
+            // same machine.
+            matches!(scheme.to_ascii_lowercase().as_str(), "http" | "nats")
+                && host.contains(['.', '['])
+                && !is_local_host(host)
+        };
+        addresses
+            .into_iter()
+            .filter(|(_, url, _)| open(url))
+            .map(|(field, url, scheme)| {
+                format!("{field}: the login can go over the network in clear text to {url}. Use {scheme}:// when the server is on another machine")
+            })
+            .collect()
+    }
+
+    /// The vector length of the configured embedder.
+    fn vector_length(&self, env: Env<'_>) -> Result<usize> {
+        let embedder = ygg_models::config::build_embedder(&self.models.embedder, env)
+            .map_err(|e| in_field("models.embedder", e))?;
+        Ok(embedder.dim())
     }
 
     /// Paths must stay under `data_dir`: only that folder is locked.
@@ -648,6 +755,8 @@ impl Config {
             QueueConfig::Embedded {
                 visibility_seconds, ..
             } => times.push(("queue.visibility_seconds", *visibility_seconds, false)),
+            // `NatsConfig` has its own limits.
+            QueueConfig::Nats(_) => {}
         }
         if let NotifierConfig::Webhook {
             timeout_seconds, ..
@@ -1323,8 +1432,8 @@ mod tests {
         }
     }
 
-    /// The commented model examples of the example file: (title, their YAML).
-    fn model_examples() -> Vec<(String, String)> {
+    /// The commented examples of the example file: (title, their YAML).
+    fn examples() -> Vec<(String, String)> {
         let mut out: Vec<(String, String)> = Vec::new();
         let mut open = false;
         for line in include_str!("../config.example.yaml").lines() {
@@ -1344,29 +1453,380 @@ mod tests {
         out
     }
 
-    /// The example file with the model section of one commented example.
-    fn with_models(models: &str) -> Config {
+    /// The examples with exactly these sections.
+    fn examples_of(sections: &[&str]) -> Vec<(String, String)> {
+        examples()
+            .into_iter()
+            .filter(|(_, text)| {
+                let map: serde_yaml_ng::Mapping = serde_yaml_ng::from_str(text).unwrap();
+                map.keys()
+                    .map(|k| k.as_str().unwrap())
+                    .eq(sections.iter().copied())
+            })
+            .collect()
+    }
+
+    /// The example file with the sections of one commented example.
+    fn with_example(text: &str) -> Config {
         let file = include_str!("../config.example.yaml");
         let mut whole: serde_yaml_ng::Mapping = serde_yaml_ng::from_str(file).unwrap();
-        let section: serde_yaml_ng::Mapping = serde_yaml_ng::from_str(models).unwrap();
-        assert_eq!(section.len(), 1, "an example is one models section");
-        whole.extend(section);
+        let sections: serde_yaml_ng::Mapping = serde_yaml_ng::from_str(text).unwrap();
+        whole.extend(sections);
         parse(&serde_yaml_ng::to_string(&whole).unwrap()).unwrap()
+    }
+
+    /// Every variable is set. A database variable holds a database URL.
+    fn all_set(name: &str) -> Option<String> {
+        Some(if name.contains("POSTGRES") {
+            "postgres://ygg@db.example.com/ygg".into()
+        } else {
+            "x".repeat(40)
+        })
+    }
+
+    /// Each secret of a config is needed: without it, the error names the
+    /// variable and the field.
+    fn each_secret_is_needed(title: &str, cfg: &Config) {
+        let secrets = cfg.secret_envs();
+        assert!(secrets.len() > 1, "{title}");
+        for (_, missing) in &secrets {
+            for blank in [None, Some(" \n".to_string())] {
+                let env = |n: &str| {
+                    if n == missing {
+                        blank.clone()
+                    } else {
+                        all_set(n)
+                    }
+                };
+                let err = cfg.validate(Mode::Serve, &env).unwrap_err().to_string();
+                assert!(err.contains(missing), "{title}: {err}");
+                assert!(
+                    secrets.iter().any(|(f, n)| n == missing && err.contains(f)),
+                    "{title}: {err}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_commented_server_examples_work() {
+        let examples = examples_of(&["store", "queue", "forge"]);
+        assert_eq!(examples.len(), 2);
+        let mut kinds = std::collections::BTreeSet::new();
+        for (title, text) in &examples {
+            let cfg = with_example(text);
+            cfg.validate(Mode::Serve, &all_set)
+                .unwrap_or_else(|e| panic!("{title}: {e}"));
+            assert!(!cfg.uses_local_files(), "{title}");
+            kinds.extend([cfg.store.kind(), cfg.queue.kind(), cfg.forge.kind()]);
+            each_secret_is_needed(title, &cfg);
+        }
+        assert_eq!(
+            kinds.into_iter().collect::<Vec<_>>(),
+            ["gitea", "github", "nats", "postgres"]
+        );
+        // The first example shows the defaults, so a copy of it changes nothing.
+        let first = with_example(&examples[0].1);
+        let StoreConfig::Postgres(pg) = &first.store else {
+            panic!("{:?}", first.store)
+        };
+        let mut plain = PgConfig::new("YGG_POSTGRES_URL");
+        plain.schema = pg.schema.clone();
+        assert_eq!(*pg, plain);
+        let QueueConfig::Nats(nats) = &first.queue else {
+            panic!("{:?}", first.queue)
+        };
+        let mut plain = NatsConfig::new(nats.url.clone());
+        plain.token_env = nats.token_env.clone();
+        assert_eq!(*nats, plain);
+        // No field is without an explanation.
+        let file = include_str!("../config.example.yaml");
+        for field in [
+            "url_env",
+            "max_connections",
+            "schema",
+            "word_search",
+            "stream",
+            "consumer",
+            "visibility_seconds",
+            "dedup_window_seconds",
+            "replicas",
+            "token_env",
+            "user_env",
+            "password_env",
+            "creds_file",
+            "api_url",
+            "owner",
+            "repo",
+            "branch",
+        ] {
+            assert!(file.contains(field), "{field}");
+        }
+    }
+
+    /// The config of the compose stack, with its gaps filled as
+    /// deploy/bootstrap.sh does it.
+    fn deployed() -> String {
+        let script = include_str!("../../../deploy/bootstrap.sh");
+        let mut text = include_str!("../../../deploy/config.template.yaml").to_string();
+        for (gap, value) in [
+            ("__ADMIN_TOKEN_SHA256__", ygg_mcp::token_hash("a token")),
+            ("__PORT__", "7878".into()),
+            ("__PIPELINE_SECONDS__", "60".into()),
+        ] {
+            assert!(text.contains(gap), "the template has no {gap}");
+            assert!(script.contains(gap), "bootstrap.sh does not fill {gap}");
+            text = text.replace(gap, &value);
+        }
+        assert!(!text.contains("__"), "a gap is left: {text}");
+        text
+    }
+
+    #[test]
+    fn the_compose_stack_has_a_valid_config() {
+        let cfg = parse(&deployed()).unwrap();
+        cfg.validate(Mode::Serve, &all_set).unwrap();
+        assert_eq!(
+            [cfg.store.kind(), cfg.queue.kind(), cfg.forge.kind()],
+            ["postgres", "nats", "gitea"]
+        );
+        assert!(!cfg.uses_local_files());
+        each_secret_is_needed("compose", &cfg);
+        // compose.yaml gives the container every variable that the config names.
+        let compose = include_str!("../../../deploy/compose.yaml");
+        // Docker ends a container hard after 10 seconds, if not told otherwise.
+        assert!(!compose.contains("stop_grace_period"));
+        assert!(cfg.workers.shutdown_seconds <= 8);
+        for (field, name) in cfg.secret_envs() {
+            assert!(
+                compose.contains(&format!("      {name}: ")),
+                "{field}: {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_login_in_clear_text_gives_a_warning() {
+        let nats = "queue: { kind: nats, token_env: T, url: ";
+        let gitea = "forge: { kind: gitea, owner: acme, repo: memory, token_env: T, url: ";
+        for (part, url, field) in [
+            (gitea, "http://git.example.com", Some("forge.url")),
+            (gitea, "HTTP://10.0.0.7:3000/git", Some("forge.url")),
+            (gitea, "'http://[2001:db8::7]:3000'", Some("forge.url")),
+            (gitea, "https://git.example.com", None),
+            (gitea, "http://gitea:3000", None),
+            (gitea, "http://127.0.0.1:3000", None),
+            (gitea, "'http://[::1]:3000'", None),
+            (nats, "nats://nats.example.com:4222", Some("queue.url")),
+            (
+                nats,
+                "'tls://a.example.com, b.example.com:4222'",
+                Some("queue.url"),
+            ),
+            (nats, "tls://nats.example.com:4222", None),
+            (nats, "nats://nats:4222", None),
+        ] {
+            let cfg = parse(&format!("auth: {{ dev_actor: dev }}\n{part}{url} }}")).unwrap();
+            cfg.validate(Mode::Serve, &all_set).unwrap();
+            let warnings = cfg.warnings();
+            assert_eq!(warnings.len(), usize::from(field.is_some()), "{url}");
+            if let Some(field) = field {
+                assert!(warnings[0].starts_with(field), "{warnings:?}");
+                let shown = crate::run::check(&cfg, &all_set).unwrap();
+                assert!(shown.contains(&format!("warning: {field}")), "{shown}");
+            }
+        }
+        // Without a login there is nothing to steal.
+        let cfg = parse("queue: { kind: nats, url: 'nats://nats.example.com' }").unwrap();
+        assert!(cfg.warnings().is_empty());
+        assert!(parse(&deployed()).unwrap().warnings().is_empty());
+    }
+
+    const POSTGRES: &str = "store: { kind: postgres, url_env: YGG_POSTGRES_URL }";
+
+    /// Validate one part for `yggd serve` with this database URL.
+    fn part_error(yaml: &str, url: &str) -> String {
+        let cfg = match parse(&format!("auth: {{ dev_actor: dev }}\n{yaml}")) {
+            Ok(cfg) => cfg,
+            Err(e) => return e.to_string(),
+        };
+        let env = |n: &str| match n {
+            "YGG_POSTGRES_URL" => Some(url.to_string()),
+            n => all_set(n),
+        };
+        match cfg.validate(Mode::Serve, &env) {
+            Ok(()) => "accepted".into(),
+            Err(e) => e.to_string(),
+        }
+    }
+
+    #[test]
+    fn wrong_server_settings_are_found_without_a_connection() {
+        let good = "postgres://ygg@db.example.com/ygg";
+        for (yaml, why) in [
+            ("store: { kind: postgres }", "url_env"),
+            (
+                "store: { kind: postgres, url_env: YGG_POSTGRES_URL, url: x }",
+                "url",
+            ),
+            (
+                "store: { kind: postgres, url_env: YGG_POSTGRES_URL, max_connections: 0 }",
+                "store: max_connections",
+            ),
+            (
+                "store: { kind: postgres, url_env: YGG_POSTGRES_URL, word_search: magic }",
+                "unknown variant `magic`",
+            ),
+            (
+                "store: { kind: postgres, url_env: YGG_POSTGRES_URL }\nmodels: { embedder: { kind: openai-compatible, base_url: 'http://m.internal/v1', model: e, dim: 60000 } }",
+                "models.embedder: vector length 60000",
+            ),
+            ("queue: { kind: nats }", "url"),
+            (
+                "queue: { kind: nats, url: 'http://nats.example.com' }",
+                "queue: nats: url",
+            ),
+            (
+                "queue: { kind: nats, url: 'nats://n', visibility_seconds: 0 }",
+                "queue: nats: visibility_seconds",
+            ),
+            (
+                "queue: { kind: nats, url: 'nats://n', dedup_window_seconds: 18446744073709551615 }",
+                "queue: nats: dedup_window_seconds",
+            ),
+            (
+                "queue: { kind: nats, url: 'nats://n', token_env: A, user_env: B, password_env: C }",
+                "queue: nats: use only one of",
+            ),
+            (
+                "queue: { kind: nats, url: 'nats://n', creds_file: no-such-file.creds }",
+                "creds_file /srv/ygg/no-such-file.creds",
+            ),
+            (
+                "forge: { kind: gitea, url: git.example.com, owner: acme, repo: memory, token_env: T }",
+                "forge: the forge address",
+            ),
+            (
+                "forge: { kind: gitea, url: 'https://git.example.com', owner: acme/x, repo: memory, token_env: T }",
+                "forge: bad forge owner",
+            ),
+            (
+                "forge: { kind: github, owner: acme, repo: '', token_env: T }",
+                "forge: bad forge repo",
+            ),
+            (
+                "forge: { kind: github, owner: acme, repo: memory }",
+                "token_env",
+            ),
+            (
+                "forge: { kind: git-hub, owner: acme, repo: memory, token_env: T }",
+                "unknown variant",
+            ),
+        ] {
+            let err = part_error(yaml, good);
+            assert!(err.contains(why), "{yaml}: {err}");
+        }
+        for yaml in [
+            POSTGRES,
+            "queue: { kind: nats, url: 'nats://a.example.com, tls://b.example.com' }",
+            "forge: { kind: gitea, url: 'http://gitea:3000/', owner: acme, repo: memory, token_env: T, branch: tree }",
+            "forge: { kind: github, owner: acme, repo: memory, token_env: T }",
+        ] {
+            assert_eq!(part_error(yaml, good), "accepted", "{yaml}");
+        }
+    }
+
+    #[test]
+    fn a_server_login_in_the_wrong_place_is_not_repeated() {
+        let secret = ["hush", "hush", "42"].join("-");
+        let good = "postgres://ygg@db.example.com/ygg";
+        for (yaml, url) in [
+            // The value of the variable is wrong.
+            (POSTGRES.to_string(), format!("mysql://ygg:{secret}@db/ygg")),
+            (
+                POSTGRES.to_string(),
+                format!("postgres://ygg:{secret}@db:x/ygg"),
+            ),
+            (
+                POSTGRES.to_string(),
+                format!("postgres://db/ygg?pasword={secret}"),
+            ),
+            // The secret stands in the file.
+            (
+                format!("store: {{ kind: postgres, url_env: 'postgres://ygg:{secret}@db/ygg' }}"),
+                good.into(),
+            ),
+            (
+                format!("queue: {{ kind: nats, url: 'nats://ygg:{secret}@n' }}"),
+                good.into(),
+            ),
+            (
+                format!("queue: {{ kind: nats, url: 'nats://n', token_env: '{secret}' }}"),
+                good.into(),
+            ),
+            (
+                format!(
+                    "forge: {{ kind: gitea, url: 'https://ygg:{secret}@git.example.com', owner: acme, repo: memory, token_env: T }}"
+                ),
+                good.into(),
+            ),
+            (
+                format!(
+                    "forge: {{ kind: github, api_url: 'https//ygg:{secret}@x', owner: acme, repo: memory, token_env: T }}"
+                ),
+                good.into(),
+            ),
+        ] {
+            let err = part_error(&yaml, &url);
+            assert_ne!(err, "accepted", "{yaml}");
+            assert!(!err.contains(&secret), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_creds_file_is_read_from_the_folder_of_the_config() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("ygg.creds"), "x").unwrap();
+        let text = "auth: { dev_actor: dev }\nqueue: { kind: nats, url: 'nats://n', creds_file: ygg.creds }";
+        let cfg = Config::parse(text, dir.path()).unwrap();
+        cfg.validate(Mode::Serve, &no_env).unwrap();
+        // The queue is a server, but the store and the forge are still local.
+        assert!(cfg.uses_local_files());
+    }
+
+    #[test]
+    fn local_files_are_counted_part_by_part() {
+        let servers = [
+            POSTGRES,
+            "queue: { kind: nats, url: 'nats://n' }",
+            "forge: { kind: github, owner: acme, repo: memory, token_env: T }",
+        ];
+        assert!(!parse(&servers.join("\n")).unwrap().uses_local_files());
+        for part in 0..3 {
+            let mut some = servers.to_vec();
+            some.remove(part);
+            assert!(parse(&some.join("\n")).unwrap().uses_local_files());
+        }
+        // A memory store without a snapshot file is no local file.
+        let text = format!(
+            "store: {{ kind: memory, snapshot: null }}\n{}\n{}",
+            servers[1], servers[2]
+        );
+        assert!(!parse(&text).unwrap().uses_local_files());
     }
 
     #[test]
     fn the_commented_model_examples_work() {
-        let examples = model_examples();
+        let examples = examples_of(&["models"]);
         assert_eq!(examples.len(), 2);
-        let any = |_: &str| Some("x".repeat(40));
         let mut kinds = std::collections::BTreeSet::new();
         for (title, models) in &examples {
-            let cfg = with_models(models);
-            cfg.validate(Mode::Serve, &any)
+            let cfg = with_example(models);
+            cfg.validate(Mode::Serve, &all_set)
                 .unwrap_or_else(|e| panic!("{title}: {e}"));
             assert_eq!(cfg.models.reviewers.len(), 3, "{title}");
             assert!(cfg.models.auditor.is_some(), "{title}");
-            let built = crate::slots::models(&cfg, &any).unwrap();
+            let built = crate::slots::models(&cfg, &all_set).unwrap();
             assert!(built.decider.semantic(), "{title}");
             for line in models.lines() {
                 if let Some((_, rest)) = line.split_once("kind: ") {
@@ -1374,19 +1834,7 @@ mod tests {
                     kinds.insert(word.to_string());
                 }
             }
-            // Each key is needed: without it, the error names the variable and the field.
-            let secrets = cfg.secret_envs();
-            assert!(secrets.len() > 1, "{title}");
-            for (_, missing) in &secrets {
-                let env = |n: &str| (n != missing).then(|| "x".repeat(40));
-                let err = cfg.validate(Mode::Serve, &env).unwrap_err().to_string();
-                assert!(err.contains(missing), "{title}: {err}");
-                let fields = secrets.iter().filter(|(_, n)| n == missing);
-                assert!(
-                    fields.clone().any(|(f, _)| err.contains(f)),
-                    "{title}: {err}"
-                );
-            }
+            each_secret_is_needed(title, &cfg);
         }
         // With the baseline of the active section, every kind has an example.
         assert_eq!(
@@ -1396,7 +1844,7 @@ mod tests {
     }
 
     const OPENAI: &str = "{ kind: openai-compatible, base_url: 'http://models.internal:8000/v1', model: m, self_hosted: true }";
-    const ANTHROPIC: &str = "{ kind: anthropic }";
+    const ANTHROPIC: &str = "{ kind: anthropic, model: m }";
     const HTTP_DECIDE: &str =
         "{ kind: http-decide, url: 'http://decider.internal/decide', self_hosted: true }";
     const EMBED: &str =
@@ -1452,12 +1900,20 @@ mod tests {
                 "models.embedder:",
             ),
             (
-                "reviewers: { judge: { vendor: v, writer: { kind: anthropic, timeout_secs: 0 } } }",
-                "models.reviewers.judge.writer:",
+                "reviewers: { judge: { vendor: v, writer: { kind: anthropic, model: m, timeout_secs: 0 } } }",
+                "models.reviewers.judge.writer: timeout_secs",
             ),
             (
-                "auditor: { vendor: v, writer: { kind: anthropic, base_url: 'ftp://x' } }",
-                "models.auditor.writer:",
+                "auditor: { vendor: v, writer: { kind: anthropic, model: m, base_url: 'ftp://x' } }",
+                "models.auditor.writer: base_url",
+            ),
+            (
+                "decider: { kind: anthropic }",
+                "models.decider: the kind anthropic needs the field model",
+            ),
+            (
+                "reviewers: { judge: { vendor: v, writer: { kind: anthropic, effort: low } } }",
+                "models.reviewers.judge.writer: the kind anthropic needs the field model",
             ),
         ] {
             let err = serve_error(&format!("models: {{ {slot} }}"));
@@ -1468,7 +1924,7 @@ mod tests {
     #[test]
     fn a_missing_model_key_is_named_with_its_field() {
         let cfg = parse(
-            "models: { reviewers: { judge: { vendor: v, writer: { kind: anthropic, api_key_env: ACME_KEY } } } }",
+            "models: { reviewers: { judge: { vendor: v, writer: { kind: anthropic, model: m, api_key_env: ACME_KEY } } } }",
         )
         .unwrap();
         let err = cfg.validate(Mode::Job, &no_env).unwrap_err().to_string();
@@ -1479,7 +1935,7 @@ mod tests {
         // The key itself in the place of the name is not repeated.
         let key = ["key", "with", "dashes"].join("-");
         let cfg = parse(&format!(
-            "models: {{ writer: {{ kind: anthropic, api_key_env: {key} }} }}"
+            "models: {{ writer: {{ kind: anthropic, model: m, api_key_env: {key} }} }}"
         ))
         .unwrap();
         let err = cfg.validate(Mode::Job, &no_env).unwrap_err().to_string();

@@ -115,7 +115,11 @@ fn branch_id(repo: &gix::Repository, full_name: &str) -> Result<Option<ObjectId>
 /// A commit id (40 hex) or a branch name.
 fn resolve(repo: &gix::Repository, rev: &str) -> Result<ObjectId> {
     if rev.len() == 40 && rev.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return ObjectId::from_hex(rev.as_bytes()).map_err(ext);
+        let id = ObjectId::from_hex(rev.as_bytes()).map_err(ext)?;
+        return match repo.try_find_object(id).map_err(ext)? {
+            Some(_) => Ok(id),
+            None => Err(Error::not_found(format!("revision {rev}"))),
+        };
     }
     branch_id(repo, &format!("refs/heads/{rev}"))?
         .ok_or_else(|| Error::not_found(format!("revision {rev}")))

@@ -425,3 +425,70 @@ async fn a_hard_kill_after_a_merge_loses_no_text() {
     client.cancel().await.unwrap();
     assert_eq!(stop(&mut child, "-TERM").await, Some(0));
 }
+
+/// Run `yggd serve` until it ends: exit code, standard error and the time.
+async fn bad_start(config: &Path, token: &str) -> (Option<i32>, String, Duration) {
+    let start = Instant::now();
+    let run = tokio::process::Command::new(BIN)
+        .args(["serve", "--config", config.to_str().unwrap()])
+        .env("FORGE_TOKEN", token)
+        .env_remove("RUST_LOG")
+        .kill_on_drop(true)
+        .output();
+    let out = tokio::time::timeout(Duration::from_secs(60), run)
+        .await
+        .expect("yggd ends in time")
+        .unwrap();
+    let text = String::from_utf8(out.stderr).unwrap();
+    (out.status.code(), text, start.elapsed())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_forge_that_is_away_or_says_no_gives_one_clear_line() {
+    // Refuses each token, as GitHub and Gitea do.
+    let (seen, mut asked) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let app = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+        let _ = seen.send(uri.path().to_string());
+        async {
+            let body = json!({ "message": "Bad credentials" });
+            (axum::http::StatusCode::UNAUTHORIZED, axum::Json(body))
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let refuses = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let nobody = {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        listener.local_addr().unwrap()
+    };
+    let token = ["forge", "token", "42"].join("-");
+    let dir = tempfile::tempdir().unwrap();
+    for (kind, field) in [("github", "api_url"), ("gitea", "url")] {
+        for (name, host, says) in [
+            ("refuses", refuses, "FORGE_TOKEN"),
+            ("nobody", nobody, "is up"),
+        ] {
+            let config = dir.path().join(format!("{kind}-{name}.yaml"));
+            let text = format!(
+                "auth: {{ dev_actor: dev }}
+listen: 127.0.0.1:0
+store: {{ kind: memory, snapshot: null }}
+queue: {{ kind: embedded }}
+forge: {{ kind: {kind}, {field}: 'http://{host}', owner: acme, repo: memory, token_env: FORGE_TOKEN }}
+log: {{ level: 'off' }}
+"
+            );
+            std::fs::write(&config, text).unwrap();
+            let (code, err, took) = bad_start(&config, &token).await;
+            assert_eq!(code, Some(1), "{kind} {name}: {err}");
+            assert_eq!(err.trim_end().lines().count(), 1, "{kind} {name}: {err}");
+            assert!(err.contains("forge: "), "{kind} {name}: {err}");
+            assert!(err.contains(says), "{kind} {name}: {err}");
+            assert!(!err.contains(&token), "{kind} {name}: {err}");
+            assert!(took < Duration::from_secs(30), "{kind} {name}: {took:?}");
+        }
+        let path = asked.recv().await.unwrap();
+        assert!(path.ends_with("/repos/acme/memory"), "{kind}: {path}");
+        while asked.try_recv().is_ok() {}
+    }
+}

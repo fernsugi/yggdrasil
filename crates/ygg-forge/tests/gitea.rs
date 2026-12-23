@@ -1056,18 +1056,21 @@ async fn a_wrong_merge_base_hides_no_file() {
 
         // The server looked for the merge base when the main branch had the
         // commits of the pull request already, or it has none.
-        for wrong in heads.iter().map(String::as_str).chain([""]) {
-            let wrong = json!(wrong);
+        let says = |merge_base: &str| {
+            let merge_base = json!(merge_base);
             let edit: Edit = Arc::new(move |path, body| {
                 let Ok(mut v) = serde_json::from_slice::<Value>(&body) else {
                     return body;
                 };
                 if path.contains("/pulls/") {
-                    v["merge_base"] = wrong.clone();
+                    v["merge_base"] = merge_base.clone();
                 }
                 serde_json::to_vec(&v).unwrap()
             });
-            let f = proxy_with(&w, "", "", false, None, Some(edit)).await;
+            edit
+        };
+        for wrong in heads.iter().map(String::as_str).chain([""]) {
+            let f = proxy_with(&w, "", "", false, None, Some(says(wrong))).await;
             let info = f.get_pr(&p.id).await.unwrap();
             assert_eq!(
                 (info.base_commit, info.head_commit),
@@ -1076,17 +1079,7 @@ async fn a_wrong_merge_base_hides_no_file() {
             assert_eq!(f.pr_paths(&p.id).await.unwrap(), ["a", "b", "c", "d"]);
         }
         // An older one is not wrong: the list can only get longer.
-        let edit: Edit = Arc::new(move |path, body| {
-            if path.contains("/pulls/") {
-                String::from_utf8(body)
-                    .unwrap()
-                    .replace(&main, &base)
-                    .into()
-            } else {
-                body
-            }
-        });
-        let f = proxy_with(&w, "", "", false, None, Some(edit)).await;
+        let f = proxy_with(&w, "", "", false, None, Some(says(&base))).await;
         assert_eq!(f.pr_paths(&p.id).await.unwrap(), ["a", "b", "c", "d", "z"]);
     })
     .await;
@@ -1175,6 +1168,110 @@ async fn wrong_settings_and_unknown_things_give_clear_errors() {
         assert!(matches!(f.head().await, Err(Error::Denied(_))));
     })
     .await;
+}
+
+/// The account can write, but its token cannot. The repository shows only the
+/// rights of the account.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_token_with_too_few_rights_is_found_at_the_start() {
+    let Some(server) = server().await else { return };
+    let user = unique("user");
+    let password = format!("{}-{}", unique("word"), std::process::id());
+    let account = json!({
+        "username": user, "password": password, "must_change_password": false,
+        "email": format!("{user}@example.com"),
+    });
+    let (status, _) = server.call(Method::POST, "admin/users", account).await;
+    if status == 403 && var("YGG_REQUIRE_INTEGRATION").as_deref() != Some("1") {
+        println!("skipped: the token of the tests is not from an admin");
+        return;
+    }
+    assert_eq!(status, 201);
+    let s = server.clone();
+    let name = user.clone();
+    let result = tokio::spawn(async move {
+        // Only the user can make tokens, with the password.
+        let own = async |path: String, body: Value| -> Value {
+            let r = s
+                .http
+                .post(format!("{}/api/v1/{path}", s.url))
+                .basic_auth(&name, Some(&password))
+                .json(&body);
+            let r = r.send().await.unwrap();
+            assert_eq!(r.status().as_u16(), 201, "{path}");
+            serde_json::from_slice(&r.bytes().await.unwrap()).unwrap()
+        };
+        own("user/repos".into(), json!({ "name": "memory" })).await;
+        for (scopes, missing) in [
+            (&["read:repository"][..], Some("write:repository")),
+            (&["read:user"], Some("read:repository")),
+            (&["write:repository"], Some("write:issue")),
+            (&["write:repository", "write:issue"], None),
+            (&["all"], None),
+        ] {
+            let body = json!({ "name": scopes.join(" "), "scopes": scopes });
+            let token = own(format!("users/{name}/tokens"), body).await;
+            let limited = Server {
+                token: token["sha1"].as_str().unwrap().into(),
+                owner: name.clone(),
+                ..s.clone()
+            };
+            let f = limited.forge(limited.config("memory"));
+            match (f.check_access().await, missing) {
+                (Ok(()), None) => {}
+                (Err(Error::Denied(why)), Some(scope)) => {
+                    assert!(why.contains(scope), "{scopes:?}: {why}")
+                }
+                (other, _) => panic!("{scopes:?}: {other:?}"),
+            }
+            // The check changes nothing.
+            assert!(!scopes.contains(&"all") || f.head().await.unwrap().is_none());
+        }
+    })
+    .await;
+    let path = format!("admin/users/{user}?purge=true");
+    let (status, _) = server.call(Method::DELETE, &path, Value::Null).await;
+    result.unwrap();
+    assert_eq!(status, 204, "the test user must be deleted");
+}
+
+/// A real server gets into this state when a request ends between its commit
+/// and its own notes about it (seen with Gitea 1.27 and `kill -9`).
+#[tokio::test]
+async fn a_first_commit_that_was_cut_off_is_explained() {
+    let app = axum::Router::new().fallback(|request: Request| async move {
+        let path = request
+            .uri()
+            .path()
+            .strip_prefix("/api/v1/repos/acme/memory");
+        let (status, body) = match (request.method().as_str(), path.unwrap()) {
+            ("GET", "") => (200, json!({ "empty": true })),
+            ("GET", "/git/refs/heads/main") => (200, json!([{ "ref": "refs/heads/main" }])),
+            ("POST", "/contents") => (422, json!({ "message": "repository file already exists" })),
+            _ => (404, json!({ "message": "not found" })),
+        };
+        Response::builder()
+            .status(status)
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config = GiteaConfig {
+        url: format!("http://{}", listener.local_addr().unwrap()),
+        owner: "acme".into(),
+        repo: "memory".into(),
+        token_env: "T".into(),
+        branch: "main".into(),
+    };
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let f = GiteaForge::connect(config, |_| Some("x".into())).unwrap();
+    let e = f.init(vec![put("a", "1")], "first").await.unwrap_err();
+    assert!(matches!(e, Error::Conflict(_)), "{e}");
+    let e = e.to_string();
+    assert!(
+        e.contains("acme/memory was cut off") && e.contains("Delete the repository"),
+        "{e}"
+    );
 }
 
 type Hook = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;

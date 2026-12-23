@@ -354,3 +354,97 @@ async fn a_running_server_sends_signed_notices_and_drains_them() {
     }
     assert_eq!(flagged, 1);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_old_backup_of_the_store_shows_what_it_does_not_know() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = dev_config(dir.path());
+    cfg.workers.enabled = false;
+    let empty = acme();
+    let run = || yggd::run::start(&cfg, Mode::Dev, &no_env, &empty);
+    let work = || async {
+        for job in [Job::Pipeline, Job::Review] {
+            yggd::run::job(&cfg, job, &no_env).await.unwrap();
+        }
+    };
+    let running = run().await.unwrap();
+    let client = connect(running.mcp_url()).await;
+    log_decision(&client).await;
+    running.shutdown().await.unwrap();
+    work().await;
+    let file = cfg.data_dir.join("store.json");
+    let backup = std::fs::read(&file).unwrap();
+
+    // After the backup, a newer decision replaces the card.
+    let running = run().await.unwrap();
+    let client = connect(running.mcp_url()).await;
+    let old = find(&client).await[0]["id"].clone();
+    let what = "The payment API timeout is now 20s.";
+    call(
+        &client,
+        "propose_update",
+        json!({ "card": old, "what": what }),
+    )
+    .await;
+    running.shutdown().await.unwrap();
+    work().await;
+
+    std::fs::write(&file, backup).unwrap();
+    let running = run().await.unwrap();
+    let client = connect(running.mcp_url()).await;
+    // Nobody sees the old decision as the current one. The text of the new
+    // one is not there: the old card names it, and the admin sees the gap.
+    assert!(find(&client).await.is_empty());
+    let card = call(&client, "get_card", json!({ "id": old })).await;
+    let card = card.structured_content.unwrap();
+    assert_eq!(card["status"], "superseded", "{card}");
+    let health = call(&client, "health", json!({})).await;
+    let error = health.structured_content.unwrap()["recent_errors"][0].clone();
+    assert_eq!(error["action"], "error.missing_content", "{error}");
+    assert_eq!(error["detail"]["cards"], json!([card["superseded_by"]]));
+    running.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_store_that_belongs_to_another_tree_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = dev_config(dir.path());
+    // Not the same name for both: two equal trees that are made in the same
+    // second have the same first commit.
+    let init = async |cfg: &Config, organization: &str| {
+        let seed = ygg_engine::default_seed();
+        yggd::run::init(cfg, organization, seed, &Default::default(), &no_env).await
+    };
+    init(&first, "Acme").await.unwrap();
+
+    // A second deployment with its own repository, but with the same store.
+    let mut second = first.clone();
+    second.forge = yggd::config::ForgeConfig::Local {
+        folder: "forge-2".into(),
+    };
+    let refused = |e: ygg_core::Error| {
+        let e = e.to_string();
+        assert!(e.contains("store: it belongs to another tree"), "{e}");
+    };
+    refused(init(&second, "Example").await.unwrap_err());
+
+    // The refused start made no commit: with its own store it works.
+    let mut own = second.clone();
+    own.store = yggd::config::StoreConfig::Memory {
+        snapshot: Some("store-2.json".into()),
+    };
+    init(&own, "Example").await.unwrap();
+    yggd::run::job(&own, Job::Pipeline, &no_env).await.unwrap();
+
+    // Now both repositories have a tree.
+    let start = yggd::run::start(&second, Mode::Serve, &no_env, &WhenEmpty::Refuse);
+    refused(start.await.err().unwrap());
+    for job in [Job::Pipeline, Job::Review, Job::Upkeep, Job::Redteam] {
+        refused(yggd::run::job(&second, job, &no_env).await.unwrap_err());
+    }
+    yggd::run::job(&first, Job::Review, &no_env).await.unwrap();
+
+    // The way out after a restore of the repository, on purpose only.
+    yggd::run::job(&second, Job::Sync, &no_env).await.unwrap();
+    yggd::run::job(&second, Job::Review, &no_env).await.unwrap();
+}

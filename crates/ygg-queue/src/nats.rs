@@ -24,6 +24,8 @@
 //!   (0.1 seconds). After a crash of the server the attempt count of a message
 //!   can start again, and an acknowledgement for a delivery from before the
 //!   crash can fail. The message is then delivered again.
+//! * An account with limited rights must be able to publish to `$JS.API.>`,
+//!   `$JS.ACK.>` and `ygg.events.>`, and to subscribe to `_INBOX.>`.
 
 use async_nats::jetstream::consumer::{
     self, AckPolicy, DeliverPolicy, FromConsumer, PriorityPolicy, PullConsumer, ReplayPolicy, pull,
@@ -35,7 +37,7 @@ use async_nats::jetstream::stream::{
     RetentionPolicy, StorageType,
 };
 use async_nats::jetstream::{self, AckKind, ErrorCode};
-use async_nats::{ConnectErrorKind, ConnectOptions, Event, ServerAddr, StatusCode};
+use async_nats::{ConnectErrorKind, ConnectOptions, Event, ServerAddr, ServerError, StatusCode};
 use async_trait::async_trait;
 use futures::StreamExt as _;
 use serde::{Deserialize, Serialize};
@@ -191,6 +193,30 @@ impl NatsConfig {
         Ok(())
     }
 
+    /// Check the settings and the login: the variables are set, and the
+    /// credentials file can be read. Opens no connection.
+    pub fn check(&self, env: EnvLookup<'_>) -> Result<()> {
+        self.validate()?;
+        if let Login::File(path) = self.login(env)? {
+            std::fs::File::open(&path)
+                .and_then(|f| f.metadata())
+                .and_then(|m| {
+                    if m.is_file() {
+                        Ok(())
+                    } else {
+                        Err(std::io::Error::other("it is not a file"))
+                    }
+                })
+                .map_err(|e| {
+                    Error::invalid(format!(
+                        "nats: cannot read the creds_file {}: {e}",
+                        path.display()
+                    ))
+                })?;
+        }
+        Ok(())
+    }
+
     /// The server addresses. The errors never repeat the address, because it
     /// could hold a password.
     fn servers(&self) -> Result<Vec<ServerAddr>> {
@@ -330,6 +356,9 @@ pub struct NatsQueue {
     visibility: Duration,
     /// Counts lost connections. It wakes everyone who waits for an answer.
     lost: Arc<watch::Sender<u64>>,
+    /// The last request that the server refused because the account has no
+    /// right to it. The server does not answer such a request.
+    refused: Arc<watch::Sender<String>>,
 }
 
 impl NatsQueue {
@@ -356,15 +385,22 @@ impl NatsQueue {
 
     async fn connect_with(config: &NatsConfig, login: Login) -> Result<Self> {
         let lost = Arc::new(watch::Sender::new(0u64));
-        let on_event = lost.clone();
+        let refused = Arc::new(watch::Sender::new(String::new()));
+        let (on_event, on_refusal) = (lost.clone(), refused.clone());
         let mut options = ConnectOptions::new()
             .name("yggdrasil")
             .connection_timeout(REQUEST_TIMEOUT)
             .request_timeout(Some(REQUEST_TIMEOUT))
             .reconnect_delay_callback(reconnect_delay)
             .event_callback(move |event| {
-                if matches!(event, Event::Disconnected | Event::Closed) {
-                    on_event.send_modify(|n| *n = n.wrapping_add(1));
+                match event {
+                    Event::Disconnected | Event::Closed => {
+                        on_event.send_modify(|n| *n = n.wrapping_add(1));
+                    }
+                    Event::ServerError(ServerError::Other(text)) if is_refusal(&text) => {
+                        on_refusal.send_replace(text);
+                    }
+                    _ => {}
                 }
                 async {}
             });
@@ -396,8 +432,17 @@ impl NatsQueue {
         }
         let mut js = jetstream::new(client.clone());
         js.set_timeout(REQUEST_TIMEOUT);
-        let stream = ensure_stream(&js, &config.stream_config()).await?;
-        let consumer = ensure_consumer(&stream, &config.consumer_config()).await?;
+        let mut refusals = refused.subscribe();
+        let setup = async {
+            let stream = ensure_stream(&js, &config.stream_config()).await?;
+            let consumer = ensure_consumer(&stream, &config.consumer_config()).await?;
+            Ok::<_, Error>((stream, consumer))
+        };
+        let (stream, consumer) = tokio::select! {
+            biased;
+            done = setup => done?,
+            Ok(()) = refusals.changed() => return Err(missing_right(&refusals.borrow())),
+        };
         Ok(Self {
             client,
             js,
@@ -407,21 +452,37 @@ impl NatsQueue {
             consumer_name: config.consumer.clone(),
             visibility: config.visibility(),
             lost,
+            refused,
         })
+    }
+
+    /// Close the connection. Every call after it is an error.
+    pub async fn close(&self) {
+        // Without a connection there is nothing to close.
+        if self.check_connected("close").is_err() {
+            return;
+        }
+        let mut lost = self.lost.subscribe();
+        if self.client.drain().await.is_ok() {
+            // The client says "closed" when everything was sent.
+            let _ = tokio::time::timeout(REQUEST_TIMEOUT, lost.changed()).await;
+        }
     }
 
     /// Run one request. Fail at once when the connection is down or breaks,
     /// so that nobody waits for an answer that cannot come.
     async fn request<T>(&self, what: &str, work: impl Future<Output = Result<T>>) -> Result<T> {
         let mut lost = self.lost.subscribe();
+        let refusals = self.refused.subscribe();
         self.check_connected(what)?;
-        tokio::select! {
+        let done = tokio::select! {
             biased;
             done = tokio::time::timeout(2 * REQUEST_TIMEOUT, work) => {
                 done.unwrap_or_else(|_| Err(external(what, "no answer in time")))
             }
             _ = lost.changed() => Err(external(what, "the connection to the server broke")),
-        }
+        };
+        done.map_err(|e| or_refusal(e, &refusals))
     }
 
     fn check_connected(&self, what: &str) -> Result<()> {
@@ -467,6 +528,7 @@ impl NatsQueue {
     async fn fetch(&self, max: usize, expires: Option<Duration>) -> Result<Vec<Delivery>> {
         const WHAT: &str = "pull";
         let mut lost = self.lost.subscribe();
+        let refusals = self.refused.subscribe();
         self.check_connected(WHAT)?;
         let deadline = Instant::now() + expires.unwrap_or_default() + REQUEST_TIMEOUT;
         let request = pull::BatchConfig {
@@ -522,7 +584,7 @@ impl NatsQueue {
             _ = lost.changed() => Err(external(WHAT, "the connection to the server broke")),
         };
         match end {
-            Err(e) if out.is_empty() => Err(e),
+            Err(e) if out.is_empty() => Err(or_refusal(e, &refusals)),
             Err(e) => {
                 pull_ended_early(&e, out.len());
                 Ok(out)
@@ -658,6 +720,30 @@ fn from_leader(cluster: Option<&stream::ClusterInfo>) -> bool {
 /// pull reports the problem when it is still there.
 fn pull_ended_early(e: &Error, messages: usize) {
     tracing::warn!(error = %e, messages, "nats: a pull ended early");
+}
+
+/// True for the text of the server about a missing right.
+fn is_refusal(text: &str) -> bool {
+    text.to_ascii_lowercase()
+        .starts_with("permissions violation")
+}
+
+/// The error for a missing right. `text` names the subject.
+fn missing_right(text: &str) -> Error {
+    Error::Denied(format!(
+        "nats: {text}. The account must be able to publish to $JS.API.>, $JS.ACK.> and {STREAM_SUBJECTS}, and to subscribe to _INBOX.>"
+    ))
+}
+
+/// The server does not answer a request without the right to it. So "no
+/// answer" has this reason when a refusal came in the meantime.
+fn or_refusal(e: Error, refusals: &watch::Receiver<String>) -> Error {
+    match e {
+        Error::External(_) if refusals.has_changed().unwrap_or(false) => {
+            missing_right(&refusals.borrow())
+        }
+        e => e,
+    }
 }
 
 fn external(what: &str, e: impl Display) -> Error {
@@ -1121,6 +1207,27 @@ mod tests {
             }
         }
         assert!(matches!(c.login(&|_| Some("abc\n".into())), Ok(Login::Token(t)) if t == "abc"));
+    }
+
+    #[test]
+    fn the_login_is_checked_without_a_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("ygg.creds");
+        let mut c = NatsConfig::new("nats://a.example.com");
+        c.check(&|_| None).unwrap();
+        // A file that is not there, and a folder.
+        for path in [file.as_path(), dir.path()] {
+            c.creds_file = Some(path.to_path_buf());
+            let e = c.check(&|_| None).unwrap_err().to_string();
+            assert!(e.contains("creds_file"), "{e}");
+        }
+        std::fs::write(&file, "x").unwrap();
+        c.creds_file = Some(file);
+        c.check(&|_| None).unwrap();
+        c.creds_file = None;
+        c.token_env = Some("NATS_TOKEN".into());
+        let e = c.check(&|_| None).unwrap_err().to_string();
+        assert!(e.contains("NATS_TOKEN"), "{e}");
     }
 
     #[test]

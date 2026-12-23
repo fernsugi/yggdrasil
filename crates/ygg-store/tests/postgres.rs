@@ -651,11 +651,15 @@ async fn search_by_meaning_agrees_with_the_memory_store() {
         let mut seed = 7;
         let n = 400usize;
         let mut work = tokio::task::JoinSet::new();
+        // When all wait for a connection at once, the last ones wait too long on
+        // a busy machine.
+        let turns = Arc::new(tokio::sync::Semaphore::new(8));
         for i in 0..n {
             let c = testkit::content("many", &format!("Card {i}"), "text");
             let e = noise(&mut seed);
-            let (s, m) = (s.clone(), m.clone());
+            let (s, m, turns) = (s.clone(), m.clone(), turns.clone());
             work.spawn(async move {
+                let _turn = turns.acquire().await.unwrap();
                 merge(&*m, &c, e.clone()).await;
                 merge(&*s, &c, e).await;
                 // Every second card is hidden, so the filter drops half of the neighbours.
@@ -1160,4 +1164,40 @@ async fn config_is_strict_and_never_holds_the_url() {
     // Nothing listens on port 1.
     let err = open(&format!("postgres://u:{secret}@127.0.0.1:1/x")).await;
     assert!(matches!(err, Error::External(_)) && !err.to_string().contains(&secret));
+}
+
+#[test]
+fn a_bad_url_is_found_without_a_connection() {
+    let config = PgConfig::new("YGG_POSTGRES_URL");
+    let secret = testkit::tag();
+    for good in [
+        format!("postgres://ygg:{secret}@db.example.com:5432/ygg?sslmode=verify-full"),
+        "postgresql:///ygg?host=/run/postgresql&options[jit]=off\n".into(),
+    ] {
+        config.check_url(&good).unwrap();
+    }
+    for bad in [
+        String::new(),
+        format!("mysql://ygg:{secret}@db.example.com/ygg"),
+        format!("postgres://ygg:{secret}@db.example.com:port/ygg"),
+        format!("postgres://ygg:{secret}@db.example.com/ygg?sslmode=maybe"),
+        format!("postgres://db.example.com/ygg?pasword={secret}"),
+        format!("host=db.example.com password={secret}"),
+    ] {
+        let e = config.check_url(&bad).unwrap_err();
+        assert!(matches!(e, Error::Invalid(_)), "{e}");
+        assert!(!e.to_string().contains(&secret), "{e}");
+    }
+    // A password with a special character splits the URL at another place. The
+    // number before it looks like a port, so the URL as such is good.
+    for special in ['/', '?', '#'] {
+        let url = |sign: &str| format!("postgres://ygg:12{sign}{secret}@db.example.com/ygg");
+        let e = config
+            .check_url(&url(&special.to_string()))
+            .unwrap_err()
+            .to_string();
+        assert!(!e.contains(&secret) && !e.contains("12"), "{e}");
+        assert!(e.contains("%"), "it says what to do: {e}");
+        config.check_url(&url("%2F")).unwrap();
+    }
 }

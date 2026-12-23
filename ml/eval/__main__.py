@@ -1,4 +1,4 @@
-"""Command: python -m eval run --endpoint URL --cases FILE.jsonl [gates]"""
+"""Command: python -m eval run (--endpoint URL | --replies FILE) --cases FILE.jsonl [gates]"""
 
 from __future__ import annotations
 
@@ -40,14 +40,20 @@ def print_summary(report: dict, out=sys.stdout) -> None:
 def cmd_run(args: argparse.Namespace) -> int:
     key = None
     if args.api_key_env:
+        if args.replies:
+            raise EvalError("--api-key-env goes with --endpoint, not with --replies")
         key = os.environ.get(args.api_key_env)
         if not key:
             raise EvalError(f"environment variable {args.api_key_env} is empty or unset")
     gates = [runner.parse_gate(name, text) for name in runner.GATES for text in getattr(args, name.replace("-", "_"))]
     cases = runner.load_cases(args.cases)
-    items = runner.collect(args.endpoint, cases, key, args.timeout)
+    if args.replies:
+        items = runner.collect_replies(args.replies, cases)
+    else:
+        items = runner.collect(args.endpoint, cases, key, args.timeout)
     report = runner.build_report(items, args.recall_target, [t for _, _, t, _ in gates if t is not None])
     report["endpoint"] = args.endpoint
+    report["replies_file"] = os.path.basename(args.replies) if args.replies else None
     report["cases_file"] = os.path.basename(args.cases)
     report["gates"] = runner.check_gates(report, gates)
     report["passed"] = all(g["passed"] for g in report["gates"])
@@ -66,8 +72,11 @@ def cmd_run(args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="eval", description=__doc__)
     sub = p.add_subparsers(dest="cmd", required=True)
-    r = sub.add_parser("run", help="score an endpoint on labelled cases")
-    r.add_argument("--endpoint", required=True)
+    r = sub.add_parser("run", help="score an endpoint, or saved replies, on labelled cases")
+    source = r.add_mutually_exclusive_group(required=True)
+    source.add_argument("--endpoint", help="ask this server of the decide contract")
+    source.add_argument("--replies", metavar="FILE",
+                        help="read the answers from this file, written by 'yggd ask' for the same cases")
     r.add_argument("--cases", required=True)
     r.add_argument("--api-key-env")
     r.add_argument("--out", help="write the JSON report here")
@@ -81,7 +90,7 @@ def main(argv: list[str] | None = None) -> int:
     args = p.parse_args(argv)
     try:
         return cmd_run(args)
-    except EvalError as e:
+    except (EvalError, OSError) as e:  # OSError: a file that cannot be read or written
         print(f"eval: {e}", file=sys.stderr)
         return 2
 

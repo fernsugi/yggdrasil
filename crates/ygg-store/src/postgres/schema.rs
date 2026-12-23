@@ -171,6 +171,16 @@ pub(super) struct Prepared {
     pub words: WordSearch,
 }
 
+/// Check that this store can hold vectors of a length.
+pub fn check_vector_length(dim: usize) -> Result<()> {
+    if (1..=MAX_DIM).contains(&dim) {
+        return Ok(());
+    }
+    Err(Error::invalid(format!(
+        "vector length {dim} is not possible: PostgreSQL can store 1 to {MAX_DIM}"
+    )))
+}
+
 /// Bring the schema up to date and check that this store fits to it.
 pub(super) async fn prepare(
     conn: &mut PgConnection,
@@ -178,11 +188,7 @@ pub(super) async fn prepare(
     words: WordSearch,
     dim: usize,
 ) -> Result<Prepared> {
-    if dim == 0 || dim > MAX_DIM {
-        return Err(Error::invalid(format!(
-            "vector length {dim} is not possible: PostgreSQL can store 1 to {MAX_DIM}"
-        )));
-    }
+    check_vector_length(dim)?;
     // Each statement must see what the last holder of the lock committed.
     sqlx::query(
         "select set_config('default_transaction_isolation', 'read committed', false), \
@@ -337,8 +343,9 @@ async fn check_dim(conn: &mut PgConnection, schema: &str, dim: usize) -> Result<
     if stored != dim.to_string() {
         return Err(Error::invalid(format!(
             "the store in schema {schema} was made for vectors of length {stored}, but the \
-             embedding model gives vectors of length {dim}. Use the old embedding model, or a new \
-             schema and embed all cards again"
+             embedding model gives vectors of length {dim}. Use the embedding model that the store \
+             was made with. An empty schema would work with the new model, but it does not hold \
+             the text of the old cards"
         )));
     }
     Ok(())

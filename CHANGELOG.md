@@ -1,0 +1,38 @@
+# Changelog
+
+All notable changes. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versions follow
+[Semantic Versioning](https://semver.org/). Before 1.0, a minor version can change
+the config, the tools and the file formats.
+
+## [Unreleased]
+
+The first version. [Status](docs/status.md) says how each part is tested and what
+is missing.
+
+### Added
+
+- **Decision cards in Git.** Work events become cards. Each change is a pull
+  request, and a merge bot checks and merges it by the levels of your policy.
+- **Filters before every model.** Text with secrets is held, text that is
+  confidential or not about work never becomes a card. The filter for
+  confidential text always runs inside your organization.
+- **Duplicates and conflicts.** Four checks against repeated cards. Cards that
+  contradict each other are marked and explained.
+- **28 MCP tools** over HTTP and standard input and output: find, read, log,
+  update, review and administration. Sign-in with tokens or OpenID Connect.
+- **"Off the record", deletion, quarantine and an emergency stop.**
+- **Upkeep:** splits and merges branches of the tree, writes summaries, finds
+  stale cards, and tests the filters with a red team.
+- **Stores:** memory with a snapshot file, PostgreSQL with pgvector and PGroonga
+  or pg_trgm. **Queues:** a file, NATS JetStream. **Forges:** a local Git
+  repository, Gitea, Forgejo, GitHub.
+- **Models:** OpenAI-compatible servers, Anthropic, a small HTTP contract for your
+  own classifiers, and stand-ins without a model for a trial.
+- **Sources:** signed WASM connectors in a sandbox, signed webhooks, drop folders.
+  Example connectors in Rust and Python.
+- **`yggd`:** one program with `dev`, `init`, `serve`, `stdio`, `job`, `check`,
+  `ask`, `connector` and `token-hash`.
+- **ML tools:** a decision server, an evaluation for the filters and checks, and a
+  template for LoRA training.
+- **A Docker stack** with a bootstrap script and a smoke test.

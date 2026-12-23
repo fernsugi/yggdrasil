@@ -13,6 +13,7 @@
 //!   self_hosted: true
 //! writer:
 //!   kind: anthropic
+//!   model: example-writer
 //!   api_key_env: ANTHROPIC_API_KEY
 //!   effort: high
 //! embedder:
@@ -140,8 +141,10 @@ pub struct AnthropicConfig {
     /// The API root with its version path.
     #[serde(default = "default_anthropic_url")]
     pub base_url: String,
-    /// The model id, exactly as the API lists it.
-    #[serde(default = "default_anthropic_model")]
+    /// The model id, exactly as the API lists it. Required: a default in the
+    /// code would get old. An empty value stands for a missing field. The
+    /// builders refuse it, because they know the slot and can name it.
+    #[serde(default)]
     pub model: String,
     /// Name of the environment variable with the API key.
     #[serde(default = "default_anthropic_key_env")]
@@ -161,21 +164,22 @@ pub struct AnthropicConfig {
     pub timeout_secs: u64,
 }
 
-impl Default for AnthropicConfig {
-    fn default() -> Self {
-        Self {
-            base_url: default_anthropic_url(),
-            model: default_anthropic_model(),
-            api_key_env: default_anthropic_key_env(),
-            effort: None,
-            fallbacks: None,
-            max_tokens: default_anthropic_max_tokens(),
-            timeout_secs: default_anthropic_timeout(),
-        }
-    }
-}
-
 impl AnthropicConfig {
+    /// Check the values.
+    pub fn check(&self) -> Result<()> {
+        check_base_url(&self.base_url)?;
+        if self.model.trim().is_empty() {
+            return Err(Error::invalid(
+                "the kind anthropic needs the field model: the id of a model, exactly as the \
+                 API lists it. There is no default",
+            ));
+        }
+        if self.max_tokens == 0 {
+            return Err(Error::invalid("anthropic: max_tokens must be above 0"));
+        }
+        Ok(())
+    }
+
     /// The fallback setting in effect.
     pub fn fallbacks(&self) -> Fallbacks {
         self.fallbacks
@@ -282,9 +286,6 @@ fn default_chat_timeout() -> u64 {
 }
 fn default_anthropic_url() -> String {
     "https://api.anthropic.com/v1".into()
-}
-fn default_anthropic_model() -> String {
-    "claude-opus-5-5".into()
 }
 fn default_anthropic_key_env() -> String {
     "ANTHROPIC_API_KEY".into()
@@ -418,6 +419,7 @@ fn openai_chat(c: &OpenAiChatConfig, env: EnvLookup<'_>) -> Result<Arc<dyn ChatM
 }
 
 fn anthropic_chat(c: &AnthropicConfig, env: EnvLookup<'_>) -> Result<Arc<dyn ChatModel>> {
+    c.check()?;
     let key = read_key(&c.api_key_env, env)?;
     Ok(Arc::new(AnthropicChat::new(c.clone(), key)?))
 }

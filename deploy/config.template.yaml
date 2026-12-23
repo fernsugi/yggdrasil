@@ -1,10 +1,11 @@
 # yggd config for the compose stack. ./bootstrap.sh copies this file to
-# local/config.yaml and fills in the @@...@@ values. Change the copy.
+# local/config.yaml and fills in the values between double underscores. Change the copy.
 # Every field is explained in crates/yggd/config.example.yaml.
 listen: 0.0.0.0:7878
 public_url: http://127.0.0.1:__PORT__
 # Add the host name that your clients use. No port means every port.
 allowed_hosts: [127.0.0.1, localhost]
+# Only for parts that keep local files. The three parts below are servers.
 data_dir: /data
 
 store:
@@ -52,6 +53,9 @@ workers:
   # the policy value settings.batch.window_minutes (default: once an hour).
   pipeline_seconds: __PIPELINE_SECONDS__
   review_seconds: 15
+  # Docker ends a container 10 seconds after the stop signal. Everything must
+  # be done before that. With a longer stop_grace_period you can wait longer.
+  shutdown_seconds: 8
 
 log:
   format: json

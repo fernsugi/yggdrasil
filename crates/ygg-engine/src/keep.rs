@@ -164,26 +164,26 @@ mod tests {
     use ygg_queue::EmbeddedQueue;
     use ygg_store::MemoryStore;
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn messages_stay_with_the_worker_until_it_answers() {
-        let dir = tempfile::tempdir().unwrap();
-        let q = Arc::new(EmbeddedQueue::open(dir.path(), Duration::from_millis(240)).unwrap());
+        let q = Arc::new(EmbeddedQueue::in_memory());
         for n in 0..3 {
             q.publish("s", format!("{n}").as_bytes(), None)
                 .await
                 .unwrap();
         }
-        let got = q.pull(10, Duration::from_millis(10)).await.unwrap();
+        let got = q.pull(10, Duration::ZERO).await.unwrap();
         assert_eq!(got.len(), 3);
         let work = InWork::new(q.clone(), &got);
         // Three times as long as the queue waits.
-        tokio::time::sleep(Duration::from_millis(720)).await;
+        tokio::time::sleep(q.redelivery() * 3).await;
         assert!(q.pull(10, Duration::ZERO).await.unwrap().is_empty());
         work.ack(&got[0]).await;
         assert_eq!(q.depth().await.unwrap(), 2);
         // A message that was given back comes at the asked time, not later.
-        work.nack(&got[1], Duration::from_millis(10)).await;
-        let back = q.pull(10, Duration::from_millis(150)).await.unwrap();
+        work.nack(&got[1], Duration::from_secs(10)).await;
+        assert!(q.pull(10, Duration::ZERO).await.unwrap().is_empty());
+        let back = q.pull(10, Duration::from_secs(11)).await.unwrap();
         assert_eq!(back.len(), 1);
         assert_eq!(
             (back[0].payload.as_slice(), back[0].attempt),
@@ -192,7 +192,7 @@ mod tests {
         q.ack(&back[0]).await.unwrap();
         // The worker stops without an answer: the last message comes back.
         drop(work);
-        let back = q.pull(10, Duration::from_secs(2)).await.unwrap();
+        let back = q.pull(10, q.redelivery() * 2).await.unwrap();
         assert_eq!(back.len(), 1);
         assert_eq!(
             (back[0].payload.as_slice(), back[0].attempt),

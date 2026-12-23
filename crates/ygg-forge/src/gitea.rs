@@ -259,13 +259,34 @@ impl GiteaForge {
     /// Check that the repository exists and that the token can write to it.
     /// Call it at the start, to show a wrong setting early.
     pub async fn check_access(&self) -> Result<()> {
-        match self.repo().await?.permissions {
-            Some(p) if !p.push => Err(Error::Denied(format!(
+        if let Some(p) = self.repo().await?.permissions
+            && !p.push
+        {
+            return Err(Error::Denied(format!(
                 "the forge account has no write access to {}/{}",
                 self.config.owner, self.config.repo
-            ))),
-            _ => Ok(()),
+            )));
         }
+        // These are the rights of the account. A token can have fewer. The
+        // server looks at the token first and at the request after that, so
+        // an empty request shows it and changes nothing.
+        for (what, parts) in [
+            ("write to the repository", &["branches"][..]),
+            (
+                "comment on a pull request",
+                &["issues", "0", "comments"][..],
+            ),
+        ] {
+            let what = format!("check that the token can {what}");
+            let (url, nothing) = (self.url(parts, &[]), json!({}));
+            let sent = self.write(&what, Method::POST, url, &nothing).await;
+            // Another error, such as "the name of the branch is missing", says
+            // that the token is good.
+            if let Err(e @ (Error::Denied(_) | Error::External(_))) = sent {
+                return Err(e);
+            }
+        }
+        Ok(())
     }
 
     fn url(&self, parts: &[&str], query: &[(&str, &str)]) -> Url {
@@ -300,6 +321,12 @@ impl GiteaForge {
     async fn tip(&self, branch: &str) -> Result<Option<String>> {
         let url = self.url(&["branches", branch], &[]);
         found(self.get::<Branch>("read a branch", url).await).map(|b| b.map(|b| b.commit.id))
+    }
+
+    /// True when Git has the main branch, whatever the server shows.
+    async fn has_ref(&self) -> Result<bool> {
+        let url = self.url(&["git", "refs", "heads", &self.config.branch], &[]);
+        found(self.get::<Value>("read a reference", url).await).map(|r| r.is_some())
     }
 
     /// The commit id for a commit id or a branch name.
@@ -839,6 +866,15 @@ impl Forge for GiteaForge {
             Err(e) if e.is_retryable() && self.tip(&self.config.branch).await?.is_some() => {
                 tracing::debug!(error = %e, "someone else made the first commit");
                 Err(exists())
+            }
+            // The server makes the commit, and only later notes that the
+            // repository is not empty. When the request is cut off in between,
+            // it stays like that.
+            Err(Error::Conflict(_)) if self.head().await?.is_none() && self.has_ref().await? => {
+                Err(Error::Conflict(format!(
+                    "the first commit of {}/{} was cut off: the server shows the repository as empty, but it has a commit. Delete the repository, make it again and try again",
+                    self.config.owner, self.config.repo
+                )))
             }
             other => other,
         }

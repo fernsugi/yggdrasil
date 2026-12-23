@@ -12,6 +12,9 @@ use ygg_http::reqwest::{Client, Method, RequestBuilder, Url};
 
 /// How long one request may take. A merge of a big repository is slow.
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(60);
+/// How long one request that only reads may take. People and AI tools wait for
+/// some of them, also when the forge takes connections but does not answer.
+const READ_TIMEOUT: Duration = Duration::from_secs(15);
 /// How long a merge waits while the forge still checks for conflicts. The
 /// forge starts again each time the main branch moves.
 pub(crate) const MERGE_PATIENCE: Duration = Duration::from_secs(30);
@@ -42,8 +45,12 @@ impl Api {
         env: impl Fn(&str) -> Option<String>,
         headers: Vec<(&'static str, &'static str)>,
     ) -> Result<Self> {
-        let root =
-            Url::parse(root).map_err(|e| Error::invalid(format!("forge address {root:?}: {e}")))?;
+        // The errors do not repeat the address: it could hold a password.
+        let root = Url::parse(root).map_err(|e| {
+            Error::invalid(format!(
+                "the forge address is not a URL ({e}), write it like https://git.example.com"
+            ))
+        })?;
         if !matches!(root.scheme(), "http" | "https") {
             return Err(Error::invalid(
                 "the forge address must start with http:// or https://",
@@ -100,9 +107,15 @@ impl Api {
 
     /// A request with the token and the fixed headers.
     pub(crate) fn request(&self, method: Method, url: Url) -> RequestBuilder {
+        let time = if method == Method::GET {
+            READ_TIMEOUT
+        } else {
+            TIMEOUT
+        };
         let mut r = self
             .client
             .request(method, url)
+            .timeout(time)
             .header("authorization", self.token.clone());
         for (name, value) in &self.headers {
             r = r.header(*name, *value);
@@ -341,6 +354,19 @@ fn blocks(a: &BTreeMap<String, Change>, b: &BTreeMap<String, Change>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_request_that_only_reads_does_not_wait_long() {
+        let env = |_: &str| Some("x".to_string());
+        let api = Api::new("https://git.example.com", "token", "T", env, vec![]).unwrap();
+        let time = |method| {
+            let request = api.request(method, api.url(&["x"], &[])).build().unwrap();
+            request.timeout().copied()
+        };
+        assert_eq!(time(Method::GET), Some(READ_TIMEOUT));
+        assert_eq!(time(Method::POST), Some(TIMEOUT));
+        assert_eq!(time(Method::DELETE), Some(TIMEOUT));
+    }
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn api(url: &str, token: Option<&str>) -> Result<Api> {
@@ -404,7 +430,10 @@ mod tests {
         assert!(api("https://git.example.com", Some("  ")).is_err());
         assert!(api("ftp://git.example.com", Some("t")).is_err());
         assert!(api("https://me:pw@git.example.com", Some("t")).is_err());
-        assert!(api("not an address", Some("t")).is_err());
+        let Err(e) = api("https//me:pw@git.example.com", Some("t")) else {
+            panic!("this is not an address")
+        };
+        assert!(!e.to_string().contains("pw"), "{e}");
         let Err(e) = api("https://git.example.com", Some("abc\ndef")) else {
             panic!("a line break is not a token")
         };

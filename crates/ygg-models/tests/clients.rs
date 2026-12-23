@@ -181,8 +181,16 @@ fn openai_writer(base: &str, extra: &str) -> Arc<dyn Writer> {
     build_writer(&cfg, &env_with(&[("EXAMPLE_KEY", test_key())])).unwrap()
 }
 
+/// The model is one that has the refusal fallback, unless `extra` names another.
 fn anthropic_writer(base: &str, extra: &str) -> Arc<dyn Writer> {
-    let cfg: WriterConfig = yaml(&format!("kind: anthropic\nbase_url: {base}/v1\n{extra}"));
+    let model = if extra.contains("model:") {
+        ""
+    } else {
+        "model: claude-opus-5-5\n"
+    };
+    let cfg: WriterConfig = yaml(&format!(
+        "kind: anthropic\nbase_url: {base}/v1\n{model}{extra}"
+    ));
     build_writer(&cfg, &env_with(&[("ANTHROPIC_API_KEY", test_key())])).unwrap()
 }
 
@@ -1057,6 +1065,28 @@ async fn errors_do_not_quote_a_server_that_repeats_the_request() {
                 "{status}: {e}"
             );
         }
+    }
+}
+
+#[tokio::test]
+async fn errors_do_not_quote_the_questions() {
+    // The questions hold text of the organization too: the titles of cards.
+    let (base, _) = mock(|_, hit| {
+        let error = json!({"message": "bad input", "input": hit.body["questions"]});
+        (422, json!({"detail": [error]}))
+    })
+    .await;
+    let decider: DeciderConfig = yaml(&format!("kind: http-decide\nurl: {base}/decide"));
+    let decider = build_decider(&decider, &no_env).unwrap();
+    let titles = vec!["The payroll run moves to Friday".into(), "none".into()];
+    for question in [
+        Question::yes_no("q", "Is it about the late payroll?"),
+        Question::choice("q", "Which one?", titles),
+    ] {
+        let e = decider.decide("The web team moves.", &[question]).await;
+        let e = e.unwrap_err().to_string();
+        assert!(!e.contains("payroll"), "{e}");
+        assert!(e.contains("so it is not shown"), "{e}");
     }
 }
 

@@ -63,7 +63,7 @@ async fn keys_and_texts_never_reach_the_logs() {
     let key = ["test", "key", "0123"].join("-");
     let env = |name: &str| (name == "EXAMPLE_KEY").then(|| key.clone());
     for config in [
-        format!("kind: anthropic\nbase_url: {base}/v1"),
+        format!("kind: anthropic\nbase_url: {base}/v1\nmodel: m"),
         format!("kind: openai-compatible\nbase_url: {base}/v1\nmodel: m"),
         format!("kind: http-decide\nurl: {base}/decide"),
     ] {

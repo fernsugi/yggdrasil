@@ -17,10 +17,10 @@ use ygg_core::ports::{
 use ygg_core::repo::FileChange;
 use ygg_core::{Error, Result};
 use ygg_engine::{Engine, Models, Reviewer};
-use ygg_forge::LocalForge;
+use ygg_forge::{GitHubConfig, GitHubForge, GiteaConfig, GiteaForge, LocalForge};
 use ygg_models::config::{build_decider, build_embedder, build_writer};
-use ygg_queue::EmbeddedQueue;
-use ygg_store::MemoryStore;
+use ygg_queue::{EmbeddedQueue, NatsConfig, NatsQueue};
+use ygg_store::{MemoryStore, PgConfig, PgStore};
 
 /// Name of the lock file in the data directory.
 pub const LOCK_FILE: &str = "yggd.lock";
@@ -113,6 +113,10 @@ pub struct Slots {
     pub engine: Arc<Engine>,
     /// The memory store, when the store is one: it needs flushing.
     pub memory: Option<Arc<MemoryStore>>,
+    /// The PostgreSQL store, when the store is one: it needs closing.
+    pub postgres: Option<Arc<PgStore>>,
+    /// The NATS queue, when the queue is one: it needs closing.
+    pub nats: Option<Arc<NatsQueue>>,
     /// The notifier, to drain at shutdown.
     pub notifier: NotifierHandle,
 }
@@ -123,6 +127,17 @@ impl Slots {
         match &self.memory {
             Some(memory) => flush(memory).await,
             None => Ok(()),
+        }
+    }
+
+    /// Close the connections to the queue and the database. Nothing works
+    /// after it, so call it last. Waits for calls that still run.
+    pub async fn close(&self) {
+        if let Some(nats) = &self.nats {
+            nats.close().await;
+        }
+        if let Some(postgres) = &self.postgres {
+            postgres.close().await;
         }
     }
 }
@@ -272,20 +287,123 @@ pub fn models(cfg: &Config, env: Env<'_>) -> Result<Models> {
     })
 }
 
-/// Build every slot and the engine. Reads the secrets from `env`. Needs a
-/// Tokio runtime (the webhook notifier starts a task). The caller holds the
-/// data directory lock.
-pub fn build(cfg: &Config, env: Env<'_>, clock: Arc<dyn Clock>) -> Result<Slots> {
+/// Put the name of a part in front of an error at the start, and what to do
+/// about it behind. The result is one line, also when a server sent several.
+fn at_start(part: &str, e: Error, help: impl Fn(&Error) -> String) -> Error {
+    let advice = help(&e);
+    let line = |why: String| {
+        let why = why.split_whitespace().collect::<Vec<_>>().join(" ");
+        let why = why.trim_end_matches('.');
+        if advice.is_empty() {
+            format!("{part}: {why}")
+        } else {
+            format!("{part}: {why}. {advice}")
+        }
+    };
+    match e {
+        Error::NotFound(why) => Error::NotFound(line(why)),
+        Error::Invalid(why) => Error::Invalid(line(why)),
+        Error::Conflict(why) => Error::Conflict(line(why)),
+        Error::Denied(why) => Error::Denied(line(why)),
+        Error::Unavailable(why) => Error::Unavailable(line(why)),
+        Error::Internal(why) => Error::Internal(line(why)),
+        Error::External(why) => Error::External(line(why)),
+        limited @ Error::RateLimited { .. } => Error::External(line(limited.to_string())),
+    }
+}
+
+async fn postgres(
+    pg: &PgConfig,
+    env: Env<'_>,
+    clock: Arc<dyn Clock>,
+    dim: usize,
+) -> Result<Arc<PgStore>> {
+    let url = resolve_secret(env, "store.url_env", &pg.url_env)?;
+    let store = PgStore::connect(&url, pg, clock, dim).await.map_err(|e| {
+        at_start("store", e, |e| match e {
+            Error::External(_) => format!(
+                "Check that the server is up, the host, the user, the password and the database in the variable {}, and that the user can make tables in the schema",
+                pg.url_env
+            ),
+            _ => String::new(),
+        })
+    })?;
+    tracing::info!(words = ?store.word_search(), dim, "connected to PostgreSQL");
+    Ok(Arc::new(store))
+}
+
+async fn nats(cfg: &NatsConfig, env: Env<'_>) -> Result<Arc<NatsQueue>> {
+    let queue = NatsQueue::connect(cfg, env).await.map_err(|e| {
+        at_start("queue", e, |e| match e {
+            Error::Denied(_) => {
+                "Check the login and its rights: queue.token_env, queue.user_env with queue.password_env, or queue.creds_file".into()
+            }
+            Error::External(_) => format!(
+                "Check that the NATS server at {} is up and runs with JetStream",
+                cfg.url
+            ),
+            _ => String::new(),
+        })
+    })?;
+    tracing::info!(stream = %cfg.stream, "connected to NATS");
+    Ok(Arc::new(queue))
+}
+
+/// What to do about an error of a remote forge at the start.
+fn forge_help(e: &Error, url: &str, owner: &str, repo: &str, token_env: &str) -> String {
+    match e {
+        Error::NotFound(_) => format!(
+            "Check forge.owner and forge.repo: {owner}/{repo} must exist at {url}, and the account of the token in {token_env} must see it"
+        ),
+        Error::Denied(_) => format!(
+            "Check the token in the variable {token_env}: it must be valid and able to write to {owner}/{repo}"
+        ),
+        Error::External(_) => format!("Check that the server at {url} is up"),
+        _ => String::new(),
+    }
+}
+
+async fn gitea(c: &GiteaConfig, env: Env<'_>) -> Result<Arc<dyn Forge>> {
+    let help = |e: &Error| forge_help(e, &c.url, &c.owner, &c.repo, &c.token_env);
+    let failed = |e| at_start("forge", e, help);
+    let forge = GiteaForge::connect(c.clone(), env).map_err(failed)?;
+    forge.check_access().await.map_err(failed)?;
+    Ok(Arc::new(forge))
+}
+
+async fn github(c: &GitHubConfig, env: Env<'_>) -> Result<Arc<dyn Forge>> {
+    let help = |e: &Error| forge_help(e, &c.api_url, &c.owner, &c.repo, &c.token_env);
+    let failed = |e| at_start("forge", e, help);
+    let forge = GitHubForge::connect(c.clone(), env).map_err(failed)?;
+    forge.check_access().await.map_err(failed)?;
+    Ok(Arc::new(forge))
+}
+
+/// Build every slot and the engine, and connect to the servers. Reads the
+/// secrets from `env`. Needs a Tokio runtime (the webhook notifier starts a
+/// task). The caller holds the data directory lock when the parts use local
+/// files.
+pub async fn build(cfg: &Config, env: Env<'_>, clock: Arc<dyn Clock>) -> Result<Slots> {
     let data = &cfg.data_dir;
-    let (store, memory): (Arc<dyn Store>, Option<Arc<MemoryStore>>) = match &cfg.store {
+    let models = models(cfg, env)?;
+    let mut memory = None;
+    let mut database = None;
+    let store: Arc<dyn Store> = match &cfg.store {
         StoreConfig::Memory { snapshot } => {
             let m = Arc::new(match snapshot {
                 Some(file) => MemoryStore::open(data.join(file), clock.clone())?,
                 None => MemoryStore::new(clock.clone()),
             });
-            (m.clone(), Some(m))
+            memory = Some(m.clone());
+            m
+        }
+        StoreConfig::Postgres(pg) => {
+            let p = postgres(pg, env, clock.clone(), models.embedder.dim()).await?;
+            database = Some(p.clone());
+            p
         }
     };
+    let mut remote_queue = None;
     let queue: Arc<dyn Queue> = match &cfg.queue {
         QueueConfig::Embedded {
             folder,
@@ -294,10 +412,22 @@ pub fn build(cfg: &Config, env: Env<'_>, clock: Arc<dyn Clock>) -> Result<Slots>
             data.join(folder),
             Duration::from_secs(*visibility_seconds),
         )?),
+        QueueConfig::Nats(c) => {
+            let q = nats(c, env).await?;
+            remote_queue = Some(q.clone());
+            q
+        }
     };
     let forge: Arc<dyn Forge> = match &cfg.forge {
         ForgeConfig::Local { folder } => Arc::new(LocalForge::open(data.join(folder))?),
+        ForgeConfig::Gitea(c) => gitea(c, env).await?,
+        ForgeConfig::GitHub(c) => github(c, env).await?,
     };
+    if memory.is_some() && !cfg.uses_local_files() {
+        tracing::warn!(
+            "the store keeps everything in the memory of this process: run only one process, and use a store with a file or PostgreSQL for real work"
+        );
+    }
     let (queue, forge): (Arc<dyn Queue>, Arc<dyn Forge>) = match &memory {
         Some(memory) => (
             Arc::new(SaveBeforeAck {
@@ -335,13 +465,15 @@ pub fn build(cfg: &Config, env: Env<'_>, clock: Arc<dyn Clock>) -> Result<Slots>
         store,
         queue,
         forge,
-        models(cfg, env)?,
+        models,
         notifier.notifier(),
         clock,
     ));
     Ok(Slots {
         engine,
         memory,
+        postgres: database,
+        nats: remote_queue,
         notifier,
     })
 }
