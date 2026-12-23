@@ -32,7 +32,8 @@ is missing.
   self-hosted Whisper server. Requests are built for prompt caches.
 - **Sources:** signed WASM connectors in a sandbox, signed webhooks, drop folders.
   Example connectors in Rust and Python. `yggd serve` runs them from the section
-  `connect` of its config.
+  `connect` of its config. The allowlist knows your publishers and refuses names
+  that only look like a known connector.
 - **`yggd`:** one program with `dev`, `init`, `serve`, `stdio`, `job`, `check`,
   `ask`, `connector` and `token-hash`.
 - **ML tools:** a decision server, an evaluation for the filters and checks, and a

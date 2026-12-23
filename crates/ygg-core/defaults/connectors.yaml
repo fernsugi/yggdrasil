@@ -2,15 +2,20 @@
 # Each entry pins one exact package (sha256). An update is a new review.
 #
 # Example:
+# publishers:                        # who this organization knows
+#   - name: Acme
+#     tier: verified                 # official | verified
+#     keys: ["<ed25519 public key, hex>"]
+#     names: ["acme-"]               # only Acme can use names like this
 # connectors:
 #   - name: github-prs
 #     version: 0.1.0
-#     tier: official                 # official | verified | community
+#     tier: community                # official and verified need a known publisher
 #     sha256: "<sha256 of the .wasm component>"
 #     publisher_key: "<ed25519 public key, hex>"
 #     signature: "<ed25519 signature of the sha256, hex>"
 #     hosts: ["api.github.com"]      # the only hosts the connector can reach
 #     secrets: ["GITHUB_TOKEN"]      # the only secrets the connector can read
 #     poll_seconds: 300
-#     config: { repo: "acme/payments", team: "payments" }
+#     config: { repository: "acme/payments", team: "payments" }
 connectors: []

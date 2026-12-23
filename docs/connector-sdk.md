@@ -220,6 +220,11 @@ yggd connector verify --allowlist connectors.yaml --packages ./packages
 
 does the same checks as the server, before the pull request.
 
+The entry has the tier `community`. An organization that knows you puts your public
+key into its list of `publishers`. Then you can use the tier `verified`
+(`sign --tier verified`), and nobody else can take a name that looks like yours. See
+[Policy](policy.md#connectors).
+
 The secrets are on the server, by default as environment variables with the
 prefix `YGG_SECRET_`: the secret `WIKI_TOKEN` is `YGG_SECRET_WIKI_TOKEN`.
 

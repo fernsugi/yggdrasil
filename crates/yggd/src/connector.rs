@@ -196,12 +196,18 @@ fn sign(path: &Path, key: &Path, tier: Tier) -> Result<Done> {
         poll_seconds: if manifest.poll { POLL_SECONDS } else { 0 },
         config: json!({}),
     };
+    let known = match tier {
+        Tier::Community => "",
+        _ => "# This tier needs the public key in the list `publishers` of the same file.\n",
+    };
     let list = Connectors {
         connectors: vec![entry],
+        ..Default::default()
     };
     Ok(Done::good(format!(
         "# For config/connectors.yaml of the tree repository.\n\
-         # hosts and secrets are what the connector asks for. It gets only what stays here.\n{}",
+         # hosts and secrets are what the connector asks for. It gets only what stays here.\n\
+         {known}{}",
         yaml(&list)?
     )))
 }
@@ -223,13 +229,20 @@ fn package_files(folder: &Path) -> Result<BTreeMap<String, PathBuf>> {
 async fn verify(allowlist: &Path, packages: &Path) -> Result<Done> {
     let text = String::from_utf8(read("the allowlist", allowlist)?)
         .map_err(|_| Error::invalid("the allowlist is not UTF-8"))?;
-    let list = Connectors::parse(&text)?.connectors;
+    let policy = Connectors::parse(&text)?;
+    let list = &policy.connectors;
     let mut files = package_files(packages)?;
     let sandbox = sandbox()?;
     let (mut out, mut good) = (String::new(), true);
-    for entry in &list {
+    for entry in list {
         let line = match check(entry, &files, &sandbox).await {
-            Ok((file, warnings)) => {
+            Ok((file, mut warnings)) => {
+                match policy.publisher_of(entry) {
+                    Some(p) => warnings.insert(0, format!("signed by the publisher {}", p.name)),
+                    None => {
+                        warnings.insert(0, "nobody in the list `publishers` has its key".into())
+                    }
+                }
                 let warnings: String = warnings.iter().map(|w| format!("\n  note: {w}")).collect();
                 format!("ok: {} {}: {file}{warnings}", entry.name, entry.version)
             }

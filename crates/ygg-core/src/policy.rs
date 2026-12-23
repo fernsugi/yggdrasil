@@ -756,9 +756,10 @@ impl Settings {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Tier {
-    /// From the Yggdrasil core team.
+    /// From the core team. Needs a key of an official publisher.
     Official,
-    /// From a known publisher, reviewed.
+    /// Reviewed, from a publisher that the organization knows. Needs a key of
+    /// this publisher.
     Verified,
     /// From the community. Use at own risk.
     Community,
@@ -798,6 +799,9 @@ pub struct ConnectorEntry {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Connectors {
+    /// The publishers that the organization knows.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub publishers: Vec<crate::publishers::Publisher>,
     /// The allowlist.
     #[serde(default)]
     pub connectors: Vec<ConnectorEntry>,
@@ -843,6 +847,7 @@ impl Connectors {
                 }
             }
         }
+        c.check_publishers()?;
         Ok(c)
     }
 }
@@ -1058,7 +1063,7 @@ rules:
     #[test]
     fn connector_entries_are_checked() {
         let good = format!(
-            "connectors:\n  - {{ name: github-prs, version: 0.1.0, tier: official, sha256: '{}', publisher_key: '{}', signature: '{}', hosts: [api.github.com] }}",
+            "publishers: [{{ name: Core, tier: official, keys: ['{1}'] }}]\nconnectors:\n  - {{ name: github-prs, version: 0.1.0, tier: official, sha256: '{0}', publisher_key: '{1}', signature: '{2}', hosts: [api.github.com] }}",
             "a".repeat(64),
             "b".repeat(64),
             "c".repeat(128)

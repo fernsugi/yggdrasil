@@ -8,6 +8,7 @@ pub mod ids;
 pub mod math;
 pub mod policy;
 pub mod ports;
+pub mod publishers;
 pub mod repo;
 pub mod rules;
 pub mod scan;

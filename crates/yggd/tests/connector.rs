@@ -6,7 +6,7 @@ mod guest;
 use guest::{GBatch, Guest};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-use ygg_core::policy::Connectors;
+use ygg_core::policy::{Connectors, Tier};
 use yggd::connector::{ConnectorCommand, Done, run};
 
 struct Desk(tempfile::TempDir);
@@ -42,10 +42,14 @@ impl Desk {
     }
 
     async fn sign(&self, key: &str) -> ygg_core::Result<Done> {
+        self.sign_as(key, Tier::Community).await
+    }
+
+    async fn sign_as(&self, key: &str, tier: Tier) -> ygg_core::Result<Done> {
         run(ConnectorCommand::Sign {
             package: self.path("packages/acme.wasm"),
             key: self.path(key),
-            tier: ygg_core::policy::Tier::Verified,
+            tier,
         })
         .await
     }
@@ -104,13 +108,20 @@ async fn a_package_goes_from_the_publisher_to_the_allowlist() {
         "{}",
         good.text
     );
-    assert!(!good.text.contains("note:"), "{}", good.text);
+    // The only note is about the key: nobody here knows this publisher.
+    assert_eq!(good.text.matches("note:").count(), 1, "{}", good.text);
+    assert!(
+        good.text.contains("note: nobody in the list"),
+        "{}",
+        good.text
+    );
 
     // Less than the connector asks for is fine, and shown.
     let less = signed.replace("secrets:\n  - TICKETS_TOKEN", "secrets: []");
     assert_ne!(less, signed);
     let less = desk.verify(&less).await;
-    assert!(less.good && less.text.contains("note:"), "{}", less.text);
+    assert!(less.good, "{}", less.text);
+    assert_eq!(less.text.matches("note:").count(), 2, "{}", less.text);
 
     // Another file in the folder is not a problem.
     desk.put("packages/other.wasm", b"something");
@@ -123,6 +134,31 @@ async fn a_package_goes_from_the_publisher_to_the_allowlist() {
         more.text
     );
     assert!(!more.text.contains("readme"), "{}", more.text);
+}
+
+#[tokio::test]
+async fn a_tier_needs_a_publisher_that_the_organization_knows() {
+    let desk = Desk::new();
+    std::fs::create_dir(desk.path("packages")).unwrap();
+    let public = desk.keygen("publisher.key").await;
+    desk.pack(&component(), manifest()).await.unwrap();
+    let signed = desk.sign_as("publisher.key", Tier::Verified).await.unwrap();
+    assert!(signed.text.contains("# This tier needs the public key"));
+    let error = Connectors::parse(&signed.text).unwrap_err().to_string();
+    assert!(error.contains("that is verified"), "{error}");
+
+    let key = public.trim().strip_prefix("publisher_key: ").unwrap();
+    let known = format!(
+        "publishers:\n- {{ name: Acme, tier: verified, keys: [{key}], names: [acme-] }}\n{}",
+        signed.text
+    );
+    let good = desk.verify(&known).await;
+    assert!(good.good, "{}", good.text);
+    assert!(
+        good.text.contains("note: signed by the publisher Acme"),
+        "{}",
+        good.text
+    );
 }
 
 #[tokio::test]

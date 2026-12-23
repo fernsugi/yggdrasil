@@ -166,9 +166,39 @@ deleted.
 
 ## Connectors
 
-The list of connectors that can run. Each entry pins one exact package by its
-hash and signature. A new version is a new entry, so it is a new review. See
-[Connectors](connectors.md).
+`config/connectors.yaml` lists the connectors that can run, each one pinned to an
+exact package. [Connector SDK](connector-sdk.md) says how to make a package and its
+entry. No connector runs by default.
+
+Each entry has a `tier`:
+
+| Tier | Meaning |
+|---|---|
+| `official` | From the core team of the connector format. |
+| `verified` | From a publisher that you know and that you reviewed. |
+| `community` | Everybody else. |
+
+`official` and `verified` are more than a word. The package must be signed with a
+key from your own list of publishers:
+
+```yaml
+publishers:
+  - name: Acme
+    tier: verified         # the highest tier of its connectors
+    keys: ["<ed25519 public key, hex>"]
+    names: ["acme-"]       # only Acme can use names that start like this
+connectors: []
+```
+
+The list also protects against names that only look familiar:
+
+- A name that starts like one of the `names` must be signed by that publisher.
+- A connector of a publisher that is not in the list cannot have almost the same
+  name as a connector of a known one: `githu-prs`, `g1thub-prs` and `github_prs`
+  are refused next to `github-prs`.
+
+When such a name is right all the same, add its publisher to the list. That is a
+change of the policy, so it gets the review of the highest level.
 
 ## The tree
 

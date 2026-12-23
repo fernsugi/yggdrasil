@@ -50,7 +50,7 @@ connectors:
     sha256: <sha256 of the package file>
     publisher_key: <public key of the publisher>
     signature: <signature of the sha256>
-    tier: official
+    tier: community
     hosts: [api.github.com]
     secrets: [GITHUB_TOKEN]
     poll_seconds: 300

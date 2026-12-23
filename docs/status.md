@@ -45,7 +45,6 @@ Everything that the design wants and the code does not do.
 | Reading a mailbox | `.eml` files in a drop folder. |
 | Existing MCP servers as sources | Write a small connector, or send events over HTTP. |
 | SCIM | An admin maps account names to people (`map_identity`). A mapping counts for events that come after it. |
-| Verified publishers, official names, a guard against look-alike names | The allowlist has the key and the hash of each connector. Its `tier` is only a note. |
 | A registry of connectors with a mirror for each organization | Packages are files in a folder on each server. |
 | Scanners for packages | `yggd connector verify` checks signature, hash and contract, not what the code does. The reviewers of a new connector see its entry in the allowlist, not its code. |
 | A client for a vault | Secrets come from the environment, or from files that the agent of your vault writes. |
