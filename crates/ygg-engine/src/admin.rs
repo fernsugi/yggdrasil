@@ -6,6 +6,7 @@
 use crate::actor::{Actor, Scope};
 use crate::engine::{CONNECTOR_STATE, Engine, ns};
 use crate::off_record::put_all;
+use crate::quarantine::Quarantine;
 use crate::votes::add_votes;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -155,13 +156,10 @@ impl Engine {
                 .into_iter()
                 .map(|(k, _)| k)
                 .collect();
-            q.quarantined = self
-                .store
-                .kv_list(ns::QUARANTINED)
-                .await?
-                .into_iter()
-                .map(|(k, _)| k)
-                .collect();
+            let mut quarantined = self.hidden_cards().await?;
+            let merged = self.store.kv_list(ns::QUARANTINED).await?;
+            quarantined.extend(merged.into_iter().map(|(k, _)| k));
+            q.quarantined = quarantined.into_iter().collect();
             q.flagged = self.store.kv_list(ns::FLAGGED).await?;
         }
         Ok(q)
@@ -229,14 +227,13 @@ impl Engine {
                         .unwrap_or_default();
                     let version = CardVersion::staged(content.clone(), embedding, self.now());
                     let node = self.place(&l.tree, &content.search_text()).await?;
-                    ops.push(Op::PutCard {
-                        node,
-                        pointer: Pointer::new(
-                            content.id.clone(),
-                            version.hash.clone(),
-                            CardStatus::Active,
-                        ),
-                    });
+                    let (id, hash) = (content.id.clone(), version.hash.clone());
+                    let mut pointer = Pointer::new(id, hash, CardStatus::Active);
+                    if self.is_undecided(content).await? {
+                        pointer.review_by = Some(self.review_day(self.now()));
+                        pointer.set_usual_status();
+                    }
+                    ops.push(Op::PutCard { node, pointer });
                     staged.push(version.hash.clone());
                     self.store.put_version(version).await?;
                 }
@@ -463,30 +460,6 @@ impl Engine {
         Ok(pr.id)
     }
 
-    /// Change the state of a card through a pull request.
-    async fn propose_state(
-        &self,
-        actor: &Actor,
-        title: String,
-        about: String,
-        card: &CardId,
-        change: impl FnOnce(&mut Pointer),
-    ) -> Result<String> {
-        let card = self
-            .store
-            .get_card(card)
-            .await?
-            .ok_or_else(|| Error::not_found(format!("card {card}")))?;
-        let mut pointer = card.pointer.clone();
-        change(&mut pointer);
-        if pointer == card.pointer {
-            return Err(Error::invalid("the card already has this state"));
-        }
-        let node = card.node;
-        self.propose_ops(actor, title, about, vec![Op::PutCard { node, pointer }])
-            .await
-    }
-
     async fn propose_ops(
         &self,
         actor: &Actor,
@@ -538,7 +511,7 @@ impl Engine {
         );
         // A decision that this card replaced does not come back: it is old.
         let tied = record.pointer.conflicts_with.iter().cloned().collect();
-        let mut cards = self.duplicates_in(&record).await?;
+        let mut cards = self.duplicates_in(&record.content).await?;
         cards.push(record);
         let pointers = self.deletions(&cards, tied, "deletion-request").await?;
         let pr = self
@@ -555,54 +528,58 @@ impl Engine {
     }
 
     /// Hide a card at once and open the pull request that quarantines it.
-    pub async fn quarantine(&self, actor: &Actor, card: &CardId, reason: &str) -> Result<String> {
+    /// `None`: that did not work yet, for example because the forge is away.
+    /// The card is hidden, and the merge bot opens the pull request later.
+    pub async fn quarantine(
+        &self,
+        actor: &Actor,
+        card: &CardId,
+        reason: &str,
+    ) -> Result<Option<String>> {
         if !actor.scopes.contains(&Scope::Emergency) {
             actor.require(Scope::Admin)?;
         }
-        self.store.set_hidden(card, true).await?;
-        let title = format!("Quarantine card `{card}`");
-        let about = format!(
-            "Quarantined by `{}`: {reason}\n\nThe card is already hidden from find.",
-            actor.id
-        );
-        let pr = self
-            .propose_state(actor, title, about, card, |p| {
-                p.status = CardStatus::Quarantined;
-                p.note = Some("quarantined".into());
-            })
-            .await?;
+        let record = self
+            .store
+            .get_card(card)
+            .await?
+            .ok_or_else(|| Error::not_found(format!("card {card}")))?;
+        if record.pointer.status == CardStatus::Quarantined {
+            return Err(Error::invalid("the card is in quarantine already"));
+        }
         self.audit(
             &actor.id,
             "admin.quarantine",
             card.as_str(),
-            json!({ "pr": pr, "reason": reason }),
+            json!({ "reason": reason }),
         )
         .await;
-        Ok(pr)
+        let new = Quarantine {
+            by: Some(actor.id.clone()),
+            why: reason.to_string(),
+            team: None,
+            at: self.now(),
+            pr: None,
+        };
+        self.start_quarantine(card, new).await
     }
 
     /// The owner checked a quarantined card and it is good: open the pull
-    /// request that makes it active again.
+    /// request that shows it again. `None`: the quarantine was not merged yet,
+    /// so the card is shown again at once.
     pub async fn release_quarantine(
         &self,
         actor: &Actor,
         card: &CardId,
         reason: &str,
-    ) -> Result<String> {
+    ) -> Result<Option<String>> {
         let record = self
             .store
             .get_card(card)
             .await?
             .ok_or_else(|| Error::not_found(format!("card {card}")))?;
         Self::owner_or_admin(actor, &record.content.owner)?;
-        let title = format!("Release card `{card}` from quarantine");
-        let about = format!("Checked and released by `{}`: {reason}", actor.id);
-        let pr = self
-            .propose_state(actor, title, about, card, |p| {
-                p.status = CardStatus::Active;
-                p.note = None;
-            })
-            .await?;
+        let pr = self.end_quarantine(record, &actor.id, reason).await?;
         self.audit(
             &actor.id,
             "admin.release_quarantine",

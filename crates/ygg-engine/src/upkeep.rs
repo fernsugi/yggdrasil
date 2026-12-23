@@ -6,17 +6,21 @@ use crate::ask;
 use crate::engine::{Engine, ns};
 use crate::keep::Lease;
 use crate::off_record::MERGED_DUPLICATE;
+use crate::pipeline::{Plan, Planned};
+use crate::quarantine::Quarantine;
 use chrono::Duration as ChronoDuration;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use ygg_core::Result;
-use ygg_core::card::{CardRecord, CardStatus};
-use ygg_core::ids::{NodeId, sha256_hex};
+use ygg_core::card::{CardContent, CardRecord, CardStatus, EXPIRED};
+use ygg_core::ids::{CardId, NodeId, sha256_hex};
 use ygg_core::math::{cosine, split_groups};
 use ygg_core::policy::AutoF32;
-use ygg_core::ports::{Brief, Notice, PrKind, PrRecord, PrState, Relation, SearchScope};
+use ygg_core::ports::{
+    Brief, Notice, PrKind, PrRecord, PrState, Relation, SearchScope, SourceOutcome,
+};
 use ygg_core::repo::{CardsFile, Op};
 use ygg_core::text::truncate_chars;
 use ygg_core::tree::{NodeMeta, cards_file};
@@ -91,7 +95,7 @@ const CONTROLS: &[&str] = &[
 impl Engine {
     /// The independent check of a sample of AI-only merges. A failed check
     /// hides the cards at once, makes the branch stricter for some time,
-    /// lowers the trust in the source and opens a quarantine pull request.
+    /// lowers the trust in the source and puts the cards into quarantine.
     pub(crate) async fn audit_sample(&self, record: &PrRecord) -> Result<()> {
         let Some(auditor) = &self.models.auditor else {
             return Ok(());
@@ -151,54 +155,32 @@ impl Engine {
             return Ok(());
         }
         let until = self.now() + ChronoDuration::days(i64::from(audit.penalty_days));
-        let mut ops = Vec::new();
-        let mut lines = Vec::new();
+        let mut prs = Vec::new();
         for (card, why) in &failed {
-            self.store.set_hidden(&card.content.id, true).await?;
             if let Some(top) = l.tree.top_of(&card.node) {
                 self.store
                     .kv_put(ns::STRICT, top.as_str(), json!(until))
                     .await?;
             }
-            let mut p = card.pointer.clone();
-            p.status = CardStatus::Quarantined;
-            p.note = Some("audit-failed".into());
-            ops.push(Op::PutCard {
-                node: card.node.clone(),
-                pointer: p,
-            });
-            lines.push(format!("- `{}`: {why}", card.content.id));
+            let new = Quarantine {
+                by: None,
+                why: why.clone(),
+                team: record.team.clone(),
+                at: self.now(),
+                pr: None,
+            };
+            prs.extend(self.start_quarantine(&card.content.id, new).await?);
         }
-        let title = format!(
-            "Quarantine {} cards after a failed audit of pull request {}",
-            failed.len(),
-            record.id
-        );
-        let body = format!(
-            "An independent model checked a sample of merged cards. These cards are not supported by their sources:\n\n{}",
-            lines.join("\n")
-        );
-        let seed = format!("audit:{}:{commit}", record.id);
-        let pr = self
-            .open_change(
-                PrKind::Sweep,
-                record.team.as_deref(),
-                None,
-                title.clone(),
-                body,
-                ops,
-                vec![],
-                vec![],
-                &seed,
-                BTreeSet::new(),
-            )
-            .await?;
         self.notifier
             .notify(Notice {
                 kind: "audit_failed".into(),
                 to: record.team.clone().unwrap_or_else(|| "admin".into()),
-                title,
-                detail: json!({ "audited_pr": record.id, "quarantine_pr": pr.id, "strict_until": until }),
+                title: format!(
+                    "{} cards are in quarantine after a failed audit of pull request {}",
+                    failed.len(),
+                    record.id
+                ),
+                detail: json!({ "audited_pr": record.id, "quarantine_prs": prs, "strict_until": until }),
             })
             .await;
         Ok(())
@@ -208,6 +190,7 @@ impl Engine {
     /// proposals and cleanup.
     pub async fn run_upkeep(&self) -> Result<UpkeepReport> {
         let mut report = UpkeepReport::default();
+        self.refresh().await?;
         let Some(lease) = Lease::take(self.store.clone(), "upkeep", &self.instance).await? else {
             return Ok(report);
         };
@@ -258,8 +241,12 @@ impl Engine {
                 None => false,
             };
             if !open {
+                let version = self.store.get_version(&hash).await?;
                 self.store.discard_version(&hash).await?;
                 report.staged_deleted += 1;
+                if let Some(version) = version {
+                    self.drop_unused_sources(&version.content).await?;
+                }
             }
         }
         for hold in self.store.list_holds().await? {
@@ -279,6 +266,37 @@ impl Engine {
             )
             .await;
             report.holds_expired += 1;
+        }
+        Ok(())
+    }
+
+    /// The text of a card is deleted, because nothing names it. A person can
+    /// have taken it out of Git. Then the text of its sources goes too, unless
+    /// something else needs it.
+    async fn drop_unused_sources(&self, card: &CardContent) -> Result<()> {
+        for key in card.source_keys() {
+            let Some(mut doc) = self.store.get_source(key).await? else {
+                continue;
+            };
+            let SourceOutcome::Carded { cards, pr } = &doc.outcome else {
+                continue;
+            };
+            let mut needed = doc.event.is_none() || self.comes_again(&doc).await?;
+            for card in cards {
+                needed |= self.store.get_card(card).await?.is_some();
+            }
+            if let Some(pr) = pr
+                && let Some(last) = self.last_rebuild(pr).await?
+            {
+                needed |= self.is_open(&last.id).await?;
+            }
+            for hold in self.store.list_holds().await? {
+                needed |= hold.cards.iter().any(|c| c.source_keys().any(|k| k == key));
+            }
+            if !needed {
+                doc.event = None;
+                self.store.put_source(doc).await?;
+            }
         }
         Ok(())
     }
@@ -651,9 +669,21 @@ impl Engine {
         }
     }
 
+    /// True while a sweep with this kind of title waits. Sweeps do not stack.
+    async fn sweep_waits(&self, title: &str) -> Result<bool> {
+        let open = self.store.list_prs(true).await?;
+        Ok(open.iter().any(|r| {
+            r.kind == PrKind::Sweep && r.state == PrState::Open && r.title.starts_with(title)
+        }))
+    }
+
     /// Proposed cards whose review day has passed: mark them as expired.
     pub async fn sweep_proposed(&self) -> Result<Option<String>> {
+        if self.sweep_waits("Expire ").await? {
+            return Ok(None);
+        }
         let today = self.now().date_naive();
+        let mut notices = Vec::new();
         let mut ops = Vec::new();
         let mut lines = Vec::new();
         for (key, value) in self.store.kv_list(ns::PROPOSED).await? {
@@ -666,7 +696,7 @@ impl Engine {
             if due >= today || ops.len() >= 50 {
                 continue;
             }
-            let Ok(id) = ygg_core::CardId::parse(&key) else {
+            let Ok(id) = CardId::parse(&key) else {
                 continue;
             };
             let Some(card) = self.store.get_card(&id).await? else {
@@ -678,9 +708,9 @@ impl Engine {
                 continue;
             }
             let mut p = card.pointer.clone();
-            p.status = CardStatus::Superseded;
-            p.note = Some("expired".into());
+            p.note = Some(EXPIRED.into());
             p.review_by = None;
+            p.set_usual_status();
             lines.push(format!(
                 "- `{}` {} (owner {}, review day {due})",
                 id, card.content.title, card.content.owner
@@ -689,22 +719,19 @@ impl Engine {
                 node: card.node,
                 pointer: p,
             });
-            self.notifier
-                .notify(Notice {
-                    kind: "proposal_expired".into(),
-                    to: card.content.owner.clone(),
-                    title: format!(
-                        "A proposal ran out without a decision: {}",
-                        card.content.title
-                    ),
-                    detail: json!({ "card": id, "review_by": due }),
-                })
-                .await;
+            notices.push(Notice {
+                kind: "proposal_expired".into(),
+                to: card.content.owner.clone(),
+                title: format!(
+                    "A proposal ran out without a decision: {}",
+                    card.content.title
+                ),
+                detail: json!({ "card": id, "review_by": due }),
+            });
         }
         if ops.is_empty() {
             return Ok(None);
         }
-        // Skip when the same sweep is already open.
         let seed = format!("expired:{}", sha256_hex(serde_json::to_vec(&ops)?));
         let title = format!(
             "Expire {} proposals that were not decided in time",
@@ -714,7 +741,7 @@ impl Engine {
             "These proposed cards passed their review day. They are marked as superseded with the note `expired`.\n\n{}",
             lines.join("\n")
         );
-        match self
+        let pr = self
             .open_change(
                 PrKind::Sweep,
                 None,
@@ -727,12 +754,11 @@ impl Engine {
                 &seed,
                 BTreeSet::new(),
             )
-            .await
-        {
-            Ok(pr) => Ok(Some(pr.id)),
-            Err(ygg_core::Error::Conflict(_)) => Ok(None),
-            Err(e) => Err(e),
+            .await?;
+        for notice in notices {
+            self.notifier.notify(notice).await;
         }
+        Ok(Some(pr.id))
     }
 
     /// The slow-drift sweep: find active cards that say the same thing and
@@ -743,10 +769,7 @@ impl Engine {
             AutoF32::Auto => self.models.embedder.duplicate_threshold(),
             AutoF32::Value(v) => v,
         };
-        // Do not stack sweeps: wait for the last one.
-        if self.store.list_prs(true).await?.iter().any(|r| {
-            r.kind == PrKind::Sweep && r.state == PrState::Open && r.title.starts_with("Merge ")
-        }) {
+        if self.sweep_waits("Merge ").await? {
             return Ok(None);
         }
         let leaves: Vec<NodeId> = l
@@ -765,10 +788,9 @@ impl Engine {
             .await?
             .and_then(|v| v.as_u64())
             .unwrap_or(0) as usize;
-        let mut ops = Vec::new();
-        let mut staged = Vec::new();
+        let nothing = Plan::default();
+        let mut plan = Plan::default();
         let mut lines = Vec::new();
-        let mut gone: BTreeSet<ygg_core::CardId> = BTreeSet::new();
         let mut visited = 0usize;
         for step in 0..leaves.len().min(64) {
             let leaf = &leaves[(cursor + step) % leaves.len()];
@@ -777,93 +799,43 @@ impl Engine {
                 if lines.len() >= MAX_DUPLICATE_MERGES {
                     break;
                 }
-                if card.pointer.status != CardStatus::Active || gone.contains(&card.content.id) {
+                if card.pointer.status != CardStatus::Active {
                     continue;
                 }
                 let Some(version) = self.store.get_version(&card.pointer.hash).await? else {
                     continue;
                 };
+                let id = card.content.id;
                 for hit in self
                     .store
                     .search_vector(&version.embedding, 4, SearchScope::default())
                     .await?
                 {
                     // Each pair once: only look at cards that sort after this one.
-                    if hit.score < threshold
-                        || hit.id <= card.content.id
-                        || hit.status != Some(CardStatus::Active)
-                        || gone.contains(&hit.id)
-                    {
+                    if hit.score < threshold || hit.id <= id {
                         continue;
                     }
-                    let Some(other) = self.store.get_card(&hit.id).await? else {
+                    // As this sweep leaves them: there can be more than two copies.
+                    let one = self.current(&nothing, &plan, &id).await?;
+                    let other = self.current(&nothing, &plan, &hit.id).await?;
+                    let active = |c: &Planned| c.pointer.status == CardStatus::Active;
+                    let (Some(one), Some(other)) = (one.filter(active), other.filter(active))
+                    else {
                         continue;
                     };
-                    let (keep, dup) = if card.content.created <= other.content.created {
-                        (&card, &other)
+                    let (keep, dup) = if one.content.created <= other.content.created {
+                        (one, other)
                     } else {
-                        (&other, &card)
+                        (other, one)
                     };
-                    if self.models.decider.semantic() {
-                        let a = self
-                            .models
-                            .decider
-                            .decide(
-                                &ask::pair(&keep.content, &dup.content),
-                                &[ask::same_topic()],
-                            )
-                            .await?;
-                        if a.first().is_some_and(|a| a.yes() < ask::SAME_TOPIC_MIN) {
-                            continue;
-                        }
-                    }
-                    if self
-                        .models
-                        .writer
-                        .compare(&keep.content, &dup.content)
-                        .await?
-                        .relation
-                        != Relation::Same
-                    {
+                    if self.compare(&keep.content, &dup.content).await? != Relation::Same {
                         continue;
                     }
-                    let mut merged = keep.content.clone();
-                    merged.links.extend(dup.content.links.iter().cloned());
-                    merged.people.extend(dup.content.people.iter().cloned());
-                    let merged = merged.normalized()?;
-                    if merged != keep.content {
-                        let embedding = self
-                            .store
-                            .get_version(&keep.pointer.hash)
-                            .await?
-                            .map(|v| v.embedding)
-                            .unwrap_or_default();
-                        let v = ygg_core::CardVersion::staged(merged, embedding, self.now());
-                        let mut p = keep.pointer.clone();
-                        p.hash = v.hash.clone();
-                        staged.push(v.hash.clone());
-                        self.store.put_version(v).await?;
-                        ops.push(Op::PutCard {
-                            node: keep.node.clone(),
-                            pointer: p,
-                        });
-                    }
-                    let mut p = dup.pointer.clone();
-                    p.status = CardStatus::Superseded;
-                    p.superseded_by = Some(keep.content.id.clone());
-                    p.note = Some(MERGED_DUPLICATE.into());
-                    ops.push(Op::PutCard {
-                        node: dup.node.clone(),
-                        pointer: p,
-                    });
                     lines.push(format!(
                         "- `{}` {} stays; `{}` {} is merged into it",
                         keep.content.id, keep.content.title, dup.content.id, dup.content.title
                     ));
-                    gone.insert(dup.content.id.clone());
-                    if dup.content.id == card.content.id {
-                        break;
-                    }
+                    self.merge_duplicate(&mut plan, keep, dup).await?;
                 }
             }
             if lines.len() >= MAX_DUPLICATE_MERGES {
@@ -877,7 +849,7 @@ impl Engine {
                 json!((cursor + visited) % leaves.len()),
             )
             .await?;
-        if ops.is_empty() {
+        if lines.is_empty() {
             return Ok(None);
         }
         let title = format!("Merge {} duplicate cards", lines.len());
@@ -885,6 +857,7 @@ impl Engine {
             "These active cards record the same decision. The older card stays and gets the sources of the newer one.\n\n{}",
             lines.join("\n")
         );
+        let (ops, staged) = plan.into_change();
         let seed = format!("dups:{}", sha256_hex(serde_json::to_vec(&ops)?));
         let pr = self
             .open_change(
@@ -901,6 +874,59 @@ impl Engine {
             )
             .await?;
         Ok(Some(pr.id))
+    }
+
+    /// Merge a card into an older one that says the same. The older one gets
+    /// everything that the other one had, also what was merged into that.
+    async fn merge_duplicate(
+        &self,
+        plan: &mut Plan,
+        mut keep: Planned,
+        mut dup: Planned,
+    ) -> Result<()> {
+        let id = keep.content.id.clone();
+        let mut merged = keep.content.clone();
+        merged.links.extend(dup.content.links.iter().cloned());
+        merged.people.extend(dup.content.people.iter().cloned());
+        let merged = merged.normalized()?;
+        for key in dup.content.source_keys() {
+            if self.is_idea(&dup.content.id, key).await?
+                && !keep.content.source_keys().any(|k| k == key)
+            {
+                self.set_idea(&id, key, true).await?;
+            }
+        }
+        for other in &dup.pointer.see_also {
+            if *other != id && !keep.pointer.see_also.contains(other) {
+                keep.pointer.see_also.push(other.clone());
+            }
+        }
+        // Whoever looks for the copies of a card looks for its id.
+        let mut copies: BTreeSet<CardId> = plan.planned.keys().cloned().collect();
+        let merged_before = self.duplicates_in(&dup.content).await?;
+        copies.extend(merged_before.into_iter().map(|c| c.content.id));
+        for copy in copies {
+            if let Some(mut copy) = self.current(&Plan::default(), plan, &copy).await?
+                && copy.pointer.superseded_by.as_ref() == Some(&dup.content.id)
+                && copy.pointer.note.as_deref() == Some(MERGED_DUPLICATE)
+            {
+                copy.pointer.superseded_by = Some(id.clone());
+                plan.put(copy);
+            }
+        }
+        if merged != keep.content {
+            // The text stays the same, so the embedding does too.
+            let old = self.store.get_version(&keep.pointer.hash).await?;
+            let embedding = old.map(|v| v.embedding).unwrap_or_default();
+            keep.pointer.hash = self.stage(plan, &merged, embedding).await?;
+            keep.content = merged;
+        }
+        dup.pointer.superseded_by = Some(id);
+        dup.pointer.note = Some(MERGED_DUPLICATE.into());
+        dup.pointer.set_usual_status();
+        plan.put(keep);
+        plan.put(dup);
+        Ok(())
     }
 
     /// The red team: run known attack texts against the injection checks and

@@ -375,9 +375,13 @@ async fn events_follow_to_a_rebuilt_pull_request() {
         let voted = w.engine.approve_change(&lead(), pr, true, "yes").await;
         voted.unwrap();
     }
+    // The rebuild stops before the old one is closed, so the new one waits.
+    w.flaky_forge.fail_closes.store(1, Ordering::SeqCst);
     let r = w.engine.run_review().await.unwrap();
-    assert_eq!((r.merged.len(), r.rebuilt.len()), (1, 1));
-    let (old, new) = r.rebuilt[0].clone();
+    assert_eq!((r.merged.len(), r.waiting.len()), (1, 1));
+    let old = r.waiting[0].clone();
+    let new = w.store.get_pr(&old).await.unwrap().unwrap().replaced_by;
+    let new = new.expect("rebuilt");
     let key = if old == prs[0] {
         "slack:t-1"
     } else {

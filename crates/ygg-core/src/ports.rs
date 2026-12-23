@@ -592,6 +592,10 @@ pub trait Store: Send + Sync {
     /// Make the store match a pointer from the main branch: activate its
     /// version, set its state and its node. A deleted pointer removes all text.
     async fn apply_pointer(&self, node: &NodeId, pointer: &Pointer) -> Result<Applied>;
+    /// The main branch does not name this card any more: forget it. This is no
+    /// deletion, and its pointer can come back. So its text is staged again,
+    /// without a pull request, as if somebody staged it at `at`.
+    async fn remove_card(&self, id: &CardId, at: DateTime<Utc>) -> Result<()>;
     /// Read a merged card.
     async fn get_card(&self, id: &CardId) -> Result<Option<CardRecord>>;
     /// The merged cards of one node.

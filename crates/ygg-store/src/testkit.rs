@@ -63,6 +63,7 @@ fn node(id: &str) -> NodeMeta {
 pub async fn run_all(store: Arc<dyn Store>, dim: usize) {
     versions_and_cards(&*store, dim).await;
     deletion_and_hiding(&*store, dim).await;
+    removal(&*store, dim).await;
     text_search(&*store, dim).await;
     sources(&*store).await;
     nodes(&*store).await;
@@ -301,6 +302,59 @@ async fn deletion_and_hiding(s: &dyn Store, dim: usize) {
     ));
     assert_eq!(s.card_count().await.unwrap(), before - 1);
     assert!(s.cards_in_node(&n).await.unwrap().is_empty());
+}
+
+/// A person takes a pointer out of the main branch, and later puts it back.
+async fn removal(s: &dyn Store, dim: usize) {
+    let t = tag();
+    let n = NodeId::parse(&format!("n-{t}")).unwrap();
+    let old = content(&t, "Taken out", &format!("Taken out {t}"));
+    let mut new = old.clone();
+    new.why = "A new source.".into();
+    let mut open = old.clone();
+    open.why = "Another source, in an open pull request.".into();
+    for (c, pr) in [(&old, None), (&new, None), (&open, Some("pr-1"))] {
+        let mut v = CardVersion::staged(c.clone(), axis(dim, 5), Utc::now());
+        v.pr = pr.map(str::to_string);
+        s.put_version(v).await.unwrap();
+    }
+    let pointer = |c: &CardContent| Pointer::new(c.id.clone(), c.hash(), CardStatus::Active);
+    s.apply_pointer(&n, &pointer(&old)).await.unwrap();
+    s.apply_pointer(&n, &pointer(&new)).await.unwrap();
+    let count = s.card_count().await.unwrap();
+
+    let long_ago = Utc::now() - chrono::Duration::days(30);
+    s.remove_card(&old.id, long_ago).await.unwrap();
+    assert!(s.get_card(&old.id).await.unwrap().is_none());
+    assert!(s.cards_in_node(&n).await.unwrap().is_empty());
+    assert_eq!(s.card_count().await.unwrap(), count - 1);
+    let readers = s
+        .search_vector(&axis(dim, 5), 50, SearchScope::default())
+        .await
+        .unwrap();
+    assert!(!readers.iter().any(|h| h.id == old.id));
+    // The cleanup finds the text that nothing needs any more. What an open
+    // pull request brings stays as it is.
+    let staged = s
+        .staged_before(long_ago + chrono::Duration::days(1))
+        .await
+        .unwrap();
+    for c in [&old, &new] {
+        assert!(staged.contains(&(c.hash(), None)));
+    }
+    assert!(!staged.iter().any(|(h, _)| h == &open.hash()));
+    let waits = s.get_version(&open.hash()).await.unwrap().unwrap();
+    assert_eq!(waits.pr.as_deref(), Some("pr-1"));
+
+    // It comes back.
+    let back = pointer(&new);
+    assert_eq!(s.apply_pointer(&n, &back).await.unwrap(), Applied::Done);
+    let card = s.get_card(&new.id).await.unwrap().unwrap();
+    assert_eq!((card.content, card.hidden), (new.clone(), false));
+    // Nothing happens to a card that nobody knows.
+    let nobody = CardId::parse("dc-none").unwrap();
+    s.remove_card(&nobody, Utc::now()).await.unwrap();
+    assert_eq!(s.card_count().await.unwrap(), count);
 }
 
 async fn text_search(s: &dyn Store, dim: usize) {

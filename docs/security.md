@@ -118,6 +118,12 @@ The tool `emergency_stop` stops ingestion, merging or both, at once. `quarantine
 hides a card at once. Both are written to the audit log. All other changes go
 through a pull request.
 
+A pull request makes the quarantine lasting. Until it is merged, the store
+remembers who asked and why, so a forge that is away does not matter. The card
+stays hidden until its owner or an admin releases it (`release_quarantine`), or
+until somebody refuses the pull request. Then the card is shown again, and the
+person who asked and the admins get a notice.
+
 ## The software
 
 - Rust without `unsafe` code in this project.

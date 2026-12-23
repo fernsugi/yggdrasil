@@ -549,17 +549,13 @@ async fn two_pull_requests_for_the_same_node_both_land() {
     .await;
     let p = w.engine.run_pipeline().await.unwrap();
     assert_eq!(p.prs.len(), 2);
-    let r1 = w.engine.run_review().await.unwrap();
-    assert_eq!(r1.merged.len(), 1, "the first merges");
-    assert_eq!(
-        r1.rebuilt.len(),
-        1,
-        "the second no longer applies and is rebuilt on the new main"
-    );
-    let (old, new) = r1.rebuilt[0].clone();
+    // The first merges. The second no longer applies: it is rebuilt on the new
+    // main branch, and the rebuilt one merges in the same pass.
+    let r = w.engine.run_review().await.unwrap();
+    assert_eq!((r.merged.len(), r.rebuilt.len()), (2, 1));
+    let (old, new) = r.rebuilt[0].clone();
     assert_eq!(w.forge.get_pr(&old).await.unwrap().state, PrState::Closed);
-    let r2 = w.engine.run_review().await.unwrap();
-    assert_eq!(r2.merged, [new.clone()]);
+    assert_eq!(r.merged[1], new);
     assert_eq!(w.store.get_pr(&new).await.unwrap().unwrap().rebuilds, 1);
     assert_eq!(w.store.card_count().await.unwrap(), 2);
     for (q, word) in [

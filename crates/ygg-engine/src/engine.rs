@@ -9,12 +9,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::AtomicI64;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
-use ygg_core::card::{CardStatus, Pointer};
+use ygg_core::card::{CardRecord, CardStatus, Pointer};
 use ygg_core::ids::{CardId, NodeId};
 use ygg_core::policy::{POLICY_FILES, Policy, default_file};
 use ygg_core::ports::{
-    Applied, AuditEntry, Clock, Decider, Embedder, Forge, Notice, Notifier, Queue, Store, Usage,
-    Writer,
+    Applied, AuditEntry, Clock, Decider, Embedder, Forge, Notice, Notifier, PrKind, Queue, Store,
+    Usage, Writer,
 };
 use ygg_core::repo::{CardsFile, FileChange, node_bytes, parse_node};
 use ygg_core::scan::Scanner;
@@ -94,6 +94,8 @@ pub struct Loaded {
 pub struct ApplyReport {
     /// Cards whose content the store does not have.
     pub missing: Vec<CardId>,
+    /// Cards that the main branch does not name any more.
+    pub removed: Vec<CardId>,
     /// Pointers that were applied.
     pub applied: usize,
 }
@@ -141,6 +143,7 @@ pub(crate) mod ns {
     pub const CONFLICT: &str = "idx.conflict";
     pub const QUARANTINED: &str = "idx.quarantined";
     pub const PROPOSED: &str = "idx.proposed";
+    pub const NAMED: &str = "idx.named";
     pub const DIRTY: &str = "dirty";
     pub const STATS: &str = "stats";
     pub const FLAGGED: &str = "flagged";
@@ -151,6 +154,11 @@ pub(crate) mod ns {
     pub const VOTES: &str = "votes";
     pub const OTR_ASKED: &str = "otr.asked";
     pub const OTR_TODO: &str = "otr.todo";
+    pub const IDEA: &str = "idea";
+    pub const WAITS: &str = "waits";
+    pub const QUARANTINE: &str = "quarantine";
+    pub const ENDED: &str = "quarantine.ended";
+    pub const RETURNED: &str = "returned";
 }
 
 /// Key-value namespace in the store where connector runners keep the state
@@ -201,6 +209,11 @@ pub fn default_seed() -> Vec<NodeMeta> {
         fixed: true,
     })
     .collect()
+}
+
+/// The namespace with the cards that name this one.
+fn names_of(card: &CardId) -> String {
+    format!("{}:{card}", ns::NAMED)
 }
 
 impl Engine {
@@ -431,6 +444,7 @@ impl Engine {
     pub(crate) async fn apply_paths(&self, commit: &str, paths: &[String]) -> Result<ApplyReport> {
         let mut report = ApplyReport::default();
         let mut policy_changed = false;
+        let mut files = Vec::new();
         // Nodes first, so that every node exists before its cards arrive.
         let mut ordered: Vec<&String> = paths.iter().collect();
         ordered.sort_by_key(|p| !matches!(classify(p), RepoPath::Node { .. }));
@@ -448,22 +462,60 @@ impl Engine {
                     None => self.store.remove_node(&id).await?,
                 },
                 RepoPath::Cards { id, .. } => {
-                    if let Some(bytes) = content {
-                        for pointer in CardsFile::parse(&bytes)?.iter() {
-                            match self.store.apply_pointer(&id, pointer).await? {
-                                Applied::Done => {
-                                    report.applied += 1;
-                                    self.index_pointer(&id, pointer).await?;
+                    let file = CardsFile::parse(&content.unwrap_or_default())?;
+                    let before = self.store.cards_in_node(&id).await?;
+                    for pointer in file.iter() {
+                        let old = before.iter().find(|c| c.content.id == pointer.id);
+                        let returns = self.returns(old, pointer).await?;
+                        match self.store.apply_pointer(&id, pointer).await? {
+                            Applied::Done => {
+                                report.applied += 1;
+                                self.index_pointer(&id, pointer).await?;
+                                if returns {
+                                    self.compare_later(&pointer.id).await?;
                                 }
-                                Applied::MissingContent => report.missing.push(pointer.id.clone()),
                             }
+                            Applied::MissingContent => report.missing.push(pointer.id.clone()),
                         }
-                        self.mark_dirty(&id).await;
                     }
+                    self.mark_dirty(&id).await;
+                    files.push((id, file));
                 }
                 RepoPath::Config(_) => policy_changed = true,
                 RepoPath::Marker | RepoPath::Unknown => {}
             }
+        }
+        // Every card has its new place now. What still is in a node that does
+        // not name it was taken out of the main branch.
+        for (node, file) in &files {
+            for card in self.store.cards_in_node(node).await? {
+                let id = card.content.id;
+                if file.get(&id).is_none() && !report.missing.contains(&id) {
+                    self.store.remove_card(&id, self.now()).await?;
+                    for index in [ns::CONFLICT, ns::QUARANTINED, ns::PROPOSED] {
+                        self.store.kv_delete(index, id.as_str()).await?;
+                    }
+                    report.removed.push(id);
+                }
+            }
+        }
+        if !report.removed.is_empty() {
+            let hours = self.loaded().policy.settings.retention.staged_gc_hours;
+            let ids = &report.removed;
+            tracing::warn!(cards = ?ids, "cards left the main branch without a deletion");
+            self.audit("system", "cards.removed", commit, json!({ "cards": ids }))
+                .await;
+            self.notifier
+                .notify(Notice {
+                    kind: "cards_removed".into(),
+                    to: "admin".into(),
+                    title: format!(
+                        "{} cards left the main branch without a deletion. Their text is deleted in {hours} hours, unless they come back",
+                        ids.len()
+                    ),
+                    detail: json!({ "commit": commit, "cards": ids }),
+                })
+                .await;
         }
         if !report.missing.is_empty() {
             let ids: Vec<&str> = report.missing.iter().map(CardId::as_str).collect();
@@ -491,6 +543,28 @@ impl Engine {
         Ok(report)
     }
 
+    /// Does this pointer make a card count that did not count before? Then
+    /// nobody compared it with the cards that count now. That is also so for a
+    /// new card that the pipeline did not bring: an owner released it from a
+    /// hold, or a person put the pointer there.
+    async fn returns(&self, old: Option<&CardRecord>, new: &Pointer) -> Result<bool> {
+        if !new.counts() {
+            return Ok(false);
+        }
+        if let Some(old) = old {
+            return Ok(!old.pointer.counts());
+        }
+        if let Some(moved) = self.store.get_card(&new.id).await? {
+            return Ok(!moved.pointer.counts());
+        }
+        let version = self.store.get_version(&new.hash).await?;
+        let from = match version.and_then(|v| v.pr) {
+            Some(pr) => self.store.get_pr(&pr).await?,
+            None => None,
+        };
+        Ok(from.is_none_or(|r| r.kind != PrKind::Ingest))
+    }
+
     /// Keep small indexes of cards that need attention.
     async fn index_pointer(&self, node: &NodeId, p: &Pointer) -> Result<()> {
         let live = !p.deleted;
@@ -502,8 +576,10 @@ impl Engine {
         )
         .await?;
         let quarantined = live && p.status == CardStatus::Quarantined;
-        if !quarantined
-            && !p.deleted
+        if quarantined {
+            // It is hidden already, unless a person did this in the forge.
+            self.store.set_hidden(&p.id, true).await?;
+        } else if live
             && self
                 .store
                 .kv_get(ns::QUARANTINED, p.id.as_str())
@@ -517,7 +593,23 @@ impl Engine {
             .await?;
         let proposed = live && p.status == CardStatus::Proposed && p.review_by.is_some();
         self.set_index(proposed, ns::PROPOSED, &p.id, json!(p.review_by))
-            .await
+            .await?;
+        // A card does not know which other cards only name it.
+        for other in p.see_also.iter().filter(|_| live) {
+            self.store
+                .kv_put(&names_of(other), p.id.as_str(), json!(true))
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Cards that name this one with `see_also`. Some can have stopped that.
+    pub(crate) async fn named_by(&self, card: &CardId) -> Result<Vec<CardId>> {
+        let names = self.store.kv_list(&names_of(card)).await?;
+        Ok(names
+            .iter()
+            .filter_map(|(id, _)| CardId::parse(id).ok())
+            .collect())
     }
 
     async fn set_index(&self, on: bool, space: &str, id: &CardId, value: Value) -> Result<()> {

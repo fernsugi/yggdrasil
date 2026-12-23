@@ -15,6 +15,8 @@ mod keep;
 mod off_record;
 mod people;
 pub mod pipeline;
+mod quarantine;
+mod relate;
 pub mod review;
 pub mod upkeep;
 mod votes;

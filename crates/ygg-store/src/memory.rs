@@ -324,6 +324,19 @@ impl Store for MemoryStore {
         Ok(Applied::Done)
     }
 
+    async fn remove_card(&self, id: &CardId, at: DateTime<Utc>) -> Result<()> {
+        let mut s = self.write();
+        s.cards.remove(id);
+        for v in s.versions.values_mut() {
+            if &v.content.id == id && v.state != VersionState::Staged {
+                v.state = VersionState::Staged;
+                v.pr = None;
+                v.staged_at = at;
+            }
+        }
+        Ok(())
+    }
+
     async fn get_card(&self, id: &CardId) -> Result<Option<CardRecord>> {
         let s = self.lock();
         let Some(placed) = s.cards.get(id) else {

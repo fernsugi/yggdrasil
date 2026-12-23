@@ -65,7 +65,8 @@ An event comes in through a tool call, a connector, a webhook or a file. It goes
 on the queue. The pipeline takes a batch and processes it team by team:
 
 1. **Seen before?** The same source id again is skipped. The same text from
-   another tool only adds a source to the existing card.
+   another tool adds a source to the card that is there. When something else was
+   decided in between, it is a new decision.
 2. **Credentials.** Text that looks like a key or a password is held at once. No
    model sees it.
 3. **Confidential?** The confidential model reads the text first. This model is
@@ -75,7 +76,7 @@ on the queue. The pipeline takes a batch and processes it team by team:
 5. **Extract.** The writer model makes zero, one or more draft cards.
 6. **Compare.** Similar cards are found by meaning and by words. The result is
    new, duplicate, update or conflict. A duplicate adds a source to the existing
-   card. A conflict keeps both sides.
+   card. A conflict keeps both sides. More about this below.
 7. **Place.** A decision model walks the tree from the top down to a leaf.
 8. **Stage.** The text goes to the store with the state `staged`. Nobody finds it yet.
 9. **Pull request.** One batch of one team becomes one pull request.
@@ -86,6 +87,23 @@ comes back, and step 1 makes the second try safe.
 Steps 1 to 5 run for several events at the same time (`batch.parallel`). Steps 6
 to 9 run one after another, because each event must see the cards of the event
 before it.
+
+### How cards fit together
+
+- **What counts is when something was said**, not when it arrived. The transcript
+  of last week does not replace the decision of today. Its card enters as
+  already replaced.
+- **One decision can do several things.** It can replace two cards, decide a
+  proposal and disagree with the card of another team.
+- **A disagreement has no winner by itself.** Each side names the other one.
+  When one side is updated, the update takes its place. It ends when a decision
+  replaces the other side too, or when a card is deleted.
+- **A proposal decides nothing.** It names the cards that it is about. When
+  somebody decides it, the same card becomes active.
+- **A card can depend on a change that is still open.** Then its event waits, and
+  is read again when that change is merged or closed.
+- **A card that counts again is compared again**, for example after a quarantine,
+  or when the card that replaced it is deleted. Other cards came in the meantime.
 
 ### When something does not work
 
@@ -113,7 +131,9 @@ For each open pull request the merge bot:
 4. asks the AI reviewers of that level. They compare each card with its source
    text. A card that its source does not support is taken out and held.
 5. waits for people, if the level names a group.
-6. compares each new card once more with the cards that merged in the meantime.
+6. looks at everything that reached the main branch since the change was planned.
+   If that changes the answer, the change is planned again and opened as a new
+   pull request. The old one is closed and names the new one.
 7. merges, and makes the text active in the store.
 
 If a reviewer says no, or nobody answers in time, the change moves one level up.
@@ -124,7 +144,10 @@ If that check fails, the card is hidden at once, a pull request puts it in
 quarantine, and the branch gets a stricter level for some days.
 
 A person can also merge or close a pull request in the forge. The store follows
-the main branch.
+the main branch. This is also true for a card that somebody takes out of a file:
+readers do not get it any more, and its text is deleted after
+`retention.staged_gc_hours`. When the card comes back before that, all is as
+before.
 
 A change can wait days for a person. The merge bot looks at it in every pass, but
 asks a model each question about the same text only once. It keeps the answers in

@@ -17,7 +17,7 @@ use crate::review::{Leave, Loaded2, cut, follow};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
-use ygg_core::card::{CardContent, CardRecord, CardVersion, Pointer};
+use ygg_core::card::{CardContent, CardRecord, CardVersion, EXPIRED, Pointer};
 use ygg_core::event::{Event, HintAction, Link};
 use ygg_core::ids::{CardId, NodeId};
 use ygg_core::ports::{Notice, PrKind, PrRecord, PrState, SourceDoc, SourceOutcome};
@@ -625,7 +625,13 @@ impl Engine {
         }
         let mut pointers = self.deletions(&gone, tied, "off-the-record").await?;
         let mut staged = Vec::new();
+        let mut undecided = Vec::new();
         for (card, content) in stay {
+            let p = &card.pointer;
+            let was_decided = p.review_by.is_none() && p.note.as_deref() != Some(EXPIRED);
+            if was_decided && self.is_undecided(&content).await? {
+                undecided.push(content.clone());
+            }
             // The text stays the same, so the embedding does too.
             let old = self.store.get_version(&card.pointer.hash).await?;
             let embedding = old.map(|v| v.embedding).unwrap_or_default();
@@ -638,6 +644,9 @@ impl Engine {
                 .or_insert((card.node, card.pointer))
                 .1
                 .hash = hash;
+        }
+        for content in &undecided {
+            self.undecide(&mut pointers, content).await?;
         }
         let about = format!(
             "`{}` took the source `{key}` off the record. Cards whose text came from it are deleted. Cards that other sources support too stay, without this source.\n\nWhen this merges, the content store deletes the text of the deleted cards. Git keeps only their ids.",
@@ -673,11 +682,11 @@ impl Engine {
     }
 
     /// Duplicates that the sweep merged into this card. They say the same.
-    pub(crate) async fn duplicates_in(&self, card: &CardRecord) -> Result<Vec<CardRecord>> {
+    pub(crate) async fn duplicates_in(&self, card: &CardContent) -> Result<Vec<CardRecord>> {
         let mut out = Vec::new();
-        for id in self.cards_from_sources(&card.content).await? {
+        for id in self.cards_from_sources(card).await? {
             if let Some(other) = self.store.get_card(&id).await?
-                && other.pointer.superseded_by.as_ref() == Some(&card.content.id)
+                && other.pointer.superseded_by.as_ref() == Some(&card.id)
                 && other.pointer.note.as_deref() == Some(MERGED_DUPLICATE)
             {
                 out.push(other);
@@ -687,11 +696,12 @@ impl Engine {
     }
 
     /// The pointers for deleting cards. The cards that are `tied` to them get
-    /// new pointers too, without them.
+    /// new pointers too, without them. So do the cards that name them, and the
+    /// neighbors in a chain of updates that goes on after them.
     pub(crate) async fn deletions(
         &self,
         cards: &[CardRecord],
-        tied: BTreeSet<CardId>,
+        mut tied: BTreeSet<CardId>,
         note: &str,
     ) -> Result<BTreeMap<CardId, (NodeId, Pointer)>> {
         let gone: BTreeMap<CardId, Pointer> = cards
@@ -704,6 +714,18 @@ impl Engine {
             p.deleted = true;
             p.note = Some(note.to_string());
             out.insert(p.id.clone(), (card.node.clone(), p));
+            tied.extend(self.named_by(&card.content.id).await?);
+            let mut newer = card.pointer.superseded_by.as_ref();
+            for _ in cards {
+                newer = match newer.and_then(|id| gone.get(id)) {
+                    Some(next) => next.superseded_by.as_ref(),
+                    None => break,
+                };
+            }
+            if let Some(newer) = newer {
+                tied.insert(newer.clone());
+                tied.extend(card.pointer.supersedes.iter().cloned());
+            }
         }
         for id in tied {
             if gone.contains_key(&id) {

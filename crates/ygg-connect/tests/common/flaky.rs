@@ -114,6 +114,7 @@ store! {
     discard_version(hash: &ContentHash) -> ();
     staged_before(before: chrono::DateTime<chrono::Utc>) -> Vec<(ContentHash, Option<String>)>;
     apply_pointer(node: &NodeId, pointer: &Pointer) -> Applied;
+    remove_card(id: &CardId, at: chrono::DateTime<chrono::Utc>) -> ();
     get_card(id: &CardId) -> Option<CardRecord>;
     cards_in_node(node: &NodeId) -> Vec<CardRecord>;
     card_count() -> u64;

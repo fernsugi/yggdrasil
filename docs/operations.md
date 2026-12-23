@@ -216,6 +216,9 @@ names its receiver: a team, a person or `admin`.
 | `worker_failing` | a background worker fails for 5 minutes or more, for example because a server is away |
 | `worker_works_again` | the end of `worker_failing` |
 | `missing_content` | the main branch has cards without a text in the store |
+| `change_dropped` | a change that a person asked for does not fit the main branch any more; ask for it again |
+| `quarantine_refused` | the pull request of a quarantine was closed, so the card is shown again |
+| `cards_removed` | cards left the main branch without a deletion, for example by hand |
 | `redteam` | attack texts got past the checks |
 | `emergency_stop` | somebody turned a switch |
 
@@ -241,7 +244,9 @@ run `yggd job sync`. The store then follows the main branch:
 
 - A card that is in Git but has no text in the database is reported
   (`missing_content`) with its id. Its text is lost, unless a newer backup has it.
-- A card that is in the database but not in Git is not shown.
+- A card that is in the database but not in Git is not shown. Its text and the
+  text of its sources are deleted after `retention.staged_gc_hours`, unless the
+  card comes back in Git before that. The admins get a notice (`cards_removed`).
 
 If you restore the *repository* from an old backup, yggd stops at the start,
 because the store knows a newer commit. Run `yggd job sync` once to say that this

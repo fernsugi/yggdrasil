@@ -375,6 +375,7 @@ async fn the_emergency_stop_and_quarantine_act_at_once() {
         .engine
         .quarantine(&admin, &card.id, "looks wrong")
         .await
+        .unwrap()
         .unwrap();
     assert!(
         w.engine
@@ -410,6 +411,7 @@ async fn the_emergency_stop_and_quarantine_act_at_once() {
         .engine
         .release_quarantine(&owner, &card.id, "checked against the meeting notes")
         .await
+        .unwrap()
         .unwrap();
     assert!(
         w.engine

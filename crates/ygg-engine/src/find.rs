@@ -115,7 +115,7 @@ impl Found {
             superseded_by: p.superseded_by,
             conflicts_with: p.conflicts_with,
             see_also: p.see_also,
-            review_by: p.review_by,
+            review_by: p.review_by.filter(|_| p.status == CardStatus::Proposed),
             score,
         }
     }

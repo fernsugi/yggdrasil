@@ -655,6 +655,31 @@ impl Store for PgStore {
         Ok(Applied::Done)
     }
 
+    async fn remove_card(&self, id: &CardId, at: DateTime<Utc>) -> Result<()> {
+        let mut tx = self.pool.begin().answer().await?;
+        sqlx::query("select pg_advisory_xact_lock($1, hashtext($2))")
+            .bind(CARD_LOCK)
+            .bind(id.as_str())
+            .execute(&mut *tx)
+            .answer()
+            .await?;
+        sqlx::query("delete from ygg_cards where id = $1")
+            .bind(id.as_str())
+            .execute(&mut *tx)
+            .answer()
+            .await?;
+        sqlx::query(
+            "update ygg_card_versions set state = 'staged', pr = null, staged_at = $2 \
+             where card_id = $1 and state <> 'staged'",
+        )
+        .bind(id.as_str())
+        .bind(at)
+        .execute(&mut *tx)
+        .answer()
+        .await?;
+        tx.commit().answer().await
+    }
+
     async fn get_card(&self, id: &CardId) -> Result<Option<CardRecord>> {
         let row: Option<(String, String, String, bool)> = sqlx::query_as(
             "select v.content::text, c.pointer::text, c.node, c.hidden \

@@ -7,25 +7,27 @@ use crate::asked::{Asked, Check};
 use crate::describe::source_only;
 use crate::engine::{Engine, Loaded, Reviewer, ns};
 use crate::keep::Lease;
-use crate::pipeline::{OUR_BRANCHES, branch_of};
+use crate::off_record::MERGED_DUPLICATE;
+use crate::pipeline::{COMPARED_WITH, OUR_BRANCHES, Plan, branch_of};
+use crate::quarantine::{AUDIT_FAILED, QUARANTINED};
+use crate::relate::COMPARES;
 use chrono::Duration as ChronoDuration;
 use futures::StreamExt as _;
 use serde_json::json;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
-use ygg_core::card::{CardContent, CardStatus, Pointer};
+use ygg_core::card::{CardContent, CardRecord, CardStatus, Pointer, VersionState};
 use ygg_core::event::HintAction;
 use ygg_core::ids::{CardId, ContentHash, NodeId, sha256_hex};
-use ygg_core::policy::{ApprovalState, Approver, AutoF32, Policy, Review, approval_state};
+use ygg_core::policy::{ApprovalState, Approver, Policy, Review, approval_state};
 use ygg_core::ports::{
-    Hold, HoldReason, Merged, Notice, PrInfo, PrKind, PrRecord, PrState, Relation, SearchScope,
-    SourceOutcome,
+    Hold, HoldReason, Merged, Notice, PrInfo, PrKind, PrRecord, PrState, Relation, SourceOutcome,
 };
 use ygg_core::repo::{CardsFile, FileChange, Op, PrDiff};
 use ygg_core::rules::{Facts, known_facts};
 use ygg_core::text::truncate_chars;
-use ygg_core::tree::{RepoPath, Tree, classify};
+use ygg_core::tree::{RepoPath, Tree, cards_file, classify};
 use ygg_core::{Error, Result};
 
 /// How long the merge bot waits until the events of a pull request are on
@@ -91,7 +93,7 @@ fn deleted(ops: &[Op]) -> BTreeSet<&CardId> {
 }
 
 /// The cards that a pointer names.
-fn relations(p: &Pointer) -> impl Iterator<Item = &CardId> {
+pub(crate) fn relations(p: &Pointer) -> impl Iterator<Item = &CardId> {
     p.supersedes
         .iter()
         .chain(&p.conflicts_with)
@@ -101,14 +103,12 @@ fn relations(p: &Pointer) -> impl Iterator<Item = &CardId> {
 
 /// Cut cards that are gone out of the relations of another card. In a chain of
 /// updates the neighbors of a gone card are joined. A card that nothing
-/// replaces and that disagrees with nothing any more gets back the state that
-/// it had `before`, or counts as a decision or a proposal again.
+/// replaces any more gets back the state that it had `before`, or the state
+/// that its other fields tell.
 pub(crate) fn cut(p: &mut Pointer, before: Option<&Pointer>, gone: &BTreeMap<CardId, Pointer>) {
-    let usual = match before {
-        Some(b) => b.status,
-        None if p.review_by.is_some() => CardStatus::Proposed,
-        None => CardStatus::Active,
-    };
+    if !relations(p).any(|c| gone.contains_key(c)) {
+        return;
+    }
     // Someone can write a circle by hand, so each gone card counts once.
     let mut seen = BTreeSet::new();
     let mut by = p.superseded_by.take();
@@ -117,8 +117,13 @@ pub(crate) fn cut(p: &mut Pointer, before: Option<&Pointer>, gone: &BTreeMap<Car
         by = next.superseded_by.clone().filter(|_| !again);
         if by.is_none() {
             by = before.and_then(|b| b.superseded_by.clone());
-            p.status = usual;
-            p.note = before.and_then(|b| b.note.clone());
+            match before {
+                Some(before) => {
+                    p.status = before.status;
+                    p.note = before.note.clone();
+                }
+                None => p.note = p.note.take().filter(|n| n != MERGED_DUPLICATE),
+            }
             break;
         }
     }
@@ -139,16 +144,125 @@ pub(crate) fn cut(p: &mut Pointer, before: Option<&Pointer>, gone: &BTreeMap<Car
     p.supersedes = replaced;
 
     p.see_also.retain(|c| !gone.contains_key(c));
-    if p.conflicts_with.iter().any(|c| gone.contains_key(c)) {
-        p.conflicts_with.retain(|c| !gone.contains_key(c));
-        if p.conflicts_with.is_empty() && p.status == CardStatus::Conflict {
-            p.status = usual;
+    p.conflicts_with.retain(|c| !gone.contains_key(c));
+    p.set_usual_status();
+}
+
+/// Take cards out of a change: the pointers of its cards `before` and `after`
+/// it, and what is left of it. New cards leave it. Merged cards go back to
+/// what they were, but what the cards that stay do to them still counts.
+fn leave_out(
+    before: &BTreeMap<CardId, Pointer>,
+    after: &BTreeMap<CardId, Pointer>,
+    out: &BTreeSet<&CardId>,
+) -> BTreeMap<CardId, Pointer> {
+    let is_gone = |id: &CardId| out.contains(id) && !before.contains_key(id);
+    let goes_back = |id: &CardId| out.contains(id) && before.contains_key(id);
+    let was_idea = |id: &CardId| before[id].status == CardStatus::Proposed;
+    let gone: BTreeMap<CardId, Pointer> = after
+        .iter()
+        .filter(|(id, _)| is_gone(id))
+        .map(|(id, p)| (id.clone(), p.clone()))
+        .collect();
+    let mut left = BTreeMap::new();
+    let mut revived = Vec::new();
+    for (id, p) in after.iter().filter(|(id, _)| !is_gone(id)) {
+        let old = before.get(id);
+        // What this change let a merged card replace is not replaced by it. An
+        // idea that goes back to being one disagrees with nothing.
+        let mut lost = gone.clone();
+        for other in relations(p).filter(|c| goes_back(c)) {
+            let known = old.is_some_and(|old| relations(old).any(|c| c == other));
+            let stands = p.supersedes.contains(other)
+                || p.see_also.contains(other)
+                || (p.conflicts_with.contains(other) && !was_idea(other));
+            if !known && (goes_back(id) || !stands) {
+                lost.insert(other.clone(), after[other].clone());
+            }
         }
+        let mut q = p.clone();
+        cut(&mut q, old, &lost);
+        if let Some(old) = old {
+            if goes_back(id) {
+                let join = |known: &[CardId], new: &[CardId]| -> Vec<CardId> {
+                    let new = new.iter().filter(|c| !known.contains(c));
+                    known.iter().chain(new).cloned().collect()
+                };
+                let disagrees = match was_idea(id) {
+                    true => vec![],
+                    false => q.conflicts_with,
+                };
+                q = Pointer {
+                    superseded_by: q.superseded_by,
+                    see_also: join(&old.see_also, &q.see_also),
+                    conflicts_with: join(&old.conflicts_with, &disagrees),
+                    ..old.clone()
+                };
+                if q != *old {
+                    q.set_usual_status();
+                }
+            }
+            if p.superseded_by != old.superseded_by && q.superseded_by == old.superseded_by {
+                revived.push(id.clone());
+            }
+        }
+        left.insert(id.clone(), q);
+    }
+    // What replaced these cards is not there. So they disagree again with the
+    // cards that they disagreed with.
+    for id in revived {
+        for other in &before[&id].conflicts_with {
+            let counts = |c: &CardId| left.get(c).is_some_and(|p| p.superseded_by.is_none());
+            if !(counts(&id) && counts(other)) {
+                continue;
+            }
+            for (a, b) in [(&id, other), (other, &id)] {
+                if let Some(p) = left.get_mut(a)
+                    && !p.conflicts_with.contains(b)
+                {
+                    p.conflicts_with.push(b.clone());
+                    p.set_usual_status();
+                }
+            }
+        }
+    }
+    left
+}
+
+/// One side replaced a card, and the other side found one more source that
+/// says the same. Only the events tell what came first, so they are planned
+/// again. Pull requests of persons change what these persons name.
+fn crossed(kind: PrKind, before: &Pointer, after: &Pointer, main: &Pointer) -> bool {
+    let replaced = |p: &Pointer| p.superseded_by != before.superseded_by;
+    let new_text = |p: &Pointer| p.hash != before.hash;
+    matches!(kind, PrKind::Ingest | PrKind::Sweep)
+        && ((replaced(after) && new_text(main)) || (new_text(after) && replaced(main)))
+}
+
+/// Three-way merge of a list: what one side added or took away counts.
+fn merge_list(before: &[CardId], after: &[CardId], main: &[CardId]) -> Vec<CardId> {
+    let kept = main
+        .iter()
+        .filter(|c| after.contains(c) || !before.contains(c));
+    let added = after
+        .iter()
+        .filter(|c| !main.contains(c) && !before.contains(c));
+    kept.chain(added).cloned().collect()
+}
+
+/// Three-way merge of one value. `None`: both sides changed it, to different
+/// values.
+fn merge_value<T: PartialEq + Clone>(before: &T, after: &T, main: &T) -> Option<T> {
+    match (after == before, main == before) {
+        (true, _) => Some(main.clone()),
+        (false, true) => Some(after.clone()),
+        (false, false) => (after == main).then(|| main.clone()),
     }
 }
 
 /// Three-way merge of one pointer: `main` moved while the pull request
-/// changed `before` into `after`. `None` means both changed the same field.
+/// changed `before` into `after`. `None`: both changed the same thing, or the
+/// two changes do not fit together.
 fn merge_pointer(before: &Pointer, after: &Pointer, main: &Pointer) -> Option<Pointer> {
     if main == before {
         return Some(after.clone());
@@ -156,26 +270,53 @@ fn merge_pointer(before: &Pointer, after: &Pointer, main: &Pointer) -> Option<Po
     if main == after {
         return Some(main.clone());
     }
-    let mut out = main.clone();
-    macro_rules! field {
-        ($f:ident) => {
-            if after.$f != before.$f {
-                if main.$f != before.$f && main.$f != after.$f {
-                    return None;
-                }
-                out.$f = after.$f.clone();
-            }
-        };
+    let list = |of: fn(&Pointer) -> &Vec<CardId>| merge_list(of(before), of(after), of(main));
+    let mut out = Pointer {
+        supersedes: list(|p| &p.supersedes),
+        see_also: list(|p| &p.see_also),
+        conflicts_with: list(|p| &p.conflicts_with),
+        ..main.clone()
+    };
+    if after.deleted || main.deleted {
+        // Whatever else happened to it: the card goes.
+        if after.deleted {
+            (out.deleted, out.note) = (true, after.note.clone());
+        }
+        return Some(out);
     }
-    field!(hash);
-    field!(status);
-    field!(supersedes);
-    field!(superseded_by);
-    field!(see_also);
-    field!(conflicts_with);
-    field!(review_by);
-    field!(deleted);
-    field!(note);
+    let hidden = |p: &Pointer| p.status == CardStatus::Quarantined;
+    let state = |p: &Pointer| match hidden(p) {
+        true => p.usual_status(),
+        false => p.status,
+    };
+    out.hash = merge_value(&before.hash, &after.hash, &main.hash)?;
+    out.superseded_by = merge_value(
+        &before.superseded_by,
+        &after.superseded_by,
+        &main.superseded_by,
+    )?;
+    out.review_by = merge_value(&before.review_by, &after.review_by, &main.review_by)?;
+    out.status = merge_value(&state(before), &state(after), &state(main))?;
+    // The note of a quarantine can go. The others say what became of the card.
+    let of_quarantine =
+        |n: &Option<String>| matches!(n.as_deref(), Some(QUARANTINED | AUDIT_FAILED));
+    out.note = match merge_value(&before.note, &after.note, &main.note) {
+        Some(note) => note,
+        None if of_quarantine(&main.note) => after.note.clone(),
+        None => main.note.clone(),
+    };
+    if out.superseded_by.is_some() && !out.conflicts_with.is_empty() {
+        // One side replaced it, the other side found a card that disagrees.
+        return None;
+    }
+    // A person can have set another state in the forge.
+    if state(main) == main.usual_status() {
+        out.status = out.usual_status();
+    }
+    // An update does not end a quarantine.
+    if merge_value(&hidden(before), &hidden(after), &hidden(main)) == Some(true) {
+        out.status = CardStatus::Quarantined;
+    }
     Some(out)
 }
 
@@ -197,15 +338,27 @@ impl Engine {
         self.refresh().await?;
         self.adopt_unknown().await?;
         self.clean_off_record().await?;
+        self.see_to_quarantines().await?;
+        if let Err(e) = self.compare_returned().await {
+            self.note_error("review.compare", "", &e).await;
+        }
         // An earlier pass can have stopped before it sent them.
         self.try_send_again().await;
-        for record in self.store.list_prs(true).await? {
+        let open = self.store.list_prs(true).await?;
+        let mut open: VecDeque<String> = open.into_iter().map(|r| r.id).collect();
+        while let Some(id) = open.pop_front() {
             if lease.lost() {
                 return Ok(report);
             }
-            if let Err(e) = self.review_pr(&record.id, &mut report).await {
-                self.note_error("review", &record.id, &e).await;
-                report.waiting.push(record.id);
+            let rebuilt = report.rebuilt.len();
+            if let Err(e) = self.review_pr(&id, &mut report).await {
+                self.note_error("review", &id, &e).await;
+                report.waiting.push(id);
+            }
+            // The rebuilt one is next, before another merge moves the main
+            // branch again. Behind many others it would never fit.
+            for (_, new) in &report.rebuilt[rebuilt..] {
+                open.push_front(new.clone());
             }
         }
         if !report.merged.is_empty() {
@@ -410,6 +563,16 @@ impl Engine {
 
         // 1. Structure.
         let violations = self.validate(&l, diff).await?;
+        let ours = !matches!(record.kind, PrKind::External | PrKind::Upkeep);
+        if !violations.is_empty()
+            && ours
+            && diff.violations.is_empty()
+            && info.base_commit != l.head
+        {
+            // It was valid once. The main branch moved, for example because
+            // the node of a card was split.
+            return self.rebuild(record, info, files, report).await;
+        }
         if !violations.is_empty() {
             let text = format!(
                 "This change is not valid and cannot merge:\n\n- {}",
@@ -648,6 +811,14 @@ impl Engine {
                 .all(|c| moved_out.contains(&c.content.id))
             {
                 bad.push(format!("node {} is removed but still holds cards", node.id));
+            }
+        }
+        for (_, p) in &diff.cards_added {
+            if let Some(card) = self.store.get_card(&p.id).await? {
+                bad.push(format!(
+                    "card {}: it is in node {} already",
+                    p.id, card.node
+                ));
             }
         }
         for (node, p) in diff.pointers_after() {
@@ -1086,8 +1257,8 @@ impl Engine {
     }
 
     /// Take cards out of a pull request with a fix-up commit. New cards leave
-    /// it. Merged cards get back the text that they have on the main branch.
-    /// The text of held cards goes to their owner.
+    /// it. Merged cards go back to what they are on the main branch. The text
+    /// of held cards goes to their owner.
     pub(crate) async fn drop_cards(
         &self,
         record: &mut PrRecord,
@@ -1096,18 +1267,17 @@ impl Engine {
         why: Leave,
     ) -> Result<()> {
         let out: BTreeSet<&CardId> = cards.iter().map(|(c, _)| c).collect();
-        let new = files.diff.cards_added.iter().map(|(_, p)| p);
-        let gone: BTreeMap<CardId, Pointer> = new
-            .filter(|p| out.contains(&p.id))
-            .map(|p| (p.id.clone(), p.clone()))
-            .collect();
-        let mut before: BTreeMap<CardId, Pointer> = BTreeMap::new();
-        for (path, bytes) in &files.before {
-            if matches!(classify(path), RepoPath::Cards { .. }) {
-                let file = CardsFile::parse(bytes)?;
-                before.extend(file.iter().map(|p| (p.id.clone(), p.clone())));
+        let pointers = |files: &BTreeMap<String, Vec<u8>>| -> Result<BTreeMap<CardId, Pointer>> {
+            let mut all = BTreeMap::new();
+            for (path, bytes) in files {
+                if matches!(classify(path), RepoPath::Cards { .. }) {
+                    let file = CardsFile::parse(bytes)?;
+                    all.extend(file.iter().map(|p| (p.id.clone(), p.clone())));
+                }
             }
-        }
+            Ok(all)
+        };
+        let left = leave_out(&pointers(&files.before)?, &pointers(&files.after)?, &out);
         let mut changes = Vec::new();
         for (path, bytes) in &files.after {
             if !matches!(classify(path), RepoPath::Cards { .. }) {
@@ -1116,21 +1286,14 @@ impl Engine {
             let mut file = CardsFile::parse(bytes)?;
             let mut touched = false;
             for p in file.iter().cloned().collect::<Vec<_>>() {
-                if gone.contains_key(&p.id) {
-                    file.take(&p.id);
-                    touched = true;
-                    continue;
+                match left.get(&p.id) {
+                    None => {
+                        file.take(&p.id);
+                    }
+                    Some(q) if *q != p => file.put(q.clone()),
+                    Some(_) => continue,
                 }
-                let old = before.get(&p.id);
-                let mut q = p.clone();
-                if let Some(old) = old.filter(|_| out.contains(&p.id)) {
-                    q.hash = old.hash.clone();
-                }
-                cut(&mut q, old, &gone);
-                if q != p {
-                    file.put(q);
-                    touched = true;
-                }
+                touched = true;
             }
             if touched {
                 let content = if file.is_empty() && !files.before.contains_key(path) {
@@ -1265,8 +1428,17 @@ impl Engine {
         Ok(())
     }
 
+    /// The record of a pull request. When it was rebuilt: of the last one.
+    pub(crate) async fn last_rebuild(&self, pr: &str) -> Result<Option<PrRecord>> {
+        let mut last = self.store.get_pr(pr).await?;
+        while let Some(next) = last.as_ref().and_then(|r| r.replaced_by.clone()) {
+            last = self.store.get_pr(&next).await?;
+        }
+        Ok(last)
+    }
+
     /// Close a pull request, with a comment that says why.
-    async fn close(&self, record: &PrRecord, note: &str) -> Result<()> {
+    pub(crate) async fn close(&self, record: &PrRecord, note: &str) -> Result<()> {
         self.forge.comment(&record.id, note).await?;
         self.wipe(record, CLOSED).await?;
         self.forge.close(&record.id).await
@@ -1289,59 +1461,93 @@ impl Engine {
         }
     }
 
-    /// The last check before a merge: did the same decision get merged by
-    /// another pull request while this one waited? Gives (new card, existing card).
+    /// The last check before a merge: what reached the main branch since the
+    /// cards of this change were compared with it? Gives each card that has to
+    /// do with something new there, and what it is. It must be planned again.
     async fn recheck(
         &self,
         l: &Loaded,
         record: &PrRecord,
         diff: &PrDiff,
-    ) -> Result<Vec<(CardId, CardId)>> {
-        let threshold = match l.policy.settings.dedup.similarity_threshold {
-            AutoF32::Auto => self.models.embedder.duplicate_threshold(),
-            AutoF32::Value(v) => v,
-        };
-        let since = record.created - ChronoDuration::hours(2);
+    ) -> Result<Vec<(CardId, CardId, Relation)>> {
         let mut out = Vec::new();
-        for (_, p) in &diff.cards_added {
-            if !p.supersedes.is_empty() || !p.conflicts_with.is_empty() || p.deleted {
+        let compared = record
+            .flags
+            .iter()
+            .find_map(|f| f.strip_prefix(COMPARED_WITH));
+        if compared == Some(l.head.as_str()) {
+            return Ok(out);
+        }
+        let nothing = Plan::default();
+        let mut files = BTreeMap::new();
+        // New cards, and proposals that become decisions.
+        let decided = diff.cards_changed.iter().filter(|c| {
+            c.before.status == CardStatus::Proposed && c.after.status != CardStatus::Proposed
+        });
+        let new = diff.cards_added.iter().map(|(_, p)| p);
+        for p in new.chain(decided.map(|c| &c.after)) {
+            if p.deleted || p.usual_status() == CardStatus::Superseded {
                 continue;
             }
             let Some(v) = self.store.get_version(&p.hash).await? else {
                 continue;
             };
-            for h in self
-                .store
-                .search_vector(&v.embedding, 4, SearchScope::default())
-                .await?
-            {
-                if h.score < threshold
-                    || h.id == p.id
-                    || !matches!(h.status, Some(CardStatus::Active | CardStatus::Proposed))
-                {
-                    continue;
-                }
-                let Some(existing) = self.store.get_card(&h.id).await? else {
+            let at = self.said_at(&nothing, &nothing, &v.content).await?;
+            let mut seen: BTreeSet<CardId> = relations(p).cloned().collect();
+            seen.insert(p.id.clone());
+            for h in self.similar(l, &v.content, &v.embedding, false).await? {
+                let Some(other) = self.newest(&nothing, &nothing, &h.id, &mut seen).await? else {
                     continue;
                 };
-                // Only cards that could not be seen when this change was planned.
-                if existing.content.created < since {
+                if other.hidden || !other.pointer.counts() {
                     continue;
                 }
-                if self
-                    .models
-                    .writer
-                    .compare(&existing.content, &v.content)
-                    .await?
-                    .relation
-                    == Relation::Same
-                {
-                    out.push((p.id.clone(), h.id));
+                let idea = |p: &Pointer| p.status == CardStatus::Proposed;
+                let earlier = match compared {
+                    Some(commit) => {
+                        self.pointer_at(l, commit, &other.node, &other.content.id, &mut files)
+                            .await?
+                    }
+                    None => None,
+                };
+                if earlier.is_some_and(|e| e.counts() && idea(&e) == idea(&other.pointer)) {
+                    // It was there when this change was planned.
+                    continue;
+                }
+                let late = self.said_at(&nothing, &nothing, &other.content).await? > at;
+                let relation = if late {
+                    self.compare(&v.content, &other.content).await?
+                } else {
+                    self.compare(&other.content, &v.content).await?
+                };
+                if relation != Relation::Different {
+                    out.push((p.id.clone(), other.content.id, relation));
                     break;
                 }
             }
         }
         Ok(out)
+    }
+
+    /// The pointer of a card at an older commit of the main branch, when it
+    /// was in the same node there.
+    async fn pointer_at(
+        &self,
+        l: &Loaded,
+        commit: &str,
+        node: &NodeId,
+        card: &CardId,
+        files: &mut BTreeMap<NodeId, CardsFile>,
+    ) -> Result<Option<Pointer>> {
+        let Some(top) = l.tree.top_of(node) else {
+            return Ok(None);
+        };
+        if !files.contains_key(node) {
+            let bytes = self.forge.read(commit, &cards_file(top, node)).await?;
+            let file = bytes.map(|b| CardsFile::parse(&b)).transpose()?;
+            files.insert(node.clone(), file.unwrap_or_default());
+        }
+        Ok(files[node].get(card).cloned())
     }
 
     async fn try_merge(
@@ -1353,18 +1559,19 @@ impl Engine {
     ) -> Result<()> {
         let l = self.loaded();
         if record.kind == PrKind::Ingest {
-            let twins = self.recheck(&l, &record, &files.diff).await?;
-            if !twins.is_empty() {
-                let cards: Vec<(CardId, String)> = twins
+            let related = self.recheck(&l, &record, &files.diff).await?;
+            if !related.is_empty() {
+                let cards: Vec<(CardId, String)> = related
                     .iter()
-                    .map(|(new, old)| {
-                        (
-                            new.clone(),
-                            format!("the same decision was merged as `{old}` in the meantime"),
-                        )
+                    .map(|(new, other, relation)| {
+                        let what = match relation {
+                            Relation::Same => "the same decision was merged as",
+                            _ => "a decision about the same thing was merged as",
+                        };
+                        (new.clone(), format!("{what} `{other}` in the meantime"))
                     })
                     .collect();
-                let set: BTreeSet<&CardId> = twins.iter().map(|(n, _)| n).collect();
+                let set: BTreeSet<&CardId> = related.iter().map(|(n, ..)| n).collect();
                 let n = self.note_again(&mut record, Some(&set)).await?;
                 self.drop_cards(&mut record, &files, &cards, Leave::Again)
                     .await?;
@@ -1374,12 +1581,14 @@ impl Engine {
                     "merge-bot",
                     "pr.recheck",
                     &record.id,
-                    json!({ "twins": twins, "requeued": n }),
+                    json!({ "related": related, "requeued": n }),
                 )
                 .await;
                 report.waiting.push(record.id);
                 return Ok(());
             }
+            record.flags.retain(|f| !f.starts_with(COMPARED_WITH));
+            record.flags.insert(format!("{COMPARED_WITH}{}", l.head));
         }
         let reviewers: Vec<String> = record
             .reviews
@@ -1507,6 +1716,12 @@ impl Engine {
         };
         self.close(&record, &note).await?;
         record.state = PrState::Closed;
+        if let Some(why) = clash
+            .as_ref()
+            .filter(|_| record.kind == PrKind::Admin && !again)
+        {
+            self.tell_dropped(&record, why).await;
+        }
         self.audit(
             "merge-bot",
             "pr.rebuild",
@@ -1528,6 +1743,25 @@ impl Engine {
             self.send_again().await?;
         }
         Ok(())
+    }
+
+    /// A change that a person asked for does not fit any more, and nobody
+    /// makes it again.
+    async fn tell_dropped(&self, record: &PrRecord, why: &str) {
+        let author = record.author.as_deref().unwrap_or("admin");
+        for to in BTreeSet::from([author, "admin"]) {
+            self.notifier
+                .notify(Notice {
+                    kind: "change_dropped".into(),
+                    to: to.to_string(),
+                    title: format!(
+                        "Pull request {} was closed, because the main branch moved. Ask for it again if it is still needed: {}",
+                        record.id, record.title
+                    ),
+                    detail: json!({ "pr": record.id, "why": why }),
+                })
+                .await;
+        }
     }
 
     /// What a change still does on the newer main branch: the operations, or
@@ -1584,13 +1818,18 @@ impl Engine {
                 _ => clash = Some(format!("card {card} moved on the main branch too")),
             }
         }
+        let added: BTreeSet<&CardId> = diff.cards_added.iter().map(|(_, p)| &p.id).collect();
         for (node, p) in &diff.cards_added {
+            let mut p = p.clone();
+            if let Some(gone) = self.names_gone(&mut p, None, &added).await? {
+                clash = Some(format!("card {gone} is gone from the main branch"));
+            }
             match main_card(p.id.clone()).await? {
                 None => ops.push(Op::PutCard {
-                    node: node.clone(),
-                    pointer: p.clone(),
+                    node: self.leaf_for(&l, node, &p).await?,
+                    pointer: p,
                 }),
-                Some(m) if &m.pointer == p => {}
+                Some(m) if m.pointer == p => {}
                 Some(_) => {
                     clash = Some(format!(
                         "card {} was added on the main branch with other content",
@@ -1599,14 +1838,41 @@ impl Engine {
                 }
             }
         }
+        // The main branch can have new cards that name a deleted one. So the
+        // relations are cut again, and only the texts are merged.
+        let mut cleaned = self.clean_again(record, diff).await?;
+        let deletes = !cleaned.is_empty();
         for c in &diff.cards_changed {
             match main_card(c.after.id.clone()).await? {
+                Some(m) if deletes => {
+                    let hash = merge_value(&c.before.hash, &c.after.hash, &m.pointer.hash);
+                    let (_, p) = cleaned
+                        .entry(c.after.id.clone())
+                        .or_insert((m.node, m.pointer));
+                    match hash {
+                        Some(hash) => p.hash = hash,
+                        None => clash = Some(format!("card {} has another text now", c.after.id)),
+                    }
+                }
+                Some(m) if crossed(record.kind, &c.before, &c.after, &m.pointer) => {
+                    clash = Some(format!(
+                        "card {} was replaced, and at the same time it got a new source",
+                        c.after.id
+                    ));
+                }
                 Some(m) => match merge_pointer(&c.before, &c.after, &m.pointer) {
-                    Some(p) if p == m.pointer => {}
-                    Some(p) => ops.push(Op::PutCard {
-                        node: m.node.clone(),
-                        pointer: p,
-                    }),
+                    Some(mut p) => {
+                        let known = Some(&m.pointer);
+                        if let Some(gone) = self.names_gone(&mut p, known, &added).await? {
+                            clash = Some(format!("card {gone} is gone from the main branch"));
+                        }
+                        if p != m.pointer {
+                            ops.push(Op::PutCard {
+                                node: m.node,
+                                pointer: p,
+                            });
+                        }
+                    }
                     None => {
                         clash = Some(format!(
                             "card {} changed on the main branch too",
@@ -1614,7 +1880,13 @@ impl Engine {
                         ))
                     }
                 },
+                None if c.after.deleted || c.after.status == CardStatus::Quarantined => {}
                 None => clash = Some(format!("card {} is gone from the main branch", c.after.id)),
+            }
+        }
+        for (id, (node, pointer)) in cleaned {
+            if main_card(id).await?.is_none_or(|m| m.pointer != pointer) {
+                ops.push(Op::PutCard { node, pointer });
             }
         }
         for n in &diff.nodes_removed {
@@ -1647,20 +1919,121 @@ impl Engine {
         Ok((ops, clash))
     }
 
+    /// A rebuilt change can name cards that left the main branch since. A
+    /// `see_also` just goes. For all other relations: gives the first one. What
+    /// the card named before, as `known`, stays.
+    async fn names_gone(
+        &self,
+        p: &mut Pointer,
+        known: Option<&Pointer>,
+        added: &BTreeSet<&CardId>,
+    ) -> Result<Option<CardId>> {
+        let known: BTreeSet<&CardId> = known.into_iter().flat_map(relations).collect();
+        let new = relations(p).filter(|c| !known.contains(c) && !added.contains(c));
+        for other in new.cloned().collect::<Vec<_>>() {
+            if self.store.get_card(&other).await?.is_some() {
+                continue;
+            }
+            if !p.see_also.contains(&other) {
+                return Ok(Some(other));
+            }
+            p.see_also.retain(|c| c != &other);
+        }
+        Ok(None)
+    }
+
+    /// The pointers of a rebuilt change that deletes cards: the deleted ones,
+    /// and what has to do with them on the main branch now. Empty for all other
+    /// changes.
+    async fn clean_again(
+        &self,
+        record: &PrRecord,
+        diff: &PrDiff,
+    ) -> Result<BTreeMap<CardId, (NodeId, Pointer)>> {
+        let mut gone = Vec::new();
+        let mut note = "deleted";
+        let mut tied = BTreeSet::new();
+        for c in diff.cards_changed.iter().filter(|c| c.after.deleted) {
+            let Some(card) = self.store.get_card(&c.after.id).await? else {
+                continue;
+            };
+            note = c.after.note.as_deref().unwrap_or(note);
+            tied.extend(card.pointer.conflicts_with.iter().cloned());
+            if Self::is_removal(record) {
+                // As if the event never came: what its cards replaced counts.
+                tied.extend(card.pointer.supersedes.iter().cloned());
+                tied.extend(card.pointer.superseded_by.clone());
+            }
+            gone.push(card);
+        }
+        self.deletions(&gone, tied, note).await
+    }
+
+    /// The node for a new card of a rebuilt change: the one it was planned
+    /// for, unless that one was split or merged in the meantime.
+    async fn leaf_for(&self, l: &Loaded, node: &NodeId, p: &Pointer) -> Result<NodeId> {
+        if l.tree.get(node).is_some() && l.tree.is_leaf(node) {
+            return Ok(node.clone());
+        }
+        for other in relations(p) {
+            if let Some(card) = self.store.get_card(other).await?
+                && l.tree.is_leaf(&card.node)
+            {
+                return Ok(card.node);
+            }
+        }
+        let version = self.store.get_version(&p.hash).await?;
+        let text = version.map(|v| v.content.search_text());
+        self.place(&l.tree, &text.unwrap_or_default()).await
+    }
+
+    /// The store has the newest state of the main branch. A merge that others
+    /// followed can have brought texts that are in the history only. Keep them.
+    async fn keep_history(&self, commit: &str, record: &PrRecord) -> Result<()> {
+        let mut again = false;
+        for path in self.forge.pr_paths(&record.id).await? {
+            let RepoPath::Cards { id: node, .. } = classify(&path) else {
+                continue;
+            };
+            let Some(bytes) = self.forge.read(commit, &path).await? else {
+                continue;
+            };
+            for p in CardsFile::parse(&bytes)?.iter() {
+                let version = self.store.get_version(&p.hash).await?;
+                let staged = version.is_some_and(|v| v.state == VersionState::Staged);
+                let Some(CardRecord { node: now, .. }) =
+                    self.store.get_card(&p.id).await?.filter(|_| staged)
+                else {
+                    continue;
+                };
+                // First forget that this file is known. So the card gets its
+                // newest state back, also when this process stops right here.
+                if let Some(top) = self.loaded().tree.top_of(&now) {
+                    let path = cards_file(top, &now);
+                    self.store.kv_delete(ns::BLOB, &path).await?;
+                }
+                self.store.apply_pointer(&node, p).await?;
+                again = true;
+            }
+        }
+        if again {
+            self.sync().await?;
+        }
+        Ok(())
+    }
+
     /// After a merge: bring the store in line, clean up, record, notify.
     pub(crate) async fn finish_merge(&self, record: &mut PrRecord) -> Result<()> {
         let commit = record
             .merged_commit
             .clone()
             .ok_or_else(|| Error::internal("merged without a commit"))?;
-        if self.forge.head().await?.as_deref() != Some(commit.as_str()) {
-            // Something came after it and can hide what this merge brought.
-            let paths = self.forge.pr_paths(&record.id).await?;
-            self.apply_paths(&commit, &paths).await?;
-        }
         // Not only the files of this pull request: a person can have merged
         // something else since the last look at the main branch.
         self.sync().await?;
+        if self.loaded().head != commit {
+            self.keep_history(&commit, record).await?;
+        }
         for hash in &record.staged {
             // Staged text that did not make it into the merge.
             self.store.discard_version(hash).await?;
@@ -1807,6 +2180,16 @@ impl Engine {
     /// A pull request was refused.
     async fn on_refused(&self, record: &mut PrRecord, why: &str) -> Result<()> {
         self.give_up_removal(record, why).await?;
+        self.refuse_quarantine(record, why).await?;
+        if record.flags.contains(COMPARES) {
+            // A reviewer wants these cards as they are.
+            for op in &record.ops {
+                if let Op::PutCard { pointer, .. } = op {
+                    let card = pointer.id.as_str();
+                    self.store.kv_delete(ns::RETURNED, card).await?;
+                }
+            }
+        }
         self.on_closed(record, why, true).await
     }
 
@@ -1825,7 +2208,12 @@ impl Engine {
 
     /// A pull request ended without a merge: delete its staged text. With
     /// `mark_sources`, its events are on record as rejected.
-    async fn on_closed(&self, record: &mut PrRecord, why: &str, mark_sources: bool) -> Result<()> {
+    pub(crate) async fn on_closed(
+        &self,
+        record: &mut PrRecord,
+        why: &str,
+        mark_sources: bool,
+    ) -> Result<()> {
         self.discard(&record.staged, Some(&record.id)).await?;
         if mark_sources {
             for key in &record.sources {
@@ -1937,6 +2325,117 @@ mod tests {
         assert_eq!(a.status, CardStatus::Conflict);
         cut(&mut a, None, &gone("c"));
         assert_eq!((a.status, a.conflicts_with.len()), (CardStatus::Active, 0));
+    }
+
+    fn id(c: char) -> CardId {
+        CardId::parse(&format!("dc-2026-12-10-{}", String::from(c).repeat(10))).unwrap()
+    }
+
+    /// Cards by one letter, each with what `change` does to it.
+    fn cards(list: &[(char, fn(&mut Pointer))]) -> BTreeMap<CardId, Pointer> {
+        let cards = list.iter().map(|(c, change)| {
+            let mut card = Pointer {
+                id: id(*c),
+                ..p(1, CardStatus::Active)
+            };
+            change(&mut card);
+            card.set_usual_status();
+            (card.id.clone(), card)
+        });
+        cards.collect()
+    }
+
+    #[test]
+    fn cards_disagree_again_when_the_update_of_one_side_leaves() {
+        let before = cards(&[
+            ('a', |a| a.conflicts_with = vec![id('b')]),
+            ('b', |b| b.conflicts_with = vec![id('a')]),
+        ]);
+        // c replaces a, and d replaces c.
+        let after = cards(&[
+            ('a', |a| a.superseded_by = Some(id('c'))),
+            ('b', |_| {}),
+            ('c', |c| {
+                c.supersedes = vec![id('a')];
+                c.superseded_by = Some(id('d'));
+            }),
+            ('d', |d| d.supersedes = vec![id('c')]),
+        ]);
+        let (c, d) = (id('c'), id('d'));
+        assert_eq!(
+            leave_out(&before, &after, &BTreeSet::from([&c, &d])),
+            before
+        );
+        let left = leave_out(&before, &after, &BTreeSet::from([&c]));
+        assert_eq!(left[&id('a')].superseded_by, Some(id('d')));
+        assert_eq!(left[&d].supersedes, [id('a')]);
+        assert_eq!(left[&id('b')].status, CardStatus::Active);
+    }
+
+    #[test]
+    fn a_proposal_that_was_decided_goes_back_to_what_it_was() {
+        let before = cards(&[
+            ('a', |_| {}),
+            ('b', |b| {
+                b.review_by = chrono::NaiveDate::from_ymd_opt(2026, 12, 24)
+            }),
+        ]);
+        // b is decided and replaces a. The new card c disagrees with b.
+        let after = cards(&[
+            ('a', |a| a.superseded_by = Some(id('b'))),
+            ('b', |b| {
+                b.supersedes = vec![id('a')];
+                b.conflicts_with = vec![id('c')];
+            }),
+            ('c', |c| c.conflicts_with = vec![id('b')]),
+        ]);
+        let b = id('b');
+        let left = leave_out(&before, &after, &BTreeSet::from([&b]));
+        assert_eq!(left[&id('a')], before[&id('a')]);
+        assert_eq!(left[&b], before[&b]);
+        assert_eq!(left[&id('c')].status, CardStatus::Active);
+    }
+
+    #[test]
+    fn an_update_and_a_quarantine_of_the_same_card_both_count() {
+        let before = p(1, CardStatus::Active);
+        let mut replaced = p(1, CardStatus::Superseded);
+        replaced.superseded_by = Some(id('b'));
+        let mut hidden = p(1, CardStatus::Quarantined);
+        hidden.note = Some(QUARANTINED.into());
+        for (after, main) in [(&replaced, &hidden), (&hidden, &replaced)] {
+            let both = merge_pointer(&before, after, main).unwrap();
+            assert_eq!(both.status, CardStatus::Quarantined);
+            assert_eq!(both.superseded_by, Some(id('b')));
+        }
+        // The release gives it the state that is left.
+        let both = merge_pointer(&before, &replaced, &hidden).unwrap();
+        let released = merge_pointer(&hidden, &before, &both).unwrap();
+        assert_eq!(released, replaced);
+        // A deletion takes it, whatever the note says.
+        let mut deleted = p(1, CardStatus::Active);
+        (deleted.deleted, deleted.note) = (true, Some("deletion-request".into()));
+        for (after, main) in [(&deleted, &hidden), (&hidden, &deleted)] {
+            let gone = merge_pointer(&before, after, main).unwrap();
+            assert!(gone.deleted);
+            assert_eq!(gone.note, deleted.note);
+        }
+    }
+
+    #[test]
+    fn a_card_cannot_be_replaced_and_disagree_at_the_same_time() {
+        let before = p(1, CardStatus::Active);
+        let mut replaced = p(1, CardStatus::Superseded);
+        replaced.superseded_by = Some(id('b'));
+        let mut disagrees = p(1, CardStatus::Conflict);
+        disagrees.conflicts_with = vec![id('c')];
+        assert_eq!(merge_pointer(&before, &replaced, &disagrees), None);
+        assert_eq!(merge_pointer(&before, &disagrees, &replaced), None);
+        // A disagreement with two cards that came at the same time.
+        let mut other = p(1, CardStatus::Conflict);
+        other.conflicts_with = vec![id('d')];
+        let both = merge_pointer(&before, &disagrees, &other).unwrap();
+        assert_eq!(both.conflicts_with, [id('d'), id('c')]);
     }
 
     #[test]

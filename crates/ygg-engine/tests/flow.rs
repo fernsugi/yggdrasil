@@ -209,26 +209,19 @@ async fn the_same_decision_again_adds_a_source_and_no_card() {
 }
 
 #[tokio::test]
-async fn the_same_text_from_two_tools_is_stored_once() {
+async fn the_same_text_from_two_tools_is_one_card_with_two_sources() {
     let w = World::new().await;
     w.say("google-meet", "rec-1", "payments", TIMEOUT).await;
     w.settle().await;
     // The same notes arrive again from another tool, with other spacing.
-    w.say("zoom", "z-9", "payments", &TIMEOUT.replace(' ', "  "))
-        .await;
+    let mut copy = w.event("zoom", "z-9", "payments", &TIMEOUT.replace(' ', "  "));
+    copy.people = vec!["emp-4".into()];
+    w.send(copy).await;
     let (p, _) = w.cycle().await;
     assert_eq!((p.skipped, p.carded, p.prs.len()), (1, 0, 1));
     w.settle().await;
 
     assert_eq!(w.store.card_count().await.unwrap(), 1);
-    let doc = w.store.get_source("zoom:z-9").await.unwrap().unwrap();
-    assert!(doc.event.is_none(), "the same text is not stored twice");
-    assert_eq!(
-        doc.outcome,
-        SourceOutcome::SameAs {
-            key: "google-meet:rec-1".into()
-        }
-    );
     let card = &w
         .engine
         .find(
@@ -240,13 +233,20 @@ async fn the_same_text_from_two_tools_is_stored_once() {
         .unwrap()
         .results[0];
     assert!(card.links.iter().any(|l| l.target == "zoom:z-9"));
-    // The reader can still open the source through the second key.
+    // The second event stays on record with its own people: each of the two
+    // can be taken off the record without the other.
+    let doc = w.store.get_source("zoom:z-9").await.unwrap().unwrap();
+    assert_eq!(doc.event.unwrap().people, ["emp-4"]);
+    assert!(matches!(
+        doc.outcome,
+        SourceOutcome::Carded { cards, .. } if cards == [card.id.clone()]
+    ));
     let text = w
         .engine
         .get_source(&Actor::member("emp-9"), "zoom:z-9")
         .await
         .unwrap();
-    assert_eq!(text.source, "google-meet");
+    assert_eq!(text.source, "zoom");
 }
 
 #[tokio::test]

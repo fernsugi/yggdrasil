@@ -3,6 +3,8 @@
 //! models that tests can steer.
 #![allow(dead_code)]
 
+pub mod state;
+
 use async_trait::async_trait;
 use chrono::{TimeZone, Utc};
 use std::collections::BTreeMap;

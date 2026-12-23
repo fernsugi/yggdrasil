@@ -14,6 +14,8 @@ pub const MAX_TITLE_CHARS: usize = 160;
 pub const MAX_WHAT_CHARS: usize = 6000;
 /// Longest `why` text, in characters.
 pub const MAX_WHY_CHARS: usize = 3000;
+/// The note of a proposal that nobody decided in time.
+pub const EXPIRED: &str = "expired";
 
 /// What a card records.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -208,7 +210,8 @@ pub struct Pointer {
     /// Cards that disagree with this one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub conflicts_with: Vec<CardId>,
-    /// For proposed cards: the day by which someone must decide.
+    /// For proposed cards: the day by which someone must decide. A proposal
+    /// that a decision replaced keeps it: it is no decision when it comes back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_by: Option<NaiveDate>,
     /// True after a deletion request. The content store has no text for it.
@@ -233,6 +236,34 @@ impl Pointer {
             review_by: None,
             deleted: false,
             note: None,
+        }
+    }
+
+    /// The state that the other fields tell.
+    pub fn usual_status(&self) -> CardStatus {
+        if self.superseded_by.is_some() || self.note.as_deref() == Some(EXPIRED) {
+            CardStatus::Superseded
+        } else if !self.conflicts_with.is_empty() {
+            CardStatus::Conflict
+        } else if self.review_by.is_some() {
+            CardStatus::Proposed
+        } else {
+            CardStatus::Active
+        }
+    }
+
+    /// True for a decision or a proposal that stands: nothing replaced it, and
+    /// it is not in quarantine.
+    pub fn counts(&self) -> bool {
+        let out = [CardStatus::Superseded, CardStatus::Quarantined];
+        !self.deleted && !out.contains(&self.status)
+    }
+
+    /// Take the state that the other fields tell. A quarantine stays until a
+    /// person ends it.
+    pub fn set_usual_status(&mut self) {
+        if self.status != CardStatus::Quarantined {
+            self.status = self.usual_status();
         }
     }
 

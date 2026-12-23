@@ -2,7 +2,8 @@
 
 mod common;
 
-use common::{World, node};
+use common::state::{assert_whole, card_of, merge_by_hand};
+use common::{CANARY, TIMEOUT, World, node};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -131,4 +132,30 @@ async fn a_merge_bot_that_waits_or_takes_over_knows_the_newest_policy() {
         "the second process has the lease now"
     );
     assert_eq!(second.loaded().head, w.forge.head().await.unwrap().unwrap());
+}
+
+#[tokio::test]
+async fn a_change_starts_from_the_newest_commit_also_after_a_merge_elsewhere() {
+    let w = World::new().await;
+    // Its last look at the main branch is older than the card.
+    let second = another(&w).await;
+    let key = w.say("slack", "t-1", "payments", TIMEOUT).await;
+    w.settle().await;
+    let id = card_of(&w, &key).await.content.id;
+    second
+        .request_deletion(&World::admin(), &id, "privacy")
+        .await
+        .unwrap();
+    // The change takes the card away. It does not add one.
+    let open = w.store.list_prs(true).await.unwrap();
+    assert_eq!(open.len(), 1);
+    let info = w.forge.get_pr(&open[0].id).await.unwrap();
+    assert_eq!(Some(info.base_commit), w.forge.head().await.unwrap());
+    // Another merge comes first, so the deletion has to be planned again.
+    w.say("slack", "t-2", "payments", CANARY).await;
+    let other = w.engine.run_pipeline().await.unwrap().prs.remove(0);
+    merge_by_hand(&w, &other).await;
+    w.settle().await;
+    assert!(w.store.get_card(&id).await.unwrap().is_none());
+    assert_whole(&w).await;
 }

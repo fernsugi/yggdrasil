@@ -771,9 +771,13 @@ impl YggServer {
             }
             "release_quarantine" => {
                 let c: CardReason = args(a)?;
-                plain(
-                    json!({ "change": e.release_quarantine(actor, &card_id(&c.card)?, &c.reason).await? }),
-                )
+                let card = card_id(&c.card)?;
+                let change = e.release_quarantine(actor, &card, &c.reason).await?;
+                let state = match change {
+                    Some(_) => "shown again when this change is merged",
+                    None => "shown again now",
+                };
+                plain(json!({ "change": change, "state": state }))
             }
             "submit_event" => {
                 #[derive(Deserialize)]
@@ -817,9 +821,12 @@ impl YggServer {
             }
             "quarantine" => {
                 let c: CardReason = args(a)?;
-                plain(
-                    json!({ "change": e.quarantine(actor, &card_id(&c.card)?, &c.reason).await?, "state": "hidden now" }),
-                )
+                let change = e.quarantine(actor, &card_id(&c.card)?, &c.reason).await?;
+                let state = match change {
+                    Some(_) => "hidden now",
+                    None => "hidden now; the merge bot opens the change later",
+                };
+                plain(json!({ "change": change, "state": state }))
             }
             "emergency_stop" => {
                 #[derive(Deserialize)]
@@ -890,7 +897,7 @@ impl YggServer {
                     "redteam" => serde_json::to_value(e.run_redteam().await?)?,
                     "sync" => {
                         let r = e.sync().await?;
-                        json!({ "applied": r.applied, "missing": r.missing })
+                        json!({ "applied": r.applied, "missing": r.missing, "removed": r.removed })
                     }
                     other => return Err(Error::invalid(format!("unknown job {other:?}"))),
                 })

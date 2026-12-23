@@ -9,8 +9,10 @@ use crate::actor::{Actor, Scope};
 use crate::ask;
 use crate::engine::{Engine, Loaded, ns};
 use crate::keep::InWork;
+use crate::off_record::MERGED_DUPLICATE;
+use crate::relate::{Related, Said};
 use crate::walk::chunks;
-use chrono::Duration as ChronoDuration;
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use futures::{FutureExt as _, StreamExt as _};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -19,15 +21,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use ygg_core::card::{
-    CardContent, CardRecord, CardStatus, CardVersion, Draft, DraftStatus, Pointer, VersionState,
+    CardContent, CardRecord, CardStatus, CardVersion, Draft, DraftStatus, Pointer,
 };
 use ygg_core::event::{Event, HintAction, Link};
 use ygg_core::ids::{CardId, ContentHash, NodeId, sha256_hex};
-use ygg_core::math::cosine;
-use ygg_core::policy::AutoF32;
 use ygg_core::ports::{
-    Delivery, Hold, HoldReason, NewPr, Notice, PrKind, PrRecord, PrState, Relation, SearchScope,
-    SourceDoc, SourceOutcome,
+    Delivery, Hold, HoldReason, NewPr, Notice, PrKind, PrRecord, PrState, SourceDoc, SourceOutcome,
 };
 use ygg_core::repo::{Op, PrDiff, Workspace};
 use ygg_core::text::detect_lang;
@@ -47,6 +46,9 @@ const PUT_BACK: Duration = Duration::from_secs(30);
 
 /// The start of the branch names of our own pull requests.
 pub(crate) const OUR_BRANCHES: &str = "ygg/";
+/// The mark of a pull request of the pipeline: the commit of the main branch
+/// that its cards were compared with follows.
+pub(crate) const COMPARED_WITH: &str = "compared-with:";
 
 /// The branch of a pull request that we make. The same change gives the same
 /// name, so after a crash the pull request is found again.
@@ -96,12 +98,25 @@ pub struct PipelineReport {
     pub failed: usize,
 }
 
-/// A card as planned in the current batch, before it is merged.
+/// A card as planned in the current batch, or as it is merged.
 #[derive(Clone)]
-struct Planned {
-    node: NodeId,
-    pointer: Pointer,
-    content: CardContent,
+pub(crate) struct Planned {
+    pub node: NodeId,
+    pub pointer: Pointer,
+    pub content: CardContent,
+    /// An emergency quarantine hides it.
+    pub hidden: bool,
+}
+
+impl From<CardRecord> for Planned {
+    fn from(card: CardRecord) -> Self {
+        Self {
+            node: card.node,
+            pointer: card.pointer,
+            content: card.content,
+            hidden: card.hidden,
+        }
+    }
 }
 
 /// The failures of one event so far.
@@ -116,10 +131,12 @@ struct Failures {
 
 /// The changes one event adds to a batch.
 #[derive(Default)]
-struct Plan {
-    ops: Vec<Op>,
+pub(crate) struct Plan {
     staged: Vec<ContentHash>,
-    planned: BTreeMap<CardId, Planned>,
+    /// The cards that change, with their new state.
+    pub planned: BTreeMap<CardId, Planned>,
+    /// When the events happened, by key.
+    pub said: BTreeMap<String, DateTime<Utc>>,
     cards: Vec<CardId>,
     new: usize,
     updated: usize,
@@ -128,10 +145,25 @@ struct Plan {
 }
 
 impl Plan {
+    /// Plan the new state of a card.
+    pub(crate) fn put(&mut self, card: Planned) {
+        self.planned.insert(card.content.id.clone(), card);
+    }
+
+    /// The operations of a pull request, and the text that it stages.
+    pub(crate) fn into_change(self) -> (Vec<Op>, Vec<ContentHash>) {
+        let cards = self.planned.into_values();
+        let ops = cards.map(|c| Op::PutCard {
+            node: c.node,
+            pointer: c.pointer,
+        });
+        (ops.collect(), self.staged)
+    }
+
     fn absorb(&mut self, other: Plan) {
-        self.ops.extend(other.ops);
         self.staged.extend(other.staged);
         self.planned.extend(other.planned);
+        self.said.extend(other.said);
         self.new += other.new;
         self.updated += other.updated;
         self.linked += other.linked;
@@ -169,10 +201,10 @@ enum Read {
     Carried(Arc<PrRecord>),
     /// It must wait, and why.
     Wait(String),
-    /// An event with this key has the same text and gave these cards.
-    Twin(String, Vec<CardId>),
-    /// A recorded event has the same text.
-    SameText(Box<SourceDoc>),
+    /// It must wait for these open pull requests.
+    WaitFor(BTreeSet<String>),
+    /// Another event said the same words before.
+    SameWords(First),
     /// Nothing to keep, and why.
     Drop(String),
     /// The owner must look at it first.
@@ -183,14 +215,27 @@ enum Read {
     Drafts(Vec<Draft>),
 }
 
+/// The first event that said something, and what became of it.
+struct First {
+    key: String,
+    cards: Vec<CardId>,
+    pr: Option<String>,
+}
+
+/// The same words need no model to read them again. The hash of the text does
+/// not cover the title and the hints, and they can change what an event says.
+fn same_words(a: &Event, b: &Event) -> bool {
+    a.title == b.title && a.hints == b.hints && a.content_hash() == b.content_hash()
+}
+
 /// The events of one team in one pass. They become one pull request.
 struct Batch {
     team: String,
     plan: Plan,
     /// Events that wait for the pull request.
     waiting: Vec<(Item, Outcome)>,
-    /// Texts of this batch, by content hash: the key of the event and its cards.
-    texts: BTreeMap<String, (String, Vec<CardId>)>,
+    /// Texts of this batch, by content hash: the event and its cards.
+    texts: BTreeMap<String, (Event, Vec<CardId>)>,
 }
 
 impl Batch {
@@ -207,22 +252,17 @@ impl Batch {
 enum Outcome {
     Skipped,
     OffRecord(String),
-    SameAs(String),
     Dropped(String),
     Held(String),
     Empty,
     Carded(Vec<CardId>),
+    /// It says the same words as an earlier event, so it has the same cards.
+    Same(Vec<CardId>),
     /// Its cards are in this pull request already.
     Carried(String, Vec<CardId>),
     Deferred(String),
-}
-
-enum Related {
-    New,
-    Duplicate(CardId),
-    Update(CardId),
-    Conflict(Vec<CardId>),
-    Defer(String),
+    /// It waits for these open pull requests.
+    WaitsFor(BTreeSet<String>),
 }
 
 impl Engine {
@@ -268,7 +308,7 @@ impl Engine {
     ///
     /// The filters and the writer read several events at the same time
     /// (`batch.parallel`). The steps that compare an event with other cards
-    /// run one after another, in the order of the queue.
+    /// run one after another, in the order in which the events happened.
     pub async fn run_pipeline(&self) -> Result<PipelineReport> {
         let mut report = PipelineReport::default();
         if self.flag("stop.ingest").await? {
@@ -276,6 +316,8 @@ impl Engine {
         }
         // Without the forge the work of this pass could not be saved.
         self.forge.head().await?;
+        // Another process can have merged since the last pass of this one.
+        self.refresh().await?;
         let loaded = self.loaded();
         let settings = &loaded.policy.settings.batch;
         let deliveries = self
@@ -320,7 +362,8 @@ impl Engine {
             }
         }
         report.events = items.len();
-        items.sort_by(|a, b| a.event.team_or_default().cmp(b.event.team_or_default()));
+        let team_and_time = |i: &Item| (i.event.team_or_default().to_string(), i.event.time);
+        items.sort_by_cached_key(team_and_time);
         let mut texts = BTreeSet::new();
         for item in &mut items {
             item.twin = !texts.insert(item.event.content_hash());
@@ -345,7 +388,7 @@ impl Engine {
             while let Some((item, read)) = read_items.recv().await {
                 let team = item.event.team_or_default();
                 if let Some(done) = batch.take_if(|b| b.team != team) {
-                    self.close_batch(done, &work, &mut report).await;
+                    self.close_batch(&pass, done, &work, &mut report).await;
                 }
                 if !stopped.load(Ordering::Relaxed)
                     && self.flag("stop.ingest").await.unwrap_or(true)
@@ -379,7 +422,7 @@ impl Engine {
                 }
             }
             if let Some(done) = batch {
-                self.close_batch(done, &work, &mut report).await;
+                self.close_batch(&pass, done, &work, &mut report).await;
             }
         };
         tokio::join!(reader, planner);
@@ -428,12 +471,19 @@ impl Engine {
             return Ok(Read::Carried(record.clone()));
         }
 
-        // Check 2: the same text from another tool.
+        // An earlier pass read it, and it has to wait for something else.
+        let waits = self.still_waits(&key).await?;
+        if !waits.is_empty() {
+            return Ok(Read::WaitFor(waits));
+        }
+
+        // Check 2: the same words from another tool.
         if let Some(orig) = self
             .store
             .find_source_by_hash(&event.content_hash())
             .await?
             .filter(|orig| orig.key != key)
+            .filter(|orig| orig.event.as_ref().is_some_and(|e| same_words(e, event)))
         {
             if self.comes_again(&orig).await? {
                 // Its cards are not in the tree. New ones are on the way.
@@ -442,9 +492,20 @@ impl Engine {
                     orig.key
                 )));
             }
-            return Ok(Read::SameText(Box::new(orig)));
+            if let SourceOutcome::Carded { cards, pr } = orig.outcome {
+                return Ok(Read::SameWords(First {
+                    key: orig.key,
+                    cards,
+                    pr,
+                }));
+            }
         }
+        self.read_text(l, event).await
+    }
 
+    /// The filters and the writer read the text of an event.
+    async fn read_text(&self, l: &Loaded, event: &Event) -> Result<Read> {
+        let key = event.key();
         let cleared = self.store.kv_get(ns::CLEARED, &key).await?.is_some();
         let text = match &event.title {
             Some(t) => format!("{t}\n{}", event.content),
@@ -516,22 +577,135 @@ impl Engine {
     ) -> Result<(Outcome, Plan)> {
         contained(async {
             let event = &item.event;
-            let read = match read? {
+            let mut read = match read? {
                 Read::Later => match batch.texts.get(&event.content_hash()) {
                     // Delivered twice. The first one is in this batch.
-                    Some((key, _)) if *key == event.key() => Read::Seen,
-                    Some((key, cards)) if !pass.carried.contains_key(&event.key()) => {
-                        Read::Twin(key.clone(), cards.clone())
+                    Some((first, _)) if first.key() == event.key() => Read::Seen,
+                    Some((first, cards))
+                        if same_words(first, event) && !pass.carried.contains_key(&event.key()) =>
+                    {
+                        match self.off_record(event).await? {
+                            Some(by) => Read::OffRecord(by),
+                            None => Read::SameWords(First {
+                                key: first.key(),
+                                cards: cards.clone(),
+                                pr: None,
+                            }),
+                        }
                     }
                     // The earlier event gave no card in this batch.
                     _ => self.read_event(pass, event).await?,
                 },
                 read => read,
             };
+            if let Read::SameWords(first) = &read {
+                if let Some(planned) = self.plan_same(&batch.plan, event, first).await? {
+                    return Ok(planned);
+                }
+                read = self.read_text(&pass.loaded, event).await?;
+            }
             self.plan_event(&pass.loaded, &batch.plan, event, read)
                 .await
         })
         .await
+    }
+
+    /// The open pull requests that an event waits for, as an earlier pass
+    /// noted them. A rebuilt one goes on under another id.
+    async fn still_waits(&self, key: &str) -> Result<BTreeSet<String>> {
+        let mut open = BTreeSet::new();
+        let Some(note) = self.store.kv_get(ns::WAITS, key).await? else {
+            return Ok(open);
+        };
+        for pr in serde_json::from_value::<Vec<String>>(note).unwrap_or_default() {
+            if let Some(last) = self.last_rebuild(&pr).await?
+                && self.is_open(&last.id).await?
+            {
+                open.insert(last.id);
+            }
+        }
+        if open.is_empty() {
+            self.store.kv_delete(ns::WAITS, key).await?;
+        }
+        Ok(open)
+    }
+
+    /// An event says the same words as an earlier one: it becomes a source of
+    /// the same cards. `None` when the words are news again, because something
+    /// said in between replaced a card, or because no card is left.
+    async fn plan_same(
+        &self,
+        batch: &Plan,
+        event: &Event,
+        first: &First,
+    ) -> Result<Option<(Outcome, Plan)>> {
+        let mut waits = BTreeSet::new();
+        let mut cards: BTreeMap<CardId, Planned> = BTreeMap::new();
+        let mut plan = Plan::default();
+        for id in &first.cards {
+            let Some(card) = self.kept(batch, &plan, id).await? else {
+                // Linked now, the source would get lost.
+                if let Some(pr) = &first.pr
+                    && self.is_open(pr).await?
+                {
+                    waits.insert(pr.clone());
+                }
+                continue;
+            };
+            if card.pointer.usual_status() == CardStatus::Superseded {
+                let news = match &card.pointer.superseded_by {
+                    Some(by) => match self.current(batch, &plan, by).await? {
+                        Some(by) => self.said_at(batch, &plan, &by.content).await? < event.time,
+                        // Deleted. Nobody knows what came first.
+                        None => false,
+                    },
+                    None => true,
+                };
+                if news {
+                    return Ok(None);
+                }
+            }
+            cards.insert(card.content.id.clone(), card);
+        }
+        // Another pull request can replace one of the cards.
+        for record in self.store.list_prs(true).await? {
+            let replaces = record.ops.iter().any(|op| {
+                matches!(op, Op::PutCard { pointer, .. }
+                    if pointer.superseded_by.is_some()
+                        && cards.get(&pointer.id).is_some_and(|c| c.pointer.superseded_by.is_none()))
+            });
+            if replaces && self.is_open(&record.id).await? {
+                waits.insert(record.id);
+            }
+        }
+        if !waits.is_empty() {
+            return Ok(Some((Outcome::WaitsFor(waits), Plan::default())));
+        }
+        if cards.is_empty() {
+            return Ok(None);
+        }
+        let key = event.key();
+        plan.said.insert(key.clone(), event.time);
+        for (id, card) in &cards {
+            self.plan_link(&mut plan, card, event).await?;
+            let idea = self.is_idea(id, &first.key).await?;
+            self.set_idea(id, &key, idea).await?;
+        }
+        Ok(Some((Outcome::Same(cards.into_keys().collect()), plan)))
+    }
+
+    /// A card, or the older one that the sweep merged it into.
+    async fn kept(&self, batch: &Plan, plan: &Plan, id: &CardId) -> Result<Option<Planned>> {
+        let mut card = self.current(batch, plan, id).await?;
+        let mut seen = BTreeSet::new();
+        while let Some(c) = &card
+            && c.pointer.note.as_deref() == Some(MERGED_DUPLICATE)
+            && let Some(by) = c.pointer.superseded_by.clone()
+            && seen.insert(by.clone())
+        {
+            card = self.current(batch, plan, &by).await?;
+        }
+        Ok(card)
     }
 
     async fn plan_event(
@@ -542,55 +716,29 @@ impl Engine {
         read: Read,
     ) -> Result<(Outcome, Plan)> {
         let mut plan = Plan::default();
+        plan.said.insert(event.key(), event.time);
         let outcome = match read {
-            Read::Later => return Err(Error::internal("an event was not read")),
+            Read::Later | Read::SameWords(_) => {
+                return Err(Error::internal("an event was not read"));
+            }
             Read::Seen => Outcome::Skipped,
             Read::OffRecord(by) => Outcome::OffRecord(by),
             Read::Carried(record) => {
                 Outcome::Carried(record.id.clone(), self.cards_from(&record, event).await?)
             }
             Read::Wait(why) => Outcome::Deferred(why),
+            Read::WaitFor(prs) => Outcome::WaitsFor(prs),
             Read::Drop(why) => Outcome::Dropped(why),
             Read::Hold(reason, detail) => {
                 Outcome::Held(self.hold_event(l, event, reason, &detail).await?)
             }
-            // The same text twice: link the new source, add no card.
-            Read::Twin(key, cards) => {
-                for id in &cards {
-                    if let Some(cur) = self.current(batch, &plan, id).await? {
-                        self.plan_link(&mut plan, &cur, event).await?;
-                    }
+            Read::Confirm(id) => match self.kept(batch, &plan, &id).await? {
+                Some(cur) => {
+                    self.plan_link(&mut plan, &cur, event).await?;
+                    Outcome::Carded(vec![cur.content.id])
                 }
-                Outcome::SameAs(key)
-            }
-            Read::SameText(orig) => {
-                if let SourceOutcome::Carded { cards, pr } = &orig.outcome {
-                    for id in cards {
-                        if let Some(cur) = self.current(batch, &plan, id).await? {
-                            self.plan_link(&mut plan, &cur, event).await?;
-                        } else if let Some(pr) = pr
-                            && self.is_open(pr).await?
-                        {
-                            // Linked now, the source would get lost.
-                            return Ok((
-                                Outcome::Deferred(format!(
-                                    "a card with the same text waits in pull request {pr}"
-                                )),
-                                Plan::default(),
-                            ));
-                        }
-                    }
-                }
-                Outcome::SameAs(orig.key)
-            }
-            Read::Confirm(id) => {
-                let cur = self
-                    .current(batch, &plan, &id)
-                    .await?
-                    .ok_or_else(|| Error::not_found(format!("card {id}")))?;
-                self.plan_link(&mut plan, &cur, event).await?;
-                Outcome::Carded(vec![id])
-            }
+                None => Outcome::Dropped(format!("card {id} was deleted")),
+            },
             Read::Drafts(drafts) if drafts.is_empty() => Outcome::Empty,
             Read::Drafts(drafts) => {
                 let mut target = event
@@ -600,12 +748,12 @@ impl Engine {
                     .and_then(|h| h.card.clone());
                 for draft in drafts {
                     // Only the first draft is the update that a person asked for.
-                    if let Some(why) = self
+                    let waits = self
                         .plan_draft(l, batch, &mut plan, event, draft, target.take())
-                        .await?
-                    {
+                        .await?;
+                    if !waits.is_empty() {
                         // Text staged for this event so far is orphaned; the cleanup job removes it.
-                        return Ok((Outcome::Deferred(why), Plan::default()));
+                        return Ok((Outcome::WaitsFor(waits), Plan::default()));
                     }
                 }
                 Outcome::Carded(plan.cards.clone())
@@ -634,14 +782,6 @@ impl Engine {
         Ok(cards)
     }
 
-    async fn is_open(&self, pr: &str) -> Result<bool> {
-        Ok(self
-            .store
-            .get_pr(pr)
-            .await?
-            .is_some_and(|r| r.state == PrState::Open))
-    }
-
     /// An event is planned. A result without a change is final and recorded
     /// at once. The others wait for the pull request of the batch.
     async fn take_outcome(
@@ -653,27 +793,40 @@ impl Engine {
         work: &InWork,
         report: &mut PipelineReport,
     ) {
+        let key = item.event.key();
         if item.delivery.attempt > 1 {
-            let key = item.event.key();
-            if let Err(e) = self.store.kv_delete(ns::FAILURES, &key).await {
-                tracing::warn!(key, error = %e, "cannot clear the failure count");
+            for notes in [ns::FAILURES, ns::WAITS] {
+                if let Err(e) = self.store.kv_delete(notes, &key).await {
+                    tracing::warn!(key, notes, error = %e, "cannot clear a note of an event");
+                }
             }
         }
         match &outcome {
             Outcome::Deferred(why) => {
-                tracing::debug!(key = %item.event.key(), why, "event waits for another pull request");
+                tracing::debug!(key, why, "event waits");
+                report.deferred += 1;
+                work.nack(&item.delivery, PUT_BACK).await;
+                return;
+            }
+            Outcome::WaitsFor(prs) => {
+                tracing::debug!(key, ?prs, "event waits for other pull requests");
+                // Without the note the models read the event again in each pass.
+                if let Err(e) = self.store.kv_put(ns::WAITS, &key, json!(prs)).await {
+                    tracing::warn!(key, error = %e, "cannot note what an event waits for");
+                }
                 report.deferred += 1;
                 work.nack(&item.delivery, PUT_BACK).await;
                 return;
             }
             Outcome::Carded(cards) => {
+                let text = item.event.content_hash();
                 batch
                     .texts
-                    .insert(item.event.content_hash(), (item.event.key(), cards.clone()));
+                    .insert(text, (item.event.clone(), cards.clone()));
             }
             _ => {}
         }
-        if plan.ops.is_empty() {
+        if plan.planned.is_empty() {
             self.record(&item, outcome, None, work, report).await;
         } else {
             batch.plan.absorb(plan);
@@ -766,7 +919,13 @@ impl Engine {
     }
 
     /// Open the pull request of a batch, then record its events.
-    async fn close_batch(&self, batch: Batch, work: &InWork, report: &mut PipelineReport) {
+    async fn close_batch(
+        &self,
+        pass: &Pass,
+        batch: Batch,
+        work: &InWork,
+        report: &mut PipelineReport,
+    ) {
         let Batch {
             team,
             plan,
@@ -806,6 +965,7 @@ impl Engine {
         );
         let about = format!("Batch of {} events for team `{team}`.", keys.len());
         let seed = format!("{team}\n{}", keys.join("\n"));
+        let (ops, staged) = plan.into_change();
         let opened = self
             .open_change(
                 PrKind::Ingest,
@@ -813,11 +973,11 @@ impl Engine {
                 author.as_deref(),
                 title,
                 about,
-                plan.ops,
-                plan.staged,
+                ops,
+                staged,
                 keys,
                 &seed,
-                BTreeSet::new(),
+                BTreeSet::from([format!("{COMPARED_WITH}{}", pass.loaded.head)]),
             )
             .await;
         match opened {
@@ -864,7 +1024,7 @@ impl Engine {
                 work.ack(&item.delivery).await;
                 return;
             }
-            Outcome::Deferred(_) => {
+            Outcome::Deferred(_) | Outcome::WaitsFor(_) => {
                 work.nack(&item.delivery, PUT_BACK).await;
                 return;
             }
@@ -878,7 +1038,16 @@ impl Engine {
                 }
                 return;
             }
-            Outcome::SameAs(key) => (&mut report.skipped, SourceOutcome::SameAs { key }, false),
+            // The event keeps its own people and links. So each of the two can
+            // be taken off the record without the other.
+            Outcome::Same(cards) => (
+                &mut report.skipped,
+                SourceOutcome::Carded {
+                    cards,
+                    pr: pr.map(str::to_string),
+                },
+                true,
+            ),
             Outcome::Dropped(reason) => (
                 &mut report.dropped,
                 SourceOutcome::Dropped { reason },
@@ -1008,27 +1177,21 @@ impl Engine {
     }
 
     /// The newest state of a card: planned in this batch, or merged.
-    async fn current(&self, batch: &Plan, plan: &Plan, id: &CardId) -> Result<Option<Planned>> {
+    pub(crate) async fn current(
+        &self,
+        batch: &Plan,
+        plan: &Plan,
+        id: &CardId,
+    ) -> Result<Option<Planned>> {
         if let Some(p) = plan.planned.get(id).or_else(|| batch.planned.get(id)) {
             return Ok(Some(p.clone()));
         }
-        Ok(self.store.get_card(id).await?.map(
-            |CardRecord {
-                 content,
-                 pointer,
-                 node,
-                 ..
-             }| Planned {
-                node,
-                pointer,
-                content,
-            },
-        ))
+        Ok(self.store.get_card(id).await?.map(Planned::from))
     }
 
     /// Stage a content version now, so that later events of the same batch
     /// (and other workers) can see it in the duplicate check.
-    async fn stage(
+    pub(crate) async fn stage(
         &self,
         plan: &mut Plan,
         content: &CardContent,
@@ -1073,35 +1236,27 @@ impl Engine {
             .await?
             .map(|v| v.embedding)
             .unwrap_or_default();
-        let mut pointer = cur.pointer.clone();
-        pointer.hash = self.stage(plan, &content, embedding).await?;
-        plan.ops.push(Op::PutCard {
-            node: cur.node.clone(),
-            pointer: pointer.clone(),
-        });
-        plan.planned.insert(
-            content.id.clone(),
-            Planned {
-                node: cur.node.clone(),
-                pointer,
-                content,
-            },
-        );
+        let mut card = cur.clone();
+        card.pointer.hash = self.stage(plan, &content, embedding).await?;
+        card.content = content;
+        plan.put(card);
         plan.cards.push(cur.content.id.clone());
         plan.linked += 1;
         Ok(())
     }
 
-    /// Turn one draft into planned changes. Gives a reason when the event must wait.
+    /// Turn one draft into planned changes. `update_of` is the card that a
+    /// person wants to change. Gives the open pull requests that the event must
+    /// wait for, if there are any.
     async fn plan_draft(
         &self,
-        l: &Arc<Loaded>,
+        l: &Loaded,
         batch: &Plan,
         plan: &mut Plan,
         event: &Event,
         draft: Draft,
-        force_update: Option<CardId>,
-    ) -> Result<Option<String>> {
+        update_of: Option<CardId>,
+    ) -> Result<BTreeSet<String>> {
         let key = event.key();
         let lang = draft
             .lang
@@ -1137,6 +1292,11 @@ impl Engine {
             created: self.now(),
         }
         .normalized()?;
+        if let Some(cur) = self.current(batch, plan, &content.id).await? {
+            // The event comes again. It gave this card the first time.
+            self.plan_link(plan, &cur, event).await?;
+            return Ok(BTreeSet::new());
+        }
         let embedding = self
             .models
             .embedder
@@ -1144,296 +1304,85 @@ impl Engine {
             .await?
             .pop()
             .unwrap_or_default();
-
-        let related = if self.current(batch, plan, &content.id).await?.is_some() {
-            // The event comes again. It gave this card the first time.
-            Related::Duplicate(content.id.clone())
-        } else {
-            match force_update {
-                Some(target) => Related::Update(target),
-                None => self.relate(l, batch, plan, &content, &embedding).await?,
-            }
-        };
         let proposed = draft.status == DraftStatus::Proposed;
-        let review_by = proposed.then(|| {
-            event.time.date_naive()
-                + ChronoDuration::days(i64::from(l.policy.settings.proposed.review_days))
-        });
-        match related {
-            Related::Defer(why) => return Ok(Some(why)),
-            Related::Duplicate(of) => {
-                let cur = self
-                    .current(batch, plan, &of)
-                    .await?
-                    .ok_or_else(|| Error::Conflict(format!("card {of} vanished")))?;
-                self.plan_link(plan, &cur, event).await?;
-            }
-            Related::New => {
-                let node = self.place(&l.tree, &content.search_text()).await?;
-                let status = if proposed {
-                    CardStatus::Proposed
-                } else {
-                    CardStatus::Active
-                };
-                let hash = self.stage(plan, &content, embedding).await?;
-                let mut pointer = Pointer::new(content.id.clone(), hash, status);
-                pointer.review_by = review_by;
-                plan.ops.push(Op::PutCard {
-                    node: node.clone(),
-                    pointer: pointer.clone(),
-                });
-                plan.cards.push(content.id.clone());
-                plan.planned.insert(
-                    content.id.clone(),
-                    Planned {
-                        node,
-                        pointer,
-                        content,
-                    },
-                );
-                plan.new += 1;
-            }
-            Related::Update(of) => {
-                let cur = self
-                    .current(batch, plan, &of)
-                    .await?
-                    .ok_or_else(|| Error::not_found(format!("card {of}")))?;
-                let hash = self.stage(plan, &content, embedding).await?;
-                if proposed {
-                    // A proposal to change a decision does not replace it yet.
-                    let mut pointer = Pointer::new(content.id.clone(), hash, CardStatus::Proposed);
-                    pointer.review_by = review_by;
-                    pointer.see_also = vec![of.clone()];
-                    plan.ops.push(Op::PutCard {
-                        node: cur.node.clone(),
-                        pointer: pointer.clone(),
-                    });
-                    plan.planned.insert(
-                        content.id.clone(),
-                        Planned {
-                            node: cur.node.clone(),
-                            pointer,
-                            content: content.clone(),
-                        },
-                    );
-                    plan.new += 1;
-                } else {
-                    let mut pointer = Pointer::new(content.id.clone(), hash, CardStatus::Active);
-                    pointer.supersedes = vec![of.clone()];
-                    let mut old = cur.pointer.clone();
-                    old.status = CardStatus::Superseded;
-                    old.superseded_by = Some(content.id.clone());
-                    plan.ops.push(Op::PutCard {
-                        node: cur.node.clone(),
-                        pointer: pointer.clone(),
-                    });
-                    plan.ops.push(Op::PutCard {
-                        node: cur.node.clone(),
-                        pointer: old.clone(),
-                    });
-                    plan.planned.insert(
-                        content.id.clone(),
-                        Planned {
-                            node: cur.node.clone(),
-                            pointer,
-                            content: content.clone(),
-                        },
-                    );
-                    plan.planned.insert(
-                        of.clone(),
-                        Planned {
-                            node: cur.node.clone(),
-                            pointer: old,
-                            content: cur.content.clone(),
-                        },
-                    );
-                    plan.updated += 1;
-                }
-                plan.cards.push(content.id.clone());
-            }
-            Related::Conflict(with) => {
-                let node = self.place(&l.tree, &content.search_text()).await?;
-                let hash = self.stage(plan, &content, embedding).await?;
-                let status = if proposed {
-                    CardStatus::Proposed
-                } else {
-                    CardStatus::Conflict
-                };
-                let mut pointer = Pointer::new(content.id.clone(), hash, status);
-                pointer.review_by = review_by;
-                if proposed {
-                    pointer.see_also = with.clone();
-                } else {
-                    pointer.conflicts_with = with.clone();
-                }
-                for other_id in &with {
-                    if !proposed && let Some(other) = self.current(batch, plan, other_id).await? {
-                        // Never pick a winner. Keep both sides and mark both.
-                        let mut p = other.pointer.clone();
-                        p.status = CardStatus::Conflict;
-                        if !p.conflicts_with.contains(&content.id) {
-                            p.conflicts_with.push(content.id.clone());
-                        }
-                        plan.ops.push(Op::PutCard {
-                            node: other.node.clone(),
-                            pointer: p.clone(),
-                        });
-                        plan.planned.insert(
-                            other_id.clone(),
-                            Planned {
-                                node: other.node,
-                                pointer: p,
-                                content: other.content,
-                            },
-                        );
-                    }
-                }
-                plan.ops.push(Op::PutCard {
-                    node: node.clone(),
-                    pointer: pointer.clone(),
-                });
-                plan.cards.push(content.id.clone());
-                plan.planned.insert(
-                    content.id.clone(),
-                    Planned {
-                        node,
-                        pointer,
-                        content,
-                    },
-                );
-                if proposed {
-                    plan.new += 1;
-                } else {
-                    plan.conflicts += 1;
-                }
-            }
-        }
-        Ok(None)
-    }
-
-    /// Checks 3 and 4 of the duplicate detection: find similar cards, then
-    /// compare the new card with each of them.
-    async fn relate(
-        &self,
-        l: &Loaded,
-        batch: &Plan,
-        plan: &Plan,
-        content: &CardContent,
-        embedding: &[f32],
-    ) -> Result<Related> {
-        let dedup = &l.policy.settings.dedup;
-        let threshold = match dedup.similarity_threshold {
-            AutoF32::Auto => self.models.embedder.duplicate_threshold(),
-            AutoF32::Value(v) => v,
+        let said = Said {
+            content: &content,
+            embedding: &embedding,
+            at: event.time,
+            proposed,
+            returned: None,
         };
-        let scope = SearchScope {
-            staged: true,
+        let related = self
+            .relate(l, batch, plan, &said, update_of.as_ref(), true)
+            .await?;
+        if !related.waits.is_empty() {
+            return Ok(related.waits);
+        }
+        if let Some(same) = &related.same {
+            self.plan_same_decision(batch, plan, event, proposed, same, &related)
+                .await?;
+            return Ok(BTreeSet::new());
+        }
+
+        // Next to the cards that it is about.
+        let near = related.newer.iter().chain(&related.older);
+        let node = match near.chain(&related.names).next() {
+            Some(id) => self.current(batch, plan, id).await?.map(|c| c.node),
+            None => None,
+        };
+        let node = match node {
+            Some(node) => node,
+            None => self.place(&l.tree, &content.search_text()).await?,
+        };
+        let hash = self.stage(plan, &content, embedding).await?;
+        let mut pointer = Pointer::new(content.id.clone(), hash, CardStatus::Active);
+        pointer.review_by = proposed.then(|| self.review_day(event.time));
+        self.set_idea(&content.id, &key, proposed).await?;
+        if !related.older.is_empty() {
+            plan.updated += 1;
+        } else if !related.conflicts.is_empty() {
+            plan.conflicts += 1;
+        } else {
+            plan.new += 1;
+        }
+        plan.cards.push(content.id.clone());
+        let card = Planned {
+            node,
+            pointer,
+            content,
             hidden: false,
         };
-
-        // Check 3: similar cards by meaning, widened by a word search.
-        let mut hits = self
-            .store
-            .search_vector(embedding, dedup.max_candidates * 3, scope)
-            .await?;
-        hits.retain(|h| h.score >= threshold);
-        for h in self
-            .store
-            .search_text(&content.title, dedup.max_candidates, scope)
-            .await?
-        {
-            if hits.iter().any(|x| x.hash == h.hash) {
-                continue;
-            }
-            if let Some(v) = self.store.get_version(&h.hash).await? {
-                let score = cosine(embedding, &v.embedding);
-                if score >= 0.8 * threshold {
-                    hits.push(ygg_core::ports::Hit { score, ..h });
-                }
-            }
-        }
-        hits.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
-
-        let mut candidates: Vec<CardContent> = Vec::new();
-        let mut seen = BTreeSet::new();
-        for h in hits {
-            let planned = plan.planned.get(&h.id).or_else(|| batch.planned.get(&h.id));
-            if h.staged && planned.is_none() {
-                // Staged by another open pull request: wait for it, then compare.
-                if let Some(pr) = self.staged_in(&h.hash).await? {
-                    return Ok(Related::Defer(format!(
-                        "a similar card waits in pull request {pr}"
-                    )));
-                }
-                continue;
-            }
-            if h.id == content.id || !seen.insert(h.id.clone()) {
-                continue;
-            }
-            if h.staged {
-                candidates.extend(planned.map(|p| p.content.clone()));
-            } else if matches!(
-                h.status,
-                Some(CardStatus::Active | CardStatus::Proposed | CardStatus::Conflict)
-            ) {
-                // The planned state wins when this batch already changed the card.
-                match self.current(batch, plan, &h.id).await? {
-                    Some(p) if p.pointer.status != CardStatus::Superseded => {
-                        candidates.push(p.content)
-                    }
-                    _ => {}
-                }
-            }
-            if candidates.len() >= dedup.max_candidates {
-                break;
-            }
-        }
-
-        // Check 4: compare. The decision model clears the obvious cases, the
-        // writer model decides the close ones.
-        let mut update = None;
-        let mut conflicts = Vec::new();
-        for existing in candidates {
-            if self.models.decider.semantic() {
-                let a = self
-                    .models
-                    .decider
-                    .decide(&ask::pair(&existing, content), &[ask::same_topic()])
-                    .await?;
-                if a.first().is_some_and(|a| a.yes() < ask::SAME_TOPIC_MIN) {
-                    continue;
-                }
-            }
-            match self
-                .models
-                .writer
-                .compare(&existing, content)
-                .await?
-                .relation
-            {
-                Relation::Same => return Ok(Related::Duplicate(existing.id)),
-                Relation::Update => {
-                    update.get_or_insert(existing.id);
-                }
-                Relation::Conflict => conflicts.push(existing.id),
-                Relation::Different => {}
-            }
-        }
-        Ok(match (update, conflicts.is_empty()) {
-            (Some(of), _) => Related::Update(of),
-            (None, false) => Related::Conflict(conflicts),
-            (None, true) => Related::New,
-        })
+        self.fit_in(batch, plan, card, &related).await?;
+        Ok(BTreeSet::new())
     }
 
-    /// The open pull request that staged this version.
-    async fn staged_in(&self, hash: &ContentHash) -> Result<Option<String>> {
-        let version = self.store.get_version(hash).await?;
-        let staged = version.filter(|v| v.state == VersionState::Staged);
-        match staged.and_then(|v| v.pr) {
-            Some(pr) if self.is_open(&pr).await? => Ok(Some(pr)),
-            _ => Ok(None),
+    /// An event says the same as a card in other words: it becomes a source of
+    /// this card. A decision can do more than that. It can decide a proposal,
+    /// and it can replace what the card disagreed with.
+    async fn plan_same_decision(
+        &self,
+        batch: &Plan,
+        plan: &mut Plan,
+        event: &Event,
+        proposed: bool,
+        same: &CardId,
+        related: &Related,
+    ) -> Result<()> {
+        let missing = || Error::Conflict(format!("card {same} vanished"));
+        let card = self.current(batch, plan, same).await?.ok_or_else(missing)?;
+        self.plan_link(plan, &card, event).await?;
+        self.set_idea(same, &event.key(), proposed).await?;
+        let known = &card.pointer.conflicts_with;
+        let changes = (!proposed && card.pointer.review_by.is_some())
+            || !related.older.is_empty()
+            || related.conflicts.iter().any(|c| !known.contains(c));
+        if changes {
+            let mut card = self.current(batch, plan, same).await?.ok_or_else(missing)?;
+            card.pointer.review_by = None;
+            self.fit_in(batch, plan, card, related).await?;
+            plan.updated += 1;
         }
+        Ok(())
     }
 
     /// Open a pull request for a list of operations and record it. `about`
@@ -1451,6 +1400,9 @@ impl Engine {
         seed: &str,
         flags: BTreeSet<String>,
     ) -> Result<PrRecord> {
+        // Another process can have merged. The cards in the store are from the
+        // newest commit then, so the change has to start there too.
+        self.refresh().await?;
         let l = self.loaded();
         let mut ws = Workspace::new(l.tree.clone());
         let mut before = BTreeMap::new();
@@ -1473,6 +1425,16 @@ impl Engine {
             };
         }
         let diff = PrDiff::from_files(&before, &after);
+        for (_, p) in &diff.cards_added {
+            if self.store.get_card(&p.id).await?.is_some() {
+                // Taken for a new card, its next state could not be compared
+                // with the one of the main branch.
+                return Err(Error::Conflict(format!(
+                    "another process brings in a merge with card {} at this moment, try again",
+                    p.id
+                )));
+            }
+        }
         let body = self.body(&about, ws.tree(), &diff).await?;
         let branch = branch_of(kind, seed);
         let new = |branch: String| NewPr {

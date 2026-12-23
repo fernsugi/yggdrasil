@@ -608,6 +608,7 @@ pub async fn job(cfg: &Config, which: Job, env: Env<'_>) -> Result<Value> {
             json!({
                 "applied": r.applied,
                 "missing": r.missing.iter().map(|c| c.as_str()).collect::<Vec<_>>(),
+                "removed": r.removed.iter().map(|c| c.as_str()).collect::<Vec<_>>(),
             })
         }),
         Job::Connect => match sources(cfg, e, env) {

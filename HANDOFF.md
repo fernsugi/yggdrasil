@@ -4,10 +4,10 @@ A working file for the AI or person that continues the implementation.
 Keep it current: update it each time you stop. Remove it (or move what is
 still useful into `docs/`) before the implementation pull request is merged.
 
-- Last update: 2026-12-23 (fifth session)
+- Last update: 2026-12-23 (sixth session)
 - Branch: `feat/implementation`, made from `main` at `a52ad0e`
 - State of the branch: all eight CI jobs are green. One of them starts the whole
-  compose stack and sends a decision through it. More than 630 Rust tests and
+  compose stack and sends a decision through it. More than 730 Rust tests and
   111 Python tests pass, and the adapter tests pass against real servers.
 
 ## 1. The job
@@ -53,9 +53,9 @@ How this is read (the owner agreed):
 | Memory store, PostgreSQL store, conformance suite | `crates/ygg-store` | done |
 | Embedded queue, NATS queue, conformance suite | `crates/ygg-queue` | done |
 | Local, Gitea/Forgejo and GitHub forges, conformance suite | `crates/ygg-forge` | done |
-| Engine | `crates/ygg-engine` | works; the second review found about 80 gaps, which are being closed |
+| Engine | `crates/ygg-engine` | works; the second review found about 80 gaps; those of planning and tree state are closed, the others are in work |
 | MCP gateway | `crates/ygg-mcp` | done |
-| Connectors: WASM sandbox, packages, webhooks, drop folders | `crates/ygg-connect`, `connectors/` | done |
+| Connectors: WASM sandbox, packages, webhooks, drop folders, recordings, MCP servers as sources | `crates/ygg-connect`, `connectors/` | done |
 | Server binary | `crates/yggd` | done |
 | ML tools | `ml/` | done |
 | Deploy files, CI, docs | `deploy/`, `.github/`, `docs/` | done; the docs need a last check against the code |
@@ -68,10 +68,9 @@ still here and the worktree is gone, build that part again.
 
 | Part | Worktree and branch |
 |---|---|
-| Existing MCP servers as sources (`connect.mcp`) | `.claude/worktrees/mcpsrc`, `wip/mcpsrc` |
-| Engine repairs, planning and tree state: time order of decisions, several updates and conflicts at once, quarantine that is refused, three or more duplicates. Tests: `tests/graph.rs`, `tests/histories.rs` | `.claude/worktrees/graph`, `wip/graph` |
 | Engine repairs, review rules: reviewers see everything that merges, levels, filters read links and people, drop patterns, broken policy files. Tests: `tests/rules.rs` | `.claude/worktrees/rules`, `wip/rules` |
 | Engine repairs, privacy: copies that stay after a deletion, reminders for held items, a check of the stored text against its hash. Tests: `tests/privacy.rs` | `.claude/worktrees/privacy`, `wip/privacy` |
+| Word search in PostgreSQL that stays under 200 ms with 300,000 texts | `.claude/worktrees/words`, `wip/words` |
 | The tests of the reviewers in their first form, also `tests/crash.rs` (a stop or an error at each step) | `.claude/worktrees/review`, `wip/review` |
 
 How a part is landed: a second agent reviews it as an attacker and fixes what
@@ -102,18 +101,28 @@ step small, commit often, push after each finished part.
   adapter must pass it (`testkit::run_all`).
 - `ygg-mcp/src/server.rs`: the tool table and dispatch. `auth.rs`: sign-in.
 - `ygg-connect/src/`: `config.rs` (`ConnectConfig`, `start`), `sandbox.rs`,
-  `runner.rs`, `receiver.rs`, `folder.rs`, `ingest.rs`, `package.rs`.
+  `runner.rs`, `receiver.rs`, `folder.rs`, `mcp.rs` (MCP servers as sources),
+  `ingest.rs`, `package.rs`.
 - `yggd/src/`: `config.rs`, `slots.rs`, `workers.rs`, `run.rs`, `notify.rs`,
   `connector.rs`.
 
 ## 5. Next steps, in order
 
-1. Land the rows of "Work in progress": MCP sources, then graph, rules, privacy.
+1. Land the rows of "Work in progress": rules, then privacy, and the word search
+   at any time. Afterwards:
+   - `Connectors::changes_from` gives the plain lines of what a new allowlist
+     changes. Put them into the description of a policy change (`describe.rs`).
+   - `tests/histories.rs`: add the step "the answer to opening a pull request
+     gets lost" (`forge.lose_open_answers`). The rules part handles it. Then
+     run some hundred random histories (`YGG_TEST_EXPLORE=500`).
+   - `tests/graph.rs`: a test that an event off the record finds its card after
+     the node of the card was split. The privacy part makes it pass.
 2. Run `tests/crash.rs` of `wip/review` on the result and close what it finds.
 3. The rest of the comparison between design and code: people read the text of a
    draft before it merges, a tool that shows the current policy, `browse` shows
-   the owner and `fixed`, a connector event that is too large must not stop the
-   others, a warning when the tree repository is public.
+   the owner and `fixed`, owners see their flagged cards in `review_queue`, links
+   to related cards (`see_also`), a time after which the audit log is deleted,
+   fewer single reads in `find`.
 4. Write what is not built into `docs/status.md`, all of it.
 5. Check the docs against the final code.
 6. Verify everything once more: all tests with real servers, clippy, fmt,
