@@ -4,6 +4,11 @@
 //! Every publish and every acknowledgement is one line in the log. After a
 //! crash the log is replayed: every message without an acknowledgement is
 //! delivered again. A message is never lost, and it can arrive twice.
+//!
+//! The messages are raw texts, so the log does not keep them for long: it is
+//! emptied when nothing waits, at every start, and after 1,000 acknowledged
+//! messages. A restart also forgets the duplicate-check ids of the messages that
+//! are done. That is no problem: the engine knows the events that it has read.
 
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -23,7 +28,7 @@ use ygg_core::{Error, Result};
 /// How many duplicate-check ids the queue remembers.
 const DEDUP_WINDOW: usize = 100_000;
 /// Rewrite the log when it holds this many acknowledged messages.
-const COMPACT_AFTER: usize = 10_000;
+const COMPACT_AFTER: usize = 1_000;
 
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "lowercase")]
@@ -49,6 +54,10 @@ struct Message {
 
 struct Inner {
     file: Option<File>,
+    /// Length of the file, up to the last complete line.
+    len: u64,
+    /// A write failed, and the file can have a part of a line behind `len`.
+    torn: bool,
     next_seq: u64,
     pending: BTreeMap<u64, Message>,
     dedup: BTreeSet<String>,
@@ -75,45 +84,40 @@ impl EmbeddedQueue {
     pub fn open(dir: impl AsRef<Path>, visibility: Duration) -> Result<Self> {
         std::fs::create_dir_all(dir.as_ref())?;
         let path = dir.as_ref().join("queue.log");
+        let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        // Replay the log. A line without its line break is the torn tail of a
+        // crash: it is cut off, so that no new line gets glued to it.
+        let bytes = std::fs::read(&path)?;
+        let len = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+        if len < bytes.len() {
+            let dropped_bytes = bytes.len() - len;
+            tracing::warn!(dropped_bytes, "queue log: cutting off a torn tail");
+            file.set_len(len as u64)?;
+        }
         let mut records = Vec::new();
-        if path.exists() {
-            // Replay the log. A line is only valid when it is complete (ends with
-            // a line break) and parses. A torn tail after a crash is cut off, so
-            // that new records never get glued to a half-written line.
-            let bytes = std::fs::read(&path)?;
-            let mut valid_len = 0usize;
-            let mut pos = 0usize;
-            while pos < bytes.len() {
-                let Some(end) = bytes[pos..]
-                    .iter()
-                    .position(|b| *b == b'\n')
-                    .map(|i| pos + i)
-                else {
-                    break;
-                };
-                let line = &bytes[pos..end];
-                if !line.trim_ascii().is_empty() {
-                    match serde_json::from_slice::<Record>(line) {
-                        Ok(r) => records.push(r),
-                        Err(_) => break,
-                    }
-                }
-                pos = end + 1;
-                valid_len = pos;
+        let mut damaged = false;
+        for (i, line) in bytes[..len].split(|b| *b == b'\n').enumerate() {
+            if line.trim_ascii().is_empty() {
+                continue;
             }
-            if valid_len < bytes.len() {
-                tracing::warn!(
-                    dropped_bytes = bytes.len() - valid_len,
-                    "queue log: cutting off a torn tail"
-                );
-                OpenOptions::new()
-                    .write(true)
-                    .open(&path)?
-                    .set_len(valid_len as u64)?;
+            match serde_json::from_slice(line) {
+                Ok(record) => records.push(record),
+                Err(e) => {
+                    damaged = true;
+                    tracing::error!(line = i + 1, error = %e, "queue log: skipping a damaged line");
+                }
             }
         }
-        let file = OpenOptions::new().create(true).append(true).open(&path)?;
-        Ok(Self::build(Some(file), Some(path), visibility, records))
+        let queue = Self::build(Some(file), Some(path), visibility, records);
+        {
+            let mut inner = queue.lock();
+            inner.len = len as u64;
+            // A damaged log stays as it is for now: someone can want to repair it.
+            if inner.acked_in_log > 0 && !damaged {
+                queue.compact(&mut inner)?;
+            }
+        }
+        Ok(queue)
     }
 
     fn build(
@@ -124,6 +128,8 @@ impl EmbeddedQueue {
     ) -> Self {
         let mut inner = Inner {
             file,
+            len: 0,
+            torn: false,
             next_seq: 1,
             pending: BTreeMap::new(),
             dedup: BTreeSet::new(),
@@ -179,22 +185,25 @@ impl EmbeddedQueue {
         let Some(path) = &self.path else {
             return Ok(());
         };
-        let tmp = path.with_extension("tmp");
-        {
-            let mut out = File::create(&tmp)?;
-            for (seq, m) in &inner.pending {
-                let rec = Record::Pub {
-                    seq: *seq,
-                    subject: m.subject.clone(),
-                    payload: B64.encode(&m.payload),
-                    dedup: m.dedup.clone(),
-                };
-                writeln!(out, "{}", serde_json::to_string(&rec)?)?;
-            }
-            out.sync_all()?;
+        let mut lines = String::new();
+        for (seq, m) in &inner.pending {
+            lines += &line(&Record::Pub {
+                seq: *seq,
+                subject: m.subject.clone(),
+                payload: B64.encode(&m.payload),
+                dedup: m.dedup.clone(),
+            })?;
         }
+        let tmp = path.with_extension("tmp");
+        let _ = std::fs::remove_file(&tmp);
+        let mut out = OpenOptions::new().create(true).append(true).open(&tmp)?;
+        out.write_all(lines.as_bytes())?;
+        out.sync_all()?;
         std::fs::rename(&tmp, path)?;
-        inner.file = Some(OpenOptions::new().append(true).open(path)?);
+        // The same open file goes on under the new name.
+        inner.file = Some(out);
+        inner.len = lines.len() as u64;
+        inner.torn = false;
         inner.acked_in_log = 0;
         Ok(())
     }
@@ -212,13 +221,42 @@ impl Inner {
         }
     }
 
+    /// Write one line, all of it or nothing.
     fn append(&mut self, record: &Record) -> Result<()> {
-        if let Some(file) = &mut self.file {
-            writeln!(file, "{}", serde_json::to_string(record)?)?;
-            file.sync_data()?;
+        let Some(file) = &mut self.file else {
+            return Ok(());
+        };
+        let line = line(record)?;
+        if self.torn {
+            file.set_len(self.len)?;
+            self.torn = false;
         }
+        let written = file.write_all(line.as_bytes());
+        if let Err(e) = written.and_then(|()| file.sync_data()) {
+            // For example a full disk. The next line must not get glued to
+            // the part that was written.
+            self.torn = file.set_len(self.len).is_err();
+            return Err(e.into());
+        }
+        self.len += line.len() as u64;
         Ok(())
     }
+
+    /// Nothing waits: empty the log.
+    fn clear(&mut self) -> Result<()> {
+        if let Some(file) = &mut self.file {
+            file.set_len(0)?;
+            file.sync_data()?;
+        }
+        self.len = 0;
+        self.torn = false;
+        self.acked_in_log = 0;
+        Ok(())
+    }
+}
+
+fn line(record: &Record) -> Result<String> {
+    Ok(serde_json::to_string(record)? + "\n")
 }
 
 fn seq_of(delivery: &Delivery) -> Result<u64> {
@@ -233,20 +271,22 @@ impl Queue for EmbeddedQueue {
     async fn publish(&self, subject: &str, payload: &[u8], dedup_id: Option<&str>) -> Result<()> {
         {
             let mut inner = self.lock();
-            if let Some(id) = dedup_id {
-                if inner.dedup.contains(id) {
-                    return Ok(());
-                }
-                inner.remember(id);
+            if dedup_id.is_some_and(|id| inner.dedup.contains(id)) {
+                return Ok(());
             }
             let seq = inner.next_seq;
-            inner.next_seq += 1;
+            // First the file. When it fails, the sender tries again with the
+            // same id, and that must not count as a repeat.
             inner.append(&Record::Pub {
                 seq,
                 subject: subject.to_string(),
                 payload: B64.encode(payload),
                 dedup: dedup_id.map(str::to_string),
             })?;
+            inner.next_seq += 1;
+            if let Some(id) = dedup_id {
+                inner.remember(id);
+            }
             inner.pending.insert(
                 seq,
                 Message {
@@ -307,12 +347,22 @@ impl Queue for EmbeddedQueue {
     async fn ack(&self, delivery: &Delivery) -> Result<()> {
         let seq = seq_of(delivery)?;
         let mut inner = self.lock();
-        if inner.pending.remove(&seq).is_some() {
-            inner.append(&Record::Ack { seq })?;
-            inner.acked_in_log += 1;
-            if inner.acked_in_log >= COMPACT_AFTER {
-                self.compact(&mut inner)?;
-            }
+        if !inner.pending.contains_key(&seq) {
+            return Ok(());
+        }
+        // The file first: when it fails, the message is delivered again.
+        inner.append(&Record::Ack { seq })?;
+        inner.pending.remove(&seq);
+        inner.acked_in_log += 1;
+        let cleaned = if inner.pending.is_empty() {
+            inner.clear()
+        } else if inner.acked_in_log >= COMPACT_AFTER {
+            self.compact(&mut inner)
+        } else {
+            Ok(())
+        };
+        if let Err(e) = cleaned {
+            tracing::warn!(error = %e, "queue log: cannot remove the finished messages now");
         }
         Ok(())
     }
@@ -343,5 +393,66 @@ impl Queue for EmbeddedQueue {
 
     async fn depth(&self) -> Result<u64> {
         Ok(self.lock().pending.len() as u64)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SOON: Duration = Duration::from_millis(20);
+
+    /// Every write to the log fails, like on a full disk.
+    fn break_the_file(q: &EmbeddedQueue) -> File {
+        let read_only = File::open(q.path.as_ref().unwrap()).unwrap();
+        q.lock().file.replace(read_only).unwrap()
+    }
+
+    async fn texts(q: &EmbeddedQueue) -> Vec<String> {
+        let got = q.pull(100, Duration::ZERO).await.unwrap();
+        got.into_iter()
+            .map(|d| String::from_utf8(d.payload).unwrap())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_failed_write_is_not_taken_for_a_repeat() {
+        let dir = tempfile::tempdir().unwrap();
+        let q = EmbeddedQueue::open(dir.path(), SOON).unwrap();
+        q.publish("s", b"one", Some("1")).await.unwrap();
+        let good = break_the_file(&q);
+        q.publish("s", b"two", Some("2")).await.unwrap_err();
+        assert_eq!(q.depth().await.unwrap(), 1, "the sender got an error");
+
+        // The disk has room again. The failed write left half a line.
+        let mut file = &good;
+        file.write_all(b"{\"t\":\"pub\",\"seq\":2,\"subj").unwrap();
+        {
+            let mut inner = q.lock();
+            assert!(inner.torn, "the part could not be cut off");
+            inner.file = Some(good);
+        }
+        q.publish("s", b"two", Some("2")).await.unwrap();
+        q.publish("s", b"two", Some("2")).await.unwrap();
+        assert_eq!(texts(&q).await, ["one", "two"]);
+        drop(q);
+        let q = EmbeddedQueue::open(dir.path(), SOON).unwrap();
+        assert_eq!(texts(&q).await, ["one", "two"], "both are in the file");
+    }
+
+    #[tokio::test]
+    async fn an_acknowledgement_that_is_not_written_gives_the_message_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let q = EmbeddedQueue::open(dir.path(), SOON).unwrap();
+        q.publish("s", b"one", None).await.unwrap();
+        let got = q.pull(1, Duration::ZERO).await.unwrap().remove(0);
+        let good = break_the_file(&q);
+        q.ack(&got).await.unwrap_err();
+        q.lock().file = Some(good);
+        tokio::time::sleep(SOON * 2).await;
+        let again = q.pull(1, Duration::ZERO).await.unwrap().remove(0);
+        assert_eq!((again.attempt, again.payload.as_slice()), (2, &b"one"[..]));
+        q.ack(&again).await.unwrap();
+        assert_eq!(q.depth().await.unwrap(), 0);
     }
 }
