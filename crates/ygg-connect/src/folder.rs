@@ -616,7 +616,7 @@ impl Folder {
                 Err(NotTaken::Bad(reason)) => {
                     report.failed += 1;
                     let e = Error::invalid(format!("{}: {reason}", name.to_string_lossy()));
-                    self.recorder.failure("file", &e).await;
+                    self.recorder.bad_file(&e).await;
                     Target::Failed(reason)
                 }
             },

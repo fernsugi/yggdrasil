@@ -28,6 +28,7 @@
 
 pub mod config;
 pub mod email;
+mod failing;
 pub mod fetch;
 pub mod folder;
 pub mod ingest;
@@ -43,6 +44,7 @@ pub mod standard;
 pub mod webhook;
 
 pub use config::{Connect, ConnectConfig, Running, start};
+pub use failing::Failing;
 pub use folder::{DropFolder, Folder, FolderReport};
 pub use ingest::{Ingest, People, Submitted};
 pub use limits::Limits;

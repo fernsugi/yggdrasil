@@ -215,6 +215,9 @@ names its receiver: a team, a person or `admin`.
 | `pipeline_stuck` | events fail again and again |
 | `worker_failing` | a background worker fails for 5 minutes or more, for example because a server is away |
 | `worker_works_again` | the end of `worker_failing` |
+| `source_failing` | a connector, MCP source or drop folder has failed for an hour, a connector is refused, or a webhook has only refused calls for an hour: maybe a token or a secret changed |
+| `source_works_again` | the end of `source_failing` |
+| `file_failed` | a drop folder cannot use a file. It is in `failed/`. One notice an hour stands for all files |
 | `missing_content` | the main branch has cards without a text in the store |
 | `change_dropped` | a change that a person asked for does not fit the main branch any more; ask for it again |
 | `quarantine_refused` | the pull request of a quarantine was closed, so the card is shown again |

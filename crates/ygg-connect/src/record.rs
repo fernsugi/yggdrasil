@@ -12,6 +12,9 @@ use serde_json::json;
 use ygg_core::{Error, Result};
 use ygg_engine::{CONNECTOR_STATE, Engine};
 
+use crate::failing::{Failing, News, tell_admins};
+use crate::folder::FOLDER;
+use crate::mcp::MCP;
 use crate::runner::RunState;
 use crate::sandbox::{cut, one_line};
 
@@ -31,6 +34,10 @@ pub(crate) const SIGNATURE: &str = "signature";
 
 /// Items of an MCP source that were left out.
 const ITEMS: &str = "items";
+
+/// A file of a drop folder.
+const FILE: &str = "file";
+const FILE_NOTICE: &str = "file notice";
 
 /// The state of a webhook source, a drop folder or an MCP source.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -53,6 +60,9 @@ pub struct SourceState {
     /// `items`, `events` or `signature`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_error_in: Option<String>,
+    /// Since when nothing works, and whether the admins heard of it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failing: Option<Failing>,
     /// Events submitted so far.
     pub events: u64,
     /// Items with missing or bad fields so far. Only an MCP source skips
@@ -61,10 +71,17 @@ pub struct SourceState {
 }
 
 impl SourceState {
-    fn good(&mut self) {
+    fn good(&mut self) -> News {
         self.state = RunState::Ok;
         self.last_error = None;
         self.last_error_in = None;
+        News::works(&mut self.failing)
+    }
+
+    fn bad(&mut self, what: &str, text: &str) {
+        self.state = RunState::Error;
+        self.last_error = Some(text.into());
+        self.last_error_in = Some(what.into());
     }
 }
 
@@ -100,10 +117,10 @@ impl Recorder {
 
     /// Write a first row, so that the source is visible before its first event.
     pub(crate) async fn announce(&self) -> Result<()> {
-        self.try_change(|_| {}).await
+        self.try_change(|_| News::Nothing).await.map(|_| ())
     }
 
-    async fn try_change(&self, change: impl FnOnce(&mut SourceState)) -> Result<()> {
+    async fn try_change(&self, change: impl FnOnce(&mut SourceState) -> News) -> Result<News> {
         let _held = self.changing.lock().await;
         let store = &self.engine.store;
         let mut state: SourceState = store
@@ -111,15 +128,32 @@ impl Recorder {
             .await?
             .and_then(|v| serde_json::from_value(v).ok())
             .unwrap_or_default();
-        change(&mut state);
+        let news = change(&mut state);
         state.kind = self.kind.into();
         let row = serde_json::to_value(state)?;
-        store.kv_put(CONNECTOR_STATE, &self.key(), row).await
+        store.kv_put(CONNECTOR_STATE, &self.key(), row).await?;
+        Ok(news)
     }
 
-    async fn change(&self, change: impl FnOnce(&mut SourceState)) {
-        if let Err(e) = self.try_change(change).await {
-            tracing::warn!(source = %self.source, error = %e, "cannot save the source state");
+    async fn change(&self, change: impl FnOnce(&mut SourceState) -> News) {
+        match self.try_change(change).await {
+            Ok(news) => {
+                let source = &self.source;
+                news.tell(&self.engine, self.what(), source, self.kind)
+                    .await;
+            }
+            Err(e) => {
+                tracing::warn!(source = %self.source, error = %e, "cannot save the source state");
+            }
+        }
+    }
+
+    /// The kind of source, for people.
+    fn what(&self) -> &'static str {
+        match self.kind {
+            FOLDER => "The drop folder",
+            MCP => "The MCP source",
+            _ => "The webhook",
         }
     }
 
@@ -127,9 +161,9 @@ impl Recorder {
     pub(crate) async fn success(&self, events: usize) {
         let now = self.engine.now();
         self.change(|s| {
-            s.good();
             s.last_success = Some(now);
             s.events += events as u64;
+            s.good()
         })
         .await;
     }
@@ -137,7 +171,11 @@ impl Recorder {
     /// Events came in, but the run did not get to its end.
     pub(crate) async fn count(&self, events: usize) {
         if events > 0 {
-            self.change(|s| s.events += events as u64).await;
+            self.change(|s| {
+                s.events += events as u64;
+                News::Nothing
+            })
+            .await;
         }
     }
 
@@ -151,6 +189,7 @@ impl Recorder {
             s.skipped += items as u64;
             s.last_error = Some(text);
             s.last_error_in = Some(ITEMS.into());
+            News::Nothing
         })
         .await;
     }
@@ -158,10 +197,10 @@ impl Recorder {
     /// The folder works. This ends an earlier [`Recorder::broken`].
     pub(crate) async fn works(&self) {
         if self.maybe_broken.swap(false, Ordering::Relaxed) {
-            self.change(|s| {
-                if s.last_error_in.as_deref() == Some(self.kind) {
-                    s.good();
-                }
+            self.change(|s| match s.last_error_in.as_deref() {
+                Some(what) if what == self.kind => s.good(),
+                // A bad file stays on record.
+                _ => News::works(&mut s.failing),
             })
             .await;
         }
@@ -174,7 +213,12 @@ impl Recorder {
         if self.due(self.kind, &text) {
             self.note(self.kind, &text, e).await;
         }
-        self.failed(self.kind, text).await;
+        let now = self.engine.now();
+        self.change(|s| {
+            s.bad(self.kind, &text);
+            News::failed(&mut s.failing, now, &text)
+        })
+        .await;
     }
 
     /// A call was refused or the store did not work. The source stays `ok`.
@@ -185,31 +229,36 @@ impl Recorder {
             return;
         }
         self.note(what, &text, e).await;
+        let now = self.engine.now();
         self.change(|s| {
             // A stranger must not hide an error of the source itself.
             let other = s.last_error_in.as_deref().is_some_and(|w| w != SIGNATURE);
             if what != SIGNATURE || !other {
-                s.last_error = Some(text);
+                s.last_error = Some(text.clone());
                 s.last_error_in = Some(what.into());
             }
+            // Only refused calls for an hour: maybe the secret changed.
+            News::failed(&mut s.failing, now, &text)
         })
         .await;
     }
 
-    /// A file was bad. This goes on record in every case.
-    pub(crate) async fn failure(&self, what: &'static str, e: &Error) {
+    /// A file was bad. This goes on record in every case. The admins hear of
+    /// it, because nobody else misses what the file says.
+    pub(crate) async fn bad_file(&self, e: &Error) {
         let text = cut(&e.to_string(), MAX_ERROR_BYTES);
-        self.note(what, &text, e).await;
-        self.failed(what, text).await;
-    }
-
-    async fn failed(&self, what: &'static str, text: String) {
+        self.note(FILE, &text, e).await;
         self.change(|s| {
-            s.state = RunState::Error;
-            s.last_error = Some(text);
-            s.last_error_in = Some(what.into());
+            s.bad(FILE, &text);
+            News::Nothing
         })
         .await;
+        // One for many bad files.
+        if self.due(FILE_NOTICE, "") {
+            let title = format!("{} {} cannot use a file: {text}", self.what(), self.source);
+            let detail = json!({ "source": self.source, "error": text });
+            tell_admins(&self.engine, "file_failed", title, detail).await;
+        }
     }
 
     fn due(&self, what: &'static str, text: &str) -> bool {

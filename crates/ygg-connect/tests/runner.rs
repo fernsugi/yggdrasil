@@ -7,7 +7,7 @@ mod common;
 use common::MapSecrets;
 use common::flaky::Faults;
 use common::guest::{GBatch, GEvent, GReply, Guest, component};
-use common::world::{Slots, engine, take};
+use common::world::{Notices, Slots, engine, take};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -35,6 +35,7 @@ struct World {
     queue: Arc<EmbeddedQueue>,
     clock: Arc<ManualClock>,
     faults: Faults,
+    notices: Arc<Notices>,
     key: KeyPair,
     dir: tempfile::TempDir,
 }
@@ -55,6 +56,7 @@ impl World {
             queue,
             clock,
             faults,
+            notices,
         } = engine(dir.path());
         let key = generate_key().unwrap();
         std::fs::create_dir(dir.path().join("packages")).unwrap();
@@ -64,6 +66,7 @@ impl World {
             queue,
             clock,
             faults,
+            notices,
             key,
             dir,
         };
@@ -541,6 +544,16 @@ async fn packages_that_fail_the_checks_are_refused() {
     // A refusal is reported and audited once, not on every pass.
     assert!(r.cycle().await.is_empty());
     assert_eq!(w.audits("connector.refused").await.len(), 4);
+    // The admins hear of each one, also only once: a new process knows it.
+    let mut notices = w.notices.take();
+    notices.sort();
+    assert_eq!(notices.len(), 4);
+    assert!(
+        notices[0].starts_with("source_failing: The connector harness does not run: "),
+        "{notices:?}"
+    );
+    assert!(w.runner().cycle().await.iter().all(|r| r.error.is_some()));
+    assert!(w.notices.take().is_empty());
 }
 
 #[tokio::test]
@@ -561,11 +574,16 @@ async fn a_package_file_that_arrives_later_is_loaded() {
     assert!(error_of(&r.cycle().await, "acme-chat").contains("pinned sha256"));
     assert_eq!(state(&r, "acme-chat").await.state, RunState::Refused);
     assert_eq!(w.queue.depth().await.unwrap(), 0);
+    assert_eq!(w.notices.take().len(), 1);
 
     std::fs::write(file.with_file_name("right.wasm"), &bytes).unwrap();
     assert_eq!(r.cycle().await[0].events, 1);
     let s = state(&r, "acme-chat").await;
     assert_eq!((s.state, s.last_error), (RunState::Ok, None));
+    assert_eq!(
+        w.notices.take(),
+        ["source_works_again: The connector acme-chat works again"]
+    );
 }
 
 // ------------------------------------------------------- stop and failures
@@ -678,6 +696,29 @@ async fn a_failing_connector_backs_off_and_does_not_stop_the_others() {
     assert!(!r.cycle().await.iter().any(|x| x.connector == "broken"));
     w.pass(1);
     assert!(r.cycle().await.iter().any(|x| x.connector == "broken"));
+
+    // After an hour the admins hear of it, once. A new process knows that.
+    assert!(w.notices.take().is_empty());
+    w.pass(3600);
+    r.cycle().await;
+    let mut notices = w.notices.take();
+    notices.sort();
+    assert_eq!(notices.len(), 2, "{notices:?}");
+    let want = "source_failing: The connector broken has failed for 61 minutes: ";
+    assert!(notices[0].starts_with(want), "{notices:?}");
+    assert!(notices[0].contains("the service said no"), "{notices:?}");
+    w.pass(3600);
+    assert!(!w.runner().cycle().await.is_empty());
+    assert!(w.notices.take().is_empty());
+
+    // It works again, with the next version.
+    let fixed = w.packages().add("broken", &two_steps(false));
+    w.merge_allowlist(&[fixed]).await;
+    r.cycle().await;
+    assert_eq!(
+        w.notices.take(),
+        ["source_works_again: The connector broken works again"]
+    );
 }
 
 /// A fault of the server itself while it works for a connector.
@@ -1153,6 +1194,7 @@ async fn webhook_calls_reach_the_guest_and_their_events_the_queue() {
     );
     assert_eq!(s.failures, 0, "a caller cannot slow the polls down");
     assert_eq!(w.audits("error.connector").await.len(), 1, "one a minute");
+    assert!(s.webhook_failing.is_some_and(|f| !f.told));
 
     // During the emergency stop the service must send it again later.
     w.stop(true).await;

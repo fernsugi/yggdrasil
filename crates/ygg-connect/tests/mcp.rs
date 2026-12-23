@@ -12,7 +12,7 @@ use axum::extract::{Request, State};
 use axum::http::{Response, header};
 use axum::middleware::{Next, from_fn_with_state};
 use common::flaky::Faults;
-use common::world::{Slots, engine, engine_with, take};
+use common::world::{Notices, Slots, engine, engine_with, take};
 use common::{all_logs, record_logs};
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ErrorData,
@@ -249,6 +249,7 @@ struct World {
     queue: Arc<EmbeddedQueue>,
     clock: Arc<ManualClock>,
     faults: Faults,
+    notices: Arc<Notices>,
     dir: tempfile::TempDir,
 }
 
@@ -261,6 +262,7 @@ impl World {
             queue,
             clock,
             faults,
+            notices,
         } = engine(dir.path());
         Self {
             engine,
@@ -268,6 +270,7 @@ impl World {
             queue,
             clock,
             faults,
+            notices,
             dir,
         }
     }
@@ -512,6 +515,11 @@ async fn a_result_that_cannot_be_used_is_an_error() {
         "{e}"
     );
     wiki.instead(|_| None);
+    // Each run failed for hours. The admins heard of it once.
+    let notices = w.notices.take();
+    assert_eq!(notices.len(), 1);
+    let want = "source_failing: The MCP source acme-wiki has failed for 60 minutes: ";
+    assert!(notices[0].starts_with(want), "{notices:?}");
 
     // Nothing at the pointer can be an empty page, or a wrong pointer. The
     // operator sees it.
@@ -519,6 +527,10 @@ async fn a_result_that_cannot_be_used_is_an_error() {
     w.wait(3600);
     let report = good(&c).await;
     assert_eq!((report.pages, report.events), (1, 0));
+    assert_eq!(
+        w.notices.take(),
+        ["source_works_again: The MCP source acme-wiki works again"]
+    );
     let state = w.state().await;
     assert_eq!(state["state"], "ok");
     assert!(

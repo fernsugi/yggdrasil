@@ -3,12 +3,12 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use ygg_core::event::Event;
-use ygg_core::ports::{LogNotifier, ManualClock, Queue, Store, Writer};
+use ygg_core::ports::{LogNotifier, ManualClock, Notice, Notifier, Queue, Store, Writer};
 use ygg_engine::{Engine, Models, Reviewer};
 use ygg_forge::LocalForge;
 use ygg_models::{BaselineDecider, BaselineWriter, HashEmbedder};
@@ -25,6 +25,28 @@ pub struct Slots {
     pub queue: Arc<EmbeddedQueue>,
     pub clock: Arc<ManualClock>,
     pub faults: Faults,
+    pub notices: Arc<Notices>,
+}
+
+/// Keeps the notices.
+#[derive(Default)]
+pub struct Notices(Mutex<Vec<Notice>>);
+
+#[async_trait::async_trait]
+impl Notifier for Notices {
+    async fn notify(&self, notice: Notice) {
+        self.0.lock().unwrap().push(notice);
+    }
+}
+
+impl Notices {
+    /// The new notices for the admins, as `kind: title`.
+    pub fn take(&self) -> Vec<String> {
+        let notices = std::mem::take(&mut *self.0.lock().unwrap());
+        assert!(notices.iter().all(|n| n.to == "admin"));
+        let text = |n: &Notice| format!("{}: {}", n.kind, n.title);
+        notices.iter().map(text).collect()
+    }
 }
 
 /// Make an engine.
@@ -41,17 +63,20 @@ pub fn engine(dir: &Path) -> Slots {
         inner: queue.clone(),
         faults: faults.clone(),
     };
+    let notices = Arc::new(Notices::default());
     Slots {
-        engine: engine_with(
+        engine: engine_from(
             dir,
             Arc::new(flaky_store),
             Arc::new(flaky_queue),
             clock.clone(),
+            notices.clone(),
         ),
         store,
         queue,
         clock,
         faults,
+        notices,
     }
 }
 
@@ -67,6 +92,16 @@ pub fn engine_with(
     store: Arc<dyn Store>,
     queue: Arc<dyn Queue>,
     clock: Arc<ManualClock>,
+) -> Arc<Engine> {
+    engine_from(dir, store, queue, clock, Arc::new(LogNotifier))
+}
+
+fn engine_from(
+    dir: &Path,
+    store: Arc<dyn Store>,
+    queue: Arc<dyn Queue>,
+    clock: Arc<ManualClock>,
+    notifier: Arc<dyn Notifier>,
 ) -> Arc<Engine> {
     let reviewers: BTreeMap<String, Reviewer> = ["main", "judge", "judge-2"]
         .into_iter()
@@ -93,7 +128,7 @@ pub fn engine_with(
         queue,
         Arc::new(LocalForge::open(dir.join("forge")).unwrap()),
         models,
-        Arc::new(LogNotifier),
+        notifier,
         clock,
     ))
 }

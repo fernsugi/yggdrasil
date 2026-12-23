@@ -316,6 +316,9 @@ number of events. For an MCP server it also counts the skipped items, and
 | `error` | The last run failed. It is tried again. |
 | `refused` | The package did not pass the checks. `last_error` says why. |
 
+Nobody has to look all day. The admins get a notice when a source has failed for
+an hour, when a connector is refused, and when it works again.
+
 ### Before you publish
 
 - The same item has the same id in every call, also after an edit that does

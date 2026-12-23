@@ -8,8 +8,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use chrono::TimeDelta;
 use common::flaky::Faults;
-use common::world::{Slots, engine, take};
+use common::world::{Notices, Slots, engine, take};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 use ygg_connect::receiver::signature;
@@ -31,6 +32,7 @@ struct World {
     queue: Arc<EmbeddedQueue>,
     clock: Arc<ManualClock>,
     faults: Faults,
+    notices: Arc<Notices>,
     dir: tempfile::TempDir,
 }
 
@@ -48,6 +50,7 @@ impl World {
             queue,
             clock,
             faults,
+            notices,
         } = engine(dir.path());
         engine.init_repo("Acme", default_seed()).await.unwrap();
         std::fs::create_dir(dir.path().join("drop")).unwrap();
@@ -57,6 +60,7 @@ impl World {
             queue,
             clock,
             faults,
+            notices,
             dir,
         }
     }
@@ -650,6 +654,17 @@ async fn bad_files_go_to_failed_with_the_reason() {
             .iter()
             .any(|e| e.action == "error.connector")
     );
+    // One notice for all of them. An hour later there can be another one.
+    let notices = w.notices.take();
+    assert_eq!(notices.len(), 1);
+    let want = "file_failed: The drop folder notes cannot use a file: ";
+    assert!(notices[0].starts_with(want), "{notices:?}");
+    for (seconds, more) in [(3599, 0), (1, 1)] {
+        w.clock.advance(TimeDelta::seconds(seconds));
+        w.put("empty.txt", "");
+        assert_eq!(pass(&c).await.failed, 1);
+        assert_eq!(w.notices.take().len(), more);
+    }
 }
 
 #[tokio::test]
@@ -699,19 +714,19 @@ async fn old_files_are_deleted() {
         vec!["bad.pdf".to_string(), "bad.pdf.error.txt".into()],
     );
     let at = |time| w.clock.advance(time - w.clock.now());
-    at(real_now + chrono::TimeDelta::days(6));
+    at(real_now + TimeDelta::days(6));
     pass(&c).await;
     assert_eq!(left(), all);
     // Not during the emergency stop.
     w.stop(true).await;
-    at(real_now + chrono::TimeDelta::days(8));
+    at(real_now + TimeDelta::days(8));
     pass(&c).await;
     assert_eq!(left(), all);
     w.stop(false).await;
     // The next look comes one hour later.
     pass(&c).await;
     assert_eq!(left(), all);
-    at(real_now + chrono::TimeDelta::days(8) + chrono::TimeDelta::hours(1));
+    at(real_now + TimeDelta::days(8) + TimeDelta::hours(1));
     let report = pass(&c).await;
     assert_eq!(report.error, None);
     assert_eq!(left(), (vec![".gitkeep".into(), "mine".into()], vec![]));
@@ -720,7 +735,7 @@ async fn old_files_are_deleted() {
     let c = w.folder(json!({ "keep_days": 0 }));
     w.put("other.txt", "Other text.");
     pass(&c).await;
-    at(real_now + chrono::TimeDelta::days(9000));
+    at(real_now + TimeDelta::days(9000));
     pass(&c).await;
     assert!(left().0.contains(&"other.txt".to_string()));
     let forever = json!({ "folders": [{ "source": "a", "path": "drop", "keep_days": 40000 }] });
@@ -814,12 +829,26 @@ async fn a_missing_folder_is_an_error_until_it_is_there() {
             .contains("cannot read the drop folder")
     );
     assert_eq!(w.state("folder/notes").await["state"], "error");
+    w.clock.advance(TimeDelta::minutes(59));
+    pass(&c).await;
+    assert!(w.notices.take().is_empty());
+    w.clock.advance(TimeDelta::minutes(1));
+    pass(&c).await;
+    pass(&c).await;
+    let notices = w.notices.take();
+    assert_eq!(notices.len(), 1);
+    let want = "source_failing: The drop folder notes has failed for 60 minutes: ";
+    assert!(notices[0].starts_with(want), "{notices:?}");
     std::fs::create_dir(w.dir.path().join("later")).unwrap();
     std::fs::write(w.dir.path().join("later/a.txt"), "Text.").unwrap();
     assert_eq!(pass(&c).await.files, 1);
     let state = w.state("folder/notes").await;
     assert_eq!(state["state"], "ok");
     assert!(state.get("last_error").is_none());
+    assert_eq!(
+        w.notices.take(),
+        ["source_works_again: The drop folder notes works again"]
+    );
 }
 
 // ------------------------------------------------- outages of store and queue
@@ -1088,6 +1117,41 @@ async fn strangers_cannot_hide_the_errors_of_a_source() {
     assert!(error.contains("not JSON"), "{error}");
 }
 
+#[tokio::test]
+async fn a_webhook_that_only_refuses_calls_is_told_to_the_admins() {
+    let w = World::new().await;
+    let c = w.connect(tickets(json!({})));
+    let api = Api::new(c.router()).await;
+    let bad = async || assert_eq!(api.send("acme-tickets", &[], "x").await.0, 401);
+    let good = async |id: &str| {
+        let body = event(id).to_string();
+        let answer = api.signed("acme-tickets", "A", w.now(), &body).await;
+        assert_eq!(answer.0, 202, "{answer:?}");
+    };
+    // Calls that work between bad ones: somebody else has a wrong secret.
+    bad().await;
+    w.clock.advance(TimeDelta::minutes(40));
+    good("a").await;
+    w.clock.advance(TimeDelta::minutes(40));
+    bad().await;
+    assert!(w.notices.take().is_empty());
+    // Only bad ones for an hour: maybe ours is the wrong one.
+    w.clock.advance(TimeDelta::minutes(61));
+    bad().await;
+    let notices = w.notices.take();
+    assert_eq!(notices.len(), 1);
+    let want = "source_failing: The webhook acme-tickets has failed for 61 minutes: ";
+    assert!(notices[0].starts_with(want), "{notices:?}");
+    w.clock.advance(TimeDelta::hours(5));
+    bad().await;
+    assert!(w.notices.take().is_empty());
+    good("b").await;
+    assert_eq!(
+        w.notices.take(),
+        ["source_works_again: The webhook acme-tickets works again"]
+    );
+}
+
 // ----------------------------------------------------------------- recordings
 
 type Heard = futures::future::BoxFuture<'static, ygg_core::Result<Transcript>>;
@@ -1258,7 +1322,7 @@ async fn a_long_recording_keeps_the_folder() {
         Box::pin(async move {
             for _ in 0..20 {
                 tokio::time::sleep(Duration::from_secs(40)).await;
-                clock.advance(chrono::TimeDelta::seconds(40));
+                clock.advance(TimeDelta::seconds(40));
                 let minute = Duration::from_secs(60);
                 let other = store.try_lease("folder/notes", "another process", minute);
                 assert!(!other.await.unwrap(), "the lease is gone");

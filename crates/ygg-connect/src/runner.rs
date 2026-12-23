@@ -30,6 +30,7 @@ use ygg_core::policy::ConnectorEntry;
 use ygg_core::{Error, Result};
 use ygg_engine::{CONNECTOR_STATE, Engine};
 
+use crate::failing::{Failing, News};
 use crate::ingest::{Ingest, Submitted};
 use crate::limits::secs;
 use crate::package::{self, Verified};
@@ -40,6 +41,10 @@ pub const CURSOR: &str = "connector.cursor";
 
 /// The `type` of the state rows that this runner writes.
 const WASM: &str = "wasm";
+
+/// What the admins read in front of the name.
+const CONNECTOR: &str = "The connector";
+const ITS_WEBHOOK: &str = "The webhook of the connector";
 
 /// Largest accepted package file, in bytes.
 const MAX_PACKAGE_BYTES: u64 = 256 * 1024 * 1024;
@@ -162,6 +167,13 @@ pub struct ConnectorState {
     /// The error of the last failed webhook call since then.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_webhook_error: Option<String>,
+    /// Since when it does not run or no poll works, and whether the admins
+    /// heard of it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failing: Option<Failing>,
+    /// The same for webhook calls.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub webhook_failing: Option<Failing>,
     /// Differences between the manifest and the grant.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
@@ -384,7 +396,10 @@ impl Runner {
                 if polling.contains(&name) {
                     tracing::warn!(connector = %name, "the shutdown stopped a running poll");
                     let slot = self.slot(&name);
-                    let saved = self.change_state(&slot, &name, |s| s.last_run = None);
+                    let saved = self.change_state(&slot, &name, |s| {
+                        s.last_run = None;
+                        News::Nothing
+                    });
                     if let Err(e) = saved.await {
                         tracing::warn!(connector = %name, error = %e, "cannot save the connector state");
                     }
@@ -475,14 +490,20 @@ impl Runner {
         &self,
         slot: &Slot,
         name: &str,
-        change: impl FnOnce(&mut ConnectorState),
-    ) -> Result<()> {
+        change: impl FnOnce(&mut ConnectorState) -> News,
+    ) -> Result<News> {
         let _held = slot.state.lock().await;
         let mut state = self.state(name).await?.unwrap_or_default();
-        change(&mut state);
+        let news = change(&mut state);
         state.kind = WASM.into();
         let row = serde_json::to_value(state)?;
-        self.engine.store.kv_put(CONNECTOR_STATE, name, row).await
+        self.engine.store.kv_put(CONNECTOR_STATE, name, row).await?;
+        Ok(news)
+    }
+
+    /// Tell the admins news about a connector or its webhook.
+    async fn tell(&self, news: News, what: &str, name: &str) {
+        news.tell(&self.engine, what, name, WASM).await;
     }
 
     // -------------------------------------------------------------- loading
@@ -590,14 +611,15 @@ impl Runner {
             tracing::warn!(connector = %entry.name, "{warning}");
         }
         tracing::info!(connector = %entry.name, version = %entry.version, "connector loaded");
-        self.change_state(slot, &entry.name, |s| {
+        let change = |s: &mut ConnectorState| {
+            let refused = s.state == RunState::Refused;
             if s.entry != print {
                 // A new entry gets a fresh start: it runs at once.
                 s.failures = 0;
                 s.last_run = None;
                 s.last_error = None;
                 s.state = RunState::Ok;
-            } else if s.state == RunState::Refused {
+            } else if refused {
                 s.last_error = None;
                 s.state = RunState::Ok;
             }
@@ -605,8 +627,14 @@ impl Runner {
             s.sha256 = ready.verified.sha256.clone();
             s.warnings = ready.verified.warnings.clone();
             s.entry = print.to_string();
-        })
-        .await?;
+            if refused {
+                News::works(&mut s.failing)
+            } else {
+                News::Nothing
+            }
+        };
+        let news = self.change_state(slot, &entry.name, change).await?;
+        self.tell(news, CONNECTOR, &entry.name).await;
         self.engine
             .audit(
                 "system",
@@ -640,18 +668,27 @@ impl Runner {
         reason: &str,
     ) -> Result<()> {
         tracing::error!(connector = %entry.name, reason, "connector refused");
-        self.change_state(slot, &entry.name, |s| {
+        let now = self.engine.now();
+        let change = |s: &mut ConnectorState| {
+            let reason = Some(short(reason));
+            // Another process, or this one before its last start.
+            let known = s.state == RunState::Refused && s.entry == print && s.last_error == reason;
             s.version = entry.version.clone();
             s.sha256 = entry.sha256.to_ascii_lowercase();
             s.state = RunState::Refused;
-            s.last_error = Some(short(reason));
+            s.last_error = reason;
             s.warnings = Vec::new();
             s.entry = print.to_string();
             // When the refusal ends, the connector runs at once.
             s.failures = 0;
             s.last_run = None;
-        })
-        .await?;
+            match &s.last_error {
+                Some(reason) if !known => News::refused(&mut s.failing, now, reason),
+                _ => News::Nothing,
+            }
+        };
+        let news = self.change_state(slot, &entry.name, change).await?;
+        self.tell(news, CONNECTOR, &entry.name).await;
         self.engine
             .audit(
                 "system",
@@ -758,34 +795,42 @@ impl Runner {
     ) -> Result<()> {
         let name = &entry.name;
         let started = self.engine.now();
-        self.change_state(slot, name, |s| s.last_run = Some(started))
-            .await?;
+        let start = |s: &mut ConnectorState| {
+            s.last_run = Some(started);
+            News::Nothing
+        };
+        self.change_state(slot, name, start).await?;
         let mut last_error = None;
         let batches = self.batches(entry, ready, cancel, report, &mut last_error);
         let result = no_panic(batches).await.and_then(|r| r);
         let now = self.engine.now();
         let error = result.as_ref().err().map(|e| short(&e.to_string()));
-        self.change_state(slot, name, |s| {
+        let change = |s: &mut ConnectorState| {
             s.events += report.events as u64;
             s.refused_events += report.refused_events as u64;
-            match &result {
-                Ok(Ended::Done) => {
+            match (&result, &error) {
+                (Ok(Ended::Done), _) => {
                     s.state = RunState::Ok;
                     s.failures = 0;
                     s.last_success = Some(now);
                     s.last_error = last_error.take();
+                    return News::works(&mut s.failing);
                 }
                 // Not a failure. The next pass goes on at once.
-                Ok(Ended::Interrupted) => s.last_run = None,
-                Ok(Ended::TakenOver) => {}
-                Err(_) => {
+                (Ok(Ended::Interrupted), _) => s.last_run = None,
+                (Ok(Ended::TakenOver), _) => {}
+                (Err(_), error) => {
                     s.state = RunState::Error;
                     s.failures = s.failures.saturating_add(1);
                     s.last_error = error.clone();
+                    let text = error.as_deref().unwrap_or_default();
+                    return News::failed(&mut s.failing, now, text);
                 }
             }
-        })
-        .await?;
+            News::Nothing
+        };
+        let news = self.change_state(slot, name, change).await?;
+        self.tell(news, CONNECTOR, name).await;
         if let Err(e) = result {
             self.note_error(name, "poll", &e).await;
             report.error = Some(e.to_string());
@@ -962,16 +1007,18 @@ impl Runner {
                     .note_refused_events(name, &submitted, &reply.secrets)
                     .await;
                 let now = self.engine.now();
-                let changed = self
-                    .change_state(&slot, name, |s| {
-                        s.events += submitted.accepted as u64;
-                        s.refused_events += submitted.refused.len() as u64;
-                        s.last_webhook = Some(now);
-                        s.last_webhook_error = bad;
-                    })
-                    .await;
-                if let Err(e) = changed {
-                    tracing::warn!(connector = %name, error = %e, "cannot save the connector state");
+                let change = |s: &mut ConnectorState| {
+                    s.events += submitted.accepted as u64;
+                    s.refused_events += submitted.refused.len() as u64;
+                    s.last_webhook = Some(now);
+                    s.last_webhook_error = bad;
+                    News::works(&mut s.webhook_failing)
+                };
+                match self.change_state(&slot, name, change).await {
+                    Ok(news) => self.tell(news, ITS_WEBHOOK, name).await,
+                    Err(e) => {
+                        tracing::warn!(connector = %name, error = %e, "cannot save the connector state");
+                    }
                 }
                 Ok(reply)
             }
@@ -1003,9 +1050,14 @@ impl Runner {
         if record {
             self.note_error(name, what, e).await;
             let text = short(&e.to_string());
-            let _ = self
-                .change_state(slot, name, |s| s.last_webhook_error = Some(text))
-                .await;
+            let now = self.engine.now();
+            let change = |s: &mut ConnectorState| {
+                s.last_webhook_error = Some(text.clone());
+                News::failed(&mut s.webhook_failing, now, &text)
+            };
+            if let Ok(news) = self.change_state(slot, name, change).await {
+                self.tell(news, ITS_WEBHOOK, name).await;
+            }
         }
     }
 }

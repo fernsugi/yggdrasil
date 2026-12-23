@@ -36,6 +36,9 @@ is missing.
   few minutes. Example connectors in Rust and Python. `yggd serve` runs them from the section
   `connect` of its config. The allowlist knows your publishers and refuses names
   that only look like a known connector.
+- **Notices** in the log or to a webhook of yours: items that wait for an owner,
+  escalations, and trouble, for example a source whose token does not work any
+  more.
 - **`yggd`:** one program with `dev`, `init`, `serve`, `stdio`, `job`, `check`,
   `ask`, `connector` and `token-hash`.
 - **ML tools:** a decision server, an evaluation for the filters and checks, and a
