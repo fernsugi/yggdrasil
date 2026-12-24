@@ -2,8 +2,8 @@
 
 mod common;
 
-use common::state::{assert_whole, card_of, merge_by_hand};
-use common::{CANARY, TIMEOUT, World, node};
+use common::state::{assert_whole, merge_by_hand};
+use common::{CANARY, TIMEOUT, World, card_of, node};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;

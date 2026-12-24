@@ -2,7 +2,7 @@
 //! relations of the cards fit together in both directions, the store and the
 //! main branch say the same, and readers see the cards that count.
 
-use super::{World, carded};
+use super::World;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use ygg_core::CardId;
@@ -242,6 +242,8 @@ async fn sources(w: &World, main: &Main, bad: &mut Vec<String>) {
         .flat_map(|e| e.detail["cards"].as_array().unwrap())
         .map(|c| c.as_str().unwrap())
         .collect();
+    let holds = w.store.list_holds().await.unwrap();
+    let held: Vec<&CardId> = holds.iter().flat_map(|h| &h.cards).map(|c| &c.id).collect();
     let submitted = w.audited("ingest.submit").await;
     for key in submitted
         .into_iter()
@@ -258,7 +260,7 @@ async fn sources(w: &World, main: &Main, bad: &mut Vec<String>) {
         let hints = doc.event.as_ref().and_then(|e| e.hints.as_ref());
         let confirms = hints.is_some_and(|h| h.action == HintAction::Confirm);
         for c in cards {
-            let known = main.cards.iter().any(|(_, p)| &p.id == c);
+            let known = main.cards.iter().any(|(_, p)| &p.id == c) || held.contains(&c);
             match w.store.get_card(c).await.unwrap() {
                 None if !known && !taken_out.contains(&c.as_str()) => {
                     bad.push(format!("source: {key} names {c}, which is unknown"));
@@ -391,16 +393,9 @@ pub async fn all_cards(w: &World) -> Vec<CardRecord> {
     out
 }
 
-pub async fn card(w: &World, id: &CardId) -> CardRecord {
+pub async fn on_main(w: &World, id: &CardId) -> CardRecord {
     let card = w.store.get_card(id).await.unwrap();
     card.unwrap_or_else(|| panic!("{id} is not merged"))
-}
-
-/// The only card of an event.
-pub async fn card_of(w: &World, key: &str) -> CardRecord {
-    let (cards, _) = carded(w, key).await;
-    assert_eq!(cards.len(), 1, "{key} gave {cards:?}");
-    card(w, &cards[0]).await
 }
 
 // ---- changing cards

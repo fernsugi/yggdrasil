@@ -74,6 +74,7 @@ pub fn known_facts() -> Facts {
         "nodes_added",
         "nodes_changed",
         "nodes_removed",
+        "branches",
         "author_cards_7d",
     ] {
         f.insert(name.into(), Value::Num(0.0));

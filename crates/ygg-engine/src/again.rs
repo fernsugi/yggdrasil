@@ -6,13 +6,16 @@
 //! process stops half way.
 
 use crate::engine::{Engine, ns};
+use crate::off_record::{cards_of, mark_of};
+use crate::review::forget_reasons;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeSet;
 use ygg_core::Result;
+use ygg_core::card::CardContent;
 use ygg_core::event::Event;
 use ygg_core::ids::CardId;
-use ygg_core::ports::{PrRecord, SourceDoc, SourceOutcome};
+use ygg_core::ports::{Hold, PrKind, PrRecord, SourceDoc, SourceOutcome};
 
 /// The note that an event must go through the pipeline once more. It counts
 /// as long as the source document names the same pull request or hold.
@@ -77,25 +80,69 @@ impl Engine {
             noted.insert(key.clone());
         }
         if !noted.is_empty() {
-            record.sources.retain(|key| !noted.contains(key));
-            self.store.put_pr(record).await?;
+            self.keep_events(record, |key| !noted.contains(key)).await?;
         }
         Ok(noted.len())
     }
 
-    /// A pull request deleted cards of another event. This event supported them
-    /// too: note that it must be processed again, so that it gives its own.
-    pub(crate) async fn again_after(&self, mut doc: SourceDoc, merged: &str) -> Result<()> {
+    /// The other events leave a pull request. Nothing leads from them to its
+    /// record any more, so it does not keep who sent them, and what the
+    /// reviewers said. A vote that still waits can quote them too.
+    pub(crate) async fn keep_events(
+        &self,
+        record: &mut PrRecord,
+        keep: impl Fn(&str) -> bool,
+    ) -> Result<()> {
+        self.take_votes(record).await?;
+        forget_reasons(record);
+        record.sources.retain(|key| keep(key));
+        if record.kind == PrKind::Ingest && record.sources.is_empty() {
+            record.author = None;
+        }
+        self.store.put_pr(record).await
+    }
+
+    /// A pull request or a hold took cards of another event away. This event
+    /// supported them too: note that it must be processed again, so that it
+    /// gives its own.
+    pub(crate) async fn again_after(&self, mut doc: SourceDoc, from: &str) -> Result<()> {
         if let SourceOutcome::Carded { pr, .. } = &mut doc.outcome {
-            *pr = Some(merged.to_string());
+            *pr = Some(from.to_string());
         }
         let key = doc.key.clone();
         self.store.put_source(doc).await?;
         let note = Again {
-            from: merged.to_string(),
+            from: from.to_string(),
             sent: false,
         };
         self.store.kv_put(ns::AGAIN, &key, json!(note)).await
+    }
+
+    /// A held card goes, but nobody decided about it. So its events give their
+    /// own cards. The `known` ones do that already. A confirmation has nothing
+    /// left that it confirms.
+    pub(crate) async fn again_without(
+        &self,
+        hold: &Hold,
+        card: &CardContent,
+        known: &BTreeSet<String>,
+    ) -> Result<()> {
+        for key in hold.sources.iter().filter(|key| !known.contains(*key)) {
+            let Some(mut doc) = self.store.get_source(key).await? else {
+                continue;
+            };
+            let event = doc.event.as_ref();
+            let Some(event) = event.filter(|_| cards_of(&doc).contains(&card.id)) else {
+                continue;
+            };
+            if mark_of(event).kind == "source" {
+                self.again_after(doc, &hold.id).await?;
+            } else {
+                doc.forget_text();
+                self.store.put_source(doc).await?;
+            }
+        }
+        Ok(())
     }
 
     /// Put the noted events on the queue. The merge bot also calls this at the
@@ -112,7 +159,19 @@ impl Engine {
                 // The pipeline processed it. The note has done its work.
                 self.store.kv_delete(ns::AGAIN, &key).await?;
             } else if let Some(event) = doc.event.filter(|_| !note.sent) {
+                self.leave_open(&key).await?;
                 self.publish_again(&event, note.from).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// An event that comes again leaves the pull requests that still have it.
+    /// They can bring another card of it, but not all that it says.
+    async fn leave_open(&self, key: &str) -> Result<()> {
+        for mut record in self.store.list_prs(true).await? {
+            if record.kind == PrKind::Ingest && record.sources.iter().any(|k| k == key) {
+                self.keep_events(&mut record, |k| k != key).await?;
             }
         }
         Ok(())
@@ -125,7 +184,7 @@ impl Engine {
         self.store
             .put_source(SourceDoc {
                 key: event.key(),
-                content_hash: event.content_hash(),
+                content_hash: String::new(),
                 event: None,
                 outcome: SourceOutcome::Held { hold: hold.into() },
                 at: self.now(),
@@ -148,12 +207,13 @@ impl Engine {
         self.store.kv_put(ns::AGAIN, &key, json!(note)).await
     }
 
-    /// The events of a pull request follow to the one that replaced it.
-    pub(crate) async fn move_sources(&self, old: &str, new: &PrRecord) -> Result<()> {
+    /// The events of a pull request follow to the one that replaced it. `None`:
+    /// their cards were held, and this pull request brings them.
+    pub(crate) async fn move_sources(&self, old: Option<&str>, new: &PrRecord) -> Result<()> {
         for key in &new.sources {
             if let Some(mut doc) = self.store.get_source(key).await?
                 && let SourceOutcome::Carded { pr, .. } = &mut doc.outcome
-                && pr.as_deref() == Some(old)
+                && (old.is_none() || pr.as_deref() == old)
             {
                 *pr = Some(new.id.clone());
                 self.store.put_source(doc).await?;

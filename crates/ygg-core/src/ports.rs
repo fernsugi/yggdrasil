@@ -354,17 +354,12 @@ pub enum Applied {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum SourceOutcome {
-    /// It gave these cards (through this pull request).
+    /// It gave or backs these cards (through this pull request).
     Carded {
         /// The cards.
         cards: Vec<CardId>,
         /// The pull request.
         pr: Option<String>,
-    },
-    /// Its text was the same as another event.
-    SameAs {
-        /// Key of the other event.
-        key: String,
     },
     /// The relevance filter dropped it. No text is kept.
     Dropped {
@@ -378,7 +373,7 @@ pub enum SourceOutcome {
     },
     /// It held no work information.
     Empty,
-    /// Its pull request was rejected. No text is kept.
+    /// Its cards were rejected. No text is kept.
     Rejected,
 }
 
@@ -387,7 +382,7 @@ pub enum SourceOutcome {
 pub struct SourceDoc {
     /// `source:id` of the event.
     pub key: String,
-    /// Hash of the cleaned text.
+    /// Hash of the cleaned text. Empty when no text is kept.
     pub content_hash: String,
     /// The event with its text. `None` when no text is kept.
     pub event: Option<Event>,
@@ -395,6 +390,15 @@ pub struct SourceDoc {
     pub outcome: SourceOutcome,
     /// When it was recorded.
     pub at: DateTime<Utc>,
+}
+
+impl SourceDoc {
+    /// Forget the text. Its hash goes too: it only helps to find the same text
+    /// again, and people can guess a short text and compare.
+    pub fn forget_text(&mut self) {
+        self.event = None;
+        self.content_hash.clear();
+    }
 }
 
 /// Why something waits for its owner.
@@ -426,9 +430,17 @@ pub struct Hold {
     pub team: String,
     /// The event, for event holds.
     pub event: Option<Event>,
+    /// The events that gave something to the cards, for card holds. A card
+    /// does not name the event of a confirmation.
+    #[serde(default)]
+    pub sources: Vec<String>,
     /// The cards, for card holds.
     #[serde(default)]
     pub cards: Vec<CardContent>,
+    /// The level where people refused the cards. After a release people decide
+    /// there again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<String>,
     /// When the hold was made.
     pub created: DateTime<Utc>,
     /// When it is deleted if nobody decides.
@@ -574,7 +586,8 @@ pub struct AuditQuery {
 #[async_trait]
 pub trait Store: Send + Sync {
     // -- card versions
-    /// Save a staged version. Saving the same hash again changes nothing.
+    /// Save a staged version. Saving the same hash again changes nothing, but
+    /// it puts the right text back when somebody changed it in the store.
     async fn put_version(&self, v: CardVersion) -> Result<()>;
     /// Read a version by hash.
     async fn get_version(&self, hash: &ContentHash) -> Result<Option<CardVersion>>;
@@ -582,6 +595,8 @@ pub trait Store: Send + Sync {
     async fn set_version_pr(&self, hash: &ContentHash, pr: Option<&str>) -> Result<()>;
     /// Delete a staged version. Merged versions are not touched.
     async fn discard_version(&self, hash: &ContentHash) -> Result<()>;
+    /// Delete the texts that a card had before its merged one.
+    async fn drop_old_versions(&self, id: &CardId) -> Result<()>;
     /// Staged versions that were staged before `before`: hash and pull request.
     async fn staged_before(
         &self,
@@ -596,10 +611,14 @@ pub trait Store: Send + Sync {
     /// deletion, and its pointer can come back. So its text is staged again,
     /// without a pull request, as if somebody staged it at `at`.
     async fn remove_card(&self, id: &CardId, at: DateTime<Utc>) -> Result<()>;
-    /// Read a merged card.
+    /// Read a merged card. When its text is gone, cannot be read or names
+    /// another card, [`CardContent::missing`] stands in its place: the pointer
+    /// still counts.
     async fn get_card(&self, id: &CardId) -> Result<Option<CardRecord>>;
     /// The merged cards of one node.
     async fn cards_in_node(&self, node: &NodeId) -> Result<Vec<CardRecord>>;
+    /// The merged cards that name this card as the one that replaced them.
+    async fn replaced_by(&self, id: &CardId) -> Result<Vec<CardRecord>>;
     /// Number of merged cards with text.
     async fn card_count(&self) -> Result<u64>;
     /// Hide or show a card at once (emergency quarantine).

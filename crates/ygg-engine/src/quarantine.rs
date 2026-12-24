@@ -80,17 +80,22 @@ impl Engine {
         {
             return Ok(last.id);
         }
-        let card = self.store.get_card(id).await?;
+        let card = self.unchecked.get_card(id).await?;
         let CardRecord {
             node, mut pointer, ..
         } = card.ok_or_else(|| Error::not_found(format!("card {id}")))?;
         pointer.status = CardStatus::Quarantined;
         let (kind, note, about) = match &new.by {
-            Some(by) => (
-                PrKind::Admin,
-                QUARANTINED,
-                format!("Quarantined by `{by}`: {}", new.why),
-            ),
+            Some(by) => {
+                // An emergency does not wait for other words. Often the card is
+                // hidden because of the same words.
+                let why = match self.check_words("the reason", &new.why).await {
+                    Ok(()) => &new.why,
+                    Err(_) => "the reason is in the audit log",
+                };
+                let about = format!("Quarantined by `{by}`: {why}");
+                (PrKind::Admin, QUARANTINED, about)
+            }
             None => (
                 PrKind::Sweep,
                 AUDIT_FAILED,
@@ -127,8 +132,8 @@ impl Engine {
     /// Open the pull request that ends a quarantine of the main branch. The
     /// card gets the state that the rest of its pointer tells.
     async fn open_release(&self, card: CardRecord, by: &str, why: &str) -> Result<String> {
-        let id = card.content.id;
         let mut pointer = card.pointer;
+        let id = pointer.id.clone();
         pointer
             .note
             .take_if(|n| [QUARANTINED, AUDIT_FAILED].contains(&n.as_str()));
@@ -160,7 +165,7 @@ impl Engine {
         by: &str,
         why: &str,
     ) -> Result<Option<String>> {
-        let id = card.content.id.clone();
+        let id = card.pointer.id.clone();
         if card.pointer.status == CardStatus::Quarantined {
             return Ok(Some(self.open_release(card, by, why).await?));
         }
@@ -209,7 +214,7 @@ impl Engine {
                 continue;
             }
             let id = CardId::parse(&key)?;
-            if self.store.get_card(&id).await?.is_some() {
+            if self.unchecked.get_card(&id).await?.is_some() {
                 self.show_again(&id, "merge-bot", why).await?;
             }
             for to in BTreeSet::from([note.by.as_deref().unwrap_or("admin"), "admin"]) {
@@ -253,7 +258,7 @@ impl Engine {
             return Ok(());
         }
         let id = CardId::parse(key)?;
-        if let Some(card) = self.store.get_card(&id).await? {
+        if let Some(card) = self.unchecked.get_card(&id).await? {
             let on_main = card.pointer.status == CardStatus::Quarantined;
             match ended {
                 Some(ended) if on_main => {

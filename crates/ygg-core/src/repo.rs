@@ -355,6 +355,10 @@ pub struct PrDiff {
     pub nodes_removed: Vec<NodeMeta>,
     /// Changed policy files (name, new text or `None` when deleted).
     pub config_changed: Vec<(String, Option<String>)>,
+    /// The text that these policy files had before.
+    pub config_before: BTreeMap<String, String>,
+    /// Where the changed files of the tree are: top-level folder and node.
+    pub folders: BTreeSet<(NodeId, NodeId)>,
     /// Problems with the files themselves.
     pub violations: Vec<String>,
 }
@@ -377,7 +381,11 @@ impl PrDiff {
             if b == a {
                 continue;
             }
-            match classify(path) {
+            let place = classify(path);
+            if let RepoPath::Cards { top, id } | RepoPath::Node { top, id } = &place {
+                d.folders.insert((top.clone(), id.clone()));
+            }
+            match place {
                 RepoPath::Cards { id, .. } => {
                     let parse = |bytes: Option<&Vec<u8>>| match bytes {
                         Some(x) => CardsFile::parse(x),
@@ -390,6 +398,7 @@ impl PrDiff {
                             continue;
                         }
                     };
+                    d.check_form(path, a, || new.to_bytes());
                     for p in new.iter() {
                         match old.get(&p.id) {
                             None => {
@@ -426,6 +435,7 @@ impl PrDiff {
                                         "{path}: only a top-level node can be without a parent"
                                     ));
                                 }
+                                d.check_form(path, a, || node_bytes(n));
                             }
                             match (old, new) {
                                 (None, Some(n)) => d.nodes_added.push(n),
@@ -438,8 +448,13 @@ impl PrDiff {
                     }
                 }
                 RepoPath::Config(name) => {
-                    let text = a.map(|x| String::from_utf8_lossy(x).into_owned());
-                    d.config_changed.push((name, text));
+                    if a.is_some_and(|x| std::str::from_utf8(x).is_err()) {
+                        d.violations.push(format!("{path}: the file is not UTF-8"));
+                    }
+                    let [old, new] =
+                        [b, a].map(|x| x.map(|x| String::from_utf8_lossy(x).into_owned()));
+                    d.config_before.extend(old.map(|old| (name.clone(), old)));
+                    d.config_changed.push((name, new));
                 }
                 RepoPath::Marker => d
                     .violations
@@ -472,6 +487,16 @@ impl PrDiff {
             ));
         }
         d
+    }
+
+    /// Reviewers read what this diff says, and Git keeps the file. So the file
+    /// must be exactly what Yggdrasil writes for the same data: a comment or an
+    /// unknown field would get into Git unseen.
+    fn check_form(&mut self, path: &str, file: Option<&Vec<u8>>, right: impl Fn() -> Vec<u8>) {
+        if let Some(why) = file.and_then(|f| other_form(f, &right())) {
+            self.violations
+                .push(format!("{path} is not in the standard form: {why}"));
+        }
     }
 
     /// The operations that give the same result as this diff.
@@ -548,10 +573,34 @@ impl PrDiff {
             .chain(self.cards_moved.iter().map(|(_, _, to, p)| (to, p)))
     }
 
-    /// True when the diff changes nothing.
+    /// True when the diff changes nothing. A file with the same data in another
+    /// form is no change.
     pub fn is_empty(&self) -> bool {
-        self == &Self::default()
+        let nothing = Self {
+            folders: self.folders.clone(),
+            ..Self::default()
+        };
+        *self == nothing
     }
+}
+
+/// Where a file is not what it must be. This never shows the text of the file.
+fn other_form(file: &[u8], right: &[u8]) -> Option<String> {
+    if file == right {
+        return None;
+    }
+    let [file, right] = [file, right].map(String::from_utf8_lossy);
+    let (mut file, mut right) = (file.lines(), right.lines());
+    let mut n = 0;
+    Some(loop {
+        n += 1;
+        match (file.next(), right.next()) {
+            (a, b) if a.is_some() && a == b => {}
+            (_, Some(line)) => break format!("line {n} must be `{line}`"),
+            (Some(_), None) => break format!("line {n} must go"),
+            (None, None) => break "each line must end with one line feed".into(),
+        }
+    })
 }
 
 #[cfg(test)]
@@ -713,6 +762,80 @@ mod tests {
         assert!(all.contains("marker"));
         assert!(all.contains("expected ops"));
         assert!(all.contains("never removed"));
+    }
+
+    /// Git gets the files, and people read the operations. So nothing may be in
+    /// a file that the operations do not have.
+    #[test]
+    fn a_file_holds_nothing_but_its_data() {
+        let cards = cards_file(&nid("eng"), &nid("pay"));
+        let meta = node_file(&nid("eng"), &nid("pay"));
+        let mut file = CardsFile::default();
+        file.put(pointer(1));
+        file.put(pointer(2));
+        let lines = String::from_utf8(file.to_bytes()).unwrap();
+        let pay = String::from_utf8(node_bytes(&node("pay", Some("eng")))).unwrap();
+        let text = "find: { results: 3 } # a remark stays, reviewers read it\n";
+        let problems = |path: &str, bytes: &[u8]| {
+            let after = [(path.to_string(), bytes.to_vec())].into();
+            PrDiff::from_files(&BTreeMap::new(), &after).violations
+        };
+        assert!(problems(&cards, lines.as_bytes()).is_empty());
+        assert!(problems(&meta, pay.as_bytes()).is_empty());
+        assert!(problems("config/settings.yaml", text.as_bytes()).is_empty());
+
+        let (first, second) = lines.split_once('\n').unwrap();
+        let more = lines.replacen('{', "{\"remark\":\"private\",", 1);
+        let cases = [
+            (&cards, more, format!("line 1 must be `{first}`")),
+            (
+                &cards,
+                format!("{second}{first}\n"),
+                format!("line 1 must be `{first}`"),
+            ),
+            (
+                &cards,
+                lines.replacen('\n', "\n\n", 1),
+                format!("line 2 must be `{}`", second.trim()),
+            ),
+            (&cards, lines.trim_end().into(), "one line feed".into()),
+            (&cards, lines.replace('\n', "\r\n"), "one line feed".into()),
+            (&meta, format!("{pay}# private\n"), "line 5 must go".into()),
+            (
+                &meta,
+                pay.replace("title: pay", "title: \"pay\""),
+                "line 3 must be `title: pay`".into(),
+            ),
+            (
+                &meta,
+                pay.replace("summary: ''\n", ""),
+                "line 4 must be `summary: ''`".into(),
+            ),
+        ];
+        for (path, text, why) in cases {
+            let found = problems(path, text.as_bytes()).join(" ");
+            assert!(
+                found.contains(&why),
+                "{text:?} gives {found:?}, not {why:?}"
+            );
+            assert!(!found.contains("private"), "{found}");
+        }
+        assert_eq!(
+            problems("config/settings.yaml", b"find: {}\n# \xff").len(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_new_form_is_no_change() {
+        let path = cards_file(&nid("eng"), &nid("pay"));
+        let mut file = CardsFile::default();
+        file.put(pointer(1));
+        let right = file.to_bytes();
+        let by_hand = [b"\n", right.as_slice()].concat();
+        let d = PrDiff::from_files(&[(path.clone(), by_hand)].into(), &[(path, right)].into());
+        assert!(d.is_empty(), "{d:?}");
+        assert_eq!(d.folders, [(nid("eng"), nid("pay"))].into());
     }
 
     #[test]

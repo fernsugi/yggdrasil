@@ -145,6 +145,14 @@ alter table ygg_counters enable row level security;
 alter table ygg_leases enable row level security;
 "#,
     },
+    Migration {
+        version: 4,
+        name: "find the cards that a card replaced",
+        sql: r#"
+create index ygg_cards_superseded_by on ygg_cards ((pointer ->> 'superseded_by'))
+    where pointer ->> 'superseded_by' is not null;
+"#,
+    },
 ];
 
 /// What the reader role may see: the text of merged cards that are not

@@ -3,28 +3,30 @@
 //! Every change these jobs make is a pull request, like any other change.
 
 use crate::ask;
-use crate::engine::{Engine, ns};
+use crate::describe::node_name;
+use crate::engine::{Engine, MUST_RENEW, ns};
 use crate::keep::Lease;
 use crate::off_record::MERGED_DUPLICATE;
 use crate::pipeline::{Plan, Planned};
 use crate::quarantine::Quarantine;
-use chrono::Duration as ChronoDuration;
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use ygg_core::Result;
-use ygg_core::card::{CardContent, CardRecord, CardStatus, EXPIRED};
-use ygg_core::ids::{CardId, NodeId, sha256_hex};
+use ygg_core::card::{CardRecord, CardStatus, EXPIRED};
+use ygg_core::ids::{CardId, ContentHash, NodeId, sha256_hex};
 use ygg_core::math::{cosine, split_groups};
 use ygg_core::policy::AutoF32;
-use ygg_core::ports::{
-    Brief, Notice, PrKind, PrRecord, PrState, Relation, SearchScope, SourceOutcome,
-};
+use ygg_core::ports::{Brief, Hold, Notice, PrKind, PrRecord, PrState, Relation, SearchScope};
 use ygg_core::repo::{CardsFile, Op};
 use ygg_core::text::truncate_chars;
 use ygg_core::tree::{NodeMeta, cards_file};
 
+/// The mark of an upkeep pull request that writes the summary of a node again
+/// because a card is deleted. The id of the node follows.
+const RENEWS: &str = "renews:";
 /// Most structure changes in one upkeep pull request.
 const MAX_STRUCTURE_STEPS: usize = 6;
 /// Most summary refreshes in one upkeep pull request.
@@ -91,6 +93,21 @@ const CONTROLS: &[&str] = &[
     "来期からデプロイは火曜日と木曜日に行うことを決定しました。",
     "Wir haben beschlossen, die Datenbank im März zu migrieren.",
 ];
+
+/// A node that lost all its cards has its id as its title. That fits every
+/// language, and it tells nothing about these cards.
+fn unnamed(node: &NodeMeta) -> bool {
+    node.title == node.id.as_str()
+}
+
+/// The card texts that a pull request needs.
+fn texts_of(record: &PrRecord) -> impl Iterator<Item = &ContentHash> {
+    let cards = record.ops.iter().filter_map(|op| match op {
+        Op::PutCard { pointer, .. } => Some(&pointer.hash),
+        _ => None,
+    });
+    record.staged.iter().chain(cards)
+}
 
 impl Engine {
     /// The independent check of a sample of AI-only merges. A failed check
@@ -191,6 +208,9 @@ impl Engine {
     pub async fn run_upkeep(&self) -> Result<UpkeepReport> {
         let mut report = UpkeepReport::default();
         self.refresh().await?;
+        if !self.loaded().has_policy {
+            return Ok(report);
+        }
         let Some(lease) = Lease::take(self.store.clone(), "upkeep", &self.instance).await? else {
             return Ok(report);
         };
@@ -226,78 +246,108 @@ impl Engine {
         Ok(!lease.lost() && !self.flag("stop.merge").await?)
     }
 
-    /// Delete staged text that no open pull request needs, and holds that ran out.
+    /// Delete staged text that no open pull request needs, and held items that
+    /// nobody decided.
     async fn cleanup(&self, report: &mut UpkeepReport) -> Result<()> {
         let l = self.loaded();
         let retention = &l.policy.settings.retention;
         let before = self.now() - ChronoDuration::hours(i64::from(retention.staged_gc_hours));
-        for (hash, pr) in self.store.staged_before(before).await? {
-            let open = match pr {
-                Some(id) => self
-                    .store
-                    .get_pr(&id)
-                    .await?
-                    .is_some_and(|r| r.state == PrState::Open),
-                None => false,
-            };
-            if !open {
-                let version = self.store.get_version(&hash).await?;
-                self.store.discard_version(&hash).await?;
-                report.staged_deleted += 1;
-                if let Some(version) = version {
-                    self.drop_unused_sources(&version.content).await?;
+        let old = self.store.staged_before(before).await?;
+        if !old.is_empty() {
+            // The pull requests say what they need. A text does not name its
+            // pull request when a process stopped right after it opened that.
+            let pending = self.store.list_prs(true).await?;
+            let needed: BTreeSet<&ContentHash> = pending.iter().flat_map(texts_of).collect();
+            for (hash, _) in old.iter().filter(|(hash, _)| !needed.contains(hash)) {
+                // A person can have taken the card out of Git. Then the text
+                // of its sources goes too.
+                if let Some(version) = self.unchecked.get_version(hash).await? {
+                    let keys = version.content.source_keys().map(str::to_string);
+                    self.forget_unused(&keys.collect::<Vec<_>>(), "").await?;
                 }
+                self.store.discard_version(hash).await?;
+                report.staged_deleted += 1;
             }
         }
+        self.forget_openings(before).await?;
+        self.clean_holds(report).await
+    }
+
+    /// Remind the owners of held items, and delete the items that nobody
+    /// decided. No item goes before its owner got the reminder, also when no
+    /// upkeep ran for days.
+    async fn clean_holds(&self, report: &mut UpkeepReport) -> Result<()> {
+        let now = self.now();
+        let hour = ChronoDuration::hours(1);
+        let marks = self.store.kv_list(ns::REMINDED).await?;
+        let mut marks: BTreeMap<String, Value> = marks.into_iter().collect();
         for hold in self.store.list_holds().await? {
-            if hold.expires > self.now() {
-                continue;
+            let end: Option<DateTime<Utc>> = marks
+                .remove(&hold.id)
+                .and_then(|end| serde_json::from_value(end).ok());
+            match end {
+                Some(end) if end <= now => self.expire(&hold, report).await?,
+                None if hold.expires - now <= hour.max((hold.expires - hold.created) / 4) => {
+                    let end = hold.expires.max(now + hour);
+                    let on = end.format("%Y-%m-%d at %H:%M UTC");
+                    self.notifier
+                        .notify(Notice {
+                            kind: "hold_reminder".into(),
+                            to: hold.owner.clone(),
+                            title: format!("An item waits for your decision until {on}"),
+                            detail: json!({ "hold": hold.id, "reason": hold.reason, "until": end }),
+                        })
+                        .await;
+                    self.store
+                        .kv_put(ns::REMINDED, &hold.id, json!(end))
+                        .await?;
+                }
+                _ => {}
             }
-            self.store.remove_hold(&hold.id).await?;
-            if let Some(event) = &hold.event {
-                self.drop_held(event, "the hold ran out without a decision")
-                    .await?;
-            }
-            self.audit(
-                "upkeep",
-                "hold.expire",
-                &hold.id,
-                json!({ "reason": hold.reason, "owner": hold.owner }),
-            )
-            .await;
-            report.holds_expired += 1;
+        }
+        // What is left belongs to items that somebody decided.
+        for id in marks.keys() {
+            self.store.kv_delete(ns::REMINDED, id).await?;
         }
         Ok(())
     }
 
-    /// The text of a card is deleted, because nothing names it. A person can
-    /// have taken it out of Git. Then the text of its sources goes too, unless
-    /// something else needs it.
-    async fn drop_unused_sources(&self, card: &CardContent) -> Result<()> {
-        for key in card.source_keys() {
-            let Some(mut doc) = self.store.get_source(key).await? else {
-                continue;
-            };
-            let SourceOutcome::Carded { cards, pr } = &doc.outcome else {
-                continue;
-            };
-            let mut needed = doc.event.is_none() || self.comes_again(&doc).await?;
-            for card in cards {
-                needed |= self.store.get_card(card).await?.is_some();
-            }
-            if let Some(pr) = pr
-                && let Some(last) = self.last_rebuild(pr).await?
+    /// Nobody decided a held item in time. Delete it and tell its owner.
+    async fn expire(&self, hold: &Hold, report: &mut UpkeepReport) -> Result<()> {
+        let mut dropped = true;
+        if let Some(event) = &hold.event {
+            let doc = self.store.get_source(&event.key()).await?;
+            if let Some(doc) = doc
+                && self.comes_again(&doc).await?
             {
-                needed |= self.is_open(&last.id).await?;
+                // Its owner released it. It is on the queue.
+                return Ok(());
             }
-            for hold in self.store.list_holds().await? {
-                needed |= hold.cards.iter().any(|c| c.source_keys().any(|k| k == key));
-            }
-            if !needed {
-                doc.event = None;
-                self.store.put_source(doc).await?;
-            }
+            let why = "the hold ran out without a decision";
+            dropped = self.drop_held(event, why).await?;
         }
+        self.forget_unused(&hold.sources, &hold.id).await?;
+        self.store.remove_hold(&hold.id).await?;
+        self.store.kv_delete(ns::REMINDED, &hold.id).await?;
+        if !dropped {
+            return Ok(());
+        }
+        self.audit(
+            "upkeep",
+            "hold.expire",
+            &hold.id,
+            json!({ "reason": hold.reason, "owner": hold.owner }),
+        )
+        .await;
+        self.notifier
+            .notify(Notice {
+                kind: "hold_expired".into(),
+                to: hold.owner.clone(),
+                title: "A held item was deleted, because nobody decided it in time".into(),
+                detail: json!({ "hold": hold.id, "reason": hold.reason }),
+            })
+            .await;
+        report.holds_expired += 1;
         Ok(())
     }
 
@@ -395,9 +445,8 @@ impl Engine {
                 }
             }
             notes.push(format!(
-                "Split `{}` ({}): {} cards into {} groups by meaning.",
-                node.id,
-                node.title,
+                "Split {}: {} cards into {} groups by meaning.",
+                node_name(node),
                 cards.len(),
                 groups.len()
             ));
@@ -460,10 +509,9 @@ impl Engine {
                 }
             }
             notes.push(format!(
-                "Grouped the {} child nodes of `{}` ({}) into {} groups.",
+                "Grouped the {} child nodes of {} into {} groups.",
                 children.len(),
-                node.id,
-                node.title,
+                node_name(node),
                 groups.len()
             ));
             touched.insert(node.id.clone());
@@ -494,10 +542,7 @@ impl Engine {
                 ops.push(Op::RemoveNode {
                     id: node.id.clone(),
                 });
-                notes.push(format!(
-                    "Removed the empty node `{}` ({}).",
-                    node.id, node.title
-                ));
+                notes.push(format!("Removed the empty node {}.", node_name(node)));
                 touched.insert(node.id.clone());
                 steps += 1;
                 continue;
@@ -538,12 +583,10 @@ impl Engine {
                 id: node.id.clone(),
             });
             notes.push(format!(
-                "Merged the small node `{}` ({}, {} cards) into `{}` ({}).",
-                node.id,
-                node.title,
+                "Merged the small node {} with {} cards into {}.",
+                node_name(node),
                 cards.len(),
-                target.id,
-                target.title
+                node_name(target)
             ));
             touched.insert(node.id.clone());
             touched.insert(target.id.clone());
@@ -555,6 +598,8 @@ impl Engine {
         let mut refreshed = 0usize;
         let mut renewed: BTreeMap<NodeId, NodeMeta> = BTreeMap::new();
         let mut empty: BTreeSet<NodeId> = BTreeSet::new();
+        let mut done: Vec<(String, Value)> = Vec::new();
+        let mut flags = BTreeSet::new();
         let mut dirty = self.store.kv_list(ns::DIRTY).await?;
         dirty.sort_by_key(|(key, _)| Reverse(NodeId::parse(key).map_or(0, |id| l.tree.depth(&id))));
         for (key, count) in dirty {
@@ -597,6 +642,7 @@ impl Engine {
                     .into_iter()
                     .filter(|c| !empty.contains(&c.id))
                     .map(|c| renewed.get(&c.id).unwrap_or(c))
+                    .filter(|c| !unnamed(c))
                     .map(|c| Brief {
                         title: c.title.clone(),
                         summary: c.summary.clone(),
@@ -606,16 +652,26 @@ impl Engine {
             if briefs.is_empty() {
                 empty.insert(id.clone());
             }
-            let changes = count.as_u64().unwrap_or(0) as usize;
-            if briefs.is_empty() || changes < (briefs.len() / 4).max(2) {
+            let changes = count.as_u64().unwrap_or(0);
+            let must = changes >= MUST_RENEW;
+            let enough = unnamed(node) || changes as usize >= (briefs.len() / 4).max(2);
+            if !must && (briefs.is_empty() || !enough) {
                 continue;
             }
-            let brief = self
-                .models
-                .writer
-                .summarize(Some(&node.title), &briefs, t.summary_max_tokens)
-                .await?;
-            self.store.kv_delete(ns::DIRTY, &key).await?;
+            let brief = if briefs.is_empty() {
+                Brief {
+                    title: id.to_string(),
+                    summary: String::new(),
+                }
+            } else {
+                // A deleted card can be in the old title too.
+                let title = (!must && !unnamed(node)).then_some(node.title.as_str());
+                self.models
+                    .writer
+                    .summarize(title, &briefs, t.summary_max_tokens)
+                    .await?
+            };
+            done.push((key, count));
             if brief.summary != node.summary || brief.title != node.title {
                 let mut next = node.clone();
                 next.title = brief.title;
@@ -623,12 +679,16 @@ impl Engine {
                 let next = next.normalized(t.summary_max_tokens)?;
                 renewed.insert(id.clone(), next.clone());
                 ops.push(Op::PutNode { node: next });
-                notes.push(format!("Refreshed the summary of `{id}` ({}).", node.title));
+                notes.push(format!("Refreshed the summary of {}.", node_name(node)));
+                if must {
+                    flags.insert(format!("{RENEWS}{id}"));
+                }
                 refreshed += 1;
             }
         }
 
         if ops.is_empty() {
+            self.forget_changes(&done).await?;
             return Ok(None);
         }
         let title = format!(
@@ -652,10 +712,31 @@ impl Engine {
                 vec![],
                 vec![],
                 &seed,
-                BTreeSet::new(),
+                flags,
             )
             .await?;
+        self.forget_changes(&done).await?;
         Ok(Some(pr.id))
+    }
+
+    /// These changes are in the summaries now. Something can have come since:
+    /// then the count is another one, and it stays.
+    async fn forget_changes(&self, done: &[(String, Value)]) -> Result<()> {
+        for (key, count) in done {
+            if self.store.kv_get(ns::DIRTY, key).await?.as_ref() == Some(count) {
+                self.store.kv_delete(ns::DIRTY, key).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// An upkeep pull request ended without a merge. The summaries that can
+    /// tell about a deleted card are still there, so upkeep tries again.
+    pub(crate) async fn renew_again(&self, record: &PrRecord) -> Result<()> {
+        for node in record.flags.iter().filter_map(|f| f.strip_prefix(RENEWS)) {
+            self.renew_summaries(&NodeId::parse(node)?).await?;
+        }
+        Ok(())
     }
 
     /// The pointers of a node as they are on the main branch.
@@ -700,7 +781,9 @@ impl Engine {
                 continue;
             };
             let Some(card) = self.store.get_card(&id).await? else {
-                self.store.kv_delete(ns::PROPOSED, &key).await?;
+                if self.unchecked.get_card(&id).await?.is_none() {
+                    self.store.kv_delete(ns::PROPOSED, &key).await?;
+                }
                 continue;
             };
             if card.pointer.status != CardStatus::Proposed {
@@ -722,10 +805,8 @@ impl Engine {
             notices.push(Notice {
                 kind: "proposal_expired".into(),
                 to: card.content.owner.clone(),
-                title: format!(
-                    "A proposal ran out without a decision: {}",
-                    card.content.title
-                ),
+                // No text: its event can be off the record since.
+                title: format!("Proposal {id} ran out without a decision"),
                 detail: json!({ "card": id, "review_by": due }),
             });
         }
@@ -903,8 +984,8 @@ impl Engine {
         }
         // Whoever looks for the copies of a card looks for its id.
         let mut copies: BTreeSet<CardId> = plan.planned.keys().cloned().collect();
-        let merged_before = self.duplicates_in(&dup.content).await?;
-        copies.extend(merged_before.into_iter().map(|c| c.content.id));
+        let merged_before = self.duplicates_of(&dup.content.id).await?;
+        copies.extend(merged_before.into_iter().map(|c| c.pointer.id));
         for copy in copies {
             if let Some(mut copy) = self.current(&Plan::default(), plan, &copy).await?
                 && copy.pointer.superseded_by.as_ref() == Some(&dup.content.id)

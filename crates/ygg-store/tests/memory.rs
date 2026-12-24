@@ -119,3 +119,35 @@ async fn a_lease_does_not_outlive_its_process() {
     // must not wait until the lease runs out.
     assert!(open().try_lease("review", "second", hour).await.unwrap());
 }
+
+/// The same as `changed_texts_keep_their_pointers` for PostgreSQL.
+#[tokio::test]
+async fn changed_texts_keep_their_pointers() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("store.json");
+    let open = || MemoryStore::open(&file, Arc::new(ygg_core::ports::SystemClock)).unwrap();
+    let node = NodeId::parse("eng").unwrap();
+    let s = open();
+    let mut cards = Vec::new();
+    for title in ["words", "id", "gone"] {
+        let c = testkit::content("t", title, "Payment timeout is 10s");
+        let v = CardVersion::staged(c.clone(), testkit::axis(32, 1), Utc::now());
+        let p = Pointer::new(c.id.clone(), v.hash.clone(), CardStatus::Active);
+        s.put_version(v).await.unwrap();
+        s.apply_pointer(&node, &p).await.unwrap();
+        cards.push((c, p));
+    }
+    s.flush().unwrap();
+
+    let text = std::fs::read(&file).unwrap();
+    let mut snapshot: serde_json::Value = serde_json::from_slice(&text).unwrap();
+    let hash = |i: usize| cards[i].1.hash.as_str();
+    let versions = &mut snapshot["versions"];
+    versions[hash(0)]["content"]["what"] = "Payment timeout is 99s".into();
+    versions[hash(1)]["content"]["id"] = cards[0].1.id.as_str().into();
+    versions.as_object_mut().unwrap().remove(hash(2));
+    std::fs::write(&file, snapshot.to_string()).unwrap();
+
+    let s = open();
+    testkit::gives_the_pointers_of_changed_cards(&s, &node, &cards).await;
+}

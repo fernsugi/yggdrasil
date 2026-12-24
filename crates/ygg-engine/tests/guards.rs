@@ -119,7 +119,7 @@ async fn credentials_and_noise_never_get_in() {
         &format!("We decided to use the new deploy key. token: {token}"),
     )
     .await;
-    let mut lunch = w.event("google-calendar", "c-1", "platform", "see you at noon");
+    let mut lunch = w.event("google-calendar", "c-1", "platform", "Lunch today?");
     lunch.title = Some("Lunch".into());
     w.send(lunch).await;
     let (p, _) = w.cycle().await;

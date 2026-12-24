@@ -3,6 +3,7 @@
 //! scheduler (or a test) decides when they run.
 
 use crate::actor::Actor;
+use crate::checked::Checked;
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -79,8 +80,15 @@ impl Models {
 
 /// The policy and the tree of the main branch, as loaded.
 pub struct Loaded {
-    /// The policy files.
+    /// The policy files. When one of them is broken on the main branch, these
+    /// are the last good ones.
     pub policy: Policy,
+    /// False until this process has read a good policy. Until then `policy`
+    /// is the built-in one. The organization did not choose that one, so no
+    /// event is read and nothing merges with it.
+    pub has_policy: bool,
+    /// What is wrong with the policy on the main branch, if something is.
+    pub policy_error: Option<String>,
     /// The compiled rule checks.
     pub scanner: Scanner,
     /// The tree index.
@@ -98,12 +106,17 @@ pub struct ApplyReport {
     pub removed: Vec<CardId>,
     /// Pointers that were applied.
     pub applied: usize,
+    /// The events of cards that are deleted now.
+    pub(crate) freed: Vec<String>,
 }
 
 /// The engine.
 pub struct Engine {
-    /// Content store.
+    /// Content store. It gives a card only while its text fits its hash.
     pub store: Arc<dyn Store>,
+    /// The same store without this check, for what needs only the pointers of
+    /// cards. Never show or review a text from here.
+    pub(crate) unchecked: Arc<dyn Store>,
     /// Event queue.
     pub queue: Arc<dyn Queue>,
     /// Git forge.
@@ -120,6 +133,9 @@ pub struct Engine {
     pub prices: crate::cost::Prices,
     pub(crate) meter: tokio::sync::Mutex<crate::cost::Meter>,
     loaded: RwLock<Arc<Loaded>>,
+    /// Held while this process follows the main branch, so that an older
+    /// state never comes back over a newer one.
+    following: tokio::sync::Mutex<()>,
     /// When an event last went through the pipeline of this process, in
     /// milliseconds since 1970. 0: not yet.
     pub(crate) last_event_ok: AtomicI64,
@@ -147,7 +163,6 @@ pub(crate) mod ns {
     pub const DIRTY: &str = "dirty";
     pub const STATS: &str = "stats";
     pub const FLAGGED: &str = "flagged";
-    pub const INJECTION: &str = "injection";
     pub const FAILURES: &str = "failures";
     pub const ASKED: &str = "asked";
     pub const AGAIN: &str = "again";
@@ -159,11 +174,36 @@ pub(crate) mod ns {
     pub const QUARANTINE: &str = "quarantine";
     pub const ENDED: &str = "quarantine.ended";
     pub const RETURNED: &str = "returned";
+    pub const OPENING: &str = "opening";
+    pub const REMINDED: &str = "reminded";
+    pub const CHANGED: &str = "changed";
 }
+
+/// A node with at least this count in [`ns::DIRTY`] can tell about a card that
+/// is deleted now. Its summary is written again in any case.
+pub(crate) const MUST_RENEW: u64 = u32::MAX as u64;
 
 /// Key-value namespace in the store where connector runners keep the state
 /// of each connector, by name. [`Engine::health`] shows it.
 pub const CONNECTOR_STATE: &str = "connector.state";
+
+/// One line of the audit log.
+pub(crate) fn audit_entry(
+    at: DateTime<Utc>,
+    actor: &str,
+    action: &str,
+    target: &str,
+    detail: Value,
+) -> AuditEntry {
+    AuditEntry {
+        id: uuid::Uuid::now_v7().to_string(),
+        at,
+        actor: actor.to_string(),
+        action: action.to_string(),
+        target: target.to_string(),
+        detail,
+    }
+}
 
 /// The default top level of a new tree. Organizations replace it.
 pub fn default_seed() -> Vec<NodeMeta> {
@@ -229,7 +269,11 @@ impl Engine {
         let policy = Policy::defaults();
         let scanner = Scanner::new(&policy.filters).expect("built-in filters compile");
         Self {
-            store,
+            store: Arc::new(Checked {
+                inner: store.clone(),
+                clock: clock.clone(),
+            }),
+            unchecked: store,
             queue,
             forge,
             models,
@@ -240,10 +284,13 @@ impl Engine {
             meter: Default::default(),
             loaded: RwLock::new(Arc::new(Loaded {
                 policy,
+                has_policy: false,
+                policy_error: None,
                 scanner,
                 tree: Tree::default(),
                 head: String::new(),
             })),
+            following: tokio::sync::Mutex::default(),
             last_event_ok: AtomicI64::new(0),
             unknown: Mutex::default(),
             recording: Mutex::default(),
@@ -363,6 +410,7 @@ impl Engine {
     /// tree nodes and new policy reach them. It is one small read when nothing
     /// changed.
     pub async fn refresh(&self) -> Result<bool> {
+        let _following = self.following.lock().await;
         let Some(commit) = self.synced().await? else {
             return Ok(false);
         };
@@ -374,26 +422,43 @@ impl Engine {
         Ok(true)
     }
 
+    /// The policy and the tree for a decision that must follow the newest
+    /// policy, also when another process merged it. An error when this process
+    /// has no good policy.
+    pub(crate) async fn with_policy(&self) -> Result<Arc<Loaded>> {
+        self.refresh().await?;
+        let l = self.loaded();
+        if l.has_policy {
+            return Ok(l);
+        }
+        Err(Error::Unavailable(format!(
+            "the policy on the main branch cannot be used ({}): somebody must repair it in the forge first",
+            l.policy_error.as_deref().unwrap_or("not read yet")
+        )))
+    }
+
     /// Give back the leases of the passes ([`Engine::run_review`],
     /// [`Engine::run_upkeep`]), so that the next process does not wait until
     /// they run out. Call it when no pass runs any more. A lease that another
     /// process holds stays as it is.
     pub async fn release_leases(&self) {
         for name in ["review", "upkeep"] {
-            // The holder renews its lease for no time at all.
-            if let Err(e) = self
-                .store
-                .try_lease(name, &self.instance, Duration::ZERO)
-                .await
-            {
-                tracing::warn!(error = %e, lease = name, "cannot give back a lease");
-            }
+            self.give_back(name).await;
+        }
+    }
+
+    pub(crate) async fn give_back(&self, lease: &str) {
+        // The holder renews its lease for no time at all.
+        let ended = self.store.try_lease(lease, &self.instance, Duration::ZERO);
+        if let Err(e) = ended.await {
+            tracing::warn!(error = %e, lease, "cannot give back a lease");
         }
     }
 
     /// Bring the store in line with the main branch: apply every file whose
     /// blob changed since the last call. Safe to run at any time.
     pub async fn sync(&self) -> Result<ApplyReport> {
+        let _following = self.following.lock().await;
         // Another process can have brought in a policy that this one does not
         // have yet. Its files do not count as changed any more.
         let behind = self.synced().await?.as_deref() != Some(self.loaded().head.as_str());
@@ -431,6 +496,9 @@ impl Engine {
             }
         }
         self.store.kv_put(ns::SYNC, "main", json!(head)).await?;
+        // The merge bot does this for its own deletions. But a restored backup
+        // can be older than a deletion, and a person can write one by hand.
+        self.forget_unused(&report.freed, "").await?;
         if behind {
             self.reload(&head, true).await?;
         }
@@ -463,9 +531,14 @@ impl Engine {
                 },
                 RepoPath::Cards { id, .. } => {
                     let file = CardsFile::parse(&content.unwrap_or_default())?;
-                    let before = self.store.cards_in_node(&id).await?;
+                    let before = self.unchecked.cards_in_node(&id).await?;
                     for pointer in file.iter() {
-                        let old = before.iter().find(|c| c.content.id == pointer.id);
+                        if pointer.deleted
+                            && let Some(card) = self.unchecked.get_card(&pointer.id).await?
+                        {
+                            report.freed.extend(self.events_of(&card).await?);
+                        }
+                        let old = before.iter().find(|c| c.pointer.id == pointer.id);
                         let returns = self.returns(old, pointer).await?;
                         match self.store.apply_pointer(&id, pointer).await? {
                             Applied::Done => {
@@ -488,8 +561,8 @@ impl Engine {
         // Every card has its new place now. What still is in a node that does
         // not name it was taken out of the main branch.
         for (node, file) in &files {
-            for card in self.store.cards_in_node(node).await? {
-                let id = card.content.id;
+            for card in self.unchecked.cards_in_node(node).await? {
+                let id = card.pointer.id;
                 if file.get(&id).is_none() && !report.missing.contains(&id) {
                     self.store.remove_card(&id, self.now()).await?;
                     for index in [ns::CONFLICT, ns::QUARANTINED, ns::PROPOSED] {
@@ -554,10 +627,10 @@ impl Engine {
         if let Some(old) = old {
             return Ok(!old.pointer.counts());
         }
-        if let Some(moved) = self.store.get_card(&new.id).await? {
+        if let Some(moved) = self.unchecked.get_card(&new.id).await? {
             return Ok(!moved.pointer.counts());
         }
-        let version = self.store.get_version(&new.hash).await?;
+        let version = self.unchecked.get_version(&new.hash).await?;
         let from = match version.and_then(|v| v.pr) {
             Some(pr) => self.store.get_pr(&pr).await?,
             None => None,
@@ -622,85 +695,108 @@ impl Engine {
 
     /// Count a change below a node, so that its summary gets refreshed.
     async fn mark_dirty(&self, node: &NodeId) {
-        let n = self
-            .store
-            .kv_get(ns::DIRTY, node.as_str())
-            .await
-            .ok()
-            .flatten()
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let _ = self
-            .store
-            .kv_put(ns::DIRTY, node.as_str(), json!(n + 1))
-            .await;
+        let _ = self.count_change(node, 0).await;
     }
 
     /// The summaries of a node and of all nodes above it can tell about a card
     /// that is deleted now. The next upkeep writes them again.
     pub(crate) async fn renew_summaries(&self, node: &NodeId) -> Result<()> {
         for above in self.loaded().tree.path(node) {
-            self.store
-                .kv_put(ns::DIRTY, above.id.as_str(), json!(u32::MAX))
-                .await?;
+            self.count_change(&above.id, MUST_RENEW).await?;
         }
         Ok(())
     }
 
+    /// Each change gives a new count. So upkeep sees when something came while
+    /// it wrote a summary.
+    async fn count_change(&self, node: &NodeId, least: u64) -> Result<()> {
+        let count = self.store.kv_get(ns::DIRTY, node.as_str()).await?;
+        let count = count.and_then(|v| v.as_u64()).unwrap_or(0).max(least);
+        self.store
+            .kv_put(ns::DIRTY, node.as_str(), json!(count + 1))
+            .await
+    }
+
     /// Rebuild the loaded tree from the store. Reads the policy from the
-    /// forge when `policy` is true.
+    /// forge when `policy` is true, or when there is no good one yet.
     pub(crate) async fn reload(&self, commit: &str, policy: bool) -> Result<()> {
         let tree = Tree::build(self.store.nodes().await?)?;
         let old = self.loaded();
-        let (policy, scanner) = if policy || old.head.is_empty() {
-            let mut texts = BTreeMap::new();
-            for name in POLICY_FILES {
-                if let Some(bytes) = self.forge.read(commit, &config_file(name)).await? {
-                    texts.insert(name, String::from_utf8_lossy(&bytes).into_owned());
-                }
-            }
-            match Policy::load(|n| texts.get(n).cloned()) {
-                Ok(p) => {
-                    let s = Scanner::new(&p.filters)?;
-                    (p, s)
-                }
-                Err(e) => {
-                    // A broken policy on the main branch must not stop the system.
-                    // Keep the last good policy and tell the admins.
-                    tracing::error!(error = %e, "the policy on the main branch is not valid; keeping the last good policy");
-                    self.audit(
-                        "system",
-                        "error.policy",
-                        commit,
-                        json!({ "error": e.to_string() }),
-                    )
-                    .await;
-                    (old.policy.clone(), old.scanner.clone())
-                }
-            }
-        } else {
-            (old.policy.clone(), old.scanner.clone())
-        };
-        *self.loaded.write().unwrap_or_else(|p| p.into_inner()) = Arc::new(Loaded {
-            policy,
-            scanner,
+        let mut new = Loaded {
+            policy: old.policy.clone(),
+            has_policy: old.has_policy,
+            policy_error: old.policy_error.clone(),
+            scanner: old.scanner.clone(),
             tree,
             head: commit.to_string(),
-        });
+        };
+        if policy || !old.has_policy {
+            match self.read_policy(commit).await? {
+                Ok((policy, scanner)) => {
+                    new.policy = policy;
+                    new.scanner = scanner;
+                    new.has_policy = true;
+                    new.policy_error = None;
+                }
+                Err(e) => {
+                    self.tell_broken_policy(commit, &e, old.has_policy).await;
+                    new.policy_error = Some(e);
+                }
+            }
+        }
+        *self.loaded.write().unwrap_or_else(|p| p.into_inner()) = Arc::new(new);
         Ok(())
+    }
+
+    /// The policy at a commit, or what is wrong with it. The outer error is
+    /// one of the forge: it says nothing about the policy.
+    async fn read_policy(&self, commit: &str) -> Result<Result<(Policy, Scanner), String>> {
+        let mut texts = BTreeMap::new();
+        for name in POLICY_FILES {
+            let path = config_file(name);
+            let Some(bytes) = self.forge.read(commit, &path).await? else {
+                return Ok(Err(format!("{path} is missing")));
+            };
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            if let Err(e) = Policy::validate_file(name, &text) {
+                return Ok(Err(format!("{path}: {e}")));
+            }
+            texts.insert(name, text);
+        }
+        let policy = Policy::load(|name| texts.get(name).cloned())?;
+        let scanner = Scanner::new(&policy.filters)?;
+        Ok(Ok((policy, scanner)))
+    }
+
+    /// A broken policy on the main branch must not stop a system that works,
+    /// and must not go unnoticed. The admins hear of it once for each commit.
+    async fn tell_broken_policy(&self, commit: &str, e: &str, has_policy: bool) {
+        let title = if has_policy {
+            "The policy on the main branch is broken. The last good policy stays in use."
+        } else {
+            "The policy on the main branch is broken. A process that has just started reads no events and merges nothing until somebody repairs it in the forge."
+        };
+        tracing::error!(error = e, commit, "{title}");
+        self.audit("system", "error.policy", commit, json!({ "error": e }))
+            .await;
+        let once = format!("notice:policy:{has_policy}:{commit}");
+        let week = Duration::from_secs(7 * 86_400);
+        if matches!(self.store.incr(&once, 1, week).await, Ok(1)) {
+            self.notifier
+                .notify(Notice {
+                    kind: "policy_broken".into(),
+                    to: "admin".into(),
+                    title: title.into(),
+                    detail: json!({ "commit": commit, "error": e }),
+                })
+                .await;
+        }
     }
 
     /// Write one line to the audit log. A failure is logged, never raised:
     /// the audit log must not stop the work it records.
     pub async fn audit(&self, actor: &str, action: &str, target: &str, detail: Value) {
-        let entry = AuditEntry {
-            id: uuid::Uuid::now_v7().to_string(),
-            at: self.now(),
-            actor: actor.to_string(),
-            action: action.to_string(),
-            target: target.to_string(),
-            detail,
-        };
+        let entry = audit_entry(self.now(), actor, action, target, detail);
         if let Err(e) = self.store.audit(entry).await {
             tracing::error!(error = %e, action, "cannot write the audit log");
         }

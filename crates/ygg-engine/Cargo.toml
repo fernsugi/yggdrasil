@@ -27,5 +27,6 @@ ygg-store.workspace = true
 ygg-queue.workspace = true
 ygg-forge.workspace = true
 ygg-models.workspace = true
+sqlx.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

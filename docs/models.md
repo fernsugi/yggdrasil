@@ -18,12 +18,17 @@ can change a slot without a change to the code, and mix vendors.
 1. Text that looks like a key or a password is held. No model sees it.
 2. The `confidential` model reads the text. It must run inside your organization.
    `yggd` does not start when this slot points to a well-known hosted API.
-3. Only text that passes goes to the other models.
+3. Only text that passes goes to the other models, or text that its owner released
+   from a hold.
 
 A recording first goes to the `transcriber`. It hears everything that is said, so
 the same rule holds: it must run inside your organization.
 
-When all slots are self-hosted, no text leaves your organization.
+This is about events. The questions of people go to the `embedder` and the
+`decider` without a filter.
+
+When all slots are self-hosted, no model outside gets a text. The forge can still
+be outside: [Where text goes](security.md#where-text-goes).
 
 `yggd` sends text only to the address in the config. It follows no redirects.
 Errors, logs and notices do not repeat the text, also when a model server does.

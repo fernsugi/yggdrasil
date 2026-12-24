@@ -192,6 +192,56 @@ async fn passes_the_store_suite_through_the_indexes() {
 }
 
 #[tokio::test]
+async fn changed_texts_keep_their_pointers() {
+    with_db(|db| async move {
+        let s = db.open().await;
+        let mut cards = Vec::new();
+        for title in ["words", "id", "gone", "broken"] {
+            let c = testkit::content("t", title, "Payment timeout is 10s");
+            let p = merge(&s, &c, testkit::axis(DIM, 1)).await;
+            cards.push((c, p));
+        }
+        let mut sql = db.sql().await;
+        let words = "replace(content::text, '10s', '99s')".to_string();
+        let id = format!(
+            "replace(content::text, '{}', '{}')",
+            cards[1].1.id, cards[0].1.id
+        );
+        for (i, text) in [(0, words), (1, id), (3, "'{}'".into())] {
+            let hash = &cards[i].1.hash;
+            let change = format!(
+                "update ygg_card_versions set content = ({text})::json where hash = '{hash}'"
+            );
+            run(&mut sql, &change).await.unwrap();
+        }
+        let hash = &cards[2].1.hash;
+        let delete = format!("delete from ygg_card_versions where hash = '{hash}'");
+        run(&mut sql, &delete).await.unwrap();
+
+        testkit::gives_the_pointers_of_changed_cards(&s, &node(), &cards).await;
+    })
+    .await;
+}
+
+/// A deletion asks for them, and it must not read all cards.
+#[tokio::test]
+async fn replaced_cards_are_found_through_an_index() {
+    with_db(|db| async move {
+        let s = db.with_options("-c%20enable_seqscan%3Doff").open().await;
+        let new = testkit::content("t", "New", "New text").id;
+        let old = testkit::content("t", "Old", "Old text");
+        let mut p = merge(&s, &old, testkit::axis(DIM, 1)).await;
+        p.superseded_by = Some(new.clone());
+        s.apply_pointer(&node(), &p).await.unwrap();
+        let replaced = s.replaced_by(&new).await.unwrap();
+        assert_eq!(replaced[0].pointer, p);
+        s.close().await;
+        wait_for_index_use(&db, "ygg_cards_superseded_by").await;
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn pgroonga_or_a_clear_answer_without_it() {
     with_db(|mut db| async move {
         let there = has_extension(&db, "pgroonga").await;
@@ -237,7 +287,7 @@ async fn many_processes_can_start_at_the_same_time() {
         // Another start changes nothing.
         let mut c = db.sql().await;
         let before = count(&mut c, "select count(*) from ygg_migrations").await;
-        assert!(before >= 3);
+        assert!(before >= 4);
         db.open().await;
         assert_eq!(
             count(&mut c, "select count(*) from ygg_migrations").await,
@@ -752,7 +802,9 @@ async fn direct_readers_see_only_merged_and_visible_text() {
             owner: "payments-team".into(),
             team: "payments".into(),
             event: None,
+            sources: vec![],
             cards: vec![],
+            level: None,
             created: start(),
             expires: start(),
         })

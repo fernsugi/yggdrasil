@@ -5,7 +5,9 @@ use chrono::{Duration as ChronoDuration, NaiveDate, Utc};
 use serde_json::json;
 use std::sync::Arc;
 use std::time::Duration;
-use ygg_core::card::{CardContent, CardKind, CardStatus, CardVersion, Pointer, VersionState};
+use ygg_core::card::{
+    CardContent, CardKind, CardRecord, CardStatus, CardVersion, Pointer, VersionState,
+};
 use ygg_core::event::{Event, EventKind, Link};
 use ygg_core::ids::{CardId, ContentHash, NodeId};
 use ygg_core::policy::Review;
@@ -48,6 +50,33 @@ pub fn axis(dim: usize, i: usize) -> Vec<f32> {
     v
 }
 
+/// Check a store after somebody changed the texts of these merged cards by
+/// hand, past the store. All of them are in `node`.
+pub async fn gives_the_pointers_of_changed_cards(
+    s: &dyn Store,
+    node: &NodeId,
+    cards: &[(CardContent, Pointer)],
+) {
+    let all = s.cards_in_node(node).await.unwrap();
+    assert_eq!(all.len(), cards.len(), "one bad text does not hide others");
+    for (right, pointer) in cards {
+        let card = s.get_card(&pointer.id).await.unwrap().unwrap();
+        assert_eq!(&card.pointer, pointer);
+        assert_eq!(card.content.id, pointer.id);
+        assert_ne!(card.content.hash(), pointer.hash, "{}", right.title);
+        assert!(all.contains(&card));
+        if let Some(version) = s.get_version(&pointer.hash).await.unwrap() {
+            assert_ne!(version.content.hash(), version.hash, "{}", right.title);
+        }
+
+        // The right text once more repairs it.
+        let again = CardVersion::staged(right.clone(), axis(32, 1), Utc::now());
+        s.put_version(again).await.unwrap();
+        let card = s.get_card(&pointer.id).await.unwrap().unwrap();
+        assert_eq!(&card.content, right);
+    }
+}
+
 fn node(id: &str) -> NodeMeta {
     NodeMeta {
         id: NodeId::parse(id).unwrap(),
@@ -64,6 +93,7 @@ pub async fn run_all(store: Arc<dyn Store>, dim: usize) {
     versions_and_cards(&*store, dim).await;
     deletion_and_hiding(&*store, dim).await;
     removal(&*store, dim).await;
+    replaced_cards_and_old_versions(&*store, dim).await;
     text_search(&*store, dim).await;
     sources(&*store).await;
     nodes(&*store).await;
@@ -357,6 +387,68 @@ async fn removal(s: &dyn Store, dim: usize) {
     assert_eq!(s.card_count().await.unwrap(), count);
 }
 
+async fn replaced_cards_and_old_versions(s: &dyn Store, dim: usize) {
+    let t = tag();
+    let n = NodeId::parse(&format!("n-{t}")).unwrap();
+    let new = content(&t, "New", "The newest text").id;
+    let mut old = Vec::new();
+    for title in ["First", "Second", "Third"] {
+        let c = content(&t, title, &format!("{title} text {t}"));
+        let v = CardVersion::staged(c.clone(), axis(dim, 5), Utc::now());
+        let mut p = Pointer::new(c.id.clone(), v.hash.clone(), CardStatus::Superseded);
+        p.superseded_by = Some(new.clone());
+        s.put_version(v).await.unwrap();
+        s.apply_pointer(&n, &p).await.unwrap();
+        old.push((c, p));
+    }
+    old.sort_by(|(_, a), (_, b)| a.id.cmp(&b.id));
+    let (first, _) = &old[0];
+    let replaced = s.replaced_by(&new).await.unwrap();
+    let ids = |cards: &[CardRecord]| -> Vec<CardId> {
+        cards.iter().map(|c| c.content.id.clone()).collect()
+    };
+    let all: Vec<CardId> = old.iter().map(|(c, _)| c.id.clone()).collect();
+    assert_eq!(ids(&replaced), all);
+    assert_eq!((&replaced[0].content, &replaced[0].node), (first, &n));
+    assert!(s.replaced_by(&first.id).await.unwrap().is_empty());
+
+    // Only cards that still exist and still name it.
+    let (mut deleted, mut free) = (old[1].1.clone(), old[2].1.clone());
+    deleted.deleted = true;
+    s.apply_pointer(&n, &deleted).await.unwrap();
+    free.superseded_by = None;
+    s.apply_pointer(&n, &free).await.unwrap();
+    let left = s.replaced_by(&new).await.unwrap();
+    assert_eq!(ids(&left), [first.id.clone()]);
+
+    // Old texts of a card go, also when there are several. The merged text and
+    // a text that waits stay, and so do the texts of other cards.
+    let (card, pointer) = &old[2];
+    let mut versions = vec![pointer.hash.clone()];
+    for text in ["changed", "changed again", "waits"] {
+        let mut c = card.clone();
+        c.what = format!("{text} {t}");
+        let v = CardVersion::staged(c, axis(dim, 6), Utc::now());
+        versions.push(v.hash.clone());
+        s.put_version(v).await.unwrap();
+        if text != "waits" {
+            let hash = versions.last().unwrap().clone();
+            let next = Pointer::new(card.id.clone(), hash, CardStatus::Active);
+            s.apply_pointer(&n, &next).await.unwrap();
+        }
+    }
+    s.drop_old_versions(&card.id).await.unwrap();
+    s.drop_old_versions(&first.id).await.unwrap();
+    let mut there = Vec::new();
+    for hash in &versions {
+        there.push(s.get_version(hash).await.unwrap().is_some());
+    }
+    assert_eq!(there, [false, false, true, true]);
+    let now = s.get_card(&card.id).await.unwrap().unwrap();
+    assert_eq!(now.pointer.hash, versions[2]);
+    assert!(s.get_card(&first.id).await.unwrap().is_some());
+}
+
 async fn text_search(s: &dyn Store, dim: usize) {
     let t = tag();
     let n = NodeId::parse(&format!("n-{t}")).unwrap();
@@ -509,12 +601,15 @@ async fn holds(s: &dyn Store) {
         owner: "payments-team".into(),
         team: "payments".into(),
         event: None,
+        sources: vec!["harness:confirm-held".into()],
         cards: vec![content(&t, "held", "held text")],
+        level: Some("L1".into()),
         created: now + ChronoDuration::milliseconds(i),
         expires: now + ChronoDuration::hours(72),
     };
+    let first = mk(1);
     s.put_hold(mk(2)).await.unwrap();
-    s.put_hold(mk(1)).await.unwrap();
+    s.put_hold(first.clone()).await.unwrap();
     let mine: Vec<String> = s
         .list_holds()
         .await
@@ -524,15 +619,7 @@ async fn holds(s: &dyn Store) {
         .map(|h| h.id)
         .collect();
     assert_eq!(mine, [format!("h-{t}-1"), format!("h-{t}-2")]);
-    assert_eq!(
-        s.get_hold(&format!("h-{t}-1"))
-            .await
-            .unwrap()
-            .unwrap()
-            .cards
-            .len(),
-        1
-    );
+    assert_eq!(s.get_hold(&first.id).await.unwrap(), Some(first));
     s.remove_hold(&format!("h-{t}-1")).await.unwrap();
     assert!(s.get_hold(&format!("h-{t}-1")).await.unwrap().is_none());
     s.remove_hold(&format!("h-{t}-2")).await.unwrap();
@@ -560,6 +647,7 @@ async fn pull_requests(s: &dyn Store) {
             reason: "ok".into(),
             prompt_version: Some("p1".into()),
             at: Utc::now(),
+            level: Some("L1".into()),
         }],
         created: Utc::now(),
         waiting_since: Utc::now(),

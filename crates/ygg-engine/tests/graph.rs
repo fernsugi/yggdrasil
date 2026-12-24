@@ -102,7 +102,7 @@ async fn decisions_in_one_batch_replace_each_other_in_order() {
     }
     for (old, new) in [(0, 1), (1, 2)] {
         assert_eq!(
-            card(&w, &ids[old]).await.pointer.superseded_by.as_ref(),
+            on_main(&w, &ids[old]).await.pointer.superseded_by.as_ref(),
             Some(&ids[new])
         );
     }
@@ -219,12 +219,12 @@ async fn a_decision_can_replace_two_cards_and_disagree_with_a_third_one() {
     *script.relation.lock().unwrap() = None;
     let other = decide(&w, "t-3", "platform", OTHER_TEAM).await;
     let new = decide(&w, "t-4", "payments", &timeout("15s")).await;
-    let mut now = card(&w, &new).await.pointer;
+    let mut now = on_main(&w, &new).await.pointer;
     now.supersedes.sort();
     old.sort();
     assert_eq!(now.supersedes, old);
     assert_eq!(now.conflicts_with, [other.clone()]);
-    assert_eq!(card(&w, &other).await.pointer.conflicts_with, [new]);
+    assert_eq!(on_main(&w, &other).await.pointer.conflicts_with, [new]);
     assert_whole(&w).await;
 }
 
@@ -233,9 +233,12 @@ async fn an_update_of_one_side_does_not_end_a_disagreement() {
     let w = World::new().await;
     let first = decide(&w, "t-1", "payments", &timeout("10s")).await;
     let other = decide(&w, "t-2", "platform", OTHER_TEAM).await;
-    assert_eq!(card(&w, &first).await.pointer.status, CardStatus::Conflict);
+    assert_eq!(
+        on_main(&w, &first).await.pointer.status,
+        CardStatus::Conflict
+    );
     let update = decide(&w, "t-3", "payments", &timeout("15s")).await;
-    let sides = async |id| card(&w, id).await.pointer.conflicts_with;
+    let sides = async |id| on_main(&w, id).await.pointer.conflicts_with;
     assert_eq!(sides(&other).await, [update.clone()]);
     assert_eq!(sides(&update).await, [other.clone()]);
     assert_whole(&w).await;
@@ -255,10 +258,10 @@ async fn a_proposal_replaces_nothing_until_it_is_decided() {
     let now = decide(&w, "t-1", "payments", &timeout("10s")).await;
     let idea = "Maybe we should change the payment API timeout to 20s.";
     let idea = decide(&w, "t-2", "payments", idea).await;
-    let pointer = card(&w, &idea).await.pointer;
+    let pointer = on_main(&w, &idea).await.pointer;
     assert_eq!(pointer.status, CardStatus::Proposed);
     assert_eq!(pointer.see_also, [now.clone()]);
-    assert_eq!(card(&w, &now).await.pointer.status, CardStatus::Active);
+    assert_eq!(on_main(&w, &now).await.pointer.status, CardStatus::Active);
 
     decide(&w, "t-3", "payments", &changed("20s")).await;
     assert_eq!(answers(&w).await, ["20s"]);
@@ -274,16 +277,19 @@ async fn a_proposal_becomes_a_decision_with_the_same_words() {
     w.clock.advance(Duration::days(2));
     let yes = "We decided to move the payment API deploys to Tuesday.";
     decide(&w, "t-2", "payments", yes).await;
-    assert_eq!(card(&w, &idea).await.pointer.status, CardStatus::Active);
+    assert_eq!(on_main(&w, &idea).await.pointer.status, CardStatus::Active);
     // It does not expire like a proposal.
     w.clock.advance(Duration::days(40));
     days_of_upkeep(&w, 1).await;
-    assert_eq!(card(&w, &idea).await.pointer.status, CardStatus::Active);
+    assert_eq!(on_main(&w, &idea).await.pointer.status, CardStatus::Active);
     assert_whole(&w).await;
 
     // As if nobody had decided it.
     off_the_record(&w, "t-2").await;
-    assert_eq!(card(&w, &idea).await.pointer.status, CardStatus::Proposed);
+    assert_eq!(
+        on_main(&w, &idea).await.pointer.status,
+        CardStatus::Proposed
+    );
     assert_whole(&w).await;
 }
 
@@ -296,7 +302,7 @@ async fn a_chain_closes_over_a_deleted_card() {
     let middle = decide(&w, "t-1", "payments", &timeout("15s")).await;
     let last = decide(&w, "t-2", "payments", &timeout("20s")).await;
     delete(&w, &middle).await;
-    assert_eq!(card(&w, &first).await.pointer.superseded_by, Some(last));
+    assert_eq!(on_main(&w, &first).await.pointer.superseded_by, Some(last));
     assert_eq!(answers(&w).await, ["20s"]);
     assert_whole(&w).await;
 }
@@ -442,7 +448,7 @@ async fn duplicates_become_one_card_with_all_sources() {
 async fn two_merges_by_hand_between_two_passes_both_count() {
     let w = World::new().await;
     let old = decide(&w, "t-1", "payments", &timeout("10s")).await;
-    let node = card(&w, &old).await.node;
+    let node = on_main(&w, &old).await.node;
     w.say("slack", "t-2", "payments", CANARY).await;
     let pr = w.engine.run_pipeline().await.unwrap().prs.remove(0);
     merge_by_hand(&w, &pr).await;
@@ -463,7 +469,7 @@ async fn two_merges_by_hand_between_two_passes_both_count() {
 async fn a_card_cannot_be_in_two_nodes() {
     let w = World::new().await;
     let id = decide(&w, "t-1", "payments", &timeout("10s")).await;
-    let pointer = card(&w, &id).await.pointer;
+    let pointer = on_main(&w, &id).await.pointer;
     let finance = NodeId::parse("finance").unwrap();
     let copy = edit_cards(&w, &finance, |file| file.put(pointer)).await;
     let pr = open_by_hand(&w, "copy", vec![copy]).await;
@@ -476,7 +482,7 @@ async fn a_card_that_a_person_takes_out_of_git_leaves_the_store() {
     let w = World::new().await;
     let id = decide(&w, "t-1", "payments", &timeout("10s")).await;
     decide(&w, "t-2", "payments", CANARY).await;
-    let there = card(&w, &id).await;
+    let there = on_main(&w, &id).await;
     let take = edit_cards(&w, &there.node, |file| {
         file.take(&id);
     });
@@ -492,7 +498,7 @@ async fn a_card_that_a_person_takes_out_of_git_leaves_the_store() {
     let pr = open_by_hand(&w, "put-back", vec![put]).await;
     merge_by_hand(&w, &pr).await;
     w.settle().await;
-    assert_eq!(card(&w, &id).await, there);
+    assert_eq!(on_main(&w, &id).await, there);
     assert_whole(&w).await;
 
     // When it stays away, its text goes. Nothing needs that of its source.
@@ -534,19 +540,22 @@ async fn a_released_card_has_the_state_that_it_had() {
         if let Some((team, text)) = then {
             decide(&w, "t-2", team, text).await;
         }
-        let before = card(&w, &id).await;
+        let before = on_main(&w, &id).await;
         assert_eq!(before.pointer.status, status);
         let admin = World::admin();
         w.engine.quarantine(&admin, &id, "check it").await.unwrap();
         w.settle().await;
-        assert_eq!(card(&w, &id).await.pointer.status, CardStatus::Quarantined);
+        assert_eq!(
+            on_main(&w, &id).await.pointer.status,
+            CardStatus::Quarantined
+        );
         assert_whole(&w).await;
         w.engine
             .release_quarantine(&admin, &id, "fine")
             .await
             .unwrap();
         w.settle().await;
-        assert_eq!(card(&w, &id).await, before);
+        assert_eq!(on_main(&w, &id).await, before);
         assert_whole(&w).await;
     }
 }
@@ -585,7 +594,10 @@ async fn a_forge_that_is_away_does_not_lose_a_quarantine() {
     w.flaky_forge.down.store(false, Ordering::SeqCst);
     w.clock.advance(Duration::minutes(2));
     w.settle().await;
-    assert_eq!(card(&w, &id).await.pointer.status, CardStatus::Quarantined);
+    assert_eq!(
+        on_main(&w, &id).await.pointer.status,
+        CardStatus::Quarantined
+    );
     assert_whole(&w).await;
 }
 
@@ -602,7 +614,7 @@ async fn a_quarantine_can_end_before_it_is_merged() {
     w.settle().await;
     let record = w.store.get_pr(&pr.unwrap()).await.unwrap().unwrap();
     assert_eq!(record.state, PrState::Closed);
-    assert_eq!(card(&w, &id).await.pointer.status, CardStatus::Active);
+    assert_eq!(on_main(&w, &id).await.pointer.status, CardStatus::Active);
     assert_whole(&w).await;
 }
 
@@ -619,7 +631,7 @@ async fn a_released_card_is_compared_with_what_came_in_the_meantime() {
         .await
         .unwrap();
     w.settle().await;
-    assert_eq!(card(&w, &old).await.pointer.superseded_by, Some(new));
+    assert_eq!(on_main(&w, &old).await.pointer.superseded_by, Some(new));
     assert_eq!(answers(&w).await, ["15s"]);
     assert_whole(&w).await;
 }

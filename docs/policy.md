@@ -13,6 +13,12 @@ A file that is not valid never takes effect: the merge bot closes such a pull
 request and says why. `settings.yaml` can leave out settings. Then the default
 counts.
 
+A person can still merge a broken file in the forge, or delete one. Then a running
+process keeps the last good policy. A process that starts now has no good policy,
+and it does not fall back to the built-in one. It answers reads, but it reads no
+events and merges nothing. The admins get a notice, and `health` says what is
+wrong. Repair the file with a pull request in the forge and merge it there.
+
 | File | Content |
 |---|---|
 | `config/levels.yaml` | who reviews which change |
@@ -41,7 +47,7 @@ levels:
 |---|---|
 | `approve` | One name or a list. `ai` means `ai:main`. `ai:<name>` is an AI reviewer from the program's config. `human:<group>` is any person in that group. |
 | `require` | `all` (the default), `any`, or a number of approvals. |
-| `notify` | Who gets a notice after the merge: `owner`, or another name. |
+| `notify` | Who gets a notice after a merge at this level or a higher one: `owner`, or another name. `owner` is the team of the change and the owner of each card that it touches, also of a card that it replaces or deletes. |
 
 **To add a person**, add a group to a level:
 
@@ -51,6 +57,29 @@ levels:
 
 A member of `architects` then sees the change in the tool `review_queue` and
 answers with `approve_change`. You can name, add and remove levels as you like.
+
+**The no of a person** is final for everybody except people of a higher level.
+Models never overrule it, waiting never does, and new commits do not take it away.
+The change moves to the next level that has a group. When there is none, it is
+closed. Then the owners of its cards get them as held items. An owner can release a
+card, with a reason. It starts again at the level where people said no, and one of
+the people there must agree.
+
+Silence is not a no. A change that waits too long moves one level up, also when the
+next level has no group. So when a person must decide, add a group to the higher
+levels too.
+
+**A held card** is one that its sources do not support, or that was refused at the
+end. Its owner decides. A released card gets a new review: at a higher level, or by
+the people who said no. When its sources still do not support it, it is held again.
+Then log the decision with a tool: what a person logs is a source too. The text of
+the sources stays until the owner decides or the hold runs out. Then it goes, unless
+another card needs it.
+
+The description of the pull request tells everything that changes. What a model
+wrote about a node is only in the file of the node. GitHub cuts a
+description after 65,536 characters, and its last line says so. When your batches
+get that long, set a lower `batch.max_events`.
 
 ### Rules
 
@@ -79,14 +108,23 @@ rules:
 | `cards_moved` | cards that move to another node |
 | `nodes_added`, `nodes_changed`, `nodes_removed` | tree nodes |
 | `config_changed` | the change touches a policy file |
-| `top_level_changed` | the change touches a fixed node |
-| `injection_suspected` | text that looks like an instruction to an AI |
+| `top_level_changed` | the change touches a top-level node, or one with the mark `fixed` |
+| `injection_suspected` | new text looks like an instruction to an AI: in a card, in one of its new sources or in a node |
 | `unverified` | an owner released a card that a reviewer could not verify |
-| `strict` | the branch failed an audit a short time ago |
 | `source_trust` | 0 to 1. Goes down when cards of a source fail an audit. |
-| `author_cards_7d` | cards from the same author in the last 7 days |
-| `branch` | id of the top-level node. Empty when the change touches more than one. |
-| `author`, `team`, `kind` | who, for which team, what kind of pull request |
+| `branches` | the number of top-level nodes that the change touches |
+| `branch` | id of a top-level node that the change touches. Empty when it touches only policy files. |
+| `strict` | this branch failed an audit a short time ago |
+| `team` | the team of the batch, and the owner of a card or a node that the change touches |
+| `author` | who said it with a tool, who confirmed it, or who asked for the change. Empty when nobody knows, for example for a chat message. |
+| `author_cards_7d` | merged cards of this author in the last 7 days |
+| `kind` | `ingest` (a batch), `upkeep`, `sweep`, `admin` (a tool) or `external` (by hand in the forge, also a push to another pull request) |
+
+A change can touch cards of several branches, teams and authors. The rules look at
+each card and node that it touches: new, changed, replaced and moved ones. A rule
+counts when it fits one of them. So `branch == "finance" && team == "legal"` needs
+one card that fits both. Use `branches > 1` for a change that touches more than one
+branch.
 
 ### Escalation and guard
 
@@ -96,6 +134,8 @@ guard: { enabled: true }
 ```
 
 A change that waits longer than `after_hours` for an approval moves one level up.
+The team and the groups of the new level get a notice. At the highest level they
+get it again after the same time.
 The guard puts every change of a policy file at the top level, so one AI cannot
 lower its own guard. `guard: { enabled: true, level: L2 }` picks another level.
 `enabled: false` turns it off.
@@ -119,7 +159,7 @@ confidential:
 relevance:
   drop_threshold: 0.85     # drop at this probability of "not about work"
   prompt: "Is the text only about private life ...?"
-  drop_patterns: []
+  drop_patterns: ["(lunch|coffee break)[.!?]*"]
 injection:
   extra_patterns: []
 ```
@@ -128,12 +168,24 @@ injection:
   organization. Keywords work without a model, in any language.
 - `secret_patterns` are regular expressions for keys and passwords. A match is
   held at once. No model sees the text.
-- `drop_patterns` drop a text without a model.
+- `drop_patterns` are regular expressions that drop an item without a model. A
+  pattern must fit the whole text, and also the whole title when there is one. One
+  line that fits never drops a longer text. What a person logged is never dropped
+  this way. Keep the patterns strict: a decision can start with "Lunch" too.
 - `extra_patterns` add to the built-in patterns that find instructions to an AI.
 
+The confidential filter and the `secret_patterns` read all of an item: the title,
+the text, the hints, the links and the people. The audit log names each dropped
+item (`event.drop`) with the reason, without its text.
+
 A held item waits for its team. A member of the team decides with
-`resolve_hold`: release or discard. After `retention.hold_hours` the item is
-deleted.
+`resolve_hold`: release or discard. After `retention.hold_hours` (7 days) the
+item is deleted. The text of its source goes too, unless another card needs it.
+
+The team gets a notice when the item is held, a reminder when a quarter of the
+time is left, and a notice when the item was deleted. They name the hold, never
+its text. The reminder comes at least one hour before the end. An item is never
+deleted before its reminder, also when the server was off for days.
 
 > The built-in `baseline` models cannot read meaning. With them, only the
 > keywords and patterns protect you. Set up a real confidential model before
@@ -158,7 +210,7 @@ deleted.
 | `limits.cards_per_day` | 5000 | Cards per person and day. More is a bulk read: refused, and the admins get a notice. |
 | `limits.answer_max_tokens` | 2000 | Longest answer of a read tool. |
 | `retention.staged_gc_hours` | 72 | Text without an open pull request is deleted after this time. |
-| `retention.hold_hours` | 72 | A held item is deleted after this time. |
+| `retention.hold_hours` | 168 | A held item is deleted after this time. |
 | `find.search_k` | 24 | Candidates from each search. |
 | `find.beam` | 2 | Branches that the tree walk follows. |
 | `find.results` | 5 | Cards in an answer. |

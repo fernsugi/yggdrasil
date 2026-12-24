@@ -221,8 +221,10 @@ names its receiver: a team, a person or `admin`.
 | Kind | Meaning |
 |---|---|
 | `hold` | an item waits for the decision of its owner |
-| `merged` | a change merged at a level that tells somebody (L1 by default) |
-| `escalation` | a pull request moved to a higher level |
+| `hold_reminder` | a held item is deleted soon, and nobody decided yet |
+| `hold_expired` | a held item was deleted, because nobody decided |
+| `merged` | a change merged at a level that tells somebody (L1 and higher by default) |
+| `escalation` | a pull request moved to a higher level, or waits too long at the highest one |
 | `flagged` | somebody reported a problem with a card |
 | `proposal_expired` | nobody decided a proposal in time |
 | `off_the_record_refused` | a reviewer kept cards that somebody wanted out |
@@ -238,8 +240,15 @@ names its receiver: a team, a person or `admin`.
 | `change_dropped` | a change that a person asked for does not fit the main branch any more; ask for it again |
 | `quarantine_refused` | the pull request of a quarantine was closed, so the card is shown again |
 | `cards_removed` | cards left the main branch without a deletion, for example by hand |
+| `policy_broken` | the main branch has a policy file that is not valid |
+| `changed_content` | the text of a card was changed in the database, so nobody can read the card now |
 | `redteam` | attack texts got past the checks |
 | `emergency_stop` | somebody turned a switch |
+
+A notice names the item: a hold, a card, an event or a pull request. It does not
+quote its text, because nobody can take a notice back. `flagged` and
+`emergency_stop` also hold the reason that a person typed. The tools show the
+text to the people who may read it.
 
 A webhook notice is a JSON body `{id, at, kind, to, title, detail}`. It is signed
 in the same way as `/ingest`: `X-Ygg-Signature` is `v1=` and the HMAC-SHA256 of
@@ -272,7 +281,11 @@ because the store knows a newer commit. Run `yggd job sync` once to say that thi
 is right.
 
 A deletion is not in your old backups. Delete there too, or keep backups for a
-short time.
+short time. After a restore, the store deletes again what Git says is deleted,
+with the text of its sources. But it does not know any more which events were
+taken off the record since the backup. So take them off the record again. The
+pull requests `Take ... off the record` name some of them. The others are written
+down nowhere else: ask your people.
 
 ## Update yggd
 
@@ -299,6 +312,7 @@ sources again.
 | HTTP 403 for everyone after a change of the proxy | `allowed_hosts` and the `Host` header |
 | A connector is `refused` | its `last_error` in `health` says why |
 | The store and the main branch do not match | `yggd job sync` |
+| `health` names cards whose text does not fit its hash | Somebody changed the database by hand. Find out who. Restore the rows of these cards in `ygg_card_versions` from a backup, or delete the cards with `request_deletion`. |
 
 ## How big, how fast
 

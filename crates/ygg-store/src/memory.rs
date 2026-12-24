@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
-use ygg_core::card::{CardRecord, CardVersion, Pointer, VersionState};
+use ygg_core::card::{CardContent, CardRecord, CardVersion, Pointer, VersionState};
 use ygg_core::ids::{CardId, ContentHash, NodeId};
 use ygg_core::math::cosine;
 use ygg_core::ports::{
@@ -73,6 +73,19 @@ impl State {
             }
             self.doc_len.remove(hash);
         }
+    }
+
+    /// A merged card with its text. `None` for a deleted card.
+    fn record(&self, placed: &Placed) -> Option<CardRecord> {
+        let id = &placed.pointer.id;
+        let version = self.versions.get(&placed.pointer.hash);
+        let text = version.filter(|v| v.content.id == *id);
+        (!placed.pointer.deleted).then(|| CardRecord {
+            content: text.map_or_else(|| CardContent::missing(id.clone()), |v| v.content.clone()),
+            pointer: placed.pointer.clone(),
+            node: placed.node.clone(),
+            hidden: placed.hidden,
+        })
     }
 
     /// Is this version visible to a search with this scope? Gives the hit fields.
@@ -227,10 +240,17 @@ impl Store for MemoryStore {
             return Err(Error::invalid("version hash does not match its content"));
         }
         let mut s = self.write();
-        if !s.versions.contains_key(&v.hash) {
-            s.index_version(&v);
-            s.versions.insert(v.hash.clone(), v);
-        }
+        let version = match s.versions.get(&v.hash) {
+            None => v,
+            Some(old) if old.content != v.content => CardVersion {
+                content: v.content,
+                ..old.clone()
+            },
+            Some(_) => return Ok(()),
+        };
+        s.drop_version(&version.hash);
+        s.index_version(&version);
+        s.versions.insert(version.hash.clone(), version);
         Ok(())
     }
 
@@ -254,6 +274,20 @@ impl Store for MemoryStore {
             .is_some_and(|v| v.state == VersionState::Staged)
         {
             s.drop_version(hash);
+        }
+        Ok(())
+    }
+
+    async fn drop_old_versions(&self, id: &CardId) -> Result<()> {
+        let mut s = self.write();
+        let old: Vec<ContentHash> = s
+            .versions
+            .values()
+            .filter(|v| v.state == VersionState::Retired && v.content.id == *id)
+            .map(|v| v.hash.clone())
+            .collect();
+        for hash in old {
+            s.drop_version(&hash);
         }
         Ok(())
     }
@@ -339,34 +373,20 @@ impl Store for MemoryStore {
 
     async fn get_card(&self, id: &CardId) -> Result<Option<CardRecord>> {
         let s = self.lock();
-        let Some(placed) = s.cards.get(id) else {
-            return Ok(None);
-        };
-        if placed.pointer.deleted {
-            return Ok(None);
-        }
-        Ok(s.versions.get(&placed.pointer.hash).map(|v| CardRecord {
-            content: v.content.clone(),
-            pointer: placed.pointer.clone(),
-            node: placed.node.clone(),
-            hidden: placed.hidden,
-        }))
+        Ok(s.cards.get(id).and_then(|placed| s.record(placed)))
     }
 
     async fn cards_in_node(&self, node: &NodeId) -> Result<Vec<CardRecord>> {
         let s = self.lock();
-        Ok(s.cards
-            .values()
-            .filter(|p| &p.node == node && !p.pointer.deleted)
-            .filter_map(|p| {
-                s.versions.get(&p.pointer.hash).map(|v| CardRecord {
-                    content: v.content.clone(),
-                    pointer: p.pointer.clone(),
-                    node: p.node.clone(),
-                    hidden: p.hidden,
-                })
-            })
-            .collect())
+        let here = s.cards.values().filter(|p| p.node == *node);
+        Ok(here.filter_map(|p| s.record(p)).collect())
+    }
+
+    async fn replaced_by(&self, id: &CardId) -> Result<Vec<CardRecord>> {
+        let s = self.lock();
+        let by = |p: &&Placed| p.pointer.superseded_by.as_ref() == Some(id);
+        let replaced = s.cards.values().filter(by);
+        Ok(replaced.filter_map(|p| s.record(p)).collect())
     }
 
     async fn card_count(&self) -> Result<u64> {

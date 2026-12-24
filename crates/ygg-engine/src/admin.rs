@@ -4,21 +4,23 @@
 //! which acts at once.
 
 use crate::actor::{Actor, Scope};
-use crate::engine::{CONNECTOR_STATE, Engine, ns};
-use crate::off_record::put_all;
+use crate::checked::is_changed;
+use crate::engine::{CONNECTOR_STATE, Engine, Loaded, ns};
+use crate::off_record::{DELETES, people_in};
 use crate::quarantine::Quarantine;
+use crate::review::{REFUSED, is_described, state_of};
 use crate::votes::add_votes;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-use ygg_core::card::{CardStatus, CardVersion, Pointer};
+use ygg_core::card::{CardContent, CardStatus, CardVersion, Pointer};
 use ygg_core::event::Event;
 use ygg_core::ids::{CardId, NodeId, sha256_hex};
 use ygg_core::math::line_diff;
-use ygg_core::policy::{Approver, Policy, Review};
+use ygg_core::policy::{ApprovalState, Approver, ConnectorEntry, Connectors, Policy, Review};
 use ygg_core::ports::{
-    AuditEntry, AuditQuery, Hold, Notice, PrKind, PrRecord, PrState, SourceDoc, SourceOutcome,
-    Usage,
+    AuditEntry, AuditQuery, Hold, HoldReason, Notice, PrKind, PrRecord, PrState, SourceDoc,
+    SourceOutcome, Usage,
 };
 use ygg_core::repo::Op;
 use ygg_core::tree::{NodeMeta, config_file};
@@ -103,11 +105,27 @@ fn not_open(record: &PrRecord) -> Option<Error> {
     }
 }
 
+/// Does a policy file hold a credential? It would be in Git for ever.
+pub(crate) fn has_credential(l: &Loaded, name: &str, text: &str) -> bool {
+    let connectors = match name {
+        "connectors" => Connectors::parse(text).unwrap_or_default().connectors,
+        _ => vec![],
+    };
+    let mut config = connectors.iter().flat_map(ConnectorEntry::config_lines);
+    l.scanner.has_secret(text) || config.any(|line| l.scanner.has_secret(&line))
+}
+
+/// What to do about a credential in a policy file.
+pub(crate) const NO_CREDENTIALS: &str = "holds something that looks like a credential. A policy file must not hold one: name it under `secrets` of the connector, and give yggd its value in the environment";
+
 impl Engine {
     /// Everything that waits for a decision. Admins see all of it; other
     /// actors see what they own.
     pub async fn review_queue(&self, actor: &Actor) -> Result<ReviewQueue> {
         actor.require(Scope::Read)?;
+        if let Err(e) = self.refresh().await {
+            tracing::warn!(error = %e, "the review queue shows an older policy");
+        }
         let l = self.loaded();
         let mine =
             |owner: &str| actor.is_admin() || actor.id == owner || actor.groups.contains(owner);
@@ -127,23 +145,20 @@ impl Engine {
                 continue;
             }
             add_votes(&mut r, &votes);
-            let spec = l.policy.levels.spec(&r.level);
-            let missing: Vec<&Approver> = spec
-                .approve
-                .iter()
-                .filter(|a| !r.reviews.iter().any(|rv| &rv.approver == *a))
-                .collect();
-            let for_me = actor.is_admin()
-                || missing
-                    .iter()
-                    .any(|a| matches!(a, Approver::Human(g) if actor.groups.contains(g)));
+            let missing = match state_of(&l.policy.levels, &r) {
+                ApprovalState::Pending(missing) => missing,
+                // The next pass of the merge bot decides about it.
+                _ => vec![],
+            };
+            let mut groups = missing.iter().filter_map(Approver::group);
+            let for_me = actor.is_admin() || groups.any(|g| actor.groups.contains(g));
             if for_me {
                 q.waiting.push(Waiting {
                     id: r.id,
                     title: r.title,
                     level: r.level,
                     reasons: r.reasons,
-                    missing: missing.into_iter().map(ToString::to_string).collect(),
+                    missing: missing.iter().map(ToString::to_string).collect(),
                     waiting_since: r.waiting_since,
                 });
             }
@@ -162,6 +177,12 @@ impl Engine {
             q.quarantined = quarantined.into_iter().collect();
             q.flagged = self.store.kv_list(ns::FLAGGED).await?;
         }
+        if !q.holds.is_empty() {
+            // Such a text can be confidential. So it is on record who saw it.
+            let holds: Vec<&str> = q.holds.iter().map(|h| h.id.as_str()).collect();
+            self.audit(&actor.id, "read.holds", "", json!({ "holds": holds }))
+                .await;
+        }
         Ok(q)
     }
 
@@ -173,6 +194,7 @@ impl Engine {
         release: bool,
         reason: &str,
     ) -> Result<String> {
+        actor.require(Scope::Write)?;
         let hold = self
             .store
             .get_hold(id)
@@ -188,12 +210,7 @@ impl Engine {
             (Some(event), true) => {
                 let key = event.key();
                 let doc = self.store.get_source(&key).await?;
-                if doc.is_some_and(|d| {
-                    matches!(
-                        d.outcome,
-                        SourceOutcome::Carded { .. } | SourceOutcome::SameAs { .. }
-                    )
-                }) {
+                if doc.is_some_and(|d| matches!(d.outcome, SourceOutcome::Carded { .. })) {
                     // Released once before, and processed since.
                     result = "released; the event was processed before".into();
                 } else {
@@ -212,12 +229,25 @@ impl Engine {
                 self.drop_held(event, "discarded by the owner").await?;
             }
             (None, true) => {
-                // Cards that a reviewer could not verify. The owner vouches
-                // for them; the change is marked and reviewed at a higher level.
+                // Cards that did not get through their review. The owner
+                // vouches for them, and the change is marked: people who said
+                // no decide again, or the rules pick a higher level.
+                self.check_words("the reason", reason).await?;
                 let l = self.loaded();
                 let mut ops = Vec::new();
                 let mut staged = Vec::new();
-                for content in &hold.cards {
+                let mut sources = hold.sources.clone();
+                for held in &hold.cards {
+                    // Its events can have come again since. Then the card is
+                    // on the main branch, and it keeps what it has there.
+                    let merged = self.unchecked.get_card(&held.id).await?;
+                    let mut content = held.clone();
+                    if let Some(merged) = merged.as_ref().filter(|m| !is_changed(m)) {
+                        sources.retain(|key| !merged.content.source_keys().any(|k| k == key));
+                        content.links.extend(merged.content.links.clone());
+                        content.people.extend(merged.content.people.clone());
+                        content = content.normalized()?;
+                    }
                     let embedding = self
                         .models
                         .embedder
@@ -225,43 +255,57 @@ impl Engine {
                         .await?
                         .pop()
                         .unwrap_or_default();
-                    let version = CardVersion::staged(content.clone(), embedding, self.now());
-                    let node = self.place(&l.tree, &content.search_text()).await?;
-                    let (id, hash) = (content.id.clone(), version.hash.clone());
-                    let mut pointer = Pointer::new(id, hash, CardStatus::Active);
-                    if self.is_undecided(content).await? {
-                        pointer.review_by = Some(self.review_day(self.now()));
-                        pointer.set_usual_status();
-                    }
+                    let version = CardVersion::staged(content, embedding, self.now());
+                    let hash = version.hash.clone();
+                    let (node, pointer) = match merged {
+                        Some(m) if m.pointer.hash == hash => continue,
+                        // Only the text of a merged card is held, not its state.
+                        Some(m) => (m.node, Pointer { hash, ..m.pointer }),
+                        None => {
+                            let mut pointer =
+                                Pointer::new(held.id.clone(), hash, CardStatus::Active);
+                            if self.is_undecided(held).await? {
+                                pointer.review_by = Some(self.review_day(self.now()));
+                                pointer.set_usual_status();
+                            }
+                            (self.place(&l.tree, &held.search_text()).await?, pointer)
+                        }
+                    };
                     ops.push(Op::PutCard { node, pointer });
                     staged.push(version.hash.clone());
                     self.store.put_version(version).await?;
                 }
-                let title = format!(
-                    "Release {} cards that were held as not verified",
-                    hold.cards.len()
-                );
+                let (mark, why) = match &hold.level {
+                    Some(level) => (format!("{REFUSED}{level}"), "that people refused"),
+                    None => ("unverified".to_string(), "that were held as not verified"),
+                };
+                let title = format!("Release {} cards {why}", hold.cards.len());
                 let about = format!(
                     "Released by `{}`: {reason}\n\nReviewer finding: {}",
                     actor.id, hold.detail
                 );
-                let pr = self
-                    .open_change(
-                        PrKind::Admin,
-                        Some(&hold.team),
-                        Some(&actor.id),
-                        title,
-                        about,
-                        ops,
-                        staged,
-                        vec![],
-                        &format!("release:{id}"),
-                        ["unverified".to_string()].into(),
-                    )
-                    .await?;
-                result = format!("released as pull request {}", pr.id);
+                if ops.is_empty() {
+                    result = "released; the main branch has these cards already".into();
+                } else {
+                    let pr = self
+                        .open_change(
+                            PrKind::Admin,
+                            Some(&hold.team),
+                            Some(&actor.id),
+                            title,
+                            about,
+                            ops,
+                            staged,
+                            sources,
+                            &format!("release:{id}"),
+                            [mark].into(),
+                        )
+                        .await?;
+                    self.move_sources(None, &pr).await?;
+                    result = format!("released as pull request {}", pr.id);
+                }
             }
-            (None, false) => {}
+            (None, false) => self.forget_unused(&hold.sources, id).await?,
         }
         self.store.remove_hold(id).await?;
         self.audit(
@@ -274,23 +318,24 @@ impl Engine {
         Ok(result)
     }
 
-    /// Record that a held event is dropped, unless it was processed since.
-    pub(crate) async fn drop_held(&self, event: &Event, reason: &str) -> Result<()> {
+    /// Record that a held event is dropped. False when it was processed since.
+    pub(crate) async fn drop_held(&self, event: &Event, reason: &str) -> Result<bool> {
         let doc = self.store.get_source(&event.key()).await?;
         if doc.is_some_and(|d| !matches!(d.outcome, SourceOutcome::Held { .. })) {
-            return Ok(());
+            return Ok(false);
         }
         self.store
             .put_source(SourceDoc {
                 key: event.key(),
-                content_hash: event.content_hash(),
+                content_hash: String::new(),
                 event: None,
                 outcome: SourceOutcome::Dropped {
                     reason: reason.into(),
                 },
                 at: self.now(),
             })
-            .await
+            .await?;
+        Ok(true)
     }
 
     /// Approve or reject a pull request as a member of a group that its
@@ -309,7 +354,12 @@ impl Engine {
             .await?
             .ok_or_else(|| Error::not_found(format!("pull request {pr}")))?;
         not_open(&record).map_or(Ok(()), Err)?;
-        let l = self.loaded();
+        if !is_described(&record) {
+            return Err(Error::Conflict(format!(
+                "pull request {pr} has new commits, and its description does not tell about them yet. Read it again in a minute"
+            )));
+        }
+        let l = self.with_policy().await?;
         let slots: Vec<Approver> = l
             .policy
             .levels
@@ -325,6 +375,7 @@ impl Engine {
                 record.level
             )));
         }
+        self.check_words("the reason", reason).await?;
         let reviews = slots.into_iter().map(|approver| Review {
             approver,
             by: actor.id.clone(),
@@ -332,6 +383,7 @@ impl Engine {
             reason: reason.to_string(),
             prompt_version: None,
             at: self.now(),
+            level: Some(record.level.clone()),
         });
         let reviews: Vec<Review> = reviews.collect();
         for review in &reviews {
@@ -378,12 +430,18 @@ impl Engine {
                 "the new text is the same as the current text",
             ));
         }
+        self.check_words("the reason", reason).await?;
+        if has_credential(&l, name, yaml) {
+            return Err(Error::invalid(format!("the text {NO_CREDENTIALS}")));
+        }
+        let diff = line_diff(&old, yaml);
+        // The filters name the topics that they look for.
+        if name != "filters" {
+            let new: Vec<&str> = diff.lines().filter_map(|l| l.strip_prefix("+ ")).collect();
+            self.check_words("the text", &new.join("\n")).await?;
+        }
         let title = format!("Change the policy file `{name}`");
-        let body = format!(
-            "Proposed by `{}`: {reason}\n\n```diff\n{}```",
-            actor.id,
-            line_diff(&old, yaml)
-        );
+        let body = format!("Proposed by `{}`: {reason}\n\n```diff\n{diff}```", actor.id);
         let ops = vec![Op::PutConfig {
             name: name.to_string(),
             content: yaml.to_string(),
@@ -425,12 +483,21 @@ impl Engine {
         if put.is_empty() && remove.is_empty() {
             return Err(Error::invalid("nothing to change"));
         }
-        let max = self.loaded().policy.settings.tree.summary_max_tokens;
+        self.check_words("the reason", reason).await?;
+        let l = self.loaded();
         let mut ops = Vec::new();
         for node in put {
-            ops.push(Op::PutNode {
-                node: node.normalized(max)?,
-            });
+            let node = node.normalized(l.policy.settings.tree.summary_max_tokens)?;
+            let old: Vec<&str> = l
+                .tree
+                .get(&node.id)
+                .iter()
+                .flat_map(|n| n.words())
+                .collect();
+            let new: Vec<&str> = node.words().filter(|w| !old.contains(w)).collect();
+            self.check_words(&format!("node {}", node.id), &new.join("\n"))
+                .await?;
+            ops.push(Op::PutNode { node });
         }
         ops.extend(remove.into_iter().map(|id| Op::RemoveNode { id }));
         let title = format!("Change {} tree nodes", ops.len());
@@ -460,31 +527,6 @@ impl Engine {
         Ok(pr.id)
     }
 
-    async fn propose_ops(
-        &self,
-        actor: &Actor,
-        title: String,
-        about: String,
-        ops: Vec<Op>,
-    ) -> Result<String> {
-        let seed = format!("pointers:{}", sha256_hex(serde_json::to_vec(&ops)?));
-        let pr = self
-            .open_change(
-                PrKind::Admin,
-                None,
-                Some(&actor.id),
-                title,
-                about,
-                ops,
-                vec![],
-                vec![],
-                &seed,
-                BTreeSet::new(),
-            )
-            .await?;
-        Ok(pr.id)
-    }
-
     /// Ask for the deletion of a card (for example for a privacy request).
     /// The text is removed from the content store when the pull request merges.
     /// Duplicates that were merged into the card go with it.
@@ -495,36 +537,53 @@ impl Engine {
         reason: &str,
     ) -> Result<String> {
         actor.require(Scope::Write)?;
-        let record = self
-            .store
-            .get_card(card)
-            .await?
-            .ok_or_else(|| Error::not_found(format!("card {card}")))?;
-        let involved = record.content.people.contains(&actor.id);
-        if !involved {
-            Self::owner_or_admin(actor, &record.content.owner)?;
+        // Who asks needs the right for the card that goes.
+        let kept = self.kept_card(card).await?.map(|c| c.pointer.id);
+        let card = kept.as_ref().unwrap_or(card);
+        match self.store.get_card(card).await? {
+            Some(c) => {
+                let owner = &c.content.owner;
+                if !self.participants(&c.content).await?.contains(&actor.id)
+                    && Self::owner_or_admin(actor, owner).is_err()
+                {
+                    return Err(Error::Denied(format!(
+                        "only the people of this decision, its owner ({owner}) and the admins can ask for its deletion. A person who confirmed it, or said the same somewhere else, can take that back with `off_the_record`"
+                    )));
+                }
+            }
+            // Nobody gets a right from a text that somebody changed.
+            None if actor.is_admin() && self.unchecked.get_card(card).await?.is_some() => {}
+            None => return Err(self.no_card(card).await),
         }
+        self.check_words("the reason", reason).await?;
         let title = format!("Delete card `{card}`");
         let about = format!(
             "Deletion asked for by `{}`: {reason}\n\nWhen this merges, the content store deletes all text of the card. Git keeps only its id.",
             actor.id
         );
-        // A decision that this card replaced does not come back: it is old.
-        let tied = record.pointer.conflicts_with.iter().cloned().collect();
-        let mut cards = self.duplicates_in(&record.content).await?;
-        cards.push(record);
-        let pointers = self.deletions(&cards, tied, "deletion-request").await?;
+        let mark = format!("{DELETES}{card}");
         let pr = self
-            .propose_ops(actor, title, about, put_all(pointers))
+            .open_change(
+                PrKind::Admin,
+                None,
+                Some(&actor.id),
+                title,
+                about,
+                self.plan_deletion(card).await?.ops,
+                vec![],
+                vec![],
+                &mark,
+                BTreeSet::from([mark.clone()]),
+            )
             .await?;
         self.audit(
             &actor.id,
             "admin.request_deletion",
             card.as_str(),
-            json!({ "pr": pr, "reason": reason }),
+            json!({ "pr": pr.id, "reason": reason }),
         )
         .await;
-        Ok(pr)
+        Ok(pr.id)
     }
 
     /// Hide a card at once and open the pull request that quarantines it.
@@ -540,7 +599,7 @@ impl Engine {
             actor.require(Scope::Admin)?;
         }
         let record = self
-            .store
+            .unchecked
             .get_card(card)
             .await?
             .ok_or_else(|| Error::not_found(format!("card {card}")))?;
@@ -573,12 +632,12 @@ impl Engine {
         card: &CardId,
         reason: &str,
     ) -> Result<Option<String>> {
-        let record = self
-            .store
-            .get_card(card)
-            .await?
-            .ok_or_else(|| Error::not_found(format!("card {card}")))?;
+        actor.require(Scope::Write)?;
+        let Some(record) = self.store.get_card(card).await? else {
+            return Err(self.no_card(card).await);
+        };
         Self::owner_or_admin(actor, &record.content.owner)?;
+        self.check_words("the reason", reason).await?;
         let pr = self.end_quarantine(record, &actor.id, reason).await?;
         self.audit(
             &actor.id,
@@ -636,11 +695,9 @@ impl Engine {
     /// Report a problem with a card. It shows up in the review queue.
     pub async fn flag_card(&self, actor: &Actor, card: &CardId, reason: &str) -> Result<()> {
         actor.require(Scope::Write)?;
-        let record = self
-            .store
-            .get_card(card)
-            .await?
-            .ok_or_else(|| Error::not_found(format!("card {card}")))?;
+        let Some(record) = self.store.get_card(card).await? else {
+            return Err(self.no_card(card).await);
+        };
         self.store
             .kv_put(
                 ns::FLAGGED,
@@ -675,12 +732,53 @@ impl Engine {
         Ok(())
     }
 
+    /// Everyone who can read the forge can read what a tool writes there. So
+    /// the words of a person go through the filters first, like an event.
+    pub(crate) async fn check_words(&self, what: &str, text: &str) -> Result<()> {
+        let to_do = match self.unfit(&self.loaded(), text).await? {
+            None => return Ok(()),
+            Some((HoldReason::Secret, _)) => {
+                "looks like it holds a credential. Write it again without the credential, and replace the credential if it is real".to_string()
+            }
+            Some((_, detail)) => {
+                format!("looks confidential ({detail}). Write it again without the confidential part")
+            }
+        };
+        Err(Error::invalid(format!(
+            "everyone who can read the pull requests would see this, and {what} {to_do}"
+        )))
+    }
+
+    /// The people who were part of what a card says. Somebody who confirmed
+    /// it, or who said the same somewhere else, is on the card too, but was
+    /// not there.
+    async fn participants(&self, card: &CardContent) -> Result<BTreeSet<String>> {
+        let mut later = BTreeSet::new();
+        for key in card.source_keys() {
+            let doc = self.store.get_source(key).await?;
+            let Some(event) = doc.and_then(|d| d.event) else {
+                continue;
+            };
+            if card.is_from(key) {
+                return Ok(people_in(&event));
+            }
+            later.extend(people_in(&event));
+        }
+        // The event that gave the text is not on record. Its people are those
+        // whom nothing else explains.
+        let confirmed = card.links.iter().filter(|l| l.kind == "confirmed-by");
+        later.extend(confirmed.map(|l| l.target.clone()));
+        let people = card.people.iter().filter(|p| !later.contains(*p));
+        Ok(people.cloned().collect())
+    }
+
     /// Add a comment to a pull request.
     pub async fn comment(&self, actor: &Actor, pr: &str, text: &str) -> Result<()> {
         actor.require(Scope::Write)?;
         if self.store.get_pr(pr).await?.is_none() {
             return Err(Error::not_found(format!("pull request {pr}")));
         }
+        self.check_words("the comment", text).await?;
         self.forge
             .comment(pr, &format!("**{}**: {text}", actor.id))
             .await?;
@@ -723,6 +821,16 @@ impl Engine {
             }
         }
         let mut warnings = Vec::new();
+        if let Some(e) = &l.policy_error {
+            let effect = if l.has_policy {
+                "this process keeps the last good policy, but one that starts now reads no events and merges nothing"
+            } else {
+                "this process reads no events and merges nothing. Somebody must merge the repair in the forge"
+            };
+            warnings.push(format!(
+                "the policy on the main branch is broken ({e}): {effect}"
+            ));
+        }
         for name in l.policy.levels.ai_reviewers() {
             if !self.models.reviewers.contains_key(&name) {
                 warnings.push(format!("the levels name the reviewer ai:{name}, but it is not configured: changes at its level cannot merge"));
@@ -798,6 +906,11 @@ impl Engine {
         let failing = self.store.kv_list(ns::FAILURES).await?.len();
         if failing > 0 {
             warnings.push(format!("events that failed and wait for another try: {failing}. See the entries error.pipeline.event in the audit log"));
+        }
+        let changed = self.changed_cards().await?;
+        if !changed.is_empty() {
+            let cards: Vec<&str> = changed.iter().map(CardId::as_str).collect();
+            warnings.push(format!("the text of these cards does not fit its hash: {}. Somebody changed it in the database, and nobody can read these cards now. Restore the text from a backup, or delete the cards with request_deletion", cards.join(", ")));
         }
         let errors = AuditQuery {
             action: Some("error.".into()),

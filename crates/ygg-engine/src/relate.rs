@@ -324,7 +324,7 @@ impl Engine {
         for (id, now) in std::mem::take(&mut plan.planned) {
             let old = match before.get(&id) {
                 Some(old) => Some(old.pointer.clone()),
-                None => self.store.get_card(&id).await?.map(|c| c.pointer),
+                None => self.unchecked.get_card(&id).await?.map(|c| c.pointer),
             };
             let same = old.as_ref() == Some(&now.pointer);
             changed |= !same;
@@ -440,7 +440,7 @@ impl Engine {
         p.set_usual_status();
         for id in replaced.iter().chain(&disagreed).chain(&newer) {
             if !pointers.contains_key(id) {
-                let Some(other) = self.store.get_card(id).await? else {
+                let Some(other) = self.unchecked.get_card(id).await? else {
                     continue;
                 };
                 pointers.insert(id.clone(), (other.node, other.pointer));
@@ -492,7 +492,7 @@ impl Engine {
 
     /// The open pull request that staged this version.
     async fn staged_in(&self, hash: &ContentHash) -> Result<Option<String>> {
-        let version = self.store.get_version(hash).await?;
+        let version = self.unchecked.get_version(hash).await?;
         let staged = version.filter(|v| v.state == VersionState::Staged);
         match staged.and_then(|v| v.pr) {
             Some(pr) if self.is_open(&pr).await? => Ok(Some(pr)),

@@ -36,6 +36,10 @@ pub enum EventKind {
     Note,
 }
 
+/// Kinds of links that Yggdrasil writes itself: where a card comes from, and
+/// who confirmed it.
+const OWN_LINKS: [&str; 2] = ["source", "confirmed-by"];
+
 /// A link to a source: one key (the kind) and one value (the target).
 /// In YAML: `- github: payments/pull/4821`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -211,6 +215,25 @@ impl Event {
         sha256_hex(normalize_ws(&self.content).as_bytes())
     }
 
+    /// Everything beside the content that somebody wrote: the title, the
+    /// hints, the links, the people and the id. All of it can reach a card,
+    /// so the filters read it too.
+    pub fn text_around(&self) -> String {
+        let hints = self
+            .hints
+            .iter()
+            .flat_map(|h| [&h.title, &h.what, &h.why, &h.owner]);
+        let words = [&self.title, &self.lang].into_iter().chain(hints).flatten();
+        // A tool sends the same words as hints and as content.
+        let words = words.filter(|w| !self.content.contains(w.as_str()));
+        // The kind and the target of a link are two lines: `api-key: https://…`
+        // would look like a key.
+        let links = self.links.iter().flat_map(|l| [&l.kind, &l.target]);
+        let parts = [&self.id].into_iter().chain(words).chain(links);
+        let parts: Vec<&str> = parts.chain(&self.people).map(String::as_str).collect();
+        parts.join("\n")
+    }
+
     /// The team, or `default` when the source did not set one.
     pub fn team_or_default(&self) -> &str {
         self.team
@@ -252,6 +275,13 @@ impl Event {
         }
         if self.people.len() > 500 || self.links.len() > 200 {
             return Err(Error::invalid("too many people or links"));
+        }
+        let own = |l: &&Link| OWN_LINKS.contains(&l.kind.trim().to_lowercase().as_str());
+        if let Some(link) = self.links.iter().find(own) {
+            return Err(Error::invalid(format!(
+                "Yggdrasil writes links of the kind {:?} itself: to confirm a card, use `confirm`; for a link of your own, use another kind, for example `document`",
+                link.kind
+            )));
         }
         if let Some(h) = &self.hints
             && h.action != HintAction::Log
@@ -362,6 +392,46 @@ links:
             ..Default::default()
         });
         assert!(e.validate().is_err());
+    }
+
+    #[test]
+    fn nobody_can_write_the_links_of_yggdrasil() {
+        for kind in ["source", "confirmed-by", " Source "] {
+            let mut e = sample();
+            e.links.push(Link::new(kind, "slack:1"));
+            assert!(e.validate().is_err(), "{kind:?}");
+        }
+        let mut e = sample();
+        e.links.push(Link::new("source-code", "payments/api"));
+        e.validate().unwrap();
+    }
+
+    #[test]
+    fn the_text_around_is_everything_but_the_content() {
+        let mut e = sample();
+        e.title = Some("Payments weekly".into());
+        e.hints = Some(Hints {
+            title: Some("Timeout".into()),
+            what: Some("set the timeout to 10s".into()),
+            why: Some("The bank is slow.".into()),
+            owner: Some("payments".into()),
+            ..Default::default()
+        });
+        assert_eq!(
+            e.text_around().lines().collect::<Vec<_>>(),
+            [
+                "rec-123",
+                "Payments weekly",
+                "ja",
+                "Timeout",
+                "The bank is slow.",
+                "payments",
+                "meeting",
+                "https://meet.example/rec-123",
+                "emp-123",
+                "emp-456"
+            ]
+        );
     }
 
     #[test]

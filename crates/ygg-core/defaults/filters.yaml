@@ -24,7 +24,7 @@ confidential:
     - "gh[pousr]_[A-Za-z0-9]{36,}"
     - "github_pat_[A-Za-z0-9_]{40,}"
     - "xox[baprs]-[A-Za-z0-9-]{10,}"
-    - "sk-[A-Za-z0-9_-]{24,}"
+    - "\\bsk-[A-Za-z0-9_-]{24,}"
     - "-----BEGIN [A-Z ]*PRIVATE KEY-----"
     - "(?i)\\b(password|passwd|api[_-]?key|secret[_-]?key|access[_-]?token)\\b\\s*[:=]\\s*\\S{8,}"
 
@@ -32,9 +32,11 @@ relevance:
   # Probability (not work-related) at or above this value drops the item.
   drop_threshold: 0.85
   prompt: "Is the text only about private life or small talk, with no work decision, change, plan, problem or information?"
-  # Titles or texts that match one of these patterns are dropped without a model call.
+  # An item is dropped without a model call when a pattern fits its whole text,
+  # and also its whole title when it has one. What a person logged is never
+  # dropped here. Keep the patterns strict: a decision can start with "Lunch" too.
   drop_patterns:
-    - "(?i)^\\s*(lunch|dinner|coffee|birthday|ランチ|飲み会|午餐|Mittagessen|déjeuner|almuerzo)\\b[^\\n]{0,40}$"
+    - "(lunch|dinner|coffee|(happy )?birthday|ランチ|飲み会|午餐|Mittagessen|déjeuner|almuerzo)( (break|time|today|tonight|tomorrow|anyone|together))*[ .!?？！。…]*"
 
 injection:
   # Extra patterns that mark text as a possible instruction to an AI system.

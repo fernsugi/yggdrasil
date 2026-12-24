@@ -12,7 +12,7 @@ use ygg_core::card::{CardKind, CardRecord, CardStatus};
 use ygg_core::event::{Event, Link};
 use ygg_core::ids::{CardId, NodeId};
 use ygg_core::math::{cosine, rrf};
-use ygg_core::ports::{Notice, SearchScope, SourceOutcome};
+use ygg_core::ports::{Notice, SearchScope};
 use ygg_core::text::{estimate_tokens, truncate_chars};
 use ygg_core::tree::Tree;
 use ygg_core::{Error, Result};
@@ -403,7 +403,8 @@ impl Engine {
                 continue; // Nothing says which cards of the leaf are close.
             }
             for card in self.store.cards_in_node(&reached.node).await? {
-                if let Some(v) = self.store.get_version(&card.pointer.hash).await? {
+                // Only its vector counts here.
+                if let Some(v) = self.unchecked.get_version(&card.pointer.hash).await? {
                     let score = cosine(&embedding, &v.embedding);
                     if score >= floor {
                         by_walk.push((card.content.id, score));
@@ -476,11 +477,9 @@ impl Engine {
     /// Read one card with its place in the tree.
     pub async fn get_card(&self, actor: &Actor, id: &CardId) -> Result<Found> {
         self.read_start(actor).await?;
-        let card = self
-            .store
-            .get_card(id)
-            .await?
-            .ok_or_else(|| Error::not_found(format!("card {id}")))?;
+        let Some(card) = self.store.get_card(id).await? else {
+            return Err(self.no_card(id).await);
+        };
         if (card.hidden || card.pointer.status == CardStatus::Quarantined) && !actor.is_admin() {
             return Err(Error::not_found(format!("card {id} (quarantined)")));
         }
@@ -567,19 +566,11 @@ impl Engine {
     /// ten cards against the daily limit, because it is much more text.
     pub async fn get_source(&self, actor: &Actor, key: &str) -> Result<Event> {
         self.read_start(actor).await?;
-        let mut doc = self
-            .store
-            .get_source(key)
-            .await?
-            .ok_or_else(|| Error::not_found(format!("source {key}")))?;
-        if let SourceOutcome::SameAs { key: orig } = &doc.outcome
-            && let Some(o) = self.store.get_source(orig).await?
-        {
-            doc = o;
-        }
+        // One answer for all: a held event is a secret of its owner.
+        let doc = self.store.get_source(key).await?;
         let event = doc
-            .event
-            .ok_or_else(|| Error::not_found(format!("source {key} (no text is kept)")))?;
+            .and_then(|doc| doc.event)
+            .ok_or_else(|| Error::not_found(format!("source {key}: no text is kept")))?;
         self.read_count(actor, 10).await?;
         self.audit(
             &actor.id,

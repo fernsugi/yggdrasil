@@ -95,7 +95,7 @@ Record a decision, a change or work information. It goes through the filters and
 | `id` | string | Your own id for this entry. The same id is stored only once. |
 | `kind` | one of `decision`, `change`, `info` | Default: decision. |
 | `lang` | string | Language code of the text, if you know it. |
-| `links` | list of objects | Links as one-entry objects, for example {"github": "payments/pull/4821"}. |
+| `links` | list of objects | Links as one-entry objects, for example {"github": "payments/pull/4821"}. The kinds `source` and `confirmed-by` belong to Yggdrasil. |
 | `people` | list of strings | Person ids of the people involved. |
 | `status` | one of `decided`, `proposed` | Default: decided. |
 | `team` | string | Team that owns it (a slug, for example payments). |
@@ -115,7 +115,7 @@ Replace an existing card with a newer decision. The old card stays in the histor
 
 ### `confirm`
 
-Confirm a card as someone who was part of the decision. Adds you as a person on the card.
+Confirm a card as someone who was part of the decision. Adds you as a person on the card. To take it back, call `off_the_record` with the source and the id from the key in the answer.
 
 | Argument | Type | Meaning |
 |---|---|---|
@@ -128,7 +128,7 @@ Report a problem with a card (wrong, outdated, should not be here). The owner se
 | Argument | Type | Meaning |
 |---|---|---|
 | `card` (required) | string | Card id, for example dc-2026-12-03-7f3a9c21ab |
-| `reason` (required) | string | Why. Goes into the audit log and the pull request. |
+| `reason` (required) | string | Why. Goes into the audit log and the pull request, so no credentials and nothing confidential. |
 
 ### `comment`
 
@@ -137,11 +137,11 @@ Add a comment to a pull request.
 | Argument | Type | Meaning |
 |---|---|---|
 | `change` (required) | string | Pull request id |
-| `text` (required) | string | The comment. |
+| `text` (required) | string | The comment. No credentials and nothing confidential. |
 
 ### `off_the_record`
 
-Take an event (a meeting, a thread) that you were part of off the record. You can ask before it arrives, while it is processed and later. Its text is deleted at once. Merged cards that came from it are deleted through a pull request. A card that came from another source stays, without this one.
+Take an event (a meeting, a thread) that you were part of off the record. You can ask before it arrives, while it is processed and later. Its text is deleted at once. Merged cards that came from it are deleted through a pull request. A card that came from another source stays, without this one. The answer that no such event is on record can also mean that the event does not name you. Then ask an admin. Your request still counts for an event that arrives later and names you.
 
 | Argument | Type | Meaning |
 |---|---|---|
@@ -150,32 +150,32 @@ Take an event (a meeting, a thread) that you were part of off the record. You ca
 
 ### `request_deletion`
 
-Ask for the deletion of a card, for example for a privacy request. You must be a person on the card, its owner or an admin. The text is removed everywhere when the pull request merges.
+Ask for the deletion of a card, for example for a privacy request. You must be one of the people of the decision, its owner or an admin. Who only confirmed the card can take that back with `off_the_record`. When the pull request merges, the text of the card, of its duplicates and of its sources is deleted.
 
 | Argument | Type | Meaning |
 |---|---|---|
 | `card` (required) | string | Card id, for example dc-2026-12-03-7f3a9c21ab |
-| `reason` (required) | string | Why. Goes into the audit log and the pull request. |
+| `reason` (required) | string | Why. Goes into the audit log and the pull request, so no credentials and nothing confidential. |
 
 ### `resolve_hold`
 
-Decide a held item of your team: release it into the pipeline, or discard it.
+Decide a held item of your team: release it into the pipeline, or discard it. When people refused a card, they decide again after a release.
 
 | Argument | Type | Meaning |
 |---|---|---|
 | `hold` (required) | string | Hold id |
 | `action` (required) | one of `release`, `discard` |  |
-| `reason` (required) | string | Why. Goes into the audit log and the pull request. |
+| `reason` (required) | string | Why. Goes into the audit log and the pull request, so no credentials and nothing confidential. |
 
 ### `approve_change`
 
-Approve or reject a pull request as a member of a group that its level names. Only needed where the organization added human approvers.
+Approve or reject a pull request as a member of a group that its level names. Only needed where the organization added human approvers. Only people of a higher level can overrule your no.
 
 | Argument | Type | Meaning |
 |---|---|---|
 | `change` (required) | string | Pull request id |
 | `approve` (required) | boolean |  |
-| `reason` (required) | string | Why. Goes into the audit log and the pull request. |
+| `reason` (required) | string | Why. Goes into the audit log and the pull request, so no credentials and nothing confidential. |
 
 ### `release_quarantine`
 
@@ -184,7 +184,7 @@ As the owner: release a quarantined card after you checked it.
 | Argument | Type | Meaning |
 |---|---|---|
 | `card` (required) | string | Card id, for example dc-2026-12-03-7f3a9c21ab |
-| `reason` (required) | string | Why. Goes into the audit log and the pull request. |
+| `reason` (required) | string | Why. Goes into the audit log and the pull request, so no credentials and nothing confidential. |
 
 ## Permission `ingest`
 
@@ -210,7 +210,7 @@ Propose new text for a policy file (levels, filters, settings, connectors). Beco
 |---|---|---|
 | `name` (required) | one of `levels`, `filters`, `settings`, `connectors` |  |
 | `yaml` (required) | string | The complete new text of the file. |
-| `reason` (required) | string | Why. Goes into the audit log and the pull request. |
+| `reason` (required) | string | Why. Goes into the audit log and the pull request, so no credentials and nothing confidential. |
 
 ### `propose_nodes`
 
@@ -218,7 +218,7 @@ Propose changes to tree nodes, for example the fixed top levels. Becomes a pull 
 
 | Argument | Type | Meaning |
 |---|---|---|
-| `reason` (required) | string | Why. Goes into the audit log and the pull request. |
+| `reason` (required) | string | Why. Goes into the audit log and the pull request, so no credentials and nothing confidential. |
 | `put` | list of objects | Nodes to add or change: id, parent, title, summary, owner, fixed. |
 | `remove` | list of strings | Ids of empty nodes to remove. |
 
@@ -231,7 +231,7 @@ The permission `emergency` is enough too.
 | Argument | Type | Meaning |
 |---|---|---|
 | `card` (required) | string | Card id, for example dc-2026-12-03-7f3a9c21ab |
-| `reason` (required) | string | Why. Goes into the audit log and the pull request. |
+| `reason` (required) | string | Why. Goes into the audit log and the pull request, so no credentials and nothing confidential. |
 
 ### `audit_log`
 
@@ -297,4 +297,4 @@ Stop ingestion, merging or both, at once. Also turns them back on.
 |---|---|---|
 | `scope` (required) | one of `ingest`, `merge`, `all` |  |
 | `on` (required) | boolean | true = stop, false = run again |
-| `reason` (required) | string | Why. Goes into the audit log and the pull request. |
+| `reason` (required) | string | Why. Goes into the audit log and the pull request, so no credentials and nothing confidential. |

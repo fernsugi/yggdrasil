@@ -151,9 +151,30 @@ impl CardContent {
         })
     }
 
-    /// The hash of this version.
+    /// The hash of this version. Git keeps it for ever. So a new field must
+    /// not change the hash of the texts that do not have it: leave it out
+    /// (`skip_serializing_if`) when it is empty.
     pub fn hash(&self) -> ContentHash {
         ContentHash::of(self).expect("card content always serializes")
+    }
+
+    /// What a store gives in place of a text that is gone or that it cannot
+    /// read. It fits no pointer: a card always has a title.
+    pub fn missing(id: CardId) -> Self {
+        Self {
+            id,
+            kind: CardKind::default(),
+            title: String::new(),
+            lang: String::new(),
+            what: String::new(),
+            why: String::new(),
+            decided: None,
+            context: None,
+            owner: String::new(),
+            people: vec![],
+            links: vec![],
+            created: DateTime::UNIX_EPOCH,
+        }
     }
 
     /// Clean the text fields and check the limits.
@@ -178,6 +199,31 @@ impl CardContent {
     /// The text used for search and for similarity.
     pub fn search_text(&self) -> String {
         format!("{}\n{}\n{}", self.title, self.what, self.why)
+    }
+
+    /// Everything that somebody else can have written, one part per line. All
+    /// fields are named here, so that a new one cannot be forgotten.
+    pub fn all_text(&self) -> String {
+        let Self {
+            id: _,
+            kind: _,
+            title,
+            lang,
+            what,
+            why,
+            decided: _,
+            context,
+            owner,
+            people,
+            links,
+            created: _,
+        } = self;
+        let mut parts = vec![title, lang, what, why, owner];
+        parts.extend(context);
+        parts.extend(people);
+        parts.extend(links.iter().flat_map(|l| [&l.kind, &l.target]));
+        let parts: Vec<&str> = parts.into_iter().map(String::as_str).collect();
+        parts.join("\n")
     }
 
     /// Keys of the stored source documents this card links to.
@@ -410,6 +456,22 @@ mod tests {
         assert_eq!(a.hash(), b.hash());
         b.what = "Timeout is 15s.".into();
         assert_ne!(a.hash(), b.hash());
+    }
+
+    #[test]
+    fn a_new_version_of_the_program_gives_the_same_hash() {
+        let full = content("Timeout 30s to 10s", "Timeout is 10s.");
+        let mut small = full.clone();
+        (small.decided, small.context) = (None, None);
+        (small.people, small.links) = (vec![], vec![]);
+        assert_eq!(
+            full.hash().as_str(),
+            "sha256:1dfb35d4c20375e38de165275ff96d692b086aa2d60a722ffa211fcea963be94"
+        );
+        assert_eq!(
+            small.hash().as_str(),
+            "sha256:fc55bb0e93d987baa0600e129615fa7bcf247dd0eaff82f12eb76aacf754114a"
+        );
     }
 
     #[test]

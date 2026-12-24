@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use ygg_core::card::{CardKind, DraftStatus};
 use ygg_core::event::{Event, EventKind, HintAction, Hints, Link};
-use ygg_core::ids::{CardId, NodeId};
+use ygg_core::ids::{CardId, NodeId, sha256_hex};
 use ygg_core::ports::AuditQuery;
 use ygg_core::tree::NodeMeta;
 use ygg_core::{Error, Result};
@@ -60,7 +60,11 @@ fn string(description: &str) -> Value {
 
 fn tool_defs() -> Vec<ToolDef> {
     let card = || string("Card id, for example dc-2026-12-03-7f3a9c21ab");
-    let reason = || string("Why. Goes into the audit log and the pull request.");
+    let reason = || {
+        string(
+            "Why. Goes into the audit log and the pull request, so no credentials and nothing confidential.",
+        )
+    };
     let find_props = || {
         json!({
             "query": string("What you want to know, in any language."),
@@ -157,7 +161,7 @@ fn tool_defs() -> Vec<ToolDef> {
                     "kind": { "type": "string", "enum": ["decision", "change", "info"], "description": "Default: decision." },
                     "decided": { "type": "string", "format": "date", "description": "Day of the decision (YYYY-MM-DD). Default: today." },
                     "people": { "type": "array", "items": { "type": "string" }, "description": "Person ids of the people involved." },
-                    "links": { "type": "array", "items": { "type": "object" }, "description": "Links as one-entry objects, for example {\"github\": \"payments/pull/4821\"}." },
+                    "links": { "type": "array", "items": { "type": "object" }, "description": "Links as one-entry objects, for example {\"github\": \"payments/pull/4821\"}. The kinds `source` and `confirmed-by` belong to Yggdrasil." },
                     "lang": string("Language code of the text, if you know it."),
                     "id": string("Your own id for this entry. The same id is stored only once.")
                 }),
@@ -183,7 +187,7 @@ fn tool_defs() -> Vec<ToolDef> {
             "confirm",
             Scope::Write,
             false,
-            "Confirm a card as someone who was part of the decision. Adds you as a person on the card.",
+            "Confirm a card as someone who was part of the decision. Adds you as a person on the card. To take it back, call `off_the_record` with the source and the id from the key in the answer.",
             object(json!({ "card": card() }), &["card"]),
         ),
         def(
@@ -202,7 +206,7 @@ fn tool_defs() -> Vec<ToolDef> {
             false,
             "Add a comment to a pull request.",
             object(
-                json!({ "change": string("Pull request id"), "text": string("The comment.") }),
+                json!({ "change": string("Pull request id"), "text": string("The comment. No credentials and nothing confidential.") }),
                 &["change", "text"],
             ),
         ),
@@ -210,7 +214,7 @@ fn tool_defs() -> Vec<ToolDef> {
             "off_the_record",
             Scope::Write,
             false,
-            "Take an event (a meeting, a thread) that you were part of off the record. You can ask before it arrives, while it is processed and later. Its text is deleted at once. Merged cards that came from it are deleted through a pull request. A card that came from another source stays, without this one.",
+            "Take an event (a meeting, a thread) that you were part of off the record. You can ask before it arrives, while it is processed and later. Its text is deleted at once. Merged cards that came from it are deleted through a pull request. A card that came from another source stays, without this one. The answer that no such event is on record can also mean that the event does not name you. Then ask an admin. Your request still counts for an event that arrives later and names you.",
             object(
                 json!({ "source": string("Source system, for example google-meet"), "id": string("Id of the event in that system") }),
                 &["source", "id"],
@@ -220,7 +224,7 @@ fn tool_defs() -> Vec<ToolDef> {
             "request_deletion",
             Scope::Write,
             false,
-            "Ask for the deletion of a card, for example for a privacy request. You must be a person on the card, its owner or an admin. The text is removed everywhere when the pull request merges.",
+            "Ask for the deletion of a card, for example for a privacy request. You must be one of the people of the decision, its owner or an admin. Who only confirmed the card can take that back with `off_the_record`. When the pull request merges, the text of the card, of its duplicates and of its sources is deleted.",
             object(
                 json!({ "card": card(), "reason": reason() }),
                 &["card", "reason"],
@@ -230,7 +234,7 @@ fn tool_defs() -> Vec<ToolDef> {
             "resolve_hold",
             Scope::Write,
             false,
-            "Decide a held item of your team: release it into the pipeline, or discard it.",
+            "Decide a held item of your team: release it into the pipeline, or discard it. When people refused a card, they decide again after a release.",
             object(
                 json!({
                     "hold": string("Hold id"),
@@ -244,7 +248,7 @@ fn tool_defs() -> Vec<ToolDef> {
             "approve_change",
             Scope::Write,
             false,
-            "Approve or reject a pull request as a member of a group that its level names. Only needed where the organization added human approvers.",
+            "Approve or reject a pull request as a member of a group that its level names. Only needed where the organization added human approvers. Only people of a higher level can overrule your no.",
             object(
                 json!({
                     "change": string("Pull request id"),
@@ -690,9 +694,12 @@ impl YggServer {
                     card: Some(id.clone()),
                     ..Default::default()
                 };
+                // The key stays when the confirmation is taken back. So it
+                // must not name the person.
+                let who = &sha256_hex(&actor.id)[..12];
                 let event = self.harness_event(
                     actor,
-                    Some(format!("confirm-{id}-{}", actor.id)),
+                    Some(format!("confirm-{id}-{who}")),
                     None,
                     format!("{} confirms card {id}.", actor.id),
                     hints,

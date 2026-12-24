@@ -79,6 +79,23 @@ impl Engine {
             probs,
         })
     }
+
+    /// Let a reviewer read one part of a change, or give its earlier verdict.
+    pub(crate) async fn review_once(
+        &self,
+        asked: &mut Asked,
+        reviewer: &Reviewer,
+        part: &str,
+    ) -> Result<Verdict> {
+        let w = &reviewer.writer;
+        let key = key(&(w.id(), w.prompt_version(), part))?;
+        if let Some(verdict) = asked.verdicts.get(&key) {
+            return Ok(verdict.clone());
+        }
+        let verdict = w.review_change(part).await?;
+        asked.add_verdict(key, verdict.clone());
+        Ok(verdict)
+    }
 }
 
 /// One check of a card against its sources.
@@ -117,6 +134,13 @@ impl Asked {
     /// Add a new verdict.
     pub fn add_verdict(&mut self, key: String, verdict: Verdict) {
         self.verdicts.insert(key, verdict);
+        self.changed = true;
+    }
+
+    /// The cards that did not pass left the pull request. What a model said
+    /// about them can quote their text.
+    pub fn forget_failed(&mut self) {
+        self.verdicts.retain(|_, v| v.ok);
         self.changed = true;
     }
 }

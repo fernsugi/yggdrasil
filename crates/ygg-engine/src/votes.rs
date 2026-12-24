@@ -16,7 +16,7 @@ pub(crate) struct Vote {
     ballot: Ballot,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Ballot {
     review: Review,
     /// The commit that the vote is for.
@@ -24,10 +24,13 @@ struct Ballot {
 }
 
 impl Ballot {
-    /// A vote does not count for commits that came after it. When the merge
-    /// bot only took something out since, it still does.
+    /// A yes does not count for commits that came after it. When the merge bot
+    /// only took something out since, it still does. A no always counts: new
+    /// commits are no answer to it.
     fn counts(&self, record: &PrRecord) -> bool {
-        self.head == record.head || record.earlier_heads.contains(&self.head)
+        !self.review.approve
+            || self.head == record.head
+            || record.earlier_heads.contains(&self.head)
     }
 }
 
@@ -69,17 +72,20 @@ impl Engine {
     }
 
     /// The votes that still wait follow to the pull request that replaced
-    /// this one.
-    pub(crate) async fn move_votes(&self, old: &PrRecord, new: &PrRecord) -> Result<()> {
+    /// this one. A yes counts there only with `approvals`.
+    pub(crate) async fn move_votes(
+        &self,
+        old: &PrRecord,
+        new: &PrRecord,
+        approvals: bool,
+    ) -> Result<()> {
         let votes = self.votes().await?;
         for vote in &votes {
-            if let Some(id) = vote.key.strip_prefix(&prefix(&old.id))
-                && vote.ballot.counts(old)
-            {
-                let ballot = Ballot {
-                    review: vote.ballot.review.clone(),
-                    head: new.head.clone(),
-                };
+            if let Some(id) = vote.key.strip_prefix(&prefix(&old.id)) {
+                let mut ballot = vote.ballot.clone();
+                if approvals && ballot.counts(old) {
+                    ballot.head.clone_from(&new.head);
+                }
                 let key = format!("{}{id}", prefix(&new.id));
                 self.store.kv_put(ns::VOTES, &key, json!(ballot)).await?;
             }
@@ -103,18 +109,20 @@ impl Engine {
 }
 
 /// Add the votes for this pull request to this copy of its record. True when
-/// there was a new one.
+/// they change something.
 pub(crate) fn add_votes(record: &mut PrRecord, votes: &[Vote]) -> bool {
-    let mut added = false;
-    for vote in votes {
-        // After a crash a vote can be in the record already.
-        if vote.key.starts_with(&prefix(&record.id))
-            && vote.ballot.counts(record)
-            && !record.reviews.contains(&vote.ballot.review)
-        {
-            record.reviews.push(vote.ballot.review.clone());
-            added = true;
+    let before = record.reviews.clone();
+    let mine = prefix(&record.id);
+    for Vote { ballot, .. } in votes.iter().filter(|v| v.key.starts_with(&mine)) {
+        let review = &ballot.review;
+        if !ballot.counts(record) {
+            // This yes is for older commits. It still takes back an earlier no
+            // of this person.
+            record.reviews.retain(|r| r.by != review.by);
+        } else if !record.reviews.contains(review) {
+            // After a crash a vote can be in the record already.
+            record.reviews.push(review.clone());
         }
     }
-    added
+    record.reviews != before
 }

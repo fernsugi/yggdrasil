@@ -161,6 +161,30 @@ async fn a_release_that_fails_can_be_repeated() {
 }
 
 #[tokio::test]
+async fn a_released_event_is_not_lost_when_its_hold_runs_out() {
+    let w = World::new().await;
+    let text = "We agreed the merger with Northwind closes in March.";
+    w.say("slack", "t-1", "payments", text).await;
+    w.engine.run_pipeline().await.unwrap();
+    let hold = w.store.list_holds().await.unwrap().remove(0);
+    let admin = World::admin();
+    let release = w.engine.resolve_hold(&admin, &hold.id, true, "fine");
+    release.await.unwrap();
+    // The process stopped before it deleted the hold, and the pipeline stands
+    // still until the time is over.
+    w.store.put_hold(hold).await.unwrap();
+    for hours in [167, 2] {
+        w.clock.advance(chrono::Duration::hours(hours));
+        w.engine.run_upkeep().await.unwrap();
+    }
+    w.settle().await;
+    assert_eq!(carded(&w, "slack:t-1").await.0.len(), 1);
+    w.engine.run_upkeep().await.unwrap();
+    assert!(w.store.list_holds().await.unwrap().is_empty());
+    assert_eq!(w.notices.count("hold_expired"), 0, "it was decided");
+}
+
+#[tokio::test]
 async fn an_event_that_is_delivered_twice_in_one_pass_keeps_its_text() {
     let w = World::new().await;
     let event = w.event("slack", "t-1", "payments", TIMEOUT);
@@ -404,12 +428,13 @@ async fn a_rebuild_that_stopped_early_makes_no_second_replacement() {
     w.say("slack", "t-1", "payments", TIMEOUT).await;
     w.say("slack", "t-2", "platform", CANARY).await;
     let prs = w.engine.run_pipeline().await.unwrap().prs;
+    let before = w.store.get_pr(&prs[1]).await.unwrap().unwrap();
     w.flaky_forge.fail_closes.store(1, Ordering::SeqCst);
     w.engine.run_review().await.unwrap();
     // As if the process had stopped right after it opened the new one.
-    let mut old = w.store.get_pr(&prs[1]).await.unwrap().unwrap();
-    let made = old.replaced_by.take().expect("rebuilt");
-    w.store.put_pr(&old).await.unwrap();
+    let old = w.store.get_pr(&prs[1]).await.unwrap().unwrap();
+    let made = old.replaced_by.expect("rebuilt");
+    w.store.put_pr(&before).await.unwrap();
     let r = w.engine.run_review().await.unwrap();
     assert_eq!(r.rebuilt, [(prs[1].clone(), made.clone())]);
     w.settle().await;

@@ -477,7 +477,15 @@ impl History {
                 && self.w.queue.depth().await.unwrap() == 0;
             quiet = if idle { quiet + 1 } else { 0 };
             if quiet == 2 {
-                return Ok(());
+                if self.w.store.list_holds().await.unwrap().is_empty() {
+                    return Ok(());
+                }
+                // The reminder comes first. Then nothing is left of them.
+                for _ in 0..2 {
+                    self.w.clock.advance(Duration::days(8));
+                    engine.run_upkeep().await.map_err(|e| e.to_string())?;
+                }
+                quiet = 0;
             }
         }
         Err(format!(

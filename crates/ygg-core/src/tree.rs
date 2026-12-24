@@ -34,6 +34,14 @@ pub struct NodeMeta {
 }
 
 impl NodeMeta {
+    /// Everything in this node that somebody wrote.
+    pub fn words(&self) -> impl Iterator<Item = &str> {
+        let owner = self.owner.as_deref();
+        [self.title.as_str(), &self.summary]
+            .into_iter()
+            .chain(owner)
+    }
+
     /// Clean the text and check the limits.
     pub fn normalized(mut self, summary_max_tokens: usize) -> Result<Self> {
         self.title = normalize_ws(&self.title);

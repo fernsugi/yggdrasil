@@ -153,6 +153,15 @@ async fn tools_work_over_http_with_token_sign_in() {
         got.structured_content.as_ref().unwrap()["why"],
         "Slow calls blocked the queue in the outage on 12/1."
     );
+    let mut keys = Vec::new();
+    for _ in 0..2 {
+        let done = call(&member, "confirm", json!({ "card": card })).await;
+        keys.push(done.structured_content.unwrap()["key"].clone());
+    }
+    assert_eq!(keys[0], keys[1], "one person confirms a card one time");
+    let key = keys[0].as_str().unwrap();
+    // The key stays for ever, also when the person takes it back.
+    assert!(!key.contains("emp-7"), "{key}");
     let top = call(&member, "browse", json!({})).await;
     assert_eq!(
         top.structured_content.as_ref().unwrap()["nodes"]

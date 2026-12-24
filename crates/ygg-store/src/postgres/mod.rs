@@ -40,7 +40,7 @@ use sqlx::postgres::{PgConnectOptions, PgConnection, PgPool, PgPoolOptions};
 use sqlx::{Connection, Postgres, QueryBuilder};
 use std::sync::Arc;
 use std::time::Duration;
-use ygg_core::card::{CardRecord, CardStatus, CardVersion, Pointer, VersionState};
+use ygg_core::card::{CardContent, CardRecord, CardStatus, CardVersion, Pointer, VersionState};
 use ygg_core::ids::{CardId, ContentHash, NodeId};
 use ygg_core::ports::{
     Applied, AuditEntry, AuditQuery, Clock, Hit, Hold, PrRecord, PrState, SearchScope, SourceDoc,
@@ -482,13 +482,25 @@ fn hit(id: String, hash: String, score: f32, status: Option<String>) -> Result<H
     })
 }
 
-fn record((content, pointer, node, hidden): (String, String, String, bool)) -> Result<CardRecord> {
+/// The columns of a merged card. No text: somebody deleted it by hand.
+type CardRow = (Option<String>, String, String, bool);
+
+fn record((content, pointer, node, hidden): CardRow) -> Result<CardRecord> {
+    let pointer: Pointer = from_json(&pointer)?;
     Ok(CardRecord {
-        content: from_json(&content)?,
-        pointer: from_json(&pointer)?,
+        content: card_text(content.as_deref(), &pointer.id),
+        pointer,
         node: NodeId::parse(&node)?,
         hidden,
     })
+}
+
+/// The text of a card. One that somebody broke by hand must not stop the
+/// answers about all other cards.
+fn card_text(json: Option<&str>, id: &CardId) -> CardContent {
+    json.and_then(|json| serde_json::from_str::<CardContent>(json).ok())
+        .filter(|text| text.id == *id)
+        .unwrap_or_else(|| CardContent::missing(id.clone()))
 }
 
 /// PostgreSQL text cannot hold the NUL character. The audit log must not
@@ -508,7 +520,9 @@ impl Store for PgStore {
             "insert into ygg_card_versions \
              (hash, card_id, content, search_text, embedding, state, pr, staged_at) \
              values ($1, $2, $3::json, $4, $5::real[]::vector, $6, $7, $8) \
-             on conflict (hash) do nothing",
+             on conflict (hash) do update set \
+             content = excluded.content, search_text = excluded.search_text \
+             where ygg_card_versions.content::text <> excluded.content::text",
         )
         .bind(v.hash.as_str())
         .bind(v.content.id.as_str())
@@ -525,19 +539,26 @@ impl Store for PgStore {
     }
 
     async fn get_version(&self, hash: &ContentHash) -> Result<Option<CardVersion>> {
-        let row: Option<(String, Vec<f32>, String, Option<String>, DateTime<Utc>)> =
-            sqlx::query_as(
-                "select content::text, embedding::real[], state, pr, staged_at \
-                 from ygg_card_versions where hash = $1",
-            )
-            .bind(hash.as_str())
-            .fetch_optional(&self.pool)
-            .answer()
-            .await?;
-        row.map(|(content, embedding, state, pr, staged_at)| {
+        type Row = (
+            String,
+            String,
+            Vec<f32>,
+            String,
+            Option<String>,
+            DateTime<Utc>,
+        );
+        let row: Option<Row> = sqlx::query_as(
+            "select card_id, content::text, embedding::real[], state, pr, staged_at \
+             from ygg_card_versions where hash = $1",
+        )
+        .bind(hash.as_str())
+        .fetch_optional(&self.pool)
+        .answer()
+        .await?;
+        row.map(|(card, content, embedding, state, pr, staged_at)| {
             Ok(CardVersion {
                 hash: hash.clone(),
-                content: from_json(&content)?,
+                content: card_text(Some(&content), &CardId::parse(&card)?),
                 embedding,
                 state: from_name(state)?,
                 pr,
@@ -561,6 +582,14 @@ impl Store for PgStore {
         self.run(
             "delete from ygg_card_versions where hash = $1 and state = 'staged'",
             hash.as_str(),
+        )
+        .await
+    }
+
+    async fn drop_old_versions(&self, id: &CardId) -> Result<()> {
+        self.run(
+            "delete from ygg_card_versions where card_id = $1 and state = 'retired'",
+            id.as_str(),
         )
         .await
     }
@@ -681,9 +710,9 @@ impl Store for PgStore {
     }
 
     async fn get_card(&self, id: &CardId) -> Result<Option<CardRecord>> {
-        let row: Option<(String, String, String, bool)> = sqlx::query_as(
+        let row: Option<CardRow> = sqlx::query_as(
             "select v.content::text, c.pointer::text, c.node, c.hidden \
-             from ygg_cards c join ygg_card_versions v on v.hash = c.hash \
+             from ygg_cards c left join ygg_card_versions v on v.hash = c.hash \
              where c.id = $1 and not c.deleted",
         )
         .bind(id.as_str())
@@ -694,12 +723,25 @@ impl Store for PgStore {
     }
 
     async fn cards_in_node(&self, node: &NodeId) -> Result<Vec<CardRecord>> {
-        let rows: Vec<(String, String, String, bool)> = sqlx::query_as(
+        let rows: Vec<CardRow> = sqlx::query_as(
             "select v.content::text, c.pointer::text, c.node, c.hidden \
-             from ygg_cards c join ygg_card_versions v on v.hash = c.hash \
+             from ygg_cards c left join ygg_card_versions v on v.hash = c.hash \
              where c.node = $1 and not c.deleted order by c.id",
         )
         .bind(node.as_str())
+        .fetch_all(&self.pool)
+        .answer()
+        .await?;
+        rows.into_iter().map(record).collect()
+    }
+
+    async fn replaced_by(&self, id: &CardId) -> Result<Vec<CardRecord>> {
+        let rows: Vec<CardRow> = sqlx::query_as(
+            "select v.content::text, c.pointer::text, c.node, c.hidden \
+             from ygg_cards c left join ygg_card_versions v on v.hash = c.hash \
+             where c.pointer ->> 'superseded_by' = $1 and not c.deleted order by c.id",
+        )
+        .bind(id.as_str())
         .fetch_all(&self.pool)
         .answer()
         .await?;

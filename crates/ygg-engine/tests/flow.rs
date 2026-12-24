@@ -3,7 +3,7 @@
 mod common;
 
 use common::*;
-use ygg_core::card::CardStatus;
+use ygg_core::card::{CardRecord, CardStatus};
 use ygg_core::ids::NodeId;
 use ygg_core::ports::{AuditQuery, Forge, PrState, Queue, SourceOutcome, Store};
 use ygg_core::repo::CardsFile;
@@ -206,6 +206,25 @@ async fn the_same_decision_again_adds_a_source_and_no_card() {
         prs.iter().map(|r| (&r.level, r.state)).collect::<Vec<_>>()
     );
     assert!(prs[1].title.contains("1 linked"));
+}
+
+#[tokio::test]
+async fn changes_that_come_together_replace_each_other() {
+    let w = World::new().await;
+    // The third one is most like the first one, which counts no more.
+    let third = TIMEOUT.replace("10s", "12s");
+    for (id, text) in [("t-1", TIMEOUT), ("t-2", NEWER), ("t-3", &third)] {
+        w.say("slack", id, "payments", text).await;
+    }
+    w.settle().await;
+    let [first, second, third] = [1, 2, 3].map(|n| format!("slack:t-{n}"));
+    let (first, second) = (card_of(&w, &first).await, card_of(&w, &second).await);
+    let third = card_of(&w, &third).await;
+    let next = |c: &CardRecord| c.pointer.superseded_by.clone();
+    assert_eq!(next(&first), Some(second.content.id.clone()));
+    assert_eq!(next(&second), Some(third.content.id.clone()));
+    assert_eq!(third.pointer.supersedes, [second.content.id]);
+    assert_eq!(third.pointer.status, CardStatus::Active);
 }
 
 #[tokio::test]

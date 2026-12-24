@@ -17,7 +17,7 @@ use ygg_core::text::{estimate_tokens, normalize_ws};
 
 /// The version of the prompts below. Change it whenever a prompt or a
 /// schema changes: it is recorded with every AI review.
-pub const PROMPT_VERSION: &str = "llm-writer-2";
+pub const PROMPT_VERSION: &str = "llm-writer-3";
 
 /// Most drafts from one event.
 pub const MAX_DRAFTS: usize = 20;
@@ -63,11 +63,14 @@ children cover, so that a reader can decide whether to look inside; never \
 empty. Both are stored in a permanent history: never name a person and never \
 give personal details. Write in the language most children use.";
 
-const REVIEW_TASK: &str = "Task: review a proposed change to the tree \
-structure or to the policy files. ok is true when the change is coherent, \
-matches its stated purpose and does not weaken a safeguard (filters, \
-approvals, retention, the emergency stop). issues lists each problem, one \
-short line each; it is empty when ok is true.";
+const REVIEW_TASK: &str = "Task: review a proposed change to the cards, to \
+the tree structure or to the policy files. A line that starts with \"-\" goes \
+away, a line that starts with \"+\" is new, all other lines stay. A long \
+change comes in parts, one at a time. ok is true when the change is coherent, \
+when cards that replace each other or disagree are about the same topic, and \
+when no safeguard gets weaker (filters, approvals, retention, the emergency \
+stop). issues lists each problem, one short line each; it is empty when ok is \
+true.";
 
 fn nullable_string() -> Value {
     json!({ "anyOf": [{ "type": "string" }, { "type": "null" }] })

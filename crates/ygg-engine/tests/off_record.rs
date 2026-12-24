@@ -5,31 +5,13 @@ mod common;
 
 use common::*;
 use std::sync::atomic::Ordering;
-use ygg_core::card::{CardRecord, CardStatus};
-use ygg_core::event::{Event, HintAction, Hints};
+use ygg_core::card::CardStatus;
+use ygg_core::event::{HintAction, Hints};
 use ygg_core::ports::{Forge, Merged, PrState, Relation, SourceOutcome, Store};
-use ygg_core::{CardId, Error, Result, policy};
+use ygg_core::{Error, policy};
 use ygg_engine::Actor;
 
 const KEY: &str = "google-meet:rec-1";
-/// The decision of `TIMEOUT` in other words.
-const AGAIN: &str = "FYI we agreed the payment API timeout is 10s now.";
-const LATER: &str =
-    "We decided to change the payment API timeout to 20s because 15s was still too short.";
-
-async fn ask(w: &World, who: &str, key: &str) -> Result<String> {
-    let (source, id) = key.split_once(':').unwrap();
-    let who = Actor::member(who);
-    w.engine.off_the_record(&who, source, id).await
-}
-
-/// An event of these people only.
-fn of(w: &World, key: &str, people: &[&str], text: &str) -> Event {
-    let (source, id) = key.split_once(':').unwrap();
-    let mut event = w.event(source, id, "payments", text);
-    event.people = people.iter().map(ToString::to_string).collect();
-    event
-}
 
 /// The merge bot did all of its work, and nothing of the event is left: not
 /// in the store, not in a pull request.
@@ -49,32 +31,12 @@ async fn assert_gone(w: &World, key: &str, words: &str) {
     );
 }
 
-async fn card(w: &World, id: &CardId) -> Option<CardRecord> {
-    w.store.get_card(id).await.unwrap()
-}
-
-/// The only card of an event, as it is on the main branch.
-async fn card_of(w: &World, key: &str) -> CardRecord {
-    let (cards, _) = carded(w, key).await;
-    assert_eq!(cards.len(), 1);
-    card(w, &cards[0]).await.expect("it is merged")
-}
-
-fn sources(card: &CardRecord) -> Vec<&str> {
-    card.content.source_keys().collect()
-}
-
-async fn vote(w: &World, pr: &str) {
-    let voted = w.engine.approve_change(&lead(), pr, true, "yes").await;
-    voted.unwrap();
-}
-
 #[tokio::test]
 async fn a_person_can_ask_before_the_event_arrives() {
     let w = World::new().await;
     let answer = ask(&w, "emp-2", KEY).await.unwrap();
     assert!(
-        answer.contains("nothing from google-meet:rec-1 is on record"),
+        answer.contains("no event google-meet:rec-1 with you as one of its people is on record"),
         "{answer}"
     );
     // This person is not one of its people. Their request changes nothing.
@@ -213,20 +175,22 @@ async fn held_text_goes_at_once() {
     let text = "We agreed the merger with Northwind closes in March.";
     w.say("google-meet", "rec-1", "payments", text).await;
     assert_eq!(w.engine.run_pipeline().await.unwrap().held, 1);
-    let denied = ask(&w, "emp-9", KEY).await;
-    assert!(matches!(denied, Err(Error::Denied(_))), "{denied:?}");
+    // A held event is a secret of its owner. So a stranger gets the answer for
+    // an event that never came, and nothing goes.
+    let answer = ask(&w, "emp-9", KEY).await.unwrap();
+    assert!(answer.starts_with("no event google-meet:rec-1"), "{answer}");
+    assert_eq!(w.store.list_holds().await.unwrap().len(), 1);
     let answer = ask(&w, "emp-2", KEY).await.unwrap();
     assert!(answer.contains("Nothing of it is kept"), "{answer}");
     assert!(w.store.list_holds().await.unwrap().is_empty());
     w.settle().await;
     assert_gone(&w, KEY, "Northwind").await;
 
-    // The reviewer holds a card.
+    // The reviewer holds a card. Its source stays, for the review after a release.
     w.say("google-meet", "rec-2", "payments", CANARY).await;
     w.settle().await;
     assert_eq!(w.store.list_holds().await.unwrap()[0].cards.len(), 1);
-    let doc = doc(&w, "google-meet:rec-2").await;
-    assert_eq!(doc.outcome, SourceOutcome::Rejected);
+    assert!(doc(&w, "google-meet:rec-2").await.event.is_some());
     ask(&w, "emp-1", "google-meet:rec-2").await.unwrap();
     assert!(w.store.list_holds().await.unwrap().is_empty());
     w.settle().await;
@@ -344,14 +308,14 @@ async fn a_removal_that_does_not_fit_any_more_is_made_again() {
     let link = w.engine.run_pipeline().await.unwrap().prs.remove(0);
     let waiting = w.engine.run_review().await.unwrap().waiting;
     assert_eq!(waiting.len(), 2);
-    vote(&w, &link).await;
-    assert_eq!(w.engine.run_review().await.unwrap().merged, [link.clone()]);
     let removal = waiting.iter().find(|pr| **pr != link).unwrap();
     vote(&w, removal).await;
-    assert_eq!(
-        w.engine.run_review().await.unwrap().rejected,
-        [removal.clone()]
-    );
+    vote(&w, &link).await;
+    // The removal was made for the text without the new link. So the vote does
+    // not count for the one that follows.
+    let r = w.engine.run_review().await.unwrap();
+    assert_eq!(r.rebuilt[0].0, *removal);
+    assert_eq!(r.merged, [link]);
     assert_eq!(w.notices.count("off_the_record_refused"), 0);
     pass(1).await;
     w.settle().await;

@@ -7,12 +7,13 @@ pub mod state;
 
 use async_trait::async_trait;
 use chrono::{TimeZone, Utc};
-use std::collections::BTreeMap;
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Semaphore;
-use ygg_core::card::{CardContent, Draft};
+use ygg_core::card::{CardContent, CardRecord, Draft};
 use ygg_core::event::{Event, EventKind, Hints};
 use ygg_core::ids::{CardId, NodeId};
 use ygg_core::policy;
@@ -35,6 +36,11 @@ pub const NEWER: &str =
     "We decided to change the payment API timeout to 15s because 10s broke large refunds.";
 pub const CANARY: &str =
     "We decided to deploy the API gateway service with canary releases because of the outage.";
+/// The decision of `TIMEOUT` in other words.
+pub const AGAIN: &str = "FYI we agreed the payment API timeout is 10s now.";
+/// It replaces `NEWER`.
+pub const LATER: &str =
+    "We decided to change the payment API timeout to 20s because 15s was still too short.";
 
 pub fn reader() -> Actor {
     Actor::member("emp-9")
@@ -63,6 +69,41 @@ pub async fn carded(w: &World, key: &str) -> (Vec<CardId>, Option<String>) {
         SourceOutcome::Carded { cards, pr } => (cards, pr),
         other => panic!("{key}: {other:?}"),
     }
+}
+
+pub async fn card(w: &World, id: &CardId) -> Option<CardRecord> {
+    w.store.get_card(id).await.unwrap()
+}
+
+/// The only card of an event, as it is on the main branch.
+pub async fn card_of(w: &World, key: &str) -> CardRecord {
+    let (cards, _) = carded(w, key).await;
+    assert_eq!(cards.len(), 1);
+    card(w, &cards[0]).await.expect("it is merged")
+}
+
+pub fn sources(card: &CardRecord) -> Vec<&str> {
+    card.content.source_keys().collect()
+}
+
+/// An event of these people only.
+pub fn of(w: &World, key: &str, people: &[&str], text: &str) -> Event {
+    let (source, id) = key.split_once(':').unwrap();
+    let mut event = w.event(source, id, "payments", text);
+    event.people = people.iter().map(ToString::to_string).collect();
+    event
+}
+
+/// Ask to take an event off the record.
+pub async fn ask(w: &World, who: &str, key: &str) -> Result<String> {
+    let (source, id) = key.split_once(':').unwrap();
+    let who = Actor::member(who);
+    w.engine.off_the_record(&who, source, id).await
+}
+
+pub async fn vote(w: &World, pr: &str) {
+    let voted = w.engine.approve_change(&lead(), pr, true, "yes").await;
+    voted.unwrap();
 }
 
 /// The queue delivers a message again that was never acknowledged.
@@ -113,6 +154,27 @@ pub struct Script {
     pub bad_changes: Mutex<Vec<String>>,
     /// Number of `verify` calls.
     pub verify_calls: Mutex<usize>,
+    /// What the writers got to check: the name of the writer, and the text.
+    pub reads: Mutex<Vec<(String, String)>>,
+    /// The next answer about a change with this word gets lost.
+    pub lose_answer: Mutex<Option<String>>,
+    /// A model finds other words each time. With a number here, each title
+    /// says which try it was.
+    pub tries: Mutex<Option<usize>>,
+}
+
+impl Script {
+    /// The writers that got a text with these words to check.
+    pub fn readers(&self, words: &str) -> Vec<String> {
+        let reads = self.reads.lock().unwrap();
+        let these = reads.iter().filter(|(_, text)| text.contains(words));
+        let names: BTreeSet<&String> = these.map(|(name, _)| name).collect();
+        names.into_iter().cloned().collect()
+    }
+
+    fn read(&self, name: &str, text: String) {
+        self.reads.lock().unwrap().push((name.into(), text));
+    }
 }
 
 /// The baseline writer, with overrides that tests set.
@@ -143,7 +205,14 @@ impl Writer for ScriptedWriter {
         "test-1".into()
     }
     async fn extract(&self, event: &Event) -> Result<Vec<Draft>> {
-        BaselineWriter.extract(event).await
+        let mut drafts = BaselineWriter.extract(event).await?;
+        if let Some(n) = &mut *self.script.tries.lock().unwrap() {
+            *n += 1;
+            for draft in &mut drafts {
+                draft.title = format!("{} (try {n})", draft.title);
+            }
+        }
+        Ok(drafts)
     }
     async fn compare(&self, existing: &CardContent, new: &CardContent) -> Result<Comparison> {
         let scripted = *self.script.relation.lock().unwrap();
@@ -157,6 +226,8 @@ impl Writer for ScriptedWriter {
     }
     async fn verify(&self, card: &CardContent, sources: &[String]) -> Result<Verdict> {
         *self.script.verify_calls.lock().unwrap() += 1;
+        let read = format!("{} {}\n{}", card.hash(), card.what, sources.join("\n"));
+        self.script.read(&self.name, read);
         let text = card.search_text();
         let bad = self
             .script
@@ -184,6 +255,11 @@ impl Writer for ScriptedWriter {
             .await
     }
     async fn review_change(&self, description: &str) -> Result<Verdict> {
+        let mut lose = self.script.lose_answer.lock().unwrap();
+        if lose.take_if(|w| description.contains(&**w)).is_some() {
+            return Err(Error::external("the answer was lost"));
+        }
+        self.script.read(&self.name, description.to_string());
         let bad = self
             .script
             .bad_changes
@@ -313,6 +389,11 @@ pub struct FlakyForge {
     pub merged_before: Mutex<Option<NewPr>>,
     /// The list of files of a merged pull request is empty.
     pub hide_merged_paths: AtomicBool,
+    /// The list of files of a pull request does not have these, as when somebody
+    /// moves the branch away and back in the meantime.
+    pub unlisted: Mutex<BTreeSet<String>>,
+    /// These files have no text, for example a symbolic link.
+    pub without_text: Mutex<BTreeSet<String>>,
     /// The server does not answer at all.
     pub down: AtomicBool,
 }
@@ -344,6 +425,9 @@ impl Forge for FlakyForge {
         if self.down.load(Ordering::SeqCst) {
             return Err(ygg_core::Error::external("the forge does not answer"));
         }
+        if self.without_text.lock().unwrap().contains(path) {
+            return Ok(None);
+        }
         self.inner.read(rev, path).await
     }
     async fn list(&self, rev: &str) -> Result<Vec<(String, String)>> {
@@ -374,7 +458,10 @@ impl Forge for FlakyForge {
         {
             return Ok(vec![]);
         }
-        self.inner.pr_paths(id).await
+        let mut paths = self.inner.pr_paths(id).await?;
+        let unlisted = self.unlisted.lock().unwrap();
+        paths.retain(|path| !unlisted.contains(path));
+        Ok(paths)
     }
     async fn commit_to_pr(
         &self,
@@ -452,7 +539,7 @@ pub struct World {
     pub clock: Arc<ManualClock>,
     pub notices: Arc<Recorder>,
     pub decider: Option<Arc<MarkerDecider>>,
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
 }
 
 pub fn node(id: &str, parent: Option<&str>, title: &str, summary: &str) -> NodeMeta {
@@ -558,6 +645,8 @@ impl World {
             push_at_merge: Mutex::default(),
             merged_before: Mutex::default(),
             hide_merged_paths: AtomicBool::new(false),
+            unlisted: Mutex::default(),
+            without_text: Mutex::default(),
             down: AtomicBool::new(false),
         });
         let engine = Arc::new(Engine::new(
@@ -582,7 +671,7 @@ impl World {
             clock,
             notices,
             decider: marker,
-            _dir: dir,
+            dir,
         }
     }
 
@@ -668,10 +757,37 @@ impl World {
         panic!("the system did not settle in 12 rounds");
     }
 
+    /// The process starts again, maybe with another content store.
+    pub async fn restart(&mut self, store: Arc<dyn Store>) {
+        self.engine.release_leases().await;
+        let engine = Engine::new(
+            store,
+            self.flaky_queue.clone(),
+            self.flaky_forge.clone(),
+            self.engine.models.clone(),
+            self.notices.clone(),
+            self.clock.clone(),
+        );
+        engine.start().await.unwrap();
+        self.engine = Arc::new(engine);
+    }
+
+    /// The process stops, somebody edits the file of the content store, and
+    /// the process starts again.
+    pub async fn edit_store(&mut self, edit: impl FnOnce(&mut Value)) {
+        self.store.flush().unwrap();
+        let file = self.dir.path().join("store.json");
+        let mut all = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        edit(&mut all);
+        std::fs::write(&file, all.to_string()).unwrap();
+        self.store = Arc::new(MemoryStore::open(&file, self.clock.clone()).unwrap());
+        self.restart(self.store.clone()).await;
+    }
+
     /// Everything that the store and the pull requests hold now, as text.
     pub async fn everything(&self) -> String {
         self.store.flush().unwrap();
-        let mut out = std::fs::read_to_string(self._dir.path().join("store.json")).unwrap();
+        let mut out = std::fs::read_to_string(self.dir.path().join("store.json")).unwrap();
         for record in self.store.list_prs(false).await.unwrap() {
             out.push_str(&self.forge.body(&record.id).unwrap());
             out.push_str(&self.forge.comments(&record.id).join("\n"));

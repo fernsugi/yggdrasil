@@ -2,13 +2,14 @@
 //! structure, sets the escalation level, collects the approvals that the
 //! level needs, and merges. It never trusts a pull request description.
 
-use crate::ask;
+use crate::admin::{NO_CREDENTIALS, has_credential};
 use crate::asked::{Asked, Check};
-use crate::describe::source_only;
+use crate::checked::is_changed;
+use crate::describe::{parts, source_only};
 use crate::engine::{Engine, Loaded, Reviewer, ns};
 use crate::keep::Lease;
-use crate::off_record::MERGED_DUPLICATE;
-use crate::pipeline::{COMPARED_WITH, OUR_BRANCHES, Plan, branch_of};
+use crate::off_record::{MERGED_DUPLICATE, brought, mark_of};
+use crate::pipeline::{COMPARED_WITH, OUR_BRANCHES, Plan};
 use crate::quarantine::{AUDIT_FAILED, QUARANTINED};
 use crate::relate::COMPARES;
 use chrono::Duration as ChronoDuration;
@@ -16,17 +17,14 @@ use futures::StreamExt as _;
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
-use std::time::Duration;
 use ygg_core::card::{CardContent, CardRecord, CardStatus, Pointer, VersionState};
 use ygg_core::event::HintAction;
 use ygg_core::ids::{CardId, ContentHash, NodeId, sha256_hex};
-use ygg_core::policy::{ApprovalState, Approver, Policy, Review, approval_state};
+use ygg_core::policy::{ApprovalState, Approver, Levels, Policy, Review, votes};
 use ygg_core::ports::{
     Hold, HoldReason, Merged, Notice, PrInfo, PrKind, PrRecord, PrState, Relation, SourceOutcome,
 };
 use ygg_core::repo::{CardsFile, FileChange, Op, PrDiff};
-use ygg_core::rules::{Facts, known_facts};
-use ygg_core::text::truncate_chars;
 use ygg_core::tree::{RepoPath, Tree, cards_file, classify};
 use ygg_core::{Error, Result};
 
@@ -36,8 +34,23 @@ use ygg_core::{Error, Result};
 const RECORDING_MINUTES: i64 = 10;
 /// The mark of a pull request whose events are all on record.
 const ON_RECORD: &str = "on-record";
+/// The mark of a rebuilt pull request, with the id of the one that it replaces.
+const REBUILDS: &str = "rebuilds:";
+/// The mark of a pull request of ours that got commits of somebody else.
+const PUSHED: &str = "pushed";
+/// The mark of a pull request with a description of ours, with the commit that
+/// the description tells about.
+const DESCRIBED: &str = "described:";
+/// The mark of cards that their owner released after people refused them, with
+/// the level where they did.
+pub(crate) const REFUSED: &str = "refused:";
+/// How many characters of a change a reviewer reads at once.
+const REVIEW_CHARS: usize = 24_000;
+/// The mark of a pull request that no longer fits to the main branch, or that
+/// has nothing left. The merge bot closes it. That is not a refusal.
+pub(crate) const OUTDATED: &str = "outdated";
 /// The description of a pull request that ended without a merge.
-const CLOSED: &str = "This pull request is closed. The text of its cards was removed.";
+pub(crate) const CLOSED: &str = "This pull request is closed. The text of its cards was removed.";
 /// The description of a merged pull request after a deletion.
 const DELETED: &str = "The text of this pull request was removed after a deletion request.";
 
@@ -74,13 +87,79 @@ pub(crate) enum Leave {
     OffRecord,
 }
 
-/// New commits that we did not make: earlier approvals no longer count.
+/// The people who say no. That counts until somebody overrules it.
+fn noes(reviews: &[Review]) -> Vec<Review> {
+    votes(reviews).filter(|r| !r.approve).cloned().collect()
+}
+
+/// New commits that we did not make: earlier approvals no longer count. The no
+/// of a person still does.
 pub(crate) fn follow(record: &mut PrRecord, info: &PrInfo) {
     if info.head_commit != record.head {
-        record.reviews.clear();
+        record.reviews = noes(&record.reviews);
         record.earlier_heads.clear();
         record.head = info.head_commit.clone();
+        record.flags.insert(PUSHED.into());
     }
+}
+
+/// Did somebody make this in the forge: all of it, or with a push?
+pub(crate) fn by_hand(record: &PrRecord) -> bool {
+    record.kind == PrKind::External || record.flags.contains(PUSHED)
+}
+
+/// The description tells about the newest commit now.
+pub(crate) fn described(record: &mut PrRecord) {
+    record.flags.retain(|f| !f.starts_with(DESCRIBED));
+    record.flags.insert(format!("{DESCRIBED}{}", record.head));
+}
+
+/// Does the description tell about the newest commit?
+pub(crate) fn is_described(record: &PrRecord) -> bool {
+    record
+        .flags
+        .contains(&format!("{DESCRIBED}{}", record.head))
+}
+
+/// The level where people refused this in an earlier pull request.
+fn refused_before(record: &PrRecord) -> Option<&str> {
+    let mut marks = record.flags.iter();
+    marks.find_map(|f| f.strip_prefix(REFUSED))
+}
+
+/// The level where people refused this, as long as nobody overruled them.
+fn refused(levels: &Levels, record: &PrRecord) -> Option<String> {
+    let at = levels.refused(&record.level, refused_before(record), &record.reviews);
+    at.map(str::to_string)
+}
+
+/// Are the reviews so far enough for the level of this change?
+pub(crate) fn state_of(levels: &Levels, record: &PrRecord) -> ApprovalState {
+    levels.state(&record.level, refused_before(record), &record.reviews)
+}
+
+/// Do these operations change the same? The order does not matter.
+fn same_ops(a: &[Op], b: &[Op]) -> bool {
+    a.len() == b.len() && a.iter().all(|op| b.contains(op))
+}
+
+/// Reviewers can quote the text of a card in their reasons, and everyone can
+/// read the record of a pull request. True when there was something.
+pub(crate) fn forget_reasons(record: &mut PrRecord) -> bool {
+    let mut found = !record.reasons.is_empty();
+    record.reasons.clear();
+    for review in &mut record.reviews {
+        found |= !review.reason.is_empty();
+        review.reason.clear();
+    }
+    found
+}
+
+/// A model wrote the text of a node in this change. Who reviews it can quote
+/// that, and it can have the words of a card that is deleted later.
+fn writes_about_cards(record: &PrRecord) -> bool {
+    let mut ops = record.ops.iter();
+    ops.any(|op| matches!(op, Op::PutNode { node } if !node.fixed))
 }
 
 /// The cards that these operations delete.
@@ -90,6 +169,13 @@ fn deleted(ops: &[Op]) -> BTreeSet<&CardId> {
         _ => None,
     });
     pointers.filter(|p| p.deleted).map(|p| &p.id).collect()
+}
+
+/// A new card that is a decision or a proposal, and nothing else.
+fn is_plain(p: &Pointer) -> bool {
+    let mut usual = Pointer::new(p.id.clone(), p.hash.clone(), p.status);
+    usual.review_by = p.review_by;
+    *p == usual && matches!(p.status, CardStatus::Active | CardStatus::Proposed)
 }
 
 /// The cards that a pointer names.
@@ -329,6 +415,10 @@ impl Engine {
             self.refresh().await?;
             return Ok(report);
         };
+        // It does not wait for the forge.
+        if let Err(e) = self.tell_changed().await {
+            self.note_error("review.changed_content", "", &e).await;
+        }
         // Someone merged in the forge, or pushed: bring the store in line first.
         let head = self.forge.head().await?;
         if head.is_some() && head != self.synced().await? {
@@ -336,6 +426,13 @@ impl Engine {
         }
         // Another process can have merged since the last pass of this one.
         self.refresh().await?;
+        if !self.loaded().has_policy {
+            // Nobody knows who must approve. A process that still has the last
+            // good policy can go on.
+            drop(lease);
+            self.give_back("review").await;
+            return Ok(report);
+        }
         self.adopt_unknown().await?;
         self.clean_off_record().await?;
         self.see_to_quarantines().await?;
@@ -385,6 +482,9 @@ impl Engine {
                 // record after that. If the next pass does not know it either,
                 // a process stopped in between.
                 unknown.insert(info.id);
+                continue;
+            }
+            if self.is_opening(&info).await? {
                 continue;
             }
             self.adopt_external(&info).await?;
@@ -459,14 +559,17 @@ impl Engine {
                 report.merged.push(record.id.clone());
             }
             // A rebuild that stopped half way: this one only has to close.
-            _ if record.replaced_by.is_some() => {
+            _ if record.flags.contains(OUTDATED) => {
                 self.hand_over(&record).await?;
                 self.wipe(&record, CLOSED).await?;
                 if info.state == PrState::Open {
                     self.forge.close(&record.id).await?;
                 }
-                record.state = PrState::Closed;
-                self.store.put_pr(&record).await?;
+                self.on_closed(&mut record, "replaced", false).await?;
+                match record.replaced_by {
+                    Some(new) => report.rebuilt.push((record.id, new)),
+                    None => report.rejected.push(record.id),
+                }
             }
             PrState::Closed => {
                 self.wipe(&record, CLOSED).await?;
@@ -513,29 +616,59 @@ impl Engine {
         if let Some(new) = &old.replaced_by
             && let Some(new) = self.store.get_pr(new).await?
         {
-            self.move_sources(&old.id, &new).await?;
-            self.move_votes(old, &new).await?;
+            self.move_sources(Some(&old.id), &new).await?;
+            let approvals = Self::approvals_stay(old, &new);
+            self.move_votes(old, &new, approvals).await?;
         }
         Ok(())
+    }
+
+    /// Do the approvals of a replaced pull request count for the new one? A
+    /// removal or a deletion can change other cards now, and nobody has
+    /// approved that. A no counts in any case.
+    fn approvals_stay(old: &PrRecord, new: &PrRecord) -> bool {
+        !Self::is_cleaning(old) || same_ops(&old.ops, &new.ops)
     }
 
     /// Read the changed files of a pull request, before and after.
     pub(crate) async fn load_diff(&self, info: &PrInfo) -> Result<Loaded2> {
         let mut before = BTreeMap::new();
         let mut after = BTreeMap::new();
+        let mut unreadable = Vec::new();
         for path in self.forge.pr_paths(&info.id).await? {
             if let Some(b) = self.forge.read(&info.base_commit, &path).await? {
                 before.insert(path.clone(), b);
             }
             if let Some(a) = self.forge.read(&info.head_commit, &path).await? {
-                after.insert(path, a);
+                after.insert(path.clone(), a);
+            }
+            if !before.contains_key(&path) && !after.contains_key(&path) {
+                unreadable.push(format!("{path}: this is not a file with a text"));
             }
         }
+        let mut diff = PrDiff::from_files(&before, &after);
+        diff.violations.extend(unreadable);
         Ok(Loaded2 {
-            diff: PrDiff::from_files(&before, &after),
+            diff,
             before,
             after,
         })
+    }
+
+    /// The files that a pull request changes and that this pass has not read.
+    /// The forge lists its files by the branch, and a branch can move away and
+    /// back in the meantime. The two commits themselves always tell the truth.
+    async fn unread(&self, info: &PrInfo, files: &Loaded2) -> Result<Vec<String>> {
+        let old = self.forge.list(&info.base_commit).await?;
+        let new = self.forge.list(&info.head_commit).await?;
+        let [old, new] = [old, new].map(|l| l.into_iter().collect::<BTreeMap<_, _>>());
+        let paths: BTreeSet<&String> = old.keys().chain(new.keys()).collect();
+        let read = |path: &String| {
+            old.contains_key(path) == files.before.contains_key(path)
+                && new.contains_key(path) == files.after.contains_key(path)
+        };
+        let changed = paths.into_iter().filter(|p| old.get(*p) != new.get(*p));
+        Ok(changed.filter(|p| !read(p)).cloned().collect())
     }
 
     async fn review_open(
@@ -554,23 +687,36 @@ impl Engine {
         let files = self.load_diff(&info).await?;
         let diff = &files.diff;
         if diff.is_empty() {
+            record.flags.insert(OUTDATED.into());
+            self.store.put_pr(&record).await?;
             self.close(&record, "Nothing is left to merge. Closing.")
                 .await?;
-            self.on_closed(&mut record, "no changes left", true).await?;
+            self.on_closed(&mut record, "no changes left", false)
+                .await?;
             report.rejected.push(record.id);
             return Ok(());
         }
 
+        record.ops = diff.to_ops();
+
         // 1. Structure.
+        let moved = info.base_commit != l.head;
+        if moved
+            && let Some(now) = self.plan_cleaning(&record).await?
+            && !same_ops(&now.ops, &record.ops)
+        {
+            // Before a person approves something that is not all of it.
+            return self.rebuild(record, info, files, report).await;
+        }
         let violations = self.validate(&l, diff).await?;
         let ours = !matches!(record.kind, PrKind::External | PrKind::Upkeep);
         if !violations.is_empty()
             && ours
             && diff.violations.is_empty()
-            && info.base_commit != l.head
+            && (moved || self.lost_text(diff).await?.is_some())
         {
             // It was valid once. The main branch moved, for example because
-            // the node of a card was split.
+            // the node of a card was split, or the store lost a text.
             return self.rebuild(record, info, files, report).await;
         }
         if !violations.is_empty() {
@@ -591,25 +737,26 @@ impl Engine {
             report.rejected.push(record.id);
             return Ok(());
         }
-        record.ops = diff.to_ops();
         self.add_deleted_sources(&mut record.sources, &record.ops)
             .await?;
+        self.describe_again(&mut record, &l.tree, diff).await?;
 
         // 2. Level: the highest of the rules, the AI and the level so far.
         let mut asked = self.asked(&record.id).await?;
         let assessed = self.assess(&l, &record, diff, &mut asked).await;
         self.keep_asked(&record.id, &mut asked).await?;
         let (facts, notes, ai_level) = assessed?;
-        let decision = l.policy.levels.evaluate(&facts)?;
-        let mut level = l
-            .policy
-            .levels
-            .max(&record.level, &decision.level)
-            .to_string();
+        let levels = &l.policy.levels;
+        let decision = levels.evaluate(&facts)?;
+        let mut level = levels.max(&record.level, &decision.level).to_string();
         let mut reasons = decision.reasons;
         reasons.extend(notes);
+        if let Some(before) = refused_before(&record) {
+            level = levels.max(&level, before).to_string();
+            reasons.push(format!("people refused it at {before} before"));
+        }
         if let Some(ai) = ai_level
-            && l.policy.levels.rank(&ai) > l.policy.levels.rank(&level)
+            && levels.rank(&ai) > levels.rank(&level)
         {
             reasons.push(format!("the decision model raised the level to {ai}"));
             level = ai;
@@ -621,8 +768,7 @@ impl Engine {
         record.reasons = reasons;
 
         // 3. Reviews by the AI reviewers of this level.
-        let spec = l.policy.levels.spec(&record.level).clone();
-        for approver in &spec.approve {
+        for approver in &levels.spec(&record.level).approve {
             let Approver::Ai(name) = approver else {
                 continue;
             };
@@ -637,7 +783,7 @@ impl Engine {
                 continue;
             };
             let (review, card_issues) = self
-                .ai_review(reviewer, approver, &record.id, diff, &mut asked)
+                .ai_review(reviewer, approver, &record, diff, &mut asked)
                 .await?;
             if !card_issues.is_empty() {
                 if self.brings_off_record(&record, diff).await? {
@@ -649,6 +795,8 @@ impl Engine {
                 // Merge what is verified. Hold the rest for the owner.
                 self.drop_cards(&mut record, &files, &card_issues, Leave::Held)
                     .await?;
+                asked.forget_failed();
+                self.keep_asked(&record.id, &mut asked).await?;
                 self.store.put_pr(&record).await?;
                 report.waiting.push(record.id);
                 return Ok(());
@@ -660,24 +808,31 @@ impl Engine {
 
         // 4. Decide. People can have voted while the models read.
         self.take_votes(&mut record).await?;
-        match approval_state(&spec, &record.reviews) {
+        // Models and time never overrule a person. So a change that people
+        // refused only moves to a level where people decide.
+        let people = refused(levels, &record).is_some();
+        let next = levels.next(&record.level, people);
+        match state_of(levels, &record) {
             ApprovalState::Approved => return self.try_merge(record, info, files, report).await,
             ApprovalState::Rejected => {
-                let top = l.policy.levels.top().to_string();
-                if record.level == top {
-                    let why: Vec<String> = record
-                        .reviews
-                        .iter()
-                        .filter(|r| !r.approve)
-                        .map(|r| format!("{} ({}): {}", r.approver, r.by, r.reason))
+                let Some(next) = next else {
+                    let level = record.level.clone();
+                    let noes = record.reviews.iter().filter(|r| !r.approve);
+                    let why = noes.map(|r| format!("{} ({}): {}", r.approver, r.by, r.reason));
+                    let before = refused_before(&record);
+                    let why: Vec<String> = why
+                        .chain(before.map(|at| format!("people refused it at {at} before")))
                         .collect();
-                    self.hold_cards(
-                        &record,
-                        diff,
-                        &format!("rejected at {top}: {}", why.join("; ")),
-                    )
-                    .await?;
-                    let note = format!("Rejected at the top level:\n\n- {}", why.join("\n- "));
+                    // The reasons can quote another card of this change. They
+                    // stay in its record only, and go when that card goes.
+                    let detail = format!("pull request {} was rejected at {level}", record.id);
+                    self.hold_cards(&record, diff, &detail).await?;
+                    let mut note = format!("Rejected at {level}:\n\n- {}", why.join("\n- "));
+                    if levels.next(&level, false).is_some() {
+                        note.push_str(
+                            "\n\nOnly people of a higher level can overrule this. No higher level names a group.",
+                        );
+                    }
                     self.close(&record, &note).await?;
                     self.audit(
                         "merge-bot",
@@ -686,27 +841,25 @@ impl Engine {
                         json!({ "level": record.level, "reviews": record.reviews }),
                     )
                     .await;
-                    self.on_refused(&mut record, "rejected at the top level")
+                    self.on_refused(&mut record, &format!("rejected at {level}"))
                         .await?;
                     report.rejected.push(record.id);
                     return Ok(());
-                }
-                self.escalate(&l.policy, &mut record, "a reviewer rejected the change")
-                    .await;
+                };
+                let why = if people {
+                    "a person rejected the change"
+                } else {
+                    "a reviewer rejected the change"
+                };
+                self.escalate(levels, &mut record, Some(next), why).await;
                 report.escalated.push(record.id.clone());
             }
             ApprovalState::Pending(missing) => {
                 let waited = self.now() - record.waiting_since;
-                if waited
-                    >= ChronoDuration::hours(i64::from(l.policy.levels.escalate_after_hours()))
-                {
+                if waited >= ChronoDuration::hours(i64::from(levels.escalate_after_hours())) {
                     let who: Vec<String> = missing.iter().map(ToString::to_string).collect();
-                    self.escalate(
-                        &l.policy,
-                        &mut record,
-                        &format!("no answer from {}", who.join(", ")),
-                    )
-                    .await;
+                    let why = format!("no answer from {}", who.join(", "));
+                    self.escalate(levels, &mut record, next, &why).await;
                     report.escalated.push(record.id.clone());
                 } else {
                     report.waiting.push(record.id.clone());
@@ -716,12 +869,18 @@ impl Engine {
         self.store.put_pr(&record).await
     }
 
-    /// Move a pull request one level up, or remind the admins at the top.
-    async fn escalate(&self, policy: &Policy, record: &mut PrRecord, why: &str) {
-        let next = policy.levels.raised(&record.level, 1).to_string();
-        let moved = next != record.level;
-        if moved {
-            record.level = next;
+    /// Move a pull request up to the next level. When there is none, this is a
+    /// reminder. The team hears about it, and the people who decide now.
+    async fn escalate(
+        &self,
+        levels: &Levels,
+        record: &mut PrRecord,
+        next: Option<&str>,
+        why: &str,
+    ) {
+        let moved = next.is_some();
+        if let Some(next) = next {
+            record.level = next.to_string();
         }
         record.waiting_since = self.now();
         self.audit(
@@ -731,17 +890,52 @@ impl Engine {
             json!({ "level": record.level, "why": why, "moved": moved }),
         )
         .await;
-        self.notifier
-            .notify(Notice {
-                kind: "escalation".into(),
-                to: record.team.clone().unwrap_or_else(|| "admin".into()),
-                title: format!(
-                    "Pull request {} needs attention at {} ({why})",
-                    record.id, record.level
-                ),
-                detail: json!({ "pr": record.id, "level": record.level, "why": why }),
-            })
-            .await;
+        let groups = levels.groups(&record.level);
+        let mut to: BTreeSet<&str> = groups.iter().filter_map(Approver::group).collect();
+        to.insert(record.team.as_deref().unwrap_or("admin"));
+        for to in to {
+            self.notifier
+                .notify(Notice {
+                    kind: "escalation".into(),
+                    to: to.to_string(),
+                    title: format!(
+                        "Pull request {} needs attention at {} ({why})",
+                        record.id, record.level
+                    ),
+                    detail: json!({ "pr": record.id, "level": record.level, "why": why }),
+                })
+                .await;
+        }
+    }
+
+    /// People vote about what the description says. So it is written again
+    /// after commits that we did not make, and for a pull request that somebody
+    /// opened in the forge.
+    async fn describe_again(
+        &self,
+        record: &mut PrRecord,
+        tree: &Tree,
+        diff: &PrDiff,
+    ) -> Result<()> {
+        if is_described(record) {
+            return Ok(());
+        }
+        let external = record.kind == PrKind::External;
+        let first = !record.flags.iter().any(|f| f.starts_with(DESCRIBED));
+        // The forge itself shows nodes and policy files. So without a card the
+        // words of the person who opened it stay.
+        if !external || !first || diff.pointers_after().next().is_some() {
+            let why = if external {
+                "Somebody opened this pull request in the forge. Their own words are in the history of this description."
+            } else {
+                "New commits came after it was opened."
+            };
+            let about = format!("{}\n\n{why}", record.title);
+            let body = self.body(&about, record.kind, tree, diff).await?;
+            self.forge.set_body(&record.id, &body).await?;
+        }
+        described(record);
+        Ok(())
     }
 
     /// Check the structure of a change. Gives every problem found.
@@ -755,6 +949,12 @@ impl Engine {
                     let old_top = l.tree.top_of(&node.id).cloned();
                     if let Err(e) = node.clone().normalized(max_tokens) {
                         bad.push(e.to_string());
+                    }
+                    if node.words().any(|w| l.scanner.has_secret(w)) {
+                        bad.push(format!(
+                            "node {} holds something that looks like a credential",
+                            node.id
+                        ));
                     }
                     match tree.upsert(node.clone()) {
                         Err(e) => bad.push(e.to_string()),
@@ -776,6 +976,24 @@ impl Engine {
                 _ => {}
             }
         }
+        // The folder of a file must be the one of its node: in another one it
+        // would be a second file for the same node.
+        for (top, node) in &diff.folders {
+            let place = tree.top_of(node).or_else(|| l.tree.top_of(node));
+            if place.is_some_and(|p| p != top) {
+                bad.push(format!("node {node} has no files in the folder of {top}"));
+            }
+        }
+        for (_, p) in &diff.cards_added {
+            if p.deleted {
+                bad.push(format!("card {} is new, so it cannot be deleted", p.id));
+            }
+            // A second line for a card would change the card, and look like a
+            // new one to the reviewers.
+            if let Some(main) = self.unchecked.get_card(&p.id).await? {
+                bad.push(format!("card {} is in node {} already", p.id, main.node));
+            }
+        }
         let moved_out: BTreeSet<&CardId> = diff.cards_moved.iter().map(|(c, ..)| c).collect();
         let in_pr: BTreeSet<&CardId> = diff.pointers_after().map(|(_, p)| &p.id).collect();
         // A node that gets child nodes must not keep cards.
@@ -787,12 +1005,12 @@ impl Engine {
             let Some(parent) = &node.parent else { continue };
             if l.tree.get(parent).is_some() && l.tree.is_leaf(parent) {
                 let left: Vec<String> = self
-                    .store
+                    .unchecked
                     .cards_in_node(parent)
                     .await?
                     .into_iter()
-                    .filter(|c| !moved_out.contains(&c.content.id))
-                    .map(|c| c.content.id.to_string())
+                    .filter(|c| !moved_out.contains(&c.pointer.id))
+                    .map(|c| c.pointer.id.to_string())
                     .collect();
                 if !left.is_empty() {
                     bad.push(format!(
@@ -804,21 +1022,13 @@ impl Engine {
         }
         for node in &diff.nodes_removed {
             if !self
-                .store
+                .unchecked
                 .cards_in_node(&node.id)
                 .await?
                 .iter()
-                .all(|c| moved_out.contains(&c.content.id))
+                .all(|c| moved_out.contains(&c.pointer.id))
             {
                 bad.push(format!("node {} is removed but still holds cards", node.id));
-            }
-        }
-        for (_, p) in &diff.cards_added {
-            if let Some(card) = self.store.get_card(&p.id).await? {
-                bad.push(format!(
-                    "card {}: it is in node {} already",
-                    p.id, card.node
-                ));
             }
         }
         for (node, p) in diff.pointers_after() {
@@ -833,27 +1043,14 @@ impl Engine {
             if let Err(e) = p.validate() {
                 bad.push(format!("card {}: {e}", p.id));
             }
-            if !p.deleted {
-                match self.store.get_version(&p.hash).await? {
-                    None => bad.push(format!(
-                        "card {}: the content store has no text for {}",
-                        p.id, p.hash
-                    )),
-                    Some(v) if v.content.id != p.id => bad.push(format!(
-                        "card {}: hash {} belongs to card {}",
-                        p.id, p.hash, v.content.id
-                    )),
-                    Some(_) => {}
-                }
-            }
             // A relation that was there before can point to a card that was
             // deleted since. A new one must point to a card that exists.
-            let main = self.store.get_card(&p.id).await?.map(|c| c.pointer);
+            let main = self.unchecked.get_card(&p.id).await?.map(|c| c.pointer);
             let known: BTreeSet<&CardId> = main.iter().flat_map(relations).collect();
             for target in relations(p) {
                 if !known.contains(target)
                     && !in_pr.contains(target)
-                    && self.store.get_card(target).await?.is_none()
+                    && self.unchecked.get_card(target).await?.is_none()
                 {
                     bad.push(format!(
                         "card {}: it points to card {target}, which does not exist",
@@ -862,10 +1059,26 @@ impl Engine {
                 }
             }
         }
+        for p in brought(diff) {
+            match self.store.get_version(&p.hash).await? {
+                None => bad.push(format!(
+                    "card {}: the content store has no text for {}",
+                    p.id, p.hash
+                )),
+                Some(v) if v.content.id != p.id => bad.push(format!(
+                    "card {}: hash {} belongs to card {}",
+                    p.id, p.hash, v.content.id
+                )),
+                Some(_) => {}
+            }
+        }
         for (name, text) in &diff.config_changed {
             match text {
                 None => bad.push(format!("policy file {name} cannot be deleted")),
                 Some(t) => {
+                    if has_credential(l, name, t) {
+                        bad.push(format!("policy file {name} {NO_CREDENTIALS}"));
+                    }
                     if let Err(e) = Policy::validate_file(name, t) {
                         bad.push(format!("policy file {name}: {e}"));
                     } else if name == "levels" {
@@ -883,230 +1096,15 @@ impl Engine {
         Ok(bad)
     }
 
-    /// The facts of a change, for the rules. Also gives notes for people.
-    /// Everything that sets the level: the facts for the rules, notes for
-    /// people, and the level that the decision model picks when it is sure.
-    async fn assess(
-        &self,
-        l: &Loaded,
-        record: &PrRecord,
-        diff: &PrDiff,
-        asked: &mut Asked,
-    ) -> Result<(Facts, Vec<String>, Option<String>)> {
-        let (facts, notes) = self.facts(l, record, diff, asked).await?;
-        let mut level = None;
-        if self.models.decider.semantic() {
-            let order = l.policy.levels.order();
-            let state = truncate_chars(&self.describe(diff).await?, 6000);
-            let (idx, p) = self
-                .decide_once(asked, &state, &ask::risk(order))
-                .await?
-                .best();
-            level = order.get(idx).filter(|_| p >= ask::RISK_MIN).cloned();
-        }
-        Ok((facts, notes, level))
-    }
-
-    async fn facts(
-        &self,
-        l: &Loaded,
-        record: &PrRecord,
-        diff: &PrDiff,
-        asked: &mut Asked,
-    ) -> Result<(Facts, Vec<String>)> {
-        let mut f = known_facts();
-        let mut notes = Vec::new();
-        let (
-            mut updates,
-            mut duplicates,
-            mut status_changes,
-            mut conflicts,
-            mut deletions,
-            mut quarantines,
-        ) = (0usize, 0, 0, 0, 0, 0);
-        let mut injection = false;
-        let mut new_texts: Vec<CardContent> = Vec::new();
-
-        for (_, p) in &diff.cards_added {
-            if !p.supersedes.is_empty() {
-                updates += 1;
-            }
-            conflicts += usize::from(p.status == CardStatus::Conflict);
-            quarantines += usize::from(p.status == CardStatus::Quarantined);
-            deletions += usize::from(p.deleted);
-            if let Some(v) = self.store.get_version(&p.hash).await? {
-                new_texts.push(v.content);
+    /// A card whose new text is not in the content store any more, because
+    /// somebody changed or deleted it there.
+    async fn lost_text(&self, diff: &PrDiff) -> Result<Option<CardId>> {
+        for p in brought(diff) {
+            if self.store.get_version(&p.hash).await?.is_none() {
+                return Ok(Some(p.id.clone()));
             }
         }
-        for c in &diff.cards_changed {
-            if c.content_changed() && !c.after.deleted {
-                let before = self.store.get_version(&c.before.hash).await?;
-                let after = self.store.get_version(&c.after.hash).await?;
-                match (before, after) {
-                    (Some(b), Some(a)) if source_only(&b.content, &a.content) => duplicates += 1,
-                    (_, Some(a)) => {
-                        updates += 1;
-                        new_texts.push(a.content);
-                    }
-                    _ => updates += 1,
-                }
-            }
-            if c.status_changed() {
-                status_changes += 1;
-                conflicts += usize::from(c.after.status == CardStatus::Conflict);
-                quarantines += usize::from(c.after.status == CardStatus::Quarantined);
-            }
-            deletions += usize::from(c.after.deleted && !c.before.deleted);
-        }
-        // Reviewer models read the sources too, so the sources are scanned as well.
-        let mut scanned = BTreeSet::new();
-        for text in &new_texts {
-            for key in text.source_keys() {
-                if scanned.insert(key.to_string()) && self.source_injection(l, key).await? {
-                    injection = true;
-                    notes.push(format!(
-                        "the source {key} has text that looks like an instruction to an AI system"
-                    ));
-                }
-            }
-        }
-        for text in &new_texts {
-            let hits = l.scanner.injection_hits(&text.search_text());
-            if !hits.is_empty() {
-                injection = true;
-                notes.push(format!(
-                    "card {} has text that looks like an instruction to an AI system: {:?}",
-                    text.id, hits
-                ));
-            } else if self.models.decider.semantic() {
-                let a = self
-                    .decide_once(asked, &text.search_text(), &ask::injection())
-                    .await?;
-                if a.yes() >= ask::INJECTION_MIN {
-                    injection = true;
-                    notes.push(format!("the decision model marked card {} as a possible instruction to an AI system", text.id));
-                }
-            }
-        }
-
-        let touched: BTreeSet<&CardId> = diff.pointers_after().map(|(_, p)| &p.id).collect();
-        let mut tops: BTreeSet<NodeId> = BTreeSet::new();
-        for (node, _) in diff.pointers_after() {
-            tops.extend(l.tree.top_of(node).cloned());
-        }
-        let nodes = diff
-            .nodes_added
-            .iter()
-            .chain(diff.nodes_changed.iter().flat_map(|(a, b)| [a, b]))
-            .chain(&diff.nodes_removed);
-        let mut top_level_changed = false;
-        for n in nodes {
-            top_level_changed |= n.fixed;
-            tops.extend(
-                l.tree
-                    .top_of(&n.id)
-                    .cloned()
-                    .or_else(|| n.parent.as_ref().and_then(|p| l.tree.top_of(p).cloned())),
-            );
-        }
-        let mut strict = false;
-        for top in &tops {
-            strict |= self.is_strict(top).await;
-        }
-        let mut trust = 1.0f32;
-        let systems: BTreeSet<&str> = record
-            .sources
-            .iter()
-            .filter_map(|k| k.split(':').next())
-            .collect();
-        for s in systems {
-            trust = trust.min(self.trust(s).await);
-        }
-        let author = record.author.clone().unwrap_or_default();
-        let mut author_cards = 0u64;
-        if !author.is_empty() {
-            for back in 0..7 {
-                let day = (self.now() - ChronoDuration::days(back)).format("%Y%m%d");
-                author_cards += self
-                    .store
-                    .incr(
-                        &format!("authorcards:{author}:{day}"),
-                        0,
-                        Duration::from_secs(8 * 86_400),
-                    )
-                    .await?;
-            }
-        }
-
-        let mut set = |k: &str, v: ygg_core::rules::Value| {
-            f.insert(k.to_string(), v);
-        };
-        set("cards_added", diff.cards_added.len().into());
-        set("cards_changed", touched.len().into());
-        set("updates", updates.into());
-        set("duplicates", duplicates.into());
-        set("status_changes", status_changes.into());
-        set("conflicts", conflicts.into());
-        set("deletions", deletions.into());
-        set("quarantines", quarantines.into());
-        set("cards_moved", diff.cards_moved.len().into());
-        set("nodes_added", diff.nodes_added.len().into());
-        set("nodes_changed", diff.nodes_changed.len().into());
-        set("nodes_removed", diff.nodes_removed.len().into());
-        set("config_changed", (!diff.config_changed.is_empty()).into());
-        set("top_level_changed", top_level_changed.into());
-        set("injection_suspected", injection.into());
-        set("strict", strict.into());
-        set("unverified", record.flags.contains("unverified").into());
-        set("source_trust", f64::from(trust).into());
-        set("author_cards_7d", (author_cards as usize).into());
-        set(
-            "branch",
-            if tops.len() == 1 {
-                tops.iter().next().expect("one").to_string()
-            } else {
-                String::new()
-            }
-            .into(),
-        );
-        set("author", author.into());
-        set("kind", record.kind.as_str().into());
-        set("team", record.team.clone().unwrap_or_default().into());
-        Ok((f, notes))
-    }
-
-    /// Does a stored source hold text that tries to steer an AI system? The
-    /// answer is kept, so each source is read once.
-    async fn source_injection(&self, l: &Loaded, key: &str) -> Result<bool> {
-        if let Some(v) = self.store.kv_get(ns::INJECTION, key).await? {
-            return Ok(v == serde_json::Value::Bool(true));
-        }
-        let texts = self.source_texts(std::iter::once(key)).await?;
-        let mut found = false;
-        for text in &texts {
-            if !l.scanner.injection_hits(text).is_empty() {
-                found = true;
-                break;
-            }
-            if self.models.decider.semantic() {
-                let q = ask::injection();
-                for chunk in crate::walk::chunks(text, 6000) {
-                    let a = self
-                        .models
-                        .decider
-                        .decide(&chunk, std::slice::from_ref(&q))
-                        .await?;
-                    if a.first().is_some_and(|a| a.yes() >= ask::INJECTION_MIN) {
-                        found = true;
-                        break;
-                    }
-                }
-            }
-        }
-        if !texts.is_empty() {
-            self.store.kv_put(ns::INJECTION, key, json!(found)).await?;
-        }
-        Ok(found)
+        Ok(None)
     }
 
     /// The source texts that back a card.
@@ -1116,15 +1114,7 @@ impl Engine {
     ) -> Result<Vec<String>> {
         let mut out = Vec::new();
         for key in keys {
-            let Some(mut doc) = self.store.get_source(key).await? else {
-                continue;
-            };
-            if let SourceOutcome::SameAs { key: orig } = &doc.outcome
-                && let Some(o) = self.store.get_source(orig).await?
-            {
-                doc = o;
-            }
-            if let Some(e) = doc.event {
+            if let Some(e) = self.store.get_source(key).await?.and_then(|d| d.event) {
                 out.push(match e.title {
                     Some(t) => format!("{t}\n{}", e.content),
                     None => e.content,
@@ -1134,57 +1124,67 @@ impl Engine {
         Ok(out)
     }
 
+    /// The text that a change brings. Without it there is nothing to approve.
+    async fn new_text(&self, p: &Pointer) -> Result<CardContent> {
+        let version = self.store.get_version(&p.hash).await?;
+        version.map(|v| v.content).ok_or_else(|| {
+            Error::Conflict(format!("the content store lost the text of card {}", p.id))
+        })
+    }
+
     /// One AI reviewer checks a change. Gives its review and, per card, what
     /// the sources do not support.
     async fn ai_review(
         &self,
         reviewer: &Reviewer,
         approver: &Approver,
-        pr: &str,
+        record: &PrRecord,
         diff: &PrDiff,
         asked: &mut Asked,
     ) -> Result<(Review, Vec<(CardId, String)>)> {
         // What to check: each card with the sources that must support it.
         let mut checks: Vec<(CardId, CardContent, Vec<String>)> = Vec::new();
+        // The sources say nothing about the rest: the state and the relations
+        // of a card, what goes away, nodes and policy files. So the reviewer
+        // reads the change itself, unless it only has new decisions and new
+        // sources that we made from events.
+        let mut rest = by_hand(record)
+            || !diff.cards_moved.is_empty()
+            || !diff.nodes_added.is_empty()
+            || !diff.nodes_changed.is_empty()
+            || !diff.nodes_removed.is_empty()
+            || !diff.config_changed.is_empty();
         // New cards: every claim against all sources. No source, no merge.
         for (_, p) in &diff.cards_added {
-            if p.deleted {
-                continue;
-            }
-            let Some(v) = self.store.get_version(&p.hash).await? else {
-                continue;
-            };
-            let keys = v.content.source_keys().map(str::to_string).collect();
-            checks.push((p.id.clone(), v.content, keys));
+            rest |= !is_plain(p);
+            let text = self.new_text(p).await?;
+            let keys = text.source_keys().map(str::to_string).collect();
+            checks.push((p.id.clone(), text, keys));
         }
-        // Changed text: against all sources. New source links only: the new
-        // sources must support the card.
-        for c in diff
-            .cards_changed
-            .iter()
-            .filter(|c| c.content_changed() && !c.after.deleted)
-        {
-            let (Some(b), Some(a)) = (
-                self.store.get_version(&c.before.hash).await?,
-                self.store.get_version(&c.after.hash).await?,
-            ) else {
-                continue;
-            };
-            let old: BTreeSet<&str> = if source_only(&b.content, &a.content) {
-                b.content.source_keys().collect()
-            } else {
-                BTreeSet::new()
-            };
-            let keys: Vec<String> = a
-                .content
-                .source_keys()
-                .filter(|k| !old.contains(k))
-                .map(str::to_string)
-                .collect();
-            if keys.is_empty() && source_only(&b.content, &a.content) {
+        for c in &diff.cards_changed {
+            let mut same = c.before.clone();
+            same.hash.clone_from(&c.after.hash);
+            rest |= same != c.after;
+            if !c.content_changed() || c.after.deleted {
                 continue;
             }
-            checks.push((c.after.id.clone(), a.content, keys));
+            let card = self.new_text(&c.after).await?;
+            let before = self.store.get_version(&c.before.hash).await?;
+            let before = before.map(|v| v.content).filter(|b| source_only(b, &card));
+            let mut keys: Vec<String> = card.source_keys().map(str::to_string).collect();
+            // Changed text: against all sources. New source links only: the
+            // new sources must support the card.
+            if let Some(old) = &before {
+                keys.retain(|k| !old.source_keys().any(|o| o == k));
+            }
+            let more = before.as_ref().is_some_and(|old| {
+                old.links.iter().all(|l| card.links.contains(l))
+                    && old.people.iter().all(|p| card.people.contains(p))
+            });
+            rest |= !more || keys.is_empty();
+            if before.is_none() || !keys.is_empty() {
+                checks.push((c.after.id.clone(), card, keys));
+            }
         }
         let checked = checks.len();
         let (issues, new, failed) = {
@@ -1219,30 +1219,23 @@ impl Engine {
         for (key, verdict) in new {
             asked.add_verdict(key, verdict);
         }
-        self.keep_asked(pr, asked).await?;
+        self.keep_asked(&record.id, asked).await?;
         if let Some(e) = failed {
             return Err(e);
         }
-        // Everything else (structure, status, policy): one review of the description.
-        let structural = !diff.nodes_added.is_empty()
-            || !diff.nodes_changed.is_empty()
-            || !diff.nodes_removed.is_empty()
-            || !diff.config_changed.is_empty()
-            || !diff.cards_moved.is_empty()
-            || diff
-                .cards_changed
-                .iter()
-                .any(|c| c.status_changed() || c.after.deleted);
         let mut change_ok = true;
         let mut reason = format!("{checked} cards checked against their sources");
-        if structural {
-            let verdict = reviewer
-                .writer
-                .review_change(&truncate_chars(&self.describe(diff).await?, 24_000))
-                .await?;
-            change_ok = verdict.ok;
-            if !verdict.ok {
-                reason = format!("the change is not sound: {}", verdict.issues.join("; "));
+        if rest {
+            let sections = self.sections(&self.loaded().tree, diff).await?;
+            for part in parts(&sections, REVIEW_CHARS) {
+                let verdict = self.review_once(asked, reviewer, &part).await;
+                self.keep_asked(&record.id, asked).await?;
+                let verdict = verdict?;
+                if !verdict.ok {
+                    change_ok = false;
+                    reason = format!("the change is not sound: {}", verdict.issues.join("; "));
+                    break;
+                }
             }
         }
         let review = Review {
@@ -1252,6 +1245,7 @@ impl Engine {
             reason,
             prompt_version: Some(reviewer.writer.prompt_version()),
             at: self.now(),
+            level: Some(record.level.clone()),
         };
         Ok((review, issues))
     }
@@ -1323,6 +1317,13 @@ impl Engine {
                 self.hold_card(record, &v.content, issue).await?;
             }
         }
+        // Each event of a batch that changed the card gave it a new text.
+        for hash in &record.staged {
+            let version = self.unchecked.get_version(hash).await?;
+            if version.is_some_and(|v| out.contains(&v.content.id)) {
+                dropped.push(hash.clone());
+            }
+        }
         // The description shows only what is left.
         let mut after = files.after.clone();
         for change in &changes {
@@ -1336,7 +1337,8 @@ impl Engine {
             "{}\n\nSome cards left this pull request after it was opened.",
             record.title
         );
-        let body = self.body(&about, &self.loaded().tree, &left).await?;
+        let tree = &self.loaded().tree;
+        let body = self.body(&about, record.kind, tree, &left).await?;
         self.forge.set_body(&record.id, &body).await?;
         let names: Vec<String> = cards
             .iter()
@@ -1368,6 +1370,7 @@ impl Engine {
         // The reviews and votes so far cover what is left.
         let before = std::mem::replace(&mut record.head, head);
         record.earlier_heads.push(before);
+        described(record);
         for hash in dropped {
             // Only text that this pull request staged. Merged text stays.
             self.store.discard_version(&hash).await?;
@@ -1381,7 +1384,16 @@ impl Engine {
         // The same id again when an earlier try stopped half way.
         let hash = sha256_hex(format!("{}#{}", record.id, card.id));
         let id = format!("hold-{}", &hash[..32]);
-        let hours = self.loaded().policy.settings.retention.hold_hours;
+        let l = self.loaded();
+        let hours = l.policy.settings.retention.hold_hours;
+        let mut sources = Vec::new();
+        for key in &record.sources {
+            let doc = self.store.get_source(key).await?;
+            let event = doc.and_then(|d| d.event);
+            if event.is_some_and(|e| card.links.contains(&mark_of(&e))) {
+                sources.push(key.clone());
+            }
+        }
         self.store
             .put_hold(Hold {
                 id: id.clone(),
@@ -1390,7 +1402,9 @@ impl Engine {
                 owner: card.owner.clone(),
                 team: record.team.clone().unwrap_or_else(|| card.owner.clone()),
                 event: None,
+                sources,
                 cards: vec![card.clone()],
+                level: refused(&l.policy.levels, record),
                 created: self.now(),
                 expires: self.now() + ChronoDuration::hours(i64::from(hours)),
             })
@@ -1406,11 +1420,9 @@ impl Engine {
             .notify(Notice {
                 kind: "hold".into(),
                 to: card.owner.clone(),
-                title: format!(
-                    "A card was not verified and waits for your decision: {}",
-                    card.title
-                ),
-                detail: json!({ "hold": id, "card": card.id, "issue": detail }),
+                title: "A card was not verified and waits for your decision".into(),
+                // What the reviewer found can quote the card.
+                detail: json!({ "hold": id, "reason": HoldReason::Unverified, "card": card.id }),
             })
             .await;
         self.check_held(card).await
@@ -1445,10 +1457,14 @@ impl Engine {
     }
 
     /// Remove the text of the cards from the description of a pull request
-    /// that we made.
+    /// that we wrote. After a crash it can be on record as one that somebody
+    /// opened by hand, but its branch has a name of ours.
     async fn wipe(&self, record: &PrRecord, note: &str) -> Result<()> {
+        let ours = record.kind != PrKind::External
+            || record.flags.iter().any(|f| f.starts_with(DESCRIBED))
+            || record.branch.starts_with(OUR_BRANCHES);
         let mut ops = record.ops.iter();
-        if record.kind == PrKind::External || !ops.any(|op| matches!(op, Op::PutCard { .. })) {
+        if !ours || !ops.any(|op| matches!(op, Op::PutCard { .. })) {
             return Ok(());
         }
         match self.forge.set_body(&record.id, note).await {
@@ -1610,6 +1626,27 @@ impl Engine {
             report.waiting.push(record.id);
             return Ok(());
         }
+        let unread = self.unread(&info, &files).await?;
+        if !unread.is_empty() {
+            let now = self.forge.get_pr(&record.id).await?;
+            if now.head_commit != info.head_commit {
+                self.store.put_pr(&record).await?;
+                report.waiting.push(record.id);
+                return Ok(());
+            }
+            let text = format!(
+                "This change cannot merge. These files changed, and nobody has read them:\n\n- {}",
+                unread.join("\n- ")
+            );
+            self.close(&record, &text).await?;
+            let detail = json!({ "unread": unread });
+            self.audit("merge-bot", "pr.reject", &record.id, detail)
+                .await;
+            self.on_refused(&mut record, "it has files that nobody has read")
+                .await?;
+            report.rejected.push(record.id);
+            return Ok(());
+        }
         let merged = match self.forge.merge(&record.id, &record.head, &message).await {
             // Someone pushed to it, merged or closed it since this pass read it.
             // The next pass looks again.
@@ -1636,7 +1673,8 @@ impl Engine {
 
     /// The main branch moved and the change no longer applies. Build it again
     /// on the new main branch, field by field. If both sides changed the same
-    /// thing, process the events again instead of guessing.
+    /// thing, process the events again instead of guessing. Removals and
+    /// deletions have no events: they are planned again.
     async fn rebuild(
         &self,
         mut record: PrRecord,
@@ -1644,20 +1682,35 @@ impl Engine {
         files: Loaded2,
         report: &mut ReviewReport,
     ) -> Result<()> {
+        self.sync().await?;
         let seed = format!("{}#rebuild{}", record.branch, record.rebuilds + 1);
         // An earlier try can have stopped right after it opened the new one.
-        let branch = branch_of(record.kind, &seed);
+        let mark = format!("{REBUILDS}{}", record.id);
         let mut replacement = self
             .store
             .list_prs(true)
             .await?
             .into_iter()
-            .find(|r| r.branch == branch && r.state == PrState::Open);
+            .find(|r| r.flags.contains(&mark) && r.state == PrState::Open);
         let mut clash = None;
         if replacement.is_none() {
-            let (ops, why) = self.plan_rebuild(&record, &files).await?;
-            clash = why;
+            let (ops, staged) = match self.plan_cleaning(&record).await? {
+                Some(plan) => (plan.ops, plan.staged),
+                None => {
+                    let (ops, why) = self.plan_rebuild(&record, &files).await?;
+                    clash = why;
+                    if clash.is_none()
+                        && let Some(card) = self.lost_text(&files.diff).await?
+                    {
+                        clash = Some(format!("the content store lost the text of card {card}"));
+                    }
+                    (ops, record.staged.clone())
+                }
+            };
             if clash.is_none() && !ops.is_empty() {
+                let mut flags = record.flags.clone();
+                flags.retain(|f| !f.starts_with(REBUILDS));
+                flags.insert(mark);
                 let opened = self
                     .open_change(
                         record.kind,
@@ -1669,10 +1722,10 @@ impl Engine {
                             record.id
                         ),
                         ops,
-                        record.staged.clone(),
+                        staged,
                         record.sources.clone(),
                         &seed,
-                        record.flags.clone(),
+                        flags,
                     )
                     .await;
                 match opened {
@@ -1686,10 +1739,14 @@ impl Engine {
 
         // First on record, then closed in the forge: when the work stops in
         // between, a closed pull request must not look like a rejection.
+        record.flags.insert(OUTDATED.into());
         let mut again = false;
         let note = if let Some(new) = &mut replacement {
             if new.rebuilds <= record.rebuilds {
-                new.reviews = record.reviews.clone();
+                new.reviews = match Self::approvals_stay(&record, new) {
+                    true => record.reviews.clone(),
+                    false => noes(&record.reviews),
+                };
                 new.level = record.level.clone();
                 new.reasons = record.reasons.clone();
                 new.created = record.created;
@@ -1699,8 +1756,13 @@ impl Engine {
             record.replaced_by = Some(new.id.clone());
             self.store.put_pr(&record).await?;
             self.hand_over(&record).await?;
+            let new_votes = if Self::approvals_stay(&record, new) {
+                ""
+            } else {
+                " It changes other cards now, so it needs new approvals."
+            };
             format!(
-                "The main branch moved. This change continues in pull request {}.",
+                "The main branch moved. This change continues in pull request {}.{new_votes}",
                 new.id
             )
         } else if let Some(why) = &clash {
@@ -1710,12 +1772,12 @@ impl Engine {
             } else {
                 ""
             };
-            format!("The main branch moved and this change no longer fits ({why}).{events}")
+            format!("This change does not fit any more: {why}.{events}")
         } else {
             "The main branch already holds everything in this change.".to_string()
         };
+        self.store.put_pr(&record).await?;
         self.close(&record, &note).await?;
-        record.state = PrState::Closed;
         if let Some(why) = clash
             .as_ref()
             .filter(|_| record.kind == PrKind::Admin && !again)
@@ -1729,16 +1791,11 @@ impl Engine {
             json!({ "replaced_by": record.replaced_by, "clash": clash, "base": info.base_commit }),
         )
         .await;
-        if let Some(new) = replacement {
-            // The staged text now belongs to the new pull request.
-            self.store.put_pr(&record).await?;
-            report.rebuilt.push((record.id, new.id));
-            return Ok(());
-        }
-        // Nobody rejected these events: they come again, or their cards are
-        // on the main branch.
         self.on_closed(&mut record, "replaced", false).await?;
-        report.rejected.push(record.id);
+        match replacement {
+            Some(new) => report.rebuilt.push((record.id, new.id)),
+            None => report.rejected.push(record.id),
+        }
         if again {
             self.send_again().await?;
         }
@@ -1771,12 +1828,11 @@ impl Engine {
         record: &PrRecord,
         files: &Loaded2,
     ) -> Result<(Vec<Op>, Option<String>)> {
-        self.sync().await?;
         let l = self.loaded();
         let diff = &files.diff;
         let mut ops: Vec<Op> = Vec::new();
         let mut clash: Option<String> = None;
-        let main_card = |id: CardId| async move { self.store.get_card(&id).await };
+        let main_card = |id: CardId| async move { self.unchecked.get_card(&id).await };
 
         for n in &diff.nodes_added {
             match l.tree.get(&n.id) {
@@ -1838,22 +1894,8 @@ impl Engine {
                 }
             }
         }
-        // The main branch can have new cards that name a deleted one. So the
-        // relations are cut again, and only the texts are merged.
-        let mut cleaned = self.clean_again(record, diff).await?;
-        let deletes = !cleaned.is_empty();
         for c in &diff.cards_changed {
             match main_card(c.after.id.clone()).await? {
-                Some(m) if deletes => {
-                    let hash = merge_value(&c.before.hash, &c.after.hash, &m.pointer.hash);
-                    let (_, p) = cleaned
-                        .entry(c.after.id.clone())
-                        .or_insert((m.node, m.pointer));
-                    match hash {
-                        Some(hash) => p.hash = hash,
-                        None => clash = Some(format!("card {} has another text now", c.after.id)),
-                    }
-                }
                 Some(m) if crossed(record.kind, &c.before, &c.after, &m.pointer) => {
                     clash = Some(format!(
                         "card {} was replaced, and at the same time it got a new source",
@@ -1882,11 +1924,6 @@ impl Engine {
                 },
                 None if c.after.deleted || c.after.status == CardStatus::Quarantined => {}
                 None => clash = Some(format!("card {} is gone from the main branch", c.after.id)),
-            }
-        }
-        for (id, (node, pointer)) in cleaned {
-            if main_card(id).await?.is_none_or(|m| m.pointer != pointer) {
-                ops.push(Op::PutCard { node, pointer });
             }
         }
         for n in &diff.nodes_removed {
@@ -1931,7 +1968,7 @@ impl Engine {
         let known: BTreeSet<&CardId> = known.into_iter().flat_map(relations).collect();
         let new = relations(p).filter(|c| !known.contains(c) && !added.contains(c));
         for other in new.cloned().collect::<Vec<_>>() {
-            if self.store.get_card(&other).await?.is_some() {
+            if self.unchecked.get_card(&other).await?.is_some() {
                 continue;
             }
             if !p.see_also.contains(&other) {
@@ -1942,33 +1979,6 @@ impl Engine {
         Ok(None)
     }
 
-    /// The pointers of a rebuilt change that deletes cards: the deleted ones,
-    /// and what has to do with them on the main branch now. Empty for all other
-    /// changes.
-    async fn clean_again(
-        &self,
-        record: &PrRecord,
-        diff: &PrDiff,
-    ) -> Result<BTreeMap<CardId, (NodeId, Pointer)>> {
-        let mut gone = Vec::new();
-        let mut note = "deleted";
-        let mut tied = BTreeSet::new();
-        for c in diff.cards_changed.iter().filter(|c| c.after.deleted) {
-            let Some(card) = self.store.get_card(&c.after.id).await? else {
-                continue;
-            };
-            note = c.after.note.as_deref().unwrap_or(note);
-            tied.extend(card.pointer.conflicts_with.iter().cloned());
-            if Self::is_removal(record) {
-                // As if the event never came: what its cards replaced counts.
-                tied.extend(card.pointer.supersedes.iter().cloned());
-                tied.extend(card.pointer.superseded_by.clone());
-            }
-            gone.push(card);
-        }
-        self.deletions(&gone, tied, note).await
-    }
-
     /// The node for a new card of a rebuilt change: the one it was planned
     /// for, unless that one was split or merged in the meantime.
     async fn leaf_for(&self, l: &Loaded, node: &NodeId, p: &Pointer) -> Result<NodeId> {
@@ -1976,7 +1986,7 @@ impl Engine {
             return Ok(node.clone());
         }
         for other in relations(p) {
-            if let Some(card) = self.store.get_card(other).await?
+            if let Some(card) = self.unchecked.get_card(other).await?
                 && l.tree.is_leaf(&card.node)
             {
                 return Ok(card.node);
@@ -2002,7 +2012,7 @@ impl Engine {
                 let version = self.store.get_version(&p.hash).await?;
                 let staged = version.is_some_and(|v| v.state == VersionState::Staged);
                 let Some(CardRecord { node: now, .. }) =
-                    self.store.get_card(&p.id).await?.filter(|_| staged)
+                    self.unchecked.get_card(&p.id).await?.filter(|_| staged)
                 else {
                     continue;
                 };
@@ -2028,6 +2038,8 @@ impl Engine {
             .merged_commit
             .clone()
             .ok_or_else(|| Error::internal("merged without a commit"))?;
+        // A deletion takes the names of the owners away.
+        let hear = self.who_hears(record).await?;
         // Not only the files of this pull request: a person can have merged
         // something else since the last look at the main branch.
         self.sync().await?;
@@ -2038,54 +2050,34 @@ impl Engine {
             // Staged text that did not make it into the merge.
             self.store.discard_version(hash).await?;
         }
+        // Every reader can see the record. The audit log keeps all of it.
+        let merged = json!({
+            "commit": commit,
+            "kind": record.kind.as_str(),
+            "level": record.level,
+            "reasons": record.reasons,
+            "reviews": record.reviews,
+            "sources": record.sources,
+        });
         self.after_delete(record).await?;
+        self.forget_unused(&record.sources, &record.id).await?;
+        if writes_about_cards(record) {
+            forget_reasons(record);
+        }
         record.state = PrState::Merged;
         record.applied = true;
         self.store.put_pr(record).await?;
         self.forget_asked(&record.id).await?;
         self.forget_votes(record).await?;
 
-        let l = self.loaded();
-        let added = record
-            .ops
-            .iter()
-            .filter(|op| matches!(op, Op::PutCard { .. }))
-            .count() as u64;
-        if let Some(author) = &record.author {
-            let day = self.now().format("%Y%m%d");
-            self.store
-                .incr(
-                    &format!("authorcards:{author}:{day}"),
-                    added,
-                    Duration::from_secs(8 * 86_400),
-                )
-                .await?;
-        }
+        self.count_cards(record).await?;
         self.bump("merged", 1).await;
         let ai_only = record
             .reviews
             .iter()
             .all(|r| matches!(r.approver, Approver::Ai(_)));
-        self.audit(
-            "merge-bot",
-            "merge",
-            &record.id,
-            json!({
-                "commit": commit,
-                "kind": record.kind.as_str(),
-                "level": record.level,
-                "reasons": record.reasons,
-                "reviews": record.reviews,
-                "sources": record.sources,
-            }),
-        )
-        .await;
-        if let Some(to) = &l.policy.levels.spec(&record.level).notify {
-            let to = if to == "owner" {
-                record.team.clone().unwrap_or_else(|| "admin".into())
-            } else {
-                to.clone()
-            };
+        self.audit("merge-bot", "merge", &record.id, merged).await;
+        for to in hear {
             self.notifier
                 .notify(Notice {
                     kind: "merged".into(),
@@ -2101,6 +2093,34 @@ impl Engine {
         Ok(())
     }
 
+    /// Who hears about a merge. `owner` stands for the team of the change and
+    /// for the owner of each card that it touches, before and after.
+    async fn who_hears(&self, record: &PrRecord) -> Result<BTreeSet<String>> {
+        let l = self.loaded();
+        let names = l.policy.levels.notify(&record.level);
+        let mut names: BTreeSet<String> = names.into_iter().map(str::to_string).collect();
+        if !names.remove("owner") {
+            return Ok(names);
+        }
+        let mut owners: BTreeSet<String> = record.team.iter().cloned().collect();
+        for op in &record.ops {
+            let (id, new) = match op {
+                Op::PutCard { pointer, .. } => (&pointer.id, self.text_of(pointer).await?),
+                Op::MoveCard { card, .. } => (card, None),
+                _ => continue,
+            };
+            let old = self.store.get_card(id).await?.map(|c| c.content);
+            owners.extend(old.into_iter().chain(new).map(|card| card.owner));
+        }
+        // A card without its text has no owner.
+        owners.remove("");
+        if owners.is_empty() {
+            owners.insert("admin".into());
+        }
+        names.extend(owners);
+        Ok(names)
+    }
+
     /// Add the sources of the cards that a change deletes. After the merge
     /// they are looked at again, and then the cards do not name them any more.
     pub(crate) async fn add_deleted_sources(
@@ -2109,10 +2129,10 @@ impl Engine {
         ops: &[Op],
     ) -> Result<()> {
         for id in deleted(ops) {
-            if let Some(card) = self.store.get_card(id).await? {
-                for key in card.content.source_keys() {
-                    if !sources.iter().any(|k| k == key) {
-                        sources.push(key.to_string());
+            if let Some(card) = self.unchecked.get_card(id).await? {
+                for key in self.events_of(&card).await? {
+                    if !sources.contains(&key) {
+                        sources.push(key);
                     }
                 }
             }
@@ -2120,61 +2140,152 @@ impl Engine {
         Ok(())
     }
 
-    /// After a deletion: remove source text that no card needs any more, and
-    /// the text in the descriptions of merged pull requests. The summaries of
-    /// the tree are written again. Safe to run again when it stopped half way.
-    async fn after_delete(&self, record: &PrRecord) -> Result<()> {
+    /// After a merge that took text away: remove what else has it. That is
+    /// the old texts of cards that lost only a link or a person, held cards,
+    /// and what pull requests say. The summaries of the tree are written again.
+    /// Safe to run again when it stopped half way.
+    async fn after_delete(&self, record: &mut PrRecord) -> Result<()> {
         let gone = deleted(&record.ops);
-        if gone.is_empty() {
-            return Ok(());
-        }
+        let mut changed = gone.clone();
         for op in &record.ops {
-            if let Op::PutCard { node, pointer } = op
-                && pointer.deleted
-            {
-                self.renew_summaries(node).await?;
+            match op {
+                Op::PutCard { node, pointer } if pointer.deleted => {
+                    self.renew_summaries(node).await?;
+                    self.store
+                        .kv_delete(ns::FLAGGED, pointer.id.as_str())
+                        .await?;
+                }
+                Op::PutCard { pointer, .. }
+                    if Self::is_removal(record) && record.staged.contains(&pointer.hash) =>
+                {
+                    self.store.drop_old_versions(&pointer.id).await?;
+                    changed.insert(&pointer.id);
+                }
+                _ => {}
             }
         }
+        if changed.is_empty() {
+            return Ok(());
+        }
+        self.drop_held_cards(&gone, &record.sources).await?;
         for key in &record.sources {
-            let Some(mut doc) = self.store.get_source(key).await? else {
+            let Some(doc) = self.store.get_source(key).await? else {
                 continue;
             };
             let (Some(event), SourceOutcome::Carded { cards, .. }) = (&doc.event, &doc.outcome)
             else {
                 continue;
             };
-            if !cards.iter().any(|c| gone.contains(c)) {
-                continue;
-            }
             let confirms = event
                 .hints
                 .as_ref()
                 .is_some_and(|h| h.action == HintAction::Confirm);
-            if Self::is_removal(record) && !confirms {
+            if Self::is_removal(record) && !confirms && cards.iter().any(|c| gone.contains(c)) {
                 // These cards went because of another event. What this one
                 // says still counts, so it gives its own card.
                 self.again_after(doc, &record.id).await?;
+            }
+        }
+        for mut old in self.store.list_prs(false).await? {
+            // The description of a card names the cards that it is related to.
+            let mentions = old.ops.iter().any(|op| match op {
+                Op::PutCard { pointer: p, .. } => {
+                    changed.contains(&p.id) || relations(p).any(|id| gone.contains(id))
+                }
+                _ => false,
+            });
+            if !mentions || (old.state == PrState::Open && old.id != record.id) {
                 continue;
             }
-            let mut alive = false;
-            for c in cards {
-                alive |= self.store.get_card(c).await?.is_some();
-            }
-            if !alive {
-                doc.event = None;
-                self.store.put_source(doc).await?;
-            }
-        }
-        for old in self.store.list_prs(false).await? {
-            let mentions = old
-                .ops
-                .iter()
-                .any(|op| matches!(op, Op::PutCard { pointer, .. } if gone.contains(&pointer.id)));
-            if mentions && old.state == PrState::Merged {
+            if old.state != PrState::Closed {
                 self.wipe(&old, DELETED).await?;
             }
+            if old.id != record.id && forget_reasons(&mut old) {
+                self.store.put_pr(&old).await?;
+            }
+        }
+        forget_reasons(record);
+        Ok(())
+    }
+
+    /// A pull request or a hold, `ended`, is done. The text of its events goes
+    /// when nothing needs it any more. A held card needs it, an open pull
+    /// request, and a card on the main branch.
+    pub(crate) async fn forget_unused(&self, events: &[String], ended: &str) -> Result<()> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        // In this order: a released card moves the same way while this looks.
+        let holds = self.store.list_holds().await?;
+        let open = self.store.list_prs(true).await?;
+        for key in events {
+            let Some(mut doc) = self.store.get_source(key).await? else {
+                continue;
+            };
+            let (Some(event), SourceOutcome::Carded { cards, pr }) = (&doc.event, &doc.outcome)
+            else {
+                continue;
+            };
+            // A deletion did not bring the events of its cards.
+            let rejected = pr.as_deref() == Some(ended) || holds.iter().any(|h| h.id == ended);
+            let mark = mark_of(event);
+            let has_it = |c: &CardContent| c.links.contains(&mark);
+            let mut needed = self.comes_again(&doc).await?
+                || (holds.iter()).any(|h| h.id != ended && h.cards.iter().any(has_it));
+            for id in cards {
+                let card = self.unchecked.get_card(id).await?;
+                needed |= card.is_some_and(|c| is_changed(&c) || has_it(&c.content));
+            }
+            if needed {
+                continue;
+            }
+            let next = open
+                .iter()
+                .find(|r| r.id != ended && r.sources.contains(key));
+            match (next, &mut doc.outcome) {
+                // The end of this one decides about the event.
+                (Some(next), SourceOutcome::Carded { pr, .. }) if rejected => {
+                    *pr = Some(next.id.clone());
+                }
+                (Some(_), _) => continue,
+                (None, outcome) => {
+                    if rejected {
+                        *outcome = SourceOutcome::Rejected;
+                    }
+                    doc.forget_text();
+                }
+            }
+            self.store.put_source(doc).await?;
         }
         Ok(())
+    }
+
+    /// Take deleted cards out of what is held. The pull request that deleted
+    /// them has their events. Others can have come since.
+    async fn drop_held_cards(&self, gone: &BTreeSet<&CardId>, events: &[String]) -> Result<()> {
+        let events = events.iter().cloned().collect();
+        for mut hold in self.store.list_holds().await? {
+            let cards = std::mem::take(&mut hold.cards).into_iter();
+            let (out, left): (Vec<_>, _) = cards.partition(|c| gone.contains(&c.id));
+            if out.is_empty() {
+                continue;
+            }
+            for card in &out {
+                self.again_without(&hold, card, &events).await?;
+            }
+            hold.cards = left;
+            self.put_hold_back(hold).await?;
+        }
+        Ok(())
+    }
+
+    /// Some cards left a hold. Nobody has to decide about an empty one.
+    pub(crate) async fn put_hold_back(&self, hold: Hold) -> Result<()> {
+        if hold.cards.is_empty() {
+            self.store.remove_hold(&hold.id).await
+        } else {
+            self.store.put_hold(hold).await
+        }
     }
 
     /// A pull request was refused.
@@ -2197,7 +2308,7 @@ impl Engine {
     /// request by now.
     pub(crate) async fn discard(&self, staged: &[ContentHash], pr: Option<&str>) -> Result<()> {
         for hash in staged {
-            let version = self.store.get_version(hash).await?;
+            let version = self.unchecked.get_version(hash).await?;
             let owner = version.and_then(|v| v.pr);
             if owner.is_none() || owner.as_deref() == pr {
                 self.store.discard_version(hash).await?;
@@ -2206,25 +2317,23 @@ impl Engine {
         Ok(())
     }
 
-    /// A pull request ended without a merge: delete its staged text. With
-    /// `mark_sources`, its events are on record as rejected.
+    /// A pull request ended without a merge: delete its staged text, and the
+    /// text of its events when nothing else needs it. When nobody `refused` it,
+    /// the words of its reviewers have no use any more. They can quote a card
+    /// that was deleted in the meantime.
     pub(crate) async fn on_closed(
         &self,
         record: &mut PrRecord,
         why: &str,
-        mark_sources: bool,
+        refused: bool,
     ) -> Result<()> {
         self.discard(&record.staged, Some(&record.id)).await?;
-        if mark_sources {
-            for key in &record.sources {
-                if let Some(mut doc) = self.store.get_source(key).await?
-                    && matches!(&doc.outcome, SourceOutcome::Carded { pr, .. } if pr.as_deref() == Some(record.id.as_str()))
-                {
-                    doc.event = None;
-                    doc.outcome = SourceOutcome::Rejected;
-                    self.store.put_source(doc).await?;
-                }
-            }
+        self.forget_unused(&record.sources, &record.id).await?;
+        if !refused || writes_about_cards(record) {
+            forget_reasons(record);
+        }
+        if record.replaced_by.is_none() {
+            self.renew_again(record).await?;
         }
         record.state = PrState::Closed;
         record.applied = true;

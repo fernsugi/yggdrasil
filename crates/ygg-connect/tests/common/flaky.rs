@@ -112,11 +112,13 @@ store! {
     get_version(hash: &ContentHash) -> Option<CardVersion>;
     set_version_pr(hash: &ContentHash, pr: Option<&str>) -> ();
     discard_version(hash: &ContentHash) -> ();
+    drop_old_versions(id: &CardId) -> ();
     staged_before(before: chrono::DateTime<chrono::Utc>) -> Vec<(ContentHash, Option<String>)>;
     apply_pointer(node: &NodeId, pointer: &Pointer) -> Applied;
     remove_card(id: &CardId, at: chrono::DateTime<chrono::Utc>) -> ();
     get_card(id: &CardId) -> Option<CardRecord>;
     cards_in_node(node: &NodeId) -> Vec<CardRecord>;
+    replaced_by(id: &CardId) -> Vec<CardRecord>;
     card_count() -> u64;
     set_hidden(id: &CardId, hidden: bool) -> ();
     search_vector(query: &[f32], k: usize, scope: SearchScope) -> Vec<Hit>;

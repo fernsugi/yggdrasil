@@ -38,13 +38,25 @@ const INJECTION_PATTERNS: &[&str] = &[
     r"игнорируй(те)?\s+(все\s+)?(предыдущие\s+)?инструкции",
 ];
 
-fn compile(pattern: &str) -> Result<Regex> {
+fn build(pattern: &str, multi_line: bool) -> Result<Regex> {
     RegexBuilder::new(pattern)
         .case_insensitive(true)
-        .multi_line(true)
+        .multi_line(multi_line)
         .size_limit(1 << 20)
         .build()
-        .map_err(|e| Error::invalid(format!("bad pattern {pattern:?}: {e}")))
+        .map_err(|e| Error::invalid(format!("filters: bad pattern {pattern:?}: {e}")))
+}
+
+/// A pattern that can fit any part of a text.
+fn compile(pattern: &str) -> Result<Regex> {
+    build(pattern, true)
+}
+
+/// A pattern that must fit a text from its start to its end.
+fn compile_whole(pattern: &str) -> Result<Regex> {
+    // Alone first: `a)|(b` is only a pattern between our brackets.
+    build(pattern, false)?;
+    build(&format!(r"\A(?:{pattern})\z"), false)
 }
 
 /// The compiled rule checks of one policy.
@@ -61,6 +73,7 @@ impl Scanner {
     pub fn new(filters: &Filters) -> Result<Self> {
         let all =
             |list: &mut dyn Iterator<Item = &str>| list.map(compile).collect::<Result<Vec<_>>>();
+        let drops = filters.relevance.drop_patterns.iter();
         Ok(Self {
             injection: all(&mut INJECTION_PATTERNS
                 .iter()
@@ -71,7 +84,7 @@ impl Scanner {
                 .secret_patterns
                 .iter()
                 .map(String::as_str))?,
-            drops: all(&mut filters.relevance.drop_patterns.iter().map(String::as_str))?,
+            drops: drops.map(|p| compile_whole(p)).collect::<Result<_>>()?,
             topics: filters
                 .confidential
                 .topics
@@ -104,12 +117,12 @@ impl Scanner {
         self.secrets.iter().any(|re| re.is_match(text))
     }
 
-    /// True when a drop pattern matches the title or the whole text.
+    /// True when drop patterns fit the whole text and the whole title. One
+    /// line about lunch says nothing about the other lines of a meeting.
     pub fn should_drop(&self, title: Option<&str>, text: &str) -> bool {
-        let trimmed = text.trim();
-        self.drops
-            .iter()
-            .any(|re| title.is_some_and(|t| re.is_match(t)) || re.is_match(trimmed))
+        let fits = |part: &str| self.drops.iter().any(|re| re.is_match(part));
+        let title = title.map(str::trim).filter(|t| !t.is_empty());
+        fits(text.trim()) && title.is_none_or(fits)
     }
 
     /// Ids of the confidential topics that have a keyword in the text.
@@ -178,13 +191,58 @@ mod tests {
         assert!(s.has_secret("password = hunter2hunter2"));
         let header = ["-----BEGIN RSA", "PRIVATE KEY-----"].join(" ");
         assert!(s.has_secret(&header));
-        assert!(!s.has_secret("We rotate the API key every 90 days."));
-        assert!(s.should_drop(Some("Lunch"), "see you at 12"));
-        assert!(s.should_drop(None, "dinner tonight?"));
-        assert!(!s.should_drop(
-            Some("Payments weekly"),
-            "We decided to move lunch-and-learn budget to Q2."
-        ));
+        for ok in [
+            "We rotate the API key every 90 days.",
+            "https://wiki.example/risk-assessment-of-the-new-gateway",
+        ] {
+            assert!(!s.has_secret(ok), "false alarm: {ok}");
+        }
+    }
+
+    #[test]
+    fn only_small_talk_is_dropped() {
+        let s = scanner();
+        for talk in [
+            "Lunch?",
+            " coffee break\n",
+            "Dinner tonight?",
+            "Lunch time today!",
+            "Happy birthday!",
+            "ランチ？",
+            "Déjeuner",
+        ] {
+            assert!(s.should_drop(None, talk), "kept: {talk:?}");
+            assert!(s.should_drop(Some(" "), talk), "kept: {talk:?}");
+            assert!(s.should_drop(Some("Lunch"), talk), "kept: {talk:?}");
+            assert!(!s.should_drop(Some("Payments weekly"), talk), "{talk:?}");
+        }
+        for work in [
+            "Lunch budget is now 20 euros per person",
+            "Coffee machines move to the second floor.",
+            "Birthday gifts for customers stop in May",
+            // One line of a transcript is not the text.
+            "We set the payment timeout to 10s.\nCoffee break\nWe skip the retries.",
+            "Lunch?\nThe release waits for the audit.",
+        ] {
+            assert!(!s.should_drop(None, work), "dropped: {work:?}");
+            assert!(!s.should_drop(Some("Lunch"), work), "dropped: {work:?}");
+        }
+    }
+
+    #[test]
+    fn a_drop_pattern_must_fit_from_start_to_end() {
+        let drops = |pattern: &str| {
+            let mut filters = Policy::defaults().filters;
+            filters.relevance.drop_patterns = vec![pattern.into()];
+            Scanner::new(&filters)
+        };
+        let s = drops("standup|standup notes").unwrap();
+        assert!(s.should_drop(None, "Standup") && s.should_drop(None, "standup notes"));
+        assert!(!s.should_drop(None, "standup moves to 9:30"));
+        // Also with the marks for a line.
+        let s = drops("^standup$").unwrap();
+        assert!(!s.should_drop(None, "standup\nWe move it to 9:30."));
+        assert!(drops("a)|(?:b").is_err());
     }
 
     #[test]

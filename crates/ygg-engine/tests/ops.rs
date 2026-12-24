@@ -11,7 +11,7 @@ use ygg_core::card::{CardStatus, CardVersion};
 use ygg_core::event::{HintAction, Hints};
 use ygg_core::ids::NodeId;
 use ygg_core::ports::{
-    Forge, Merged, NewPr, PrKind, PrState, Queue, Relation, SourceOutcome, Store, Writer,
+    Forge, Merged, NewPr, Notice, PrKind, PrState, Queue, Relation, SourceOutcome, Store, Writer,
 };
 use ygg_core::repo::{CardsFile, FileChange};
 use ygg_core::tree::{NodeMeta, cards_file};
@@ -715,6 +715,30 @@ async fn a_lost_answer_from_the_forge_does_not_make_a_second_pull_request() {
 }
 
 #[tokio::test]
+async fn a_lost_pull_request_is_not_used_when_the_main_branch_has_moved() {
+    let w = World::new().await;
+    w.say("slack", "t-1", "payments", TIMEOUT).await;
+    w.flaky_forge.lose_open_answers.store(1, Ordering::SeqCst);
+    w.engine.run_pipeline().await.unwrap();
+    let lost = w.forge.open_prs().await.unwrap().remove(0);
+    // Another team logs the same decision, and it is merged first.
+    w.say("zoom", "m-1", "platform", AGAIN).await;
+    w.engine.run_pipeline().await.unwrap();
+    assert_eq!(w.engine.run_review().await.unwrap().merged.len(), 1);
+    w.redeliver().await;
+    w.settle().await;
+    // The lost one would add the card a second time. So the event is planned
+    // again: it is a source of the card that is there.
+    let card = card_of(&w, "slack:t-1").await;
+    assert_eq!(card.content.id, card_of(&w, "zoom:m-1").await.content.id);
+    assert_eq!(sources(&card), ["slack:t-1", "zoom:m-1"]);
+    let lost = w.forge.get_pr(&lost.id).await.unwrap();
+    assert_eq!(lost.state, PrState::Closed);
+    let body = w.forge.body(&lost.id).unwrap();
+    assert!(!body.contains("timeout"), "{body}");
+}
+
+#[tokio::test]
 async fn a_rebuild_that_stops_half_way_loses_no_card() {
     // The old pull request is closed in the forge, or not yet, when the
     // merge bot stops. In both cases the new one goes on.
@@ -951,7 +975,7 @@ async fn the_sweep_merges_duplicates_that_slipped_in() {
 }
 
 #[tokio::test]
-async fn cleanup_removes_orphan_text_and_holds_that_ran_out() {
+async fn cleanup_removes_text_without_a_pull_request() {
     let w = World::new().await;
     // An orphan staged version (for example from a worker that crashed).
     let content = ygg_core::CardContent {
@@ -978,38 +1002,98 @@ async fn cleanup_removes_orphan_text_and_holds_that_ran_out() {
     w.say("slack", "t-1", "payments", TIMEOUT).await;
     let (p, _) = w.cycle().await;
     let needed = w.store.get_pr(&p.prs[0]).await.unwrap().unwrap().staged[0].clone();
-    // A hold.
-    w.say(
-        "slack",
-        "t-2",
-        "strategy",
-        "We agreed the merger closes in March.",
-    )
-    .await;
-    w.cycle().await;
-    assert_eq!(w.store.list_holds().await.unwrap().len(), 1);
+    // The worker stopped before it wrote into the text who needs it.
+    w.store.set_version_pr(&needed, None).await.unwrap();
 
     w.clock.advance(chrono::Duration::hours(71));
     let up = w.engine.run_upkeep().await.unwrap();
-    assert_eq!((up.staged_deleted, up.holds_expired), (0, 0));
+    assert_eq!(up.staged_deleted, 0);
     w.clock.advance(chrono::Duration::hours(2));
     let up = w.engine.run_upkeep().await.unwrap();
-    assert_eq!((up.staged_deleted, up.holds_expired), (1, 1));
+    assert_eq!(up.staged_deleted, 1);
     assert!(w.store.get_version(&orphan.hash).await.unwrap().is_none());
     assert!(
         w.store.get_version(&needed).await.unwrap().is_some(),
         "text of an open pull request stays"
     );
+}
+
+/// An event of the team `strategy` waits for a decision. Gives its hold.
+async fn hold_a_merger(w: &World) -> String {
+    let text = "We agreed the merger closes in March.";
+    w.say("slack", "t-1", "strategy", text).await;
+    assert_eq!(w.engine.run_pipeline().await.unwrap().held, 1);
+    w.store.list_holds().await.unwrap().remove(0).id
+}
+
+/// Upkeep runs after some hours. Gives the notices that the owners get.
+async fn upkeep_after(w: &World, hours: i64) -> Vec<Notice> {
+    let before = w.notices.0.lock().unwrap().len();
+    w.clock.advance(chrono::Duration::hours(hours));
+    w.engine.run_upkeep().await.unwrap();
+    w.notices.0.lock().unwrap()[before..].to_vec()
+}
+
+fn kinds(notices: &[Notice]) -> Vec<&str> {
+    notices.iter().map(|n| n.kind.as_str()).collect()
+}
+
+#[tokio::test]
+async fn the_owner_of_a_held_item_is_reminded_and_told_when_it_is_deleted() {
+    let w = World::new().await;
+    let hold = hold_a_merger(&w).await;
+    // It waits for 7 days. The last quarter starts after 126 hours.
+    assert_eq!(kinds(&upkeep_after(&w, 125).await), [""; 0]);
+    let mut told = upkeep_after(&w, 2).await;
+    assert_eq!(kinds(&told), ["hold_reminder"]);
+    assert_eq!(kinds(&upkeep_after(&w, 40).await), [""; 0], "one time");
+    assert_eq!(w.store.list_holds().await.unwrap().len(), 1);
+    told.extend(upkeep_after(&w, 2).await);
+    assert_eq!(kinds(&told), ["hold_reminder", "hold_expired"]);
+    for notice in &told {
+        assert_eq!(notice.to, "strategy");
+        assert_eq!(notice.detail["hold"], hold);
+        let all = json!(notice).to_string();
+        assert!(!all.contains("merger") && !all.contains("March"), "{all}");
+    }
     assert!(w.store.list_holds().await.unwrap().is_empty());
-    assert!(matches!(
-        w.store
-            .get_source("slack:t-2")
-            .await
-            .unwrap()
-            .unwrap()
-            .outcome,
-        SourceOutcome::Dropped { .. }
-    ));
+    let outcome = doc(&w, "slack:t-1").await.outcome;
+    assert!(
+        matches!(outcome, SourceOutcome::Dropped { .. }),
+        "{outcome:?}"
+    );
+    assert!(w.store.kv_list("reminded").await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn no_held_item_is_deleted_before_its_reminder() {
+    let w = World::new().await;
+    hold_a_merger(&w).await;
+    // The server was off for ten days.
+    assert_eq!(kinds(&upkeep_after(&w, 240).await), ["hold_reminder"]);
+    assert_eq!(w.store.list_holds().await.unwrap().len(), 1);
+    assert_eq!(kinds(&upkeep_after(&w, 1).await), ["hold_expired"]);
+
+    // A quarter of two hours is too short to decide something.
+    let short = Setup::default().settings("retention: { hold_hours: 2 }");
+    let w = World::with(short).await;
+    hold_a_merger(&w).await;
+    assert_eq!(kinds(&upkeep_after(&w, 1).await), ["hold_reminder"]);
+    assert_eq!(kinds(&upkeep_after(&w, 1).await), ["hold_expired"]);
+}
+
+#[tokio::test]
+async fn a_decided_item_is_not_deleted_after_its_reminder() {
+    let w = World::new().await;
+    let hold = hold_a_merger(&w).await;
+    assert_eq!(kinds(&upkeep_after(&w, 130).await), ["hold_reminder"]);
+    let owner = Actor::member("emp-3").with_groups(["strategy"]);
+    let released = w.engine.resolve_hold(&owner, &hold, true, "it is public");
+    released.await.unwrap();
+    w.settle().await;
+    assert!(!kinds(&upkeep_after(&w, 60).await).contains(&"hold_expired"));
+    assert_eq!(carded(&w, "slack:t-1").await.0.len(), 1);
+    assert!(w.store.kv_list("reminded").await.unwrap().is_empty());
 }
 
 #[tokio::test]

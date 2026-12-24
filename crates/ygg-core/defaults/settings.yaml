@@ -29,7 +29,7 @@ limits:
   answer_max_tokens: 2000
 retention:
   staged_gc_hours: 72
-  hold_hours: 72
+  hold_hours: 168
 find:
   search_k: 24
   beam: 2

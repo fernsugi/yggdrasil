@@ -52,7 +52,7 @@ pub(crate) const COMPARED_WITH: &str = "compared-with:";
 
 /// The branch of a pull request that we make. The same change gives the same
 /// name, so after a crash the pull request is found again.
-pub(crate) fn branch_of(kind: PrKind, seed: &str) -> String {
+fn branch_of(kind: PrKind, seed: &str) -> String {
     let hash = sha256_hex(seed.as_bytes());
     format!("{OUR_BRANCHES}{}/{}", kind.as_str(), &hash[..12])
 }
@@ -197,8 +197,9 @@ enum Read {
     Seen,
     /// This person took it off the record.
     OffRecord(String),
-    /// It is in this open pull request already, but not on record.
-    Carried(Arc<PrRecord>),
+    /// This open pull request brings its cards already, but that is not on
+    /// record.
+    Carried(String, Vec<CardId>),
     /// It must wait, and why.
     Wait(String),
     /// It must wait for these open pull requests.
@@ -316,9 +317,9 @@ impl Engine {
         }
         // Without the forge the work of this pass could not be saved.
         self.forge.head().await?;
-        // Another process can have merged since the last pass of this one.
-        self.refresh().await?;
-        let loaded = self.loaded();
+        // The filters are policy: the newest one counts. Another process can have
+        // merged since the last pass of this one.
+        let loaded = self.with_policy().await?;
         let settings = &loaded.policy.settings.batch;
         let deliveries = self
             .queue
@@ -328,7 +329,11 @@ impl Engine {
             return Ok(report);
         }
         let work = InWork::new(self.queue.clone(), &deliveries);
-        let carried = match self.carried().await {
+        let carried = async {
+            report.prs.extend(self.find_opened(&deliveries).await?);
+            self.carried().await
+        };
+        let carried = match carried.await {
             Ok(carried) => carried,
             Err(e) => {
                 for delivery in &deliveries {
@@ -468,7 +473,11 @@ impl Engine {
             return Ok(Read::Seen);
         }
         if let Some(record) = pass.carried.get(&key) {
-            return Ok(Read::Carried(record.clone()));
+            let cards = self.cards_from(record, event).await?;
+            // Without its cards it only waits for its end.
+            if !cards.is_empty() {
+                return Ok(Read::Carried(record.id.clone(), cards));
+            }
         }
 
         // An earlier pass read it, and it has to wait for something else.
@@ -493,6 +502,10 @@ impl Engine {
                 )));
             }
             if let SourceOutcome::Carded { cards, pr } = orig.outcome {
+                // Its cards get what is new: the links and the people.
+                if let Some(hold) = self.must_hold(l, event, &event.text_around()).await? {
+                    return Ok(hold);
+                }
                 return Ok(Read::SameWords(First {
                     key: orig.key,
                     cards,
@@ -505,35 +518,26 @@ impl Engine {
 
     /// The filters and the writer read the text of an event.
     async fn read_text(&self, l: &Loaded, event: &Event) -> Result<Read> {
-        let key = event.key();
-        let cleared = self.store.kv_get(ns::CLEARED, &key).await?.is_some();
-        let text = match &event.title {
-            Some(t) => format!("{t}\n{}", event.content),
-            None => event.content.clone(),
-        };
-
-        // Rules first: credentials are held at once, known noise is dropped.
-        if !cleared && l.scanner.has_secret(&text) {
-            return Ok(Read::Hold(
-                HoldReason::Secret,
-                "the text holds something that looks like a credential".into(),
-            ));
-        }
-        if l.scanner
-            .should_drop(event.title.as_deref(), &event.content)
+        // Known noise is dropped. What a person logged is never noise.
+        if event.hints.is_none()
+            && l.scanner
+                .should_drop(event.title.as_deref(), &event.content)
         {
             return Ok(Read::Drop("matched a drop pattern".into()));
         }
-
-        // Confidential filter: if not sure, hold and ask the owner.
-        if !cleared && let Some(detail) = self.confidential_check(l, &text).await? {
-            return Ok(Read::Hold(HoldReason::Confidential, detail));
+        let all = format!("{}\n{}", event.text_around(), event.content);
+        if let Some(hold) = self.must_hold(l, event, &all).await? {
+            return Ok(hold);
         }
 
         // Relevance filter: if not sure, keep. Needs a model that reads meaning.
         if self.models.decider.semantic() && event.hints.is_none() {
             let rel = &l.policy.filters.relevance;
             let q = ask::irrelevant(&l.policy.filters);
+            let text = match &event.title {
+                Some(t) => format!("{t}\n{}", event.content),
+                None => event.content.clone(),
+            };
             let mut least = 1.0f32;
             for chunk in chunks(&text, 6000) {
                 let a = self
@@ -584,13 +588,19 @@ impl Engine {
                     Some((first, cards))
                         if same_words(first, event) && !pass.carried.contains_key(&event.key()) =>
                     {
-                        match self.off_record(event).await? {
-                            Some(by) => Read::OffRecord(by),
-                            None => Read::SameWords(First {
+                        let around = event.text_around();
+                        if let Some(by) = self.off_record(event).await? {
+                            Read::OffRecord(by)
+                        } else if let Some(hold) =
+                            self.must_hold(&pass.loaded, event, &around).await?
+                        {
+                            hold
+                        } else {
+                            Read::SameWords(First {
                                 key: first.key(),
                                 cards: cards.clone(),
                                 pr: None,
-                            }),
+                            })
                         }
                     }
                     // The earlier event gave no card in this batch.
@@ -723,9 +733,7 @@ impl Engine {
             }
             Read::Seen => Outcome::Skipped,
             Read::OffRecord(by) => Outcome::OffRecord(by),
-            Read::Carried(record) => {
-                Outcome::Carried(record.id.clone(), self.cards_from(&record, event).await?)
-            }
+            Read::Carried(pr, cards) => Outcome::Carried(pr, cards),
             Read::Wait(why) => Outcome::Deferred(why),
             Read::WaitFor(prs) => Outcome::WaitsFor(prs),
             Read::Drop(why) => Outcome::Dropped(why),
@@ -762,22 +770,28 @@ impl Engine {
         Ok((outcome, plan))
     }
 
-    /// The cards of a pull request that this event gave or changed.
+    /// The cards that this event gave or changed, and that the pull request
+    /// still brings. It does not have the text of a held card any more.
     async fn cards_from(&self, record: &PrRecord, event: &Event) -> Result<Vec<CardId>> {
         let key = event.key();
+        let named = event.hints.as_ref().and_then(|h| h.card.as_ref());
         let mut cards = Vec::new();
+        let mut confirmed = None;
         for op in &record.ops {
             if let Op::PutCard { pointer, .. } = op
                 && !cards.contains(&pointer.id)
                 && let Some(version) = self.store.get_version(&pointer.hash).await?
-                && version.content.source_keys().any(|k| k == key)
             {
-                cards.push(pointer.id.clone());
+                if version.content.source_keys().any(|k| k == key) {
+                    cards.push(pointer.id.clone());
+                } else if named == Some(&pointer.id) {
+                    // A confirmation is not a source of its card.
+                    confirmed = Some(pointer.id.clone());
+                }
             }
         }
         if cards.is_empty() {
-            // A confirmation is not a source of its card.
-            cards.extend(event.hints.as_ref().and_then(|h| h.card.clone()));
+            cards.extend(confirmed);
         }
         Ok(cards)
     }
@@ -929,7 +943,7 @@ impl Engine {
         let Batch {
             team,
             plan,
-            waiting,
+            mut waiting,
             ..
         } = batch;
         if waiting.is_empty() {
@@ -966,20 +980,37 @@ impl Engine {
         let about = format!("Batch of {} events for team `{team}`.", keys.len());
         let seed = format!("{team}\n{}", keys.join("\n"));
         let (ops, staged) = plan.into_change();
-        let opened = self
-            .open_change(
-                PrKind::Ingest,
-                Some(&team),
-                author.as_deref(),
-                title,
-                about,
-                ops,
-                staged,
-                keys,
-                &seed,
-                BTreeSet::from([format!("{COMPARED_WITH}{}", pass.loaded.head)]),
-            )
-            .await;
+        let planned = staged.clone();
+        let opened = async {
+            let record = self
+                .open_change(
+                    PrKind::Ingest,
+                    Some(&team),
+                    author.as_deref(),
+                    title,
+                    about,
+                    ops,
+                    staged,
+                    keys,
+                    &seed,
+                    BTreeSet::from([format!("{COMPARED_WITH}{}", pass.loaded.head)]),
+                )
+                .await?;
+            if record.staged != planned {
+                // The forge has an earlier try, and a model found other words
+                // for its cards then.
+                for (item, outcome) in &mut waiting {
+                    if let Outcome::Carded(cards) | Outcome::Same(cards) = outcome {
+                        let found = self.cards_from(&record, &item.event).await?;
+                        if !found.is_empty() {
+                            *cards = found;
+                        }
+                    }
+                }
+            }
+            Ok::<_, Error>(record)
+        };
+        let opened = opened.await;
         match opened {
             Ok(record) => {
                 report.prs.push(record.id.clone());
@@ -1072,9 +1103,18 @@ impl Engine {
                 true,
             ),
         };
+        // Nobody sees the text again. So the admins can at least count these.
+        let dropped = match &outcome {
+            SourceOutcome::Dropped { reason } => Some(reason.clone()),
+            _ => None,
+        };
         let doc = SourceDoc {
             key: event.key(),
-            content_hash: event.content_hash(),
+            content_hash: if keep_text {
+                event.content_hash()
+            } else {
+                String::new()
+            },
             event: keep_text.then(|| event.clone()),
             outcome,
             at: self.now(),
@@ -1090,6 +1130,11 @@ impl Engine {
         match recorded.await {
             Ok(()) => {
                 *counter += 1;
+                if let Some(reason) = dropped {
+                    let detail = json!({ "reason": reason });
+                    self.audit("pipeline", "event.drop", &event.key(), detail)
+                        .await;
+                }
                 work.ack(&item.delivery).await;
             }
             Err(e) => self.not_recorded(item, &e, work, report).await,
@@ -1110,7 +1155,38 @@ impl Engine {
         work.nack(&item.delivery, Duration::from_secs(15)).await;
     }
 
-    /// The confidential filter. Gives a detail text when the event must be held.
+    /// What the filters say about this text of an event: its owner must look
+    /// at it first. An owner who released the event has looked already.
+    async fn must_hold(&self, l: &Loaded, event: &Event, text: &str) -> Result<Option<Read>> {
+        if self
+            .store
+            .kv_get(ns::CLEARED, &event.key())
+            .await?
+            .is_some()
+        {
+            return Ok(None);
+        }
+        let held = self.unfit(l, text).await?;
+        Ok(held.map(|(reason, detail)| Read::Hold(reason, detail)))
+    }
+
+    /// Why a text must not be published as it is. Credentials come first, so
+    /// no model sees them.
+    pub(crate) async fn unfit(
+        &self,
+        l: &Loaded,
+        text: &str,
+    ) -> Result<Option<(HoldReason, String)>> {
+        if l.scanner.has_secret(text) {
+            let detail = "the text holds something that looks like a credential";
+            return Ok(Some((HoldReason::Secret, detail.into())));
+        }
+        let topic = self.confidential_check(l, text).await?;
+        Ok(topic.map(|detail| (HoldReason::Confidential, detail)))
+    }
+
+    /// The confidential filter: if not sure, hold and ask the owner. Gives a
+    /// detail text when the event must be held.
     async fn confidential_check(&self, l: &Loaded, text: &str) -> Result<Option<String>> {
         let f = &l.policy.filters.confidential;
         let mut best: BTreeMap<String, f32> = BTreeMap::new();
@@ -1152,7 +1228,9 @@ impl Engine {
             owner: owner.clone(),
             team: owner.clone(),
             event: Some(event.clone()),
+            sources: vec![],
             cards: vec![],
+            level: None,
             created: self.now(),
             expires: self.now()
                 + ChronoDuration::hours(i64::from(l.policy.settings.retention.hold_hours)),
@@ -1400,16 +1478,23 @@ impl Engine {
         seed: &str,
         flags: BTreeSet<String>,
     ) -> Result<PrRecord> {
+        let name = branch_of(kind, seed);
+        if let Some(record) = self.opened_before(&name).await? {
+            let other = staged.into_iter().filter(|h| !record.staged.contains(h));
+            self.discard(&other.collect::<Vec<_>>(), None).await?;
+            return Ok(record);
+        }
         // Another process can have merged. The cards in the store are from the
         // newest commit then, so the change has to start there too.
         self.refresh().await?;
         let l = self.loaded();
         let mut ws = Workspace::new(l.tree.clone());
         let mut before = BTreeMap::new();
-        for path in Workspace::needed_paths(&l.tree, &ops) {
-            let content = self.forge.read(&l.head, &path).await?;
+        let needed = Workspace::needed_paths(&l.tree, &ops);
+        for path in &needed {
+            let content = self.forge.read(&l.head, path).await?;
             before.extend(content.clone().map(|c| (path.clone(), c)));
-            ws.load(path, content);
+            ws.load(path.clone(), content);
         }
         ws.apply_all(&ops)?;
         let changes = ws.changes();
@@ -1417,6 +1502,14 @@ impl Engine {
             return Err(Error::invalid("the change has no effect"));
         }
         self.add_deleted_sources(&mut sources, &ops).await?;
+        // The description says what the nodes and policy files were before.
+        for path in changes.iter().map(|c| &c.path) {
+            if !needed.contains(path)
+                && let Some(old) = self.forge.read(&l.head, path).await?
+            {
+                before.insert(path.clone(), old);
+            }
+        }
         let mut after = before.clone();
         for change in &changes {
             match &change.content {
@@ -1426,7 +1519,7 @@ impl Engine {
         }
         let diff = PrDiff::from_files(&before, &after);
         for (_, p) in &diff.cards_added {
-            if self.store.get_card(&p.id).await?.is_some() {
+            if self.unchecked.get_card(&p.id).await?.is_some() {
                 // Taken for a new card, its next state could not be compared
                 // with the one of the main branch.
                 return Err(Error::Conflict(format!(
@@ -1435,41 +1528,10 @@ impl Engine {
                 )));
             }
         }
-        let body = self.body(&about, ws.tree(), &diff).await?;
-        let branch = branch_of(kind, seed);
-        let new = |branch: String| NewPr {
-            branch,
-            base: l.head.clone(),
-            title: title.clone(),
-            body: body.clone(),
-            message: format!("{title}\n\nMade by Yggdrasil ({}).", kind.as_str()),
-            author: author.map(str::to_string),
-            changes: changes.clone(),
-        };
-        let info = match self.forge.open_pr(new(branch.clone())).await {
-            Ok(info) => info,
-            Err(Error::Conflict(_)) => match self.forge.find_pr(&branch).await? {
-                // The same batch was opened before a crash. Adopt it.
-                Some(info)
-                    if info.state == PrState::Open
-                        && self.store.get_pr(&info.id).await?.is_none() =>
-                {
-                    info
-                }
-                _ => {
-                    self.forge
-                        .open_pr(new(format!(
-                            "{branch}-{}",
-                            &uuid::Uuid::new_v4().simple().to_string()[..6]
-                        )))
-                        .await?
-                }
-            },
-            Err(e) => return Err(e),
-        };
-        let record = PrRecord {
-            id: info.id.clone(),
-            branch: info.branch.clone(),
+        let body = self.body(&about, kind, ws.tree(), &diff).await?;
+        let mut record = PrRecord {
+            id: String::new(),
+            branch: name.clone(),
             kind,
             team: team.map(str::to_string),
             author: author.map(str::to_string),
@@ -1478,7 +1540,7 @@ impl Engine {
             level: l.policy.levels.lowest().to_string(),
             reasons: vec![],
             ops,
-            staged: staged.clone(),
+            staged,
             sources,
             reviews: vec![],
             created: self.now(),
@@ -1487,21 +1549,30 @@ impl Engine {
             applied: false,
             replaced_by: None,
             rebuilds: 0,
-            head: info.head_commit.clone(),
+            head: String::new(),
             earlier_heads: vec![],
             flags,
         };
-        self.store.put_pr(&record).await?;
-        for hash in &staged {
-            self.store.set_version_pr(hash, Some(&record.id)).await?;
-        }
-        self.audit(
-            author.unwrap_or("pipeline"),
-            "pr.open",
-            &record.id,
-            json!({ "kind": kind.as_str(), "team": team, "branch": record.branch, "ops": record.ops.len() }),
-        )
-        .await;
-        Ok(record)
+        let new = |record: &PrRecord| NewPr {
+            branch: record.branch.clone(),
+            base: l.head.clone(),
+            title: record.title.clone(),
+            body: body.clone(),
+            message: format!("{}\n\nMade by Yggdrasil ({}).", record.title, kind.as_str()),
+            author: record.author.clone(),
+            changes: changes.clone(),
+        };
+        self.note_opening(&name, &record, &changes).await?;
+        let info = match self.forge.open_pr(new(&record)).await {
+            Err(Error::Conflict(_)) => {
+                // Somebody has a branch with this name. It is not ours.
+                let other = uuid::Uuid::new_v4().simple().to_string();
+                record.branch = format!("{name}-{}", &other[..6]);
+                self.note_opening(&name, &record, &changes).await?;
+                self.forge.open_pr(new(&record)).await?
+            }
+            info => info?,
+        };
+        self.put_opened(&name, record, &info).await
     }
 }

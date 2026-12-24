@@ -38,9 +38,9 @@ the work through the queue and through leases in the store.
 | Content store (PostgreSQL) | the text of cards and sources, the search index, holds, the audit log | fast search; text can really be deleted |
 | Queue (NATS JetStream) | events that are not processed yet | no event is lost in a crash |
 
-Git never holds the text of a card. A pointer holds the SHA-256 of the text. If
-someone changes the text in the store without a pull request, the hash does not
-match any more.
+Git never holds the text of a card. A pointer holds the SHA-256 of the text, and
+`yggd` checks it each time it reads the text. If someone changes the text in the
+store without a pull request, nobody gets it, and the admins get a notice.
 
 The files in the tree repository:
 
@@ -82,7 +82,9 @@ on the queue. The pipeline takes a batch and processes it team by team:
 9. **Pull request.** One batch of one team becomes one pull request.
 
 An event is done only after its pull request exists. After a crash the event
-comes back, and step 1 makes the second try safe.
+comes back, and step 1 makes the second try safe. Before `yggd` asks the forge for
+a pull request, it notes what it asks for. So a pull request is found again when
+the answer got lost, and nobody else's is taken for ours because of its name.
 
 Steps 1 to 5 run for several events at the same time (`batch.parallel`). Steps 6
 to 9 run one after another, because each event must see the cards of the event
@@ -125,11 +127,15 @@ before it.
 For each open pull request the merge bot:
 
 1. reads the files that really changed. It never trusts the description.
-2. checks the structure. A broken change is closed.
+2. checks the structure. A broken change is closed, and a comment says what is
+   wrong. The files of the tree must be exactly as Yggdrasil writes them. A remark
+   or an unknown field would get into Git, and no reviewer would have read it.
 3. sets the level: the highest of the rules, the AI and the level so far. Rules
    are code. The AI can raise a level and never lower it.
 4. asks the AI reviewers of that level. They compare each card with its source
-   text. A card that its source does not support is taken out and held.
+   text. A card that its source does not support is taken out and held. They also
+   read everything else that changes: what a card replaces, what goes away, nodes
+   and policy files. A long change is read in parts, and each part must pass.
 5. waits for people, if the level names a group.
 6. looks at everything that reached the main branch since the change was planned.
    If that changes the answer, the change is planned again and opened as a new
@@ -137,11 +143,20 @@ For each open pull request the merge bot:
 7. merges, and makes the text active in the store.
 
 If a reviewer says no, or nobody answers in time, the change moves one level up.
-At the top level a "no" closes it.
+At the top level a "no" closes it, and the owners of its cards get them as held
+items. The no of a person is stronger: only people of a higher level overrule it.
+See [Policy](policy.md).
 
 After a merge a small random sample is checked again by an independent model.
 If that check fails, the card is hidden at once, a pull request puts it in
 quarantine, and the branch gets a stricter level for some days.
+
+Git shows only a hash of each card. So the description of a pull request tells
+everything that merges, in the same words that the reviewers read. After a push,
+and for a pull request that somebody opened by hand, the merge bot writes it again.
+A person votes for the commits that the description tells about. Only the title
+and the summary that a model wrote for a node are not in the description. People
+read them in the file of the node.
 
 A person can also merge or close a pull request in the forge. The store follows
 the main branch. This is also true for a card that somebody takes out of a file:
@@ -174,7 +189,7 @@ Jobs that run in the background. Each change they make is a pull request too.
 | tree | splits a node with too many children, merges a node with too few, writes new summaries |
 | duplicates | finds cards that say the same thing and joins them |
 | proposed | marks proposed cards that nobody decided in time |
-| cleanup | deletes staged text and held items that ran out |
+| cleanup | deletes staged text that nobody needs, reminds the owners of held items, deletes the items that ran out |
 | red team | runs known attack texts against the injection checks and counts what gets through |
 
 ## The slots

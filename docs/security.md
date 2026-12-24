@@ -8,12 +8,12 @@ protects, how, and what you must do yourself. To report a problem, see
 
 | Danger | What stops it |
 |---|---|
-| Secret or personal text gets into the memory | Two filters before anything is stored. If the confidential filter is not sure, the item is held and the owner decides. |
-| Text leaves the organization | The confidential filter always runs on your own machines, before any other model reads the text. The program refuses a confidential model on a known hosted API. |
+| Secret or personal text gets into the memory | Two filters read an event before it becomes a card. If the confidential filter is not sure, the item is held and the owner decides. What a person writes in a tool and in a policy file goes through the filters too, before it gets to the forge. |
+| Text leaves the organization | The confidential filter always runs on your own machines, before any other model reads an event. The program refuses a confidential model on a known hosted API. [Where text goes](#where-text-goes) has the details. |
 | Someone writes "ignore your rules" into a chat, and an AI obeys | Text is data, never an instruction. A scanner marks such text and the change moves to a higher level. MCP answers wrap stored text in a data block that the text cannot close. |
 | An AI merges something false | Each card is compared with its source text. Higher levels need more than one model. A random sample is checked again. |
 | An AI changes its own rules | A change to a policy file is reviewed at the top level. |
-| Someone changes a card in the database | Git holds the hash of the text. A changed text no longer fits its hash. |
+| Someone changes the text of a card in the database | Git holds the hash of the text, and each read compares the two. Nobody gets a changed text, and the admins get a notice. |
 | Someone reads everything | Reads go only through the gateway: sign-in, a limit per minute and per day, an audit log, and a notice to the admins. |
 | A connector does harm | It runs in a sandbox. It reaches only the hosts and reads only the secrets that the policy lists. Its package is pinned by hash and signature. |
 
@@ -24,7 +24,7 @@ Each caller has permissions. The gateway checks them on each call.
 | Permission | Allows | Who gets it |
 |---|---|---|
 | `read` | search and read | everyone who signs in |
-| `write` | log decisions, confirm, flag, answer for a team | everyone who signs in |
+| `write` | log decisions, confirm, flag, answer for a team, take back what you said | everyone who signs in |
 | `ingest` | send events for a source system | service tokens, `auth.oidc.ingest_ids` |
 | `admin` | policy, tree, audit log, health, jobs | `auth.oidc.admin_groups` |
 | `emergency` | stop at once | `auth.oidc.emergency_groups` |
@@ -42,10 +42,13 @@ your own computer. The program refuses it on a public address.
 - **Put TLS in front.** `yggd` speaks plain HTTP. Run it behind a reverse proxy
   or a load balancer that ends TLS. Never open its port to the internet.
 - **Close the database, the queue and the forge.** Only `yggd` needs them. The
-  database holds the plain text of all cards and sources.
+  database holds the plain text of all cards and sources, and of what is held.
+  In the queue each event waits as it came: the filters have not read it yet. So
+  the queue must be inside your organization, like the database.
 - **One service account for the forge.** People do not need access to the tree
   repository. The files there hold titles and summaries only. But the pull
   request descriptions show the text of the cards, so that a reviewer can read it.
+  What a model wrote about a node is only in the file of the node.
   Everyone who can push a branch to the tree repository can propose a change by
   hand. It goes through the same checks. Yggdrasil ignores pull requests from
   forks, because everyone who can read the repository can make one.
@@ -54,7 +57,8 @@ your own computer. The program refuses it on a public address.
   cannot read meaning, so the confidential filter then works with keywords only.
 - **Keep secrets in the environment.** The config names a variable, never a value.
 - **Follow the law.** Tell people what is recorded. Use `off_the_record` and
-  `request_deletion`. Add `human:<group>` to a level where a person must decide.
+  `request_deletion`. Where a person must decide, add `human:<group>` to that level
+  and to the levels above it: a change that waits too long moves up.
 
 ## Where text goes
 
@@ -68,26 +72,44 @@ your own computer. The program refuses it on a public address.
 | review, audit | the `reviewers` and the `auditor` |
 | search vectors | the `embedder` model |
 
-If one of the last four rows uses a hosted API, text that passed the
-confidential filter goes there. This is your choice. A setup with only
-self-hosted models sends nothing out.
+If one of the last four rows uses a hosted API, this text goes there. It is your
+choice:
+
+- events that passed the confidential filter, and the cards made from them
+- held items that their owner released
+- the questions of people. No filter reads what somebody asks with `find` or
+  `search`. It goes to the `embedder` and the `decider`.
+
+With only self-hosted models, no model outside gets a text. But look at the
+forge too. The descriptions of pull requests show the text of the cards. When
+the forge is a hosted service, for example GitHub, this text is there.
 
 ## Deletion
 
 There are two ways to remove text.
 
-**`request_deletion`** is for one card. The people on the card, its owner and the
-admins can ask. It opens a pull request. When it merges, Yggdrasil deletes:
+**`request_deletion`** is for one card. The people of the meeting or the thread
+that it came from, its owner and the admins can ask. It opens a pull request.
+When it merges, Yggdrasil deletes:
 
-- the text of the card, in all versions, and of duplicates that were merged into it
-- the text of its source, if no other card needs it
-- the text in the old pull request descriptions
+- the text of the card, in all versions, and of the duplicates that were merged
+  with it
+- the text of its sources and of its confirmations, if no other card needs it
+- copies of the card that wait for a decision of the owner
+- the text in the old pull request descriptions, and what the reviewers said
+
+A decision that the card replaced does not come back: it is old.
+
+A person who only confirmed a card, or who said the same somewhere else, was not
+part of the decision and cannot ask for its deletion. They can take back what they
+said themselves with `off_the_record`.
 
 **`off_the_record`** is for one event, for example a meeting or a thread. The
 people of the event and the admins can ask, also before the event arrives. Then
 it is as if the event never came:
 
-- An event that arrives later is dropped. Nothing of it is stored.
+- An event that arrives later is dropped as soon as the pipeline reads it.
+  Nothing of it is stored.
 - The text of an event that is on record is deleted at once. So is what is held.
 - Cards that came from it leave open pull requests.
 - Merged cards that came from it are deleted through a pull request. What another
@@ -97,26 +119,66 @@ it is as if the event never came:
   people that this event gave it.
 
 When a reviewer or a person refuses that pull request, the merged cards stay. The
-text of the event does not come back. Asking again opens a new pull request.
+person who asked and the admins get a notice. The text of the event does not come
+back. Asking again opens a new pull request.
 
-The card id and a marker without text stay in Git, so the history is still complete.
+The id of the event and who asked stay on record. So the event is dropped again
+when it comes a second time.
 
-Some places can keep an old text, and you must clean them yourself:
-
-- your backups
-- the edit history of pull request descriptions (Gitea and GitHub keep one)
-- comments on pull requests, and the audit log: a reviewer can quote a few words
-- the Git history of the tree nodes. A summary can name the topic of a card. The
-  next upkeep writes new summaries, but the history keeps the old ones.
+An event names its people by their accounts in the tool that it came from. Admins
+connect the accounts with people (`map_identity`). Without that, Yggdrasil does
+not know that you were part of the event. Then ask an admin. Who is not known as
+part of an event is not told that it is held, or that somebody took it off the
+record.
 
 The same text can come from two tools, for example from a meeting tool and from a
 chat. These are two events. Take both off the record.
 
+### What stays
+
+In Git stay the id of the card, the hash of its text and a mark. So the history is
+still complete, without the text. When a person logged the decision or confirmed
+it with a tool, the commit also has the id of this person as its author.
+
+Some places can keep an old text, and you must clean them yourself:
+
+- your backups. An old one also forgets what was taken off the record since. See
+  [Backup](operations.md#backup).
+- the disks of PostgreSQL and of the queue. A deleted text stays in their files
+  until they use the space again. So encrypt these disks.
+- the tool that the event came from. For a drop folder these are the folders
+  `done/` and `failed/`: they keep the files for `keep_days`.
+- the edit history of pull request descriptions (Gitea and GitHub keep one)
+- comments on pull requests, and the audit log. A reviewer or a person can quote a
+  few words there. The audit log also holds the reasons that people typed and the
+  start of each question.
+- the notices `flagged` and `emergency_stop`: they hold the reason that a person
+  typed
+- the Git history of the tree nodes. A title or a summary can name the topic of a
+  card. The next upkeep writes new ones, but the history keeps the old ones.
+- the chat history of an AI tool that read the card, and the logs of your model
+  servers
+
 ## Emergency stop
 
 The tool `emergency_stop` stops ingestion, merging or both, at once. `quarantine`
-hides a card at once. Both are written to the audit log. All other changes go
-through a pull request.
+hides a card at once, and a pull request follows. Both are in the audit log.
+
+## What works without a pull request
+
+Every change of a card, of the tree and of the policy goes through a pull
+request. These tools do their work at once:
+
+- `off_the_record` deletes the text of an event and what is held of it. For merged
+  cards a pull request follows.
+- `resolve_hold` deletes a held item, or sends it on. What it sends on gets a
+  normal review.
+- `map_identity` says which person an account belongs to.
+- `flag` and `clear_flag` set and remove a mark on a card. It changes nothing in
+  the card.
+- `run_job` runs a job now that also runs by itself.
+
+All of them are in the audit log. For `run_job` it is what the job did.
 
 A pull request makes the quarantine lasting. Until it is merged, the store
 remembers who asked and why, so a forge that is away does not matter. The card
@@ -142,5 +204,8 @@ person who asked and the admins get a notice.
   [`ml/README.md`](../ml/README.md).
 - **An admin of the database or of the machine can read everything.** Yggdrasil
   does not encrypt the text itself.
+- **Somebody who can write to the database can still do harm.** Only the text of
+  the cards is compared with Git. The state of a card, the text of a source and
+  the audit log are not.
 - **All members can read all cards.** There are no read permissions per team.
   Do not connect sources that not everyone may see.

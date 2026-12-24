@@ -3,7 +3,7 @@
 
 use crate::error::{Error, Result};
 use crate::rules::{Expr, Facts, Value};
-use regex::Regex;
+use crate::scan::Scanner;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -31,6 +31,16 @@ pub enum Approver {
     Ai(String),
     /// Any person in this group.
     Human(String),
+}
+
+impl Approver {
+    /// The group whose people decide. `None` for a model.
+    pub fn group(&self) -> Option<&str> {
+        match self {
+            Self::Human(group) => Some(group),
+            Self::Ai(_) => None,
+        }
+    }
 }
 
 impl fmt::Display for Approver {
@@ -333,6 +343,70 @@ impl Levels {
             .get(level)
             .unwrap_or_else(|| &self.file.levels[self.top()])
     }
+
+    /// The groups whose people decide at this level.
+    pub fn groups(&self, level: &str) -> Vec<Approver> {
+        let approvers = self.spec(level).approve.iter();
+        approvers.filter(|a| a.group().is_some()).cloned().collect()
+    }
+
+    /// The next level above this one. With `people`, the next one where people
+    /// decide.
+    pub fn next(&self, level: &str, people: bool) -> Option<&str> {
+        let mut above = self.order.iter().skip(self.rank(level) + 1);
+        above
+            .find(|l| !people || !self.groups(l).is_empty())
+            .map(String::as_str)
+    }
+
+    /// The level where people refused a change, as long as nobody overruled
+    /// them. Only people of a higher level do that: models and time never do.
+    /// `before` is the level where people refused it in an earlier pull
+    /// request. There the people of the same level decide again.
+    pub fn refused<'a>(
+        &self,
+        level: &'a str,
+        before: Option<&'a str>,
+        reviews: &'a [Review],
+    ) -> Option<&'a str> {
+        let (yes, no): (Vec<_>, Vec<_>) = votes(reviews).partition(|r| r.approve);
+        let yes = yes.iter().map(|r| self.rank(r.level_or(level))).max();
+        let no = no.into_iter().map(|r| r.level_or(level));
+        no.filter(|at| yes <= Some(self.rank(at)))
+            .chain(before.filter(|at| yes < Some(self.rank(at))))
+            .max_by_key(|at| self.rank(at))
+    }
+
+    /// Are the reviews so far enough for a change at this level? For `before`
+    /// see [`Self::refused`].
+    pub fn state(&self, level: &str, before: Option<&str>, reviews: &[Review]) -> ApprovalState {
+        let noes: Vec<&Review> = votes(reviews).filter(|r| !r.approve).collect();
+        let here = |r: &&Review| self.rank(r.level_or(level)) >= self.rank(level);
+        let refused = self.refused(level, before, reviews).is_some();
+        let groups = self.groups(level);
+        if noes.iter().any(here) || refused && groups.is_empty() {
+            return ApprovalState::Rejected;
+        }
+        // A no from below is what this level decides about. It is no answer of
+        // this level.
+        let answers = reviews.iter().filter(|r| {
+            r.approver.group().is_none() || r.approve && noes.iter().all(|no| no.by != r.by)
+        });
+        match approval_state(self.spec(level), &answers.collect::<Vec<_>>()) {
+            ApprovalState::Approved if refused => ApprovalState::Pending(groups),
+            state => state,
+        }
+    }
+
+    /// Who gets a notice after a merge at this level. What a level says counts
+    /// for the levels above it too: more risk is no reason to tell fewer.
+    pub fn notify(&self, level: &str) -> BTreeSet<&str> {
+        let levels = self.order.iter().take(self.rank(level) + 1);
+        levels
+            .filter_map(|l| self.spec(l).notify.as_deref())
+            .collect()
+    }
+
     /// Hours before a waiting change moves up.
     pub fn escalate_after_hours(&self) -> u32 {
         self.file.escalation.after_hours
@@ -350,8 +424,10 @@ impl Levels {
             .collect()
     }
 
-    /// The level that the rules give to a change with these facts.
-    pub fn evaluate(&self, facts: &Facts) -> Result<LevelDecision> {
+    /// The level that the rules give to a change. A change can touch cards of
+    /// several branches, teams and authors. Then it has facts for each of them,
+    /// and a rule counts when it fits one of them.
+    pub fn evaluate(&self, facts: &[Facts]) -> Result<LevelDecision> {
         let mut level = self
             .file
             .default
@@ -361,7 +437,11 @@ impl Levels {
         let mut reasons = Vec::new();
         let mut raise = 0usize;
         for (expr, then, steps) in &self.rules {
-            if !expr.eval(facts)? {
+            let mut fits = false;
+            for part in facts {
+                fits |= expr.eval(part)?;
+            }
+            if !fits {
                 continue;
             }
             reasons.push(expr.source().to_string());
@@ -370,7 +450,10 @@ impl Levels {
                 None => raise += steps,
             }
         }
-        if self.file.guard.enabled && facts.get("config_changed") == Some(&Value::Bool(true)) {
+        let policy_changed = facts
+            .iter()
+            .any(|f| f.get("config_changed") == Some(&Value::Bool(true)));
+        if self.file.guard.enabled && policy_changed {
             let guard = self.file.guard.level.as_deref().unwrap_or(self.top());
             if self.rank(guard) > self.rank(&level) {
                 level = guard.to_string();
@@ -400,6 +483,22 @@ pub struct Review {
     pub prompt_version: Option<String>,
     /// When.
     pub at: chrono::DateTime<chrono::Utc>,
+    /// The level that the change had then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<String>,
+}
+
+impl Review {
+    fn level_or<'a>(&'a self, now: &'a str) -> &'a str {
+        self.level.as_deref().unwrap_or(now)
+    }
+}
+
+/// The newest vote of each person.
+pub fn votes(reviews: &[Review]) -> impl Iterator<Item = &Review> {
+    let people = reviews.iter().filter(|r| r.approver.group().is_some());
+    let newest: BTreeMap<&str, &Review> = people.map(|r| (r.by.as_str(), r)).collect();
+    newest.into_values()
 }
 
 /// Whether the reviews so far are enough for a level.
@@ -414,7 +513,7 @@ pub enum ApprovalState {
 }
 
 /// Decide from the latest review of each approver.
-pub fn approval_state(spec: &LevelSpec, reviews: &[Review]) -> ApprovalState {
+fn approval_state(spec: &LevelSpec, reviews: &[&Review]) -> ApprovalState {
     let latest = |a: &Approver| {
         reviews
             .iter()
@@ -544,16 +643,8 @@ impl Filters {
                 "filters: relevance.drop_threshold below 0.5 would drop items when the model is not sure",
             ));
         }
-        let patterns = f
-            .confidential
-            .secret_patterns
-            .iter()
-            .chain(&f.relevance.drop_patterns)
-            .chain(&f.injection.extra_patterns);
-        for p in patterns {
-            Regex::new(p)
-                .map_err(|e| Error::invalid(format!("filters: bad pattern {p:?}: {e}")))?;
-        }
+        // The same as at run time, so a file that passes here also works there.
+        Scanner::new(&f)?;
         let mut ids = BTreeSet::new();
         for t in &f.confidential.topics {
             if !ids.insert(&t.id) || t.prompt.trim().is_empty() {
@@ -679,8 +770,9 @@ settings_section!(
     Retention {
         /// Hours after which staged text without an open pull request is deleted.
         staged_gc_hours: u32 = 72,
-        /// Hours a held item waits for its owner before it is deleted.
-        hold_hours: u32 = 72,
+        /// Hours a held item waits for its owner before it is deleted. The
+        /// owner gets a reminder when a quarter of this time is left.
+        hold_hours: u32 = 168,
     }
 );
 settings_section!(
@@ -793,6 +885,24 @@ pub struct ConnectorEntry {
     /// Free config that the connector gets.
     #[serde(default)]
     pub config: serde_json::Value,
+}
+
+impl ConnectorEntry {
+    /// Each value of `config` with its name, as `name: value`. In the file a
+    /// name can be in quotes, or on another line than its value.
+    pub fn config_lines(&self) -> Vec<String> {
+        fn walk(name: &str, value: &serde_json::Value, out: &mut Vec<String>) {
+            match value {
+                serde_json::Value::Object(map) => map.iter().for_each(|(k, v)| walk(k, v, out)),
+                serde_json::Value::Array(list) => list.iter().for_each(|v| walk(name, v, out)),
+                serde_json::Value::String(text) => out.push(format!("{name}: {text}")),
+                other => out.push(format!("{name}: {other}")),
+            }
+        }
+        let mut out = Vec::new();
+        walk("config", &self.config, &mut out);
+        out
+    }
 }
 
 /// The content of `config/connectors.yaml`.
@@ -914,6 +1024,7 @@ mod tests {
             reason: String::new(),
             prompt_version: None,
             at: Utc::now(),
+            level: None,
         }
     }
 
@@ -948,31 +1059,58 @@ rules:
 "#,
         )
         .unwrap();
-        let mut f = known_facts();
+        let mut f = [known_facts()];
         assert_eq!(l.evaluate(&f).unwrap().level, "L0");
-        f.insert("cards_changed".into(), 21usize.into());
+        f[0].insert("cards_changed".into(), 21usize.into());
         assert_eq!(l.evaluate(&f).unwrap().level, "L2");
-        f.insert("branch".into(), "policy".into());
+        f[0].insert("branch".into(), "policy".into());
         let d = l.evaluate(&f).unwrap();
         assert_eq!(d.level, "L3");
         assert_eq!(d.reasons.len(), 2);
     }
 
     #[test]
+    fn a_rule_counts_when_it_fits_one_part_of_a_change() {
+        let l = Levels::parse(
+            r#"
+levels: { L0: { approve: ai }, L1: { approve: ai }, L2: { approve: ai } }
+rules:
+  - { if: 'branch == "finance" && team == "ops"', then: L1 }
+  - { if: 'team == "legal"', raise: 1 }
+"#,
+        )
+        .unwrap();
+        let part = |branch: &str, team: &str| {
+            let mut f = known_facts();
+            f.insert("branch".into(), branch.into());
+            f.insert("team".into(), team.into());
+            f
+        };
+        let level = |parts: &[Facts]| l.evaluate(parts).unwrap().level;
+        let people = part("people", "ops");
+        assert_eq!(level(&[people.clone(), part("finance", "it")]), "L0");
+        assert_eq!(level(&[people.clone(), part("finance", "ops")]), "L1");
+        // A rule raises a change once, not once for each card.
+        let legal = part("finance", "legal");
+        assert_eq!(level(&[legal.clone(), part("people", "legal")]), "L1");
+        assert_eq!(level(&[people, legal, part("finance", "ops")]), "L2");
+    }
+
+    #[test]
     fn guard_and_raise() {
         let l = Policy::defaults().levels;
-        let mut f = known_facts();
-        f.insert("strict".into(), true.into());
+        let mut f = [known_facts()];
+        f[0].insert("strict".into(), true.into());
         assert_eq!(l.evaluate(&f).unwrap().level, "L1");
-        f.insert("updates".into(), 1usize.into());
+        f[0].insert("updates".into(), 1usize.into());
         assert_eq!(l.evaluate(&f).unwrap().level, "L2");
 
         // Without any rule, the guard still protects the policy files.
         let bare = Levels::parse("levels: { L0: { approve: ai }, L9: { approve: 'human:board' } }")
             .unwrap();
-        let mut f = known_facts();
+        let mut f = [known_facts()];
         assert_eq!(bare.evaluate(&f).unwrap().level, "L0");
-        f.insert("config_changed".into(), true.into());
+        f[0].insert("config_changed".into(), true.into());
         assert_eq!(bare.evaluate(&f).unwrap().level, "L9");
         let off = Levels::parse(
             "levels: { L0: { approve: ai }, L9: { approve: ai } }\nguard: { enabled: false }",
@@ -1002,45 +1140,97 @@ rules:
     #[test]
     fn approval_logic() {
         let l = Policy::defaults().levels;
-        let l3 = l.spec("L3");
-        assert_eq!(
-            approval_state(l3, &[]),
-            ApprovalState::Pending(l3.approve.clone())
-        );
+        let state = |level: &str, reviews: &[Review]| l.state(level, None, reviews);
+        let l3 = &l.spec("L3").approve;
+        assert_eq!(state("L3", &[]), ApprovalState::Pending(l3.clone()));
         let two = [review("ai:main", true), review("ai:judge", true)];
         assert_eq!(
-            approval_state(l3, &two),
+            state("L3", &two),
             ApprovalState::Pending(vec!["ai:judge-2".parse().unwrap()])
         );
         let all = [two[0].clone(), two[1].clone(), review("ai:judge-2", true)];
-        assert_eq!(approval_state(l3, &all), ApprovalState::Approved);
+        assert_eq!(state("L3", &all), ApprovalState::Approved);
         let no = [two[0].clone(), review("ai:judge", false)];
-        assert_eq!(approval_state(l3, &no), ApprovalState::Rejected);
+        assert_eq!(state("L3", &no), ApprovalState::Rejected);
         // The latest review of an approver wins.
         let changed = [review("ai:main", false), review("ai:main", true)];
-        assert_eq!(
-            approval_state(l.spec("L0"), &changed),
-            ApprovalState::Approved
-        );
+        assert_eq!(state("L0", &changed), ApprovalState::Approved);
 
-        let any = LevelSpec {
-            approve: l3.approve.clone(),
-            require: Require::Any,
-            notify: None,
+        let l = Levels::parse(
+            r#"
+levels:
+  any: { approve: [ai, "ai:judge", "ai:judge-2"], require: any }
+  two: { approve: [ai, "ai:judge", "ai:judge-2"], require: 2 }
+"#,
+        )
+        .unwrap();
+        let one = [review("ai:judge", true)];
+        assert_eq!(l.state("any", None, &one), ApprovalState::Approved);
+        let noes = [review("ai:judge", false), review("ai:main", false)];
+        assert_eq!(l.state("two", None, &noes), ApprovalState::Rejected);
+    }
+
+    #[test]
+    fn only_people_of_a_higher_level_overrule_a_person() {
+        let l = Levels::parse(
+            r#"
+levels:
+  L0: { approve: ai, notify: owner }
+  L1: { approve: [ai, "human:leads"], require: any }
+  L2: { approve: ["ai:judge"], notify: ops }
+  L3: { approve: [ai, "human:leads", "human:board"], require: any }
+"#,
+        )
+        .unwrap();
+        let at = |level: &str, group: &str, by: &str, approve| Review {
+            by: by.into(),
+            level: Some(level.into()),
+            ..review(&format!("human:{group}"), approve)
         };
-        assert_eq!(
-            approval_state(&any, &[review("ai:judge", true)]),
-            ApprovalState::Approved
-        );
-        let n2 = LevelSpec {
-            approve: l3.approve.clone(),
-            require: Require::N(2),
-            notify: None,
+        let models = [review("ai:main", true), review("ai:judge", true)];
+        let state = |level: &str, before: Option<&str>, votes: &[Review]| {
+            l.state(level, before, &[&models, votes].concat())
         };
-        assert_eq!(
-            approval_state(&n2, &[review("ai:judge", false), review("ai:main", false)]),
-            ApprovalState::Rejected
-        );
+        let no = at("L1", "leads", "emp-1", false);
+        assert_eq!(state("L1", None, &[]), ApprovalState::Approved);
+        assert_eq!(state("L1", None, &[no.clone()]), ApprovalState::Rejected);
+        // Nobody of the same level overrules it, and no level without people.
+        let same = [no.clone(), at("L1", "leads", "emp-2", true)];
+        assert_eq!(state("L1", None, &same), ApprovalState::Rejected);
+        assert_eq!(state("L2", None, &same), ApprovalState::Rejected);
+        assert_eq!(l.next("L1", false), Some("L2"));
+        assert_eq!(l.next("L1", true), Some("L3"));
+        assert_eq!(l.next("L3", false), None);
+        // At the next level with people one of them decides, not a model.
+        let people = ApprovalState::Pending(l.groups("L3"));
+        assert_eq!(state("L3", None, &same), people);
+        for (group, by) in [("leads", "emp-2"), ("board", "emp-3")] {
+            let mut votes = same.to_vec();
+            votes.push(at("L3", group, by, false));
+            assert_eq!(state("L3", None, &votes), ApprovalState::Rejected);
+            votes.push(at("L3", group, by, true));
+            assert_eq!(state("L3", None, &votes), ApprovalState::Approved);
+        }
+        // The person can change the vote.
+        let sorry = [no, at("L1", "leads", "emp-1", true)];
+        assert_eq!(state("L1", None, &sorry), ApprovalState::Approved);
+
+        // When the change comes again, people of the same level can agree.
+        let leads = ApprovalState::Pending(l.groups("L1"));
+        assert_eq!(state("L1", Some("L1"), &[]), leads);
+        assert_eq!(state("L2", Some("L1"), &[]), ApprovalState::Rejected);
+        assert_eq!(state("L3", Some("L1"), &[]), people);
+        let yes = [at("L1", "leads", "emp-2", true)];
+        assert_eq!(state("L1", Some("L1"), &yes), ApprovalState::Approved);
+        assert_eq!(state("L1", Some("L3"), &yes), leads);
+    }
+
+    #[test]
+    fn a_higher_level_tells_everybody_whom_the_lower_ones_tell() {
+        let l = Policy::defaults().levels;
+        assert!(l.notify("L0").is_empty());
+        assert_eq!(l.notify("L1"), ["owner"].into());
+        assert_eq!(l.notify("L3"), ["owner"].into());
     }
 
     #[test]

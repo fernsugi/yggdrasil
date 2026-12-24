@@ -47,7 +47,7 @@ jobs:
         include:
           - forge: Gitea
             image: gitea/gitea:1.27.3-rootless
-            packages: -p ygg-store -p ygg-queue -p ygg-forge -p ygg-models -p yggd
+            packages: -p ygg-store -p ygg-queue -p ygg-forge -p ygg-models -p ygg-engine -p yggd
           - forge: Forgejo
             image: codeberg.org/forgejo/forgejo:15-rootless
             packages: -p ygg-forge
