@@ -4,6 +4,7 @@
 
 use crate::actor::Actor;
 use crate::checked::Checked;
+use crate::turn::{InTurn, Turn, still_ours};
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -177,6 +178,9 @@ pub(crate) mod ns {
     pub const OPENING: &str = "opening";
     pub const REMINDED: &str = "reminded";
     pub const CHANGED: &str = "changed";
+    pub const TURN: &str = "turn";
+    pub const REDO: &str = "sync.again";
+    pub const SAMPLE: &str = "sample";
 }
 
 /// A node with at least this count in [`ns::DIRTY`] can tell about a card that
@@ -275,7 +279,7 @@ impl Engine {
             }),
             unchecked: store,
             queue,
-            forge,
+            forge: Arc::new(InTurn(forge)),
             models,
             notifier,
             clock,
@@ -422,6 +426,14 @@ impl Engine {
         Ok(true)
     }
 
+    /// The newest main branch, for a new change. Take it before you read what
+    /// the change is made from. When something else merges after that, the
+    /// change starts at an older commit, and the merge bot sees both sides.
+    pub(crate) async fn newest_main(&self) -> Result<Arc<Loaded>> {
+        self.refresh().await?;
+        Ok(self.loaded())
+    }
+
     /// The policy and the tree for a decision that must follow the newest
     /// policy, also when another process merged it. An error when this process
     /// has no good policy.
@@ -457,8 +469,40 @@ impl Engine {
 
     /// Bring the store in line with the main branch: apply every file whose
     /// blob changed since the last call. Safe to run at any time.
+    ///
+    /// Only one server does it at a time. When another one starts, this one ends
+    /// with an error: its look at the main branch is the older one.
     pub async fn sync(&self) -> Result<ApplyReport> {
+        self.sync_files(false).await
+    }
+
+    /// The same with every file of the main branch, also those that did not
+    /// change. It repairs a store that does not say the same as Git.
+    pub async fn sync_all(&self) -> Result<ApplyReport> {
+        self.sync_files(true).await
+    }
+
+    async fn sync_files(&self, all: bool) -> Result<ApplyReport> {
         let _following = self.following.lock().await;
+        let turn = Turn::start(self.unchecked.clone(), "sync").await?;
+        let done = turn.run(self.follow_main(all)).await;
+        if turn.is_lost().await {
+            // The last change of this server can have come too late, and be the
+            // older one. Only a look at every file finds that.
+            let note = json!(self.now());
+            self.unchecked.kv_put(ns::REDO, turn.mark(), note).await?;
+        }
+        done
+    }
+
+    /// Did a server make a change after its turn? See [`Engine::sync_files`].
+    pub(crate) async fn must_sync_all(&self) -> Result<bool> {
+        Ok(!self.store.kv_list(ns::REDO).await?.is_empty())
+    }
+
+    async fn follow_main(&self, all: bool) -> Result<ApplyReport> {
+        let late = self.store.kv_list(ns::REDO).await?;
+        let all = all || !late.is_empty();
         // Another process can have brought in a policy that this one does not
         // have yet. Its files do not count as changed any more.
         let behind = self.synced().await?.as_deref() != Some(self.loaded().head.as_str());
@@ -475,27 +519,29 @@ impl Engine {
             .into_iter()
             .filter_map(|(k, v)| v.as_str().map(|s| (k, s.to_string())))
             .collect();
-        let mut paths: BTreeSet<String> = files
+        let removed = known.keys().filter(|p| !files.contains_key(*p));
+        // The files to read, and if they changed.
+        let paths: BTreeMap<&str, bool> = files
             .iter()
-            .filter(|(p, b)| known.get(*p) != Some(*b))
-            .map(|(p, _)| p.clone())
+            .map(|(p, b)| (p.as_str(), known.get(p) != Some(b)))
+            .filter(|(_, changed)| all || *changed)
+            .chain(removed.map(|p| (p.as_str(), true)))
             .collect();
-        let removed: Vec<String> = known
-            .keys()
-            .filter(|p| !files.contains_key(*p))
-            .cloned()
-            .collect();
-        paths.extend(removed.iter().cloned());
-        let report = self
-            .apply_paths(&head, &paths.iter().cloned().collect::<Vec<_>>())
-            .await?;
-        for p in &paths {
+        let report = self.apply_paths(&head, &paths).await?;
+        for p in paths
+            .iter()
+            .filter(|(_, changed)| **changed)
+            .map(|(p, _)| *p)
+        {
             match files.get(p) {
                 Some(blob) => self.store.kv_put(ns::BLOB, p, json!(blob)).await?,
                 None => self.store.kv_delete(ns::BLOB, p).await?,
             }
         }
         self.store.kv_put(ns::SYNC, "main", json!(head)).await?;
+        for (key, _) in &late {
+            self.store.kv_delete(ns::REDO, key).await?;
+        }
         // The merge bot does this for its own deletions. But a restored backup
         // can be older than a deletion, and a person can write one by hand.
         self.forget_unused(&report.freed, "").await?;
@@ -508,22 +554,32 @@ impl Engine {
         Ok(report)
     }
 
-    /// Apply files of a commit to the store: nodes, pointers and policy.
-    pub(crate) async fn apply_paths(&self, commit: &str, paths: &[String]) -> Result<ApplyReport> {
+    /// Apply files of a commit to the store: nodes, pointers and policy. Each
+    /// path says if the file changed. What is right already in a file that did
+    /// not change needs no new summary.
+    async fn apply_paths(&self, commit: &str, paths: &BTreeMap<&str, bool>) -> Result<ApplyReport> {
         let mut report = ApplyReport::default();
         let mut policy_changed = false;
         let mut files = Vec::new();
+        let mut nodes = BTreeMap::new();
+        if paths.values().any(|changed| !changed) {
+            let all = self.store.nodes().await?.into_iter();
+            nodes.extend(all.map(|n| (n.id.clone(), n)));
+        }
         // Nodes first, so that every node exists before its cards arrive.
-        let mut ordered: Vec<&String> = paths.iter().collect();
-        ordered.sort_by_key(|p| !matches!(classify(p), RepoPath::Node { .. }));
-        for path in ordered {
+        let mut ordered: Vec<(&str, bool)> = paths.iter().map(|(p, c)| (*p, *c)).collect();
+        ordered.sort_by_key(|(p, _)| !matches!(classify(p), RepoPath::Node { .. }));
+        for (path, changed) in ordered {
             let content = self.forge.read(commit, path).await?;
             match classify(path) {
                 RepoPath::Node { id, .. } => match content {
                     Some(bytes) => {
                         let node = parse_node(&bytes)?;
+                        if !changed && nodes.get(&id) == Some(&node) {
+                            continue;
+                        }
                         if let Some(parent) = &node.parent {
-                            self.mark_dirty(parent).await;
+                            self.mark_dirty(parent).await?;
                         }
                         self.store.put_node(&node).await?;
                     }
@@ -532,13 +588,18 @@ impl Engine {
                 RepoPath::Cards { id, .. } => {
                     let file = CardsFile::parse(&content.unwrap_or_default())?;
                     let before = self.unchecked.cards_in_node(&id).await?;
+                    let before: BTreeMap<&CardId, &CardRecord> =
+                        before.iter().map(|c| (&c.pointer.id, c)).collect();
+                    let live = file.iter().filter(|p| !p.deleted).count();
+                    let mut new = changed || before.len() != live;
                     for pointer in file.iter() {
                         if pointer.deleted
                             && let Some(card) = self.unchecked.get_card(&pointer.id).await?
                         {
                             report.freed.extend(self.events_of(&card).await?);
                         }
-                        let old = before.iter().find(|c| c.pointer.id == pointer.id);
+                        let old = before.get(&pointer.id).copied();
+                        new |= !pointer.deleted && old.is_none_or(|c| c.pointer != *pointer);
                         let returns = self.returns(old, pointer).await?;
                         match self.store.apply_pointer(&id, pointer).await? {
                             Applied::Done => {
@@ -551,7 +612,9 @@ impl Engine {
                             Applied::MissingContent => report.missing.push(pointer.id.clone()),
                         }
                     }
-                    self.mark_dirty(&id).await;
+                    if new {
+                        self.mark_dirty(&id).await?;
+                    }
                     files.push((id, file));
                 }
                 RepoPath::Config(_) => policy_changed = true,
@@ -564,15 +627,13 @@ impl Engine {
             for card in self.unchecked.cards_in_node(node).await? {
                 let id = card.pointer.id;
                 if file.get(&id).is_none() && !report.missing.contains(&id) {
-                    self.store.remove_card(&id, self.now()).await?;
-                    for index in [ns::CONFLICT, ns::QUARANTINED, ns::PROPOSED] {
-                        self.store.kv_delete(index, id.as_str()).await?;
-                    }
                     report.removed.push(id);
                 }
             }
         }
         if !report.removed.is_empty() {
+            // An older look at the main branch does not know the newest cards.
+            still_ours().await?;
             let hours = self.loaded().policy.settings.retention.staged_gc_hours;
             let ids = &report.removed;
             tracing::warn!(cards = ?ids, "cards left the main branch without a deletion");
@@ -589,6 +650,12 @@ impl Engine {
                     detail: json!({ "commit": commit, "cards": ids }),
                 })
                 .await;
+        }
+        for id in &report.removed {
+            self.store.remove_card(id, self.now()).await?;
+            for index in [ns::CONFLICT, ns::QUARANTINED, ns::PROPOSED] {
+                self.store.kv_delete(index, id.as_str()).await?;
+            }
         }
         if !report.missing.is_empty() {
             let ids: Vec<&str> = report.missing.iter().map(CardId::as_str).collect();
@@ -694,8 +761,8 @@ impl Engine {
     }
 
     /// Count a change below a node, so that its summary gets refreshed.
-    async fn mark_dirty(&self, node: &NodeId) {
-        let _ = self.count_change(node, 0).await;
+    async fn mark_dirty(&self, node: &NodeId) -> Result<()> {
+        self.count_change(node, 0).await
     }
 
     /// The summaries of a node and of all nodes above it can tell about a card
@@ -780,8 +847,8 @@ impl Engine {
         self.audit("system", "error.policy", commit, json!({ "error": e }))
             .await;
         let once = format!("notice:policy:{has_policy}:{commit}");
-        let week = Duration::from_secs(7 * 86_400);
-        if matches!(self.store.incr(&once, 1, week).await, Ok(1)) {
+        let day = Duration::from_secs(86_400);
+        if matches!(self.store.incr(&once, 1, day).await, Ok(1)) {
             self.notifier
                 .notify(Notice {
                     kind: "policy_broken".into(),

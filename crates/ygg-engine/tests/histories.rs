@@ -422,11 +422,15 @@ impl History {
         let (forge, queue) = (&self.w.flaky_forge, &self.w.flaky_queue);
         let (what, count) = [
             ("opening a pull request fails", &forge.fail_opens),
+            (
+                "the answer to opening a pull request gets lost",
+                &forge.lose_open_answers,
+            ),
             ("closing a pull request fails", &forge.fail_closes),
             ("the answer to a close gets lost", &forge.lose_close_answers),
             ("an ack gets lost", &queue.fail_acks),
             ("the queue takes no message", &queue.fail_publishes),
-        ][self.dice.roll(5)];
+        ][self.dice.roll(6)];
         count.store(1, Ordering::SeqCst);
         format!("next time {what}")
     }
@@ -452,6 +456,7 @@ impl History {
         let (forge, queue) = (&self.w.flaky_forge, &self.w.flaky_queue);
         for count in [
             &forge.fail_opens,
+            &forge.lose_open_answers,
             &forge.fail_closes,
             &forge.lose_close_answers,
             &queue.fail_acks,

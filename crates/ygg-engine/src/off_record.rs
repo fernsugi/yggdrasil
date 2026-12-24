@@ -13,7 +13,7 @@
 
 use crate::actor::{Actor, Scope};
 use crate::checked::is_changed;
-use crate::engine::{Engine, ns};
+use crate::engine::{Engine, Loaded, ns};
 use crate::review::{Leave, Loaded2, OUTDATED, cut, follow, forget_reasons};
 use chrono::Duration;
 use serde::{Deserialize, Serialize};
@@ -181,20 +181,22 @@ impl Engine {
         Event::validate_key(source, id)?;
         let key = format!("{source}:{id}");
         if !actor.is_admin() && !self.takes_part(&key, &actor.id).await? {
-            // The person first: who sees the event asked for looks for them.
-            let at = json!({ "at": self.now() });
-            let person = asked_by(&key, &actor.id);
-            self.store.kv_put(ns::OTR_ASKED, &person, at).await?;
-            self.store.kv_put(ns::OTR_ASKED, &key, json!(true)).await?;
+            self.audit(
+                &actor.id,
+                "write.off_the_record",
+                &key,
+                json!({ "known": false }),
+            )
+            .await;
+            if self.off_record_by(&key).await?.is_none() {
+                // The person first: who sees the event asked for looks for them.
+                let at = json!({ "at": self.now() });
+                let person = asked_by(&key, &actor.id);
+                self.store.kv_put(ns::OTR_ASKED, &person, at).await?;
+                self.store.kv_put(ns::OTR_ASKED, &key, json!(true)).await?;
+            }
             // It can have arrived just now.
             if !self.takes_part(&key, &actor.id).await? {
-                self.audit(
-                    &actor.id,
-                    "write.off_the_record",
-                    &key,
-                    json!({ "known": false }),
-                )
-                .await;
                 // The same words when it is held or off the record already.
                 // That is nothing for a stranger to know.
                 return Ok(format!(
@@ -202,14 +204,11 @@ impl Engine {
                 ));
             }
         }
-        let mut removal = self.start_removal(&key, &actor.id, None).await?;
+        let mut removal = Box::pin(self.start_removal(&key, &actor.id, None)).await?;
         if removal.refused {
             // Asked again. So the merged cards get a new pull request.
             removal.refused = false;
             removal.by = actor.id.clone();
-            self.store
-                .kv_put(ns::OTR_TODO, &key, json!(removal))
-                .await?;
             self.audit(
                 &actor.id,
                 "write.off_the_record",
@@ -217,6 +216,9 @@ impl Engine {
                 json!({ "again": true }),
             )
             .await;
+            self.store
+                .kv_put(ns::OTR_TODO, &key, json!(removal))
+                .await?;
         }
         Ok(match removal.cards.len() {
             0 => format!("{key} is off the record. Nothing of it is kept"),
@@ -323,14 +325,18 @@ impl Engine {
         by: &str,
         event: Option<&Event>,
     ) -> Result<usize> {
-        Ok(self.start_removal(key, by, event).await?.cards.len())
+        Ok(Box::pin(self.start_removal(key, by, event))
+            .await?
+            .cards
+            .len())
     }
 
     async fn start_removal(&self, key: &str, by: &str, event: Option<&Event>) -> Result<Removal> {
         // First the note: when this stops half way, the merge bot goes on.
         let mut removal = self.note_removal(key, Removal::new(key, by)).await?;
-        let new = self.off_record_by(key).await?.is_none();
-        if new {
+        if self.off_record_by(key).await?.is_none() {
+            self.audit(by, "write.off_the_record", key, json!({ "known": true }))
+                .await;
             let flag = json!({ "by": by, "at": self.now() });
             self.store.kv_put(ns::OTR, key, flag).await?;
         }
@@ -366,22 +372,18 @@ impl Engine {
                 at: self.now(),
             }),
         };
-        if let Some(doc) = without_text {
-            self.store.put_source(doc).await?;
+        if let Some(mut doc) = without_text {
+            self.store.put_source(doc.clone()).await?;
+            if self.store.kv_get(ns::OTR_TODO, key).await?.is_none() {
+                // This process stood still, and the merge bot did all of it.
+                doc.outcome = dropped();
+                self.store.put_source(doc).await?;
+            }
         }
         self.store.kv_delete(ns::AGAIN, key).await?;
         self.store.kv_delete(ns::CLEARED, key).await?;
         self.clear_holds(key, &removal).await?;
         self.clear_staged(&removal).await?;
-        if new {
-            self.audit(
-                by,
-                "write.off_the_record",
-                key,
-                json!({ "known": true, "cards": removal.cards }),
-            )
-            .await;
-        }
         Ok(removal)
     }
 
@@ -546,7 +548,7 @@ impl Engine {
     async fn clean_event(&self, key: &str, note: serde_json::Value) -> Result<()> {
         let note: Removal = serde_json::from_value(note)?;
         // The request itself can have stopped half way.
-        let mut removal = self.start_removal(key, &note.by, None).await?;
+        let mut removal = Box::pin(self.start_removal(key, &note.by, None)).await?;
         let mut clean = true;
         let mut waits = false;
         for record in self.store.list_prs(true).await? {
@@ -567,9 +569,10 @@ impl Engine {
             // The pull request for the merged cards is open.
             return Ok(());
         }
+        let l = self.newest_main().await?;
         let cards = self.merged_with(&removal).await?;
         if !cards.is_empty() && !removal.refused {
-            self.open_removal(key, &removal, cards).await?;
+            self.open_removal(&l, key, &removal, cards).await?;
             return Ok(());
         }
         if !cards.is_empty() || !clean {
@@ -601,9 +604,15 @@ impl Engine {
                 doc.outcome = dropped();
                 self.store.put_source(doc).await?;
             }
-            self.store.kv_delete(ns::OTR_TODO, key).await?;
-            self.audit("merge-bot", "off_the_record.done", key, json!({}))
+            for (asked, _) in self.store.kv_list(ns::OTR_ASKED).await? {
+                if asked.split('\n').next() == Some(key) {
+                    self.store.kv_delete(ns::OTR_ASKED, &asked).await?;
+                }
+            }
+            let detail = json!({ "cards": removal.cards });
+            self.audit("merge-bot", "off_the_record.done", key, detail)
                 .await;
+            self.store.kv_delete(ns::OTR_TODO, key).await?;
         }
         Ok(())
     }
@@ -674,9 +683,8 @@ impl Engine {
             .iter()
             .map(|c| (c.clone(), format!("its source is {OFF_THE_RECORD}")))
             .collect();
-        self.drop_cards(record, files, &why, Leave::OffRecord)
-            .await?;
-        // The answers of the models can quote the text.
+        // The answers of the models can quote the text. They go first: after the
+        // cards nothing leads here again.
         self.forget_asked(&record.id).await?;
         self.audit(
             "merge-bot",
@@ -685,7 +693,7 @@ impl Engine {
             json!({ "cards": cards, "requeued": again }),
         )
         .await;
-        Ok(())
+        self.drop_cards(record, files, &why, Leave::OffRecord).await
     }
 
     async fn is_merged_with(&self, removal: &Removal, card: &CardId) -> Result<bool> {
@@ -749,6 +757,7 @@ impl Engine {
     /// Open the pull request that takes an event out of merged cards.
     async fn open_removal(
         &self,
+        l: &Loaded,
         key: &str,
         removal: &Removal,
         cards: Vec<CardRecord>,
@@ -762,6 +771,7 @@ impl Engine {
         // moved since. So the second try goes on with the first.
         let mark = format!("{REMOVES}{key}");
         self.open_change(
+            l,
             PrKind::Admin,
             None,
             Some(&removal.by),

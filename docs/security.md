@@ -52,6 +52,8 @@ your own computer. The program refuses it on a public address.
   Everyone who can push a branch to the tree repository can propose a change by
   hand. It goes through the same checks. Yggdrasil ignores pull requests from
   forks, because everyone who can read the repository can make one.
+  Who can merge in the forge can skip the checks. So let only the service account
+  merge there.
 - **Encrypt the disks and the backups.**
 - **Choose real models.** The built-in `baseline` models compare words. They
   cannot read meaning, so the confidential filter then works with keywords only.
@@ -159,6 +161,19 @@ Some places can keep an old text, and you must clean them yourself:
 - the chat history of an AI tool that read the card, and the logs of your model
   servers
 
+## The audit log
+
+The audit log says who did what and when: each read, each event that came in,
+each decision of a person, each merge with its reviews, and each deletion. Admins
+read it with the tool `audit_log`.
+
+- An entry about a change is written before the change. So after a crash an
+  entry can be there twice, or it tells about a change that did not get through.
+- In PostgreSQL nobody can change or delete an entry with normal commands. Only
+  the owner of the table can switch that off.
+- When the database does not take an entry, the work goes on, and the log of the
+  process says so. An audit log that is away must not stop the work.
+
 ## Emergency stop
 
 The tool `emergency_stop` stops ingestion, merging or both, at once. `quarantine`
@@ -204,8 +219,9 @@ person who asked and the admins get a notice.
   [`ml/README.md`](../ml/README.md).
 - **An admin of the database or of the machine can read everything.** Yggdrasil
   does not encrypt the text itself.
-- **Somebody who can write to the database can still do harm.** Only the text of
-  the cards is compared with Git. The state of a card, the text of a source and
-  the audit log are not.
+- **Somebody who can write to the database can still do harm.** Each read compares
+  only the text of a card with Git. The state of all cards is compared, and
+  repaired, when you run `yggd job sync`. The text of a source and the audit log
+  are never compared.
 - **All members can read all cards.** There are no read permissions per team.
   Do not connect sources that not everyone may see.

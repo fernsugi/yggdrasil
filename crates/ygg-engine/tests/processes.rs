@@ -2,22 +2,35 @@
 
 mod common;
 
-use common::state::{assert_whole, merge_by_hand};
-use common::{CANARY, TIMEOUT, World, card_of, node};
+use common::state::{assert_whole, finish, merge_by_hand};
+use common::{
+    CANARY, NEWER, Setup, SlowWriter, TIMEOUT, World, card, card_of, carded, deliver_again, doc,
+    node, reviewers, sources,
+};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use ygg_core::NodeId;
-use ygg_core::ports::{Forge, Store};
+use ygg_core::ports::{Forge, PrState, Store};
 use ygg_engine::{Actor, Engine, FindOptions};
+use ygg_models::BaselineWriter;
 
-/// Another process: its own engine on the same servers.
+/// It disagrees with `TIMEOUT` when another team says it.
+const OTHER_TEAM: &str = "We decided the payment API timeout is 60s.";
+
+/// Another process: its own engine on the same servers. Its models answer at
+/// once.
 async fn another(w: &World) -> Arc<Engine> {
+    let mut models = w.engine.models.clone();
+    models.writer = Arc::new(BaselineWriter);
+    for reviewer in models.reviewers.values_mut() {
+        reviewer.writer = Arc::new(BaselineWriter);
+    }
     let e = Engine::new(
         w.store.clone(),
         w.flaky_queue.clone(),
         w.flaky_forge.clone(),
-        w.engine.models.clone(),
+        models,
         w.notices.clone(),
         w.clock.clone(),
     );
@@ -157,5 +170,119 @@ async fn a_change_starts_from_the_newest_commit_also_after_a_merge_elsewhere() {
     merge_by_hand(&w, &other).await;
     w.settle().await;
     assert!(w.store.get_card(&id).await.unwrap().is_none());
+    assert_whole(&w).await;
+}
+
+// ---- a process that stands still for some time
+
+#[tokio::test]
+async fn a_merge_bot_that_stood_still_changes_nothing() {
+    let main = SlowWriter::gated();
+    let w = World::with(Setup {
+        reviewers: Some(reviewers(main.clone())),
+        ..Default::default()
+    })
+    .await;
+    let key = w.say("slack", "t-1", "payments", TIMEOUT).await;
+    let pr = w.engine.run_pipeline().await.unwrap().prs.remove(0);
+    let engine = w.engine.clone();
+    let first = tokio::spawn(async move { engine.run_review().await });
+    main.busy(1).await;
+    // Its machine stands still, so its lease runs out. Another process goes on.
+    w.clock.advance(chrono::Duration::minutes(6));
+    let second = another(&w).await;
+    assert_eq!(second.run_review().await.unwrap().merged, [pr.clone()]);
+    let merged = w.store.get_pr(&pr).await.unwrap().unwrap();
+    assert_eq!(merged.state, PrState::Merged);
+    w.say("slack", "t-2", "payments", NEWER).await;
+    second.run_pipeline().await.unwrap();
+    assert_eq!(second.run_review().await.unwrap().merged.len(), 1);
+
+    // It wakes up and still has the old state in its hands.
+    main.open_gate();
+    let report = first.await.unwrap().unwrap();
+    assert!(report.merged.is_empty() && report.rejected.is_empty());
+    assert_eq!(w.store.get_pr(&pr).await.unwrap().unwrap(), merged);
+    assert!(!card_of(&w, &key).await.pointer.counts());
+    // Its next pass works again.
+    w.clock.advance(chrono::Duration::minutes(6));
+    w.say("slack", "t-3", "payments", CANARY).await;
+    w.settle().await;
+    assert!(card_of(&w, "slack:t-3").await.pointer.counts());
+    assert_whole(&w).await;
+}
+
+#[tokio::test]
+async fn a_slow_plan_takes_back_nothing_that_merged() {
+    // The first one replaces the card, so it is planned again. The second one
+    // disagrees with it, and that fits to the new state of the card too.
+    for (team, text, failed) in [("payments", NEWER, 2), ("platform", OTHER_TEAM, 0)] {
+        let slow = SlowWriter::gated_for("canary");
+        let w = World::with(Setup {
+            writer: Some(slow.clone()),
+            ..Default::default()
+        })
+        .await;
+        let second = another(&w).await;
+        w.say("slack", "t-1", "payments", TIMEOUT).await;
+        second.run_pipeline().await.unwrap();
+        second.run_review().await.unwrap();
+        let old = card_of(&w, "slack:t-1").await.content.id;
+        let link = w.event("github", "7", "payments", TIMEOUT);
+
+        // The models read the first event at once. For the second one of the
+        // batch they need long.
+        w.say("slack", "t-2", team, text).await;
+        w.clock.advance(chrono::Duration::minutes(1));
+        w.say("slack", "t-3", team, CANARY).await;
+        let engine = w.engine.clone();
+        let first = tokio::spawn(async move { engine.run_pipeline().await.unwrap() });
+        while w.staged().await.is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // The card gets another source meanwhile.
+        deliver_again(&w, &link).await;
+        second.run_pipeline().await.unwrap();
+        assert_eq!(second.run_review().await.unwrap().merged.len(), 1);
+        slow.open_gate();
+        assert_eq!(first.await.unwrap().failed, failed, "{team}");
+        second.release_leases().await;
+        finish(&w).await;
+        let old = card(&w, &old).await.unwrap();
+        assert_eq!(sources(&old), ["github:7", "slack:t-1"], "{team}");
+        let new = card_of(&w, "slack:t-2").await.pointer;
+        if team == "payments" {
+            assert_eq!(old.pointer.superseded_by, Some(new.id));
+        } else {
+            assert_eq!(old.pointer.conflicts_with, [new.id]);
+        }
+        assert_whole(&w).await;
+    }
+}
+
+#[tokio::test]
+async fn an_event_that_another_process_finished_gets_no_second_pull_request() {
+    let slow = SlowWriter::gated();
+    let w = World::with(Setup {
+        writer: Some(slow.clone()),
+        ..Default::default()
+    })
+    .await;
+    let second = another(&w).await;
+    let event = w.event("slack", "t-1", "payments", TIMEOUT);
+    deliver_again(&w, &event).await;
+    let engine = w.engine.clone();
+    let first = tokio::spawn(async move { engine.run_pipeline().await.unwrap() });
+    slow.busy(1).await;
+    // The queue waited too long and gives the event to another process.
+    deliver_again(&w, &event).await;
+    let pr = second.run_pipeline().await.unwrap().prs.remove(0);
+    slow.open_gate();
+    let report = first.await.unwrap();
+    assert_eq!((report.prs.len(), report.skipped), (0, 1));
+    assert_eq!(carded(&w, "slack:t-1").await.1, Some(pr));
+    finish(&w).await;
+    assert_eq!(w.store.list_prs(false).await.unwrap().len(), 1);
+    assert!(doc(&w, "slack:t-1").await.event.is_some());
     assert_whole(&w).await;
 }

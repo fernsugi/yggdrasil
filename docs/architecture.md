@@ -122,6 +122,25 @@ before it.
 - **Emergency stop.** It also counts in the middle of a pass. Events that are not
   done go back to the queue, and no change merges.
 
+### When a process stops or stands still
+
+A process can stop after each single step, and another one goes on with its work.
+Or it stands still for some minutes and then goes on, while another one has done
+the work already. These rules keep the memory right:
+
+- **First tell, then do.** The entry in the audit log and the notice come before
+  the change. After a crash one of them can be there twice. None is missing.
+- **The newest pass counts.** Each pass of the merge bot and of the upkeep takes a
+  turn. Before each write it looks if a newer pass took over, and then it stops.
+- **No process writes over something that it did not read.** The record of an event is replaced
+  only when it is still the one that was read.
+- **A late write is repaired.** The next pass compares the store with every file of
+  the main branch.
+
+The tests in `crates/ygg-engine/tests/crash/` play 16 stories. They stop, break or
+delay one call to the store, the queue or the forge, then the next one, and look
+each time if the memory is right at the end.
+
 ## The merge bot
 
 For each open pull request the merge bot:

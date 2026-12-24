@@ -7,12 +7,14 @@ mod common;
 use chrono::Duration;
 use common::state::*;
 use common::*;
+use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 use ygg_core::CardId;
 use ygg_core::card::CardStatus;
 use ygg_core::event::HintAction;
 use ygg_core::ids::NodeId;
-use ygg_core::ports::{PrState, Relation, SourceOutcome, Store};
+use ygg_core::ports::{PrKind, PrState, Relation, SourceOutcome, Store};
+use ygg_core::repo::Op;
 use ygg_engine::{Actor, FindOptions};
 
 const TOPICS: &[&str] = &[
@@ -393,6 +395,31 @@ async fn the_tree_will_split() -> (World, Vec<CardId>) {
 }
 
 #[tokio::test]
+async fn the_record_of_a_split_does_not_keep_what_a_model_wrote_about_the_nodes() {
+    let (w, _) = the_tree_will_split().await;
+    let texts = async || {
+        let records = w.store.list_prs(false).await.unwrap();
+        let split = records.into_iter().find(|r| r.kind == PrKind::Upkeep);
+        let ops = split.unwrap().ops.into_iter();
+        let nodes = ops.filter_map(|op| match op {
+            Op::PutNode { node } if !node.fixed => Some((node.id, node.summary)),
+            _ => None,
+        });
+        nodes.collect::<BTreeMap<_, _>>()
+    };
+    let open = texts().await;
+    assert!(!open.is_empty() && open.values().all(|s| !s.is_empty()));
+    w.settle().await;
+    let merged = texts().await;
+    assert!(merged.keys().eq(open.keys()));
+    assert!(merged.values().all(String::is_empty), "{merged:?}");
+    // The tree has it.
+    let nodes = w.store.nodes().await.unwrap();
+    let nodes: BTreeMap<_, _> = nodes.into_iter().map(|n| (n.id, n.summary)).collect();
+    assert!(open.iter().all(|(id, s)| nodes[id] == *s));
+}
+
+#[tokio::test]
 async fn a_card_finds_its_place_after_its_node_was_split() {
     let (w, _) = the_tree_will_split().await;
     w.say("slack", "new", "payments", &timeout("10s")).await;
@@ -407,6 +434,17 @@ async fn a_deletion_finds_its_card_after_its_node_was_split() {
     let (w, ids) = the_tree_will_split().await;
     delete(&w, &ids[0]).await;
     assert!(w.store.get_card(&ids[0]).await.unwrap().is_none());
+    assert_whole(&w).await;
+}
+
+#[tokio::test]
+async fn off_the_record_finds_its_card_after_its_node_was_split() {
+    let (w, ids) = the_tree_will_split().await;
+    off_the_record(&w, "t-0").await;
+    assert!(w.store.get_card(&ids[0]).await.unwrap().is_none());
+    days_of_upkeep(&w, 2).await;
+    let everything = w.everything().await;
+    assert!(!everything.contains("canary"));
     assert_whole(&w).await;
 }
 
@@ -630,6 +668,31 @@ async fn a_released_card_is_compared_with_what_came_in_the_meantime() {
         .release_quarantine(&admin, &old, "fine")
         .await
         .unwrap();
+    w.settle().await;
+    assert_eq!(on_main(&w, &old).await.pointer.superseded_by, Some(new));
+    assert_eq!(answers(&w).await, ["15s"]);
+    assert_whole(&w).await;
+}
+
+#[tokio::test]
+async fn a_held_card_is_compared_when_its_owner_releases_it() {
+    let main = SlowWriter::new(0);
+    main.set("10s", Trouble::Unsupported);
+    let w = World::with(Setup {
+        reviewers: Some(reviewers(main.clone())),
+        ..Default::default()
+    })
+    .await;
+    // A reviewer does not find the decision in its source.
+    w.say("slack", "t-1", "payments", &timeout("10s")).await;
+    w.settle().await;
+    main.trouble.lock().unwrap().clear();
+    let hold = w.store.list_holds().await.unwrap().remove(0);
+    let old = hold.cards[0].id.clone();
+    let new = decide(&w, "t-2", "payments", &timeout("15s")).await;
+    let admin = World::admin();
+    let release = w.engine.resolve_hold(&admin, &hold.id, true, "I was there");
+    release.await.unwrap();
     w.settle().await;
     assert_eq!(on_main(&w, &old).await.pointer.superseded_by, Some(new));
     assert_eq!(answers(&w).await, ["15s"]);

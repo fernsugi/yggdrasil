@@ -197,6 +197,16 @@ async fn an_event_that_is_delivered_twice_in_one_pass_keeps_its_text() {
     assert_eq!(cards.len(), 1);
     assert!(doc(&w, "slack:t-1").await.event.is_some());
     assert_eq!(sources_of(&w, "payment API timeout").await, ["slack:t-1"]);
+
+    // Another tool says the same, and that comes twice too.
+    let event = w.event("github", "7", "payments", TIMEOUT);
+    deliver_again(&w, &event).await;
+    deliver_again(&w, &event).await;
+    let p = w.engine.run_pipeline().await.unwrap();
+    assert_eq!((p.events, p.carded, p.skipped), (2, 0, 2));
+    w.settle().await;
+    let both = ["github:7", "slack:t-1"];
+    assert_eq!(sources_of(&w, "payment API timeout").await, both);
 }
 
 #[tokio::test]
@@ -245,7 +255,9 @@ async fn the_merge_bot_does_not_wait_for_ever_for_a_record() {
     w.say("slack", "t-1", "payments", TIMEOUT).await;
     let pr = w.engine.run_pipeline().await.unwrap().prs.remove(0);
     w.store.delete_source("slack:t-1").await.unwrap();
-    for minutes in [0, 5] {
+    // The queue gives the event back after some minutes, and the pipeline
+    // starts once an hour.
+    for minutes in [0, 60, 14] {
         w.clock.advance(ChronoDuration::minutes(minutes));
         assert_eq!(w.engine.run_review().await.unwrap().waiting, [pr.clone()]);
         assert!(w.store.list_holds().await.unwrap().is_empty());

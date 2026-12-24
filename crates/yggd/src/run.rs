@@ -604,7 +604,7 @@ pub async fn job(cfg: &Config, which: Job, env: Env<'_>) -> Result<Value> {
             workers::record_start(e, "redteam").await;
             e.run_redteam().await.and_then(to_json)
         }
-        Job::Sync => e.sync().await.map(|r| {
+        Job::Sync => e.sync_all().await.map(|r| {
             json!({
                 "applied": r.applied,
                 "missing": r.missing.iter().map(|c| c.as_str()).collect::<Vec<_>>(),

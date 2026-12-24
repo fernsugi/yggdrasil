@@ -73,4 +73,6 @@ Issues, ideas and pull requests are welcome: [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 
-[Apache License 2.0](LICENSE)
+[Apache License 2.0](LICENSE). The word search can use PGroonga in your database
+server. That is your choice. Its library, Groonga, has the LGPL 2.1. Nothing of it
+is in Yggdrasil.

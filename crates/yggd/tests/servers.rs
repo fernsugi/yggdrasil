@@ -770,11 +770,10 @@ async fn a_decision_lives_through_an_update_and_a_restart() {
         let args = json!({ "card": old["id"], "what": what, "title": "Longer payment timeout" });
         server.call("propose_update", args).await;
         until("the update is merged", || async {
-            (w.audited("merge").await == 2).then_some(())
+            let card = server.call("get_card", json!({ "id": old["id"] })).await;
+            (card["status"] == "superseded").then_some(())
         })
         .await;
-        let replaced = server.call("get_card", json!({ "id": old["id"] })).await;
-        assert_eq!(replaced["status"], "superseded", "{replaced}");
         let before = until("no work is left", || async {
             let h = server.health().await;
             (h["queue_depth"] == 0 && h["open_prs"] == json!({})).then_some(h)

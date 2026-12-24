@@ -17,7 +17,7 @@ use futures::StreamExt as _;
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
-use ygg_core::card::{CardContent, CardRecord, CardStatus, Pointer, VersionState};
+use ygg_core::card::{CardContent, CardRecord, CardStatus, EXPIRED, Pointer, VersionState};
 use ygg_core::event::HintAction;
 use ygg_core::ids::{CardId, ContentHash, NodeId, sha256_hex};
 use ygg_core::policy::{ApprovalState, Approver, Levels, Policy, Review, votes};
@@ -29,8 +29,8 @@ use ygg_core::tree::{RepoPath, Tree, cards_file, classify};
 use ygg_core::{Error, Result};
 
 /// How long the merge bot waits until the events of a pull request are on
-/// record. Normally this takes less than a second. After a crash the queue
-/// delivers them again, after five minutes at most.
+/// record, after the pipeline had to see them again. Normally they are on
+/// record in less than a second.
 const RECORDING_MINUTES: i64 = 10;
 /// The mark of a pull request whose events are all on record.
 const ON_RECORD: &str = "on-record";
@@ -49,6 +49,8 @@ const REVIEW_CHARS: usize = 24_000;
 /// The mark of a pull request that no longer fits to the main branch, or that
 /// has nothing left. The merge bot closes it. That is not a refusal.
 pub(crate) const OUTDATED: &str = "outdated";
+/// The mark of a merged pull request that its owners heard about.
+const TOLD: &str = "told";
 /// The description of a pull request that ended without a merge.
 pub(crate) const CLOSED: &str = "This pull request is closed. The text of its cards was removed.";
 /// The description of a merged pull request after a deletion.
@@ -155,11 +157,23 @@ pub(crate) fn forget_reasons(record: &mut PrRecord) -> bool {
     found
 }
 
-/// A model wrote the text of a node in this change. Who reviews it can quote
-/// that, and it can have the words of a card that is deleted later.
-fn writes_about_cards(record: &PrRecord) -> bool {
-    let mut ops = record.ops.iter();
-    ops.any(|op| matches!(op, Op::PutNode { node } if !node.fixed))
+/// A model wrote the text of a node in this change. It can have the words of a
+/// card that is deleted later, and a reviewer can quote it. The file of the node
+/// gets a new text then, so the record of a finished change must not keep it.
+fn forget_nodes(record: &mut PrRecord) {
+    let mut found = false;
+    for op in &mut record.ops {
+        if let Op::PutNode { node } = op
+            && !node.fixed
+        {
+            node.title.clear();
+            node.summary.clear();
+            found = true;
+        }
+    }
+    if found {
+        forget_reasons(record);
+    }
 }
 
 /// The cards that these operations delete.
@@ -318,7 +332,7 @@ fn leave_out(
 /// One side replaced a card, and the other side found one more source that
 /// says the same. Only the events tell what came first, so they are planned
 /// again. Pull requests of persons change what these persons name.
-fn crossed(kind: PrKind, before: &Pointer, after: &Pointer, main: &Pointer) -> bool {
+pub(crate) fn crossed(kind: PrKind, before: &Pointer, after: &Pointer, main: &Pointer) -> bool {
     let replaced = |p: &Pointer| p.superseded_by != before.superseded_by;
     let new_text = |p: &Pointer| p.hash != before.hash;
     matches!(kind, PrKind::Ingest | PrKind::Sweep)
@@ -349,7 +363,7 @@ fn merge_value<T: PartialEq + Clone>(before: &T, after: &T, main: &T) -> Option<
 /// Three-way merge of one pointer: `main` moved while the pull request
 /// changed `before` into `after`. `None`: both changed the same thing, or the
 /// two changes do not fit together.
-fn merge_pointer(before: &Pointer, after: &Pointer, main: &Pointer) -> Option<Pointer> {
+pub(crate) fn merge_pointer(before: &Pointer, after: &Pointer, main: &Pointer) -> Option<Pointer> {
     if main == before {
         return Some(after.clone());
     }
@@ -410,28 +424,45 @@ impl Engine {
     /// One pass of the merge bot over all pending pull requests.
     pub async fn run_review(&self) -> Result<ReviewReport> {
         let mut report = ReviewReport::default();
-        let Some(lease) = Lease::take(self.store.clone(), "review", &self.instance).await? else {
+        let lease = Lease::take(self.unchecked.clone(), "review", &self.instance).await?;
+        let Some(lease) = lease else {
             // Another process merges. This one follows it.
             self.refresh().await?;
             return Ok(report);
         };
+        match lease
+            .run(Box::pin(self.review_all(&lease, &mut report)))
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => {
+                // Nobody knows who must approve. A process that still has the
+                // last good policy can go on.
+                drop(lease);
+                self.give_back("review").await;
+            }
+            // Another process goes on with the rest.
+            Err(_) if lease.lost() => {}
+            Err(e) => return Err(e),
+        }
+        Ok(report)
+    }
+
+    /// The work of one pass. False when this process has no good policy.
+    async fn review_all(&self, lease: &Lease, report: &mut ReviewReport) -> Result<bool> {
         // It does not wait for the forge.
         if let Err(e) = self.tell_changed().await {
             self.note_error("review.changed_content", "", &e).await;
         }
         // Someone merged in the forge, or pushed: bring the store in line first.
         let head = self.forge.head().await?;
-        if head.is_some() && head != self.synced().await? {
+        if head.is_some() && (head != self.synced().await? || self.must_sync_all().await?) {
             self.sync().await?;
         }
         // Another process can have merged since the last pass of this one.
         self.refresh().await?;
         if !self.loaded().has_policy {
-            // Nobody knows who must approve. A process that still has the last
-            // good policy can go on.
-            drop(lease);
-            self.give_back("review").await;
-            return Ok(report);
+            return Ok(false);
         }
         self.adopt_unknown().await?;
         self.clean_off_record().await?;
@@ -443,12 +474,12 @@ impl Engine {
         self.try_send_again().await;
         let open = self.store.list_prs(true).await?;
         let mut open: VecDeque<String> = open.into_iter().map(|r| r.id).collect();
-        while let Some(id) = open.pop_front() {
-            if lease.lost() {
-                return Ok(report);
-            }
+        while let Some(id) = open.pop_front().filter(|_| !lease.lost()) {
             let rebuilt = report.rebuilt.len();
-            if let Err(e) = self.review_pr(&id, &mut report).await {
+            if let Err(e) = Box::pin(self.review_pr(&id, report)).await {
+                if lease.lost() {
+                    break;
+                }
                 self.note_error("review", &id, &e).await;
                 report.waiting.push(id);
             }
@@ -461,7 +492,12 @@ impl Engine {
         if !report.merged.is_empty() {
             self.try_send_again().await;
         }
-        Ok(report)
+        if !lease.lost()
+            && let Err(e) = self.check_samples().await
+        {
+            self.note_error("review.sample", "", &e).await;
+        }
+        Ok(true)
     }
 
     async fn try_send_again(&self) {
@@ -526,7 +562,6 @@ impl Engine {
             earlier_heads: vec![],
             flags: BTreeSet::new(),
         };
-        self.store.put_pr(&record).await?;
         self.audit(
             "merge-bot",
             "pr.adopt",
@@ -534,7 +569,7 @@ impl Engine {
             json!({ "branch": record.branch }),
         )
         .await;
-        Ok(())
+        self.store.put_pr(&record).await
     }
 
     async fn review_pr(&self, id: &str, report: &mut ReviewReport) -> Result<()> {
@@ -555,7 +590,7 @@ impl Engine {
                 // Merged by us before a crash, or by a person in the forge.
                 record.state = PrState::Merged;
                 record.merged_commit = info.merged_commit.clone();
-                self.finish_merge(&mut record).await?;
+                Box::pin(self.finish_merge(&mut record)).await?;
                 report.merged.push(record.id.clone());
             }
             // A rebuild that stopped half way: this one only has to close.
@@ -576,7 +611,7 @@ impl Engine {
                 self.on_refused(&mut record, "closed in the forge").await?;
                 report.rejected.push(record.id.clone());
             }
-            PrState::Open => self.review_open(record, info, report).await?,
+            PrState::Open => Box::pin(self.review_open(record, info, report)).await?,
         }
         Ok(())
     }
@@ -601,7 +636,7 @@ impl Engine {
         if !complete {
             let now = self.now();
             let since = *waits.entry(record.id.clone()).or_insert(now);
-            if now - since < ChronoDuration::minutes(RECORDING_MINUTES) {
+            if now - since < self.recording_time() {
                 return Ok(true);
             }
             tracing::warn!(pr = %record.id, "some events of this pull request never got on record");
@@ -609,6 +644,14 @@ impl Engine {
         waits.remove(&record.id);
         record.flags.insert(ON_RECORD.into());
         Ok(false)
+    }
+
+    /// When the pipeline stopped in between, the queue gives the events back
+    /// after a while. Then the next pass of the pipeline records them.
+    fn recording_time(&self) -> ChronoDuration {
+        let window = self.loaded().policy.settings.batch.window_minutes;
+        let minutes = ChronoDuration::minutes(i64::from(window) + RECORDING_MINUTES);
+        minutes + ChronoDuration::from_std(self.queue.redelivery()).unwrap_or_default()
     }
 
     /// What belongs to a replaced pull request goes to the new one.
@@ -706,7 +749,7 @@ impl Engine {
             && !same_ops(&now.ops, &record.ops)
         {
             // Before a person approves something that is not all of it.
-            return self.rebuild(record, info, files, report).await;
+            return Box::pin(self.rebuild(record, info, files, report)).await;
         }
         let violations = self.validate(&l, diff).await?;
         let ours = !matches!(record.kind, PrKind::External | PrKind::Upkeep);
@@ -717,14 +760,13 @@ impl Engine {
         {
             // It was valid once. The main branch moved, for example because
             // the node of a card was split, or the store lost a text.
-            return self.rebuild(record, info, files, report).await;
+            return Box::pin(self.rebuild(record, info, files, report)).await;
         }
         if !violations.is_empty() {
             let text = format!(
                 "This change is not valid and cannot merge:\n\n- {}",
                 violations.join("\n- ")
             );
-            self.close(&record, &text).await?;
             self.audit(
                 "merge-bot",
                 "pr.reject",
@@ -732,6 +774,7 @@ impl Engine {
                 json!({ "violations": violations }),
             )
             .await;
+            self.close(&record, &text).await?;
             self.on_refused(&mut record, "structure check failed")
                 .await?;
             report.rejected.push(record.id);
@@ -813,7 +856,9 @@ impl Engine {
         let people = refused(levels, &record).is_some();
         let next = levels.next(&record.level, people);
         match state_of(levels, &record) {
-            ApprovalState::Approved => return self.try_merge(record, info, files, report).await,
+            ApprovalState::Approved => {
+                return Box::pin(self.try_merge(record, info, files, report)).await;
+            }
             ApprovalState::Rejected => {
                 let Some(next) = next else {
                     let level = record.level.clone();
@@ -833,7 +878,6 @@ impl Engine {
                             "\n\nOnly people of a higher level can overrule this. No higher level names a group.",
                         );
                     }
-                    self.close(&record, &note).await?;
                     self.audit(
                         "merge-bot",
                         "pr.reject",
@@ -841,6 +885,7 @@ impl Engine {
                         json!({ "level": record.level, "reviews": record.reviews }),
                     )
                     .await;
+                    self.close(&record, &note).await?;
                     self.on_refused(&mut record, &format!("rejected at {level}"))
                         .await?;
                     report.rejected.push(record.id);
@@ -1589,10 +1634,6 @@ impl Engine {
                     .collect();
                 let set: BTreeSet<&CardId> = related.iter().map(|(n, ..)| n).collect();
                 let n = self.note_again(&mut record, Some(&set)).await?;
-                self.drop_cards(&mut record, &files, &cards, Leave::Again)
-                    .await?;
-                self.store.put_pr(&record).await?;
-                self.send_again().await?;
                 self.audit(
                     "merge-bot",
                     "pr.recheck",
@@ -1600,6 +1641,10 @@ impl Engine {
                     json!({ "related": related, "requeued": n }),
                 )
                 .await;
+                self.drop_cards(&mut record, &files, &cards, Leave::Again)
+                    .await?;
+                self.store.put_pr(&record).await?;
+                self.send_again().await?;
                 report.waiting.push(record.id);
                 return Ok(());
             }
@@ -1638,10 +1683,10 @@ impl Engine {
                 "This change cannot merge. These files changed, and nobody has read them:\n\n- {}",
                 unread.join("\n- ")
             );
-            self.close(&record, &text).await?;
             let detail = json!({ "unread": unread });
             self.audit("merge-bot", "pr.reject", &record.id, detail)
                 .await;
+            self.close(&record, &text).await?;
             self.on_refused(&mut record, "it has files that nobody has read")
                 .await?;
             report.rejected.push(record.id);
@@ -1663,11 +1708,11 @@ impl Engine {
                 record.state = PrState::Merged;
                 record.merged_commit = Some(commit);
                 self.store.put_pr(&record).await?;
-                self.finish_merge(&mut record).await?;
+                Box::pin(self.finish_merge(&mut record)).await?;
                 report.merged.push(record.id);
                 Ok(())
             }
-            Merged::Conflict => self.rebuild(record, info, files, report).await,
+            Merged::Conflict => Box::pin(self.rebuild(record, info, files, report)).await,
         }
     }
 
@@ -1683,6 +1728,7 @@ impl Engine {
         report: &mut ReviewReport,
     ) -> Result<()> {
         self.sync().await?;
+        let l = self.loaded();
         let seed = format!("{}#rebuild{}", record.branch, record.rebuilds + 1);
         // An earlier try can have stopped right after it opened the new one.
         let mark = format!("{REBUILDS}{}", record.id);
@@ -1713,6 +1759,7 @@ impl Engine {
                 flags.insert(mark);
                 let opened = self
                     .open_change(
+                        &l,
                         record.kind,
                         record.team.as_deref(),
                         record.author.as_deref(),
@@ -1737,6 +1784,13 @@ impl Engine {
             }
         }
 
+        self.audit(
+            "merge-bot",
+            "pr.rebuild",
+            &record.id,
+            json!({ "replaced_by": replacement.as_ref().map(|r| &r.id), "clash": clash, "base": info.base_commit }),
+        )
+        .await;
         // First on record, then closed in the forge: when the work stops in
         // between, a closed pull request must not look like a rejection.
         record.flags.insert(OUTDATED.into());
@@ -1776,21 +1830,14 @@ impl Engine {
         } else {
             "The main branch already holds everything in this change.".to_string()
         };
-        self.store.put_pr(&record).await?;
-        self.close(&record, &note).await?;
         if let Some(why) = clash
             .as_ref()
             .filter(|_| record.kind == PrKind::Admin && !again)
         {
             self.tell_dropped(&record, why).await;
         }
-        self.audit(
-            "merge-bot",
-            "pr.rebuild",
-            &record.id,
-            json!({ "replaced_by": record.replaced_by, "clash": clash, "base": info.base_commit }),
-        )
-        .await;
+        self.store.put_pr(&record).await?;
+        self.close(&record, &note).await?;
         self.on_closed(&mut record, "replaced", false).await?;
         match replacement {
             Some(new) => report.rebuilt.push((record.id, new.id)),
@@ -1959,7 +2006,7 @@ impl Engine {
     /// A rebuilt change can name cards that left the main branch since. A
     /// `see_also` just goes. For all other relations: gives the first one. What
     /// the card named before, as `known`, stays.
-    async fn names_gone(
+    pub(crate) async fn names_gone(
         &self,
         p: &mut Pointer,
         known: Option<&Pointer>,
@@ -1981,7 +2028,7 @@ impl Engine {
 
     /// The node for a new card of a rebuilt change: the one it was planned
     /// for, unless that one was split or merged in the meantime.
-    async fn leaf_for(&self, l: &Loaded, node: &NodeId, p: &Pointer) -> Result<NodeId> {
+    pub(crate) async fn leaf_for(&self, l: &Loaded, node: &NodeId, p: &Pointer) -> Result<NodeId> {
         if l.tree.get(node).is_some() && l.tree.is_leaf(node) {
             return Ok(node.clone());
         }
@@ -2038,8 +2085,12 @@ impl Engine {
             .merged_commit
             .clone()
             .ok_or_else(|| Error::internal("merged without a commit"))?;
-        // A deletion takes the names of the owners away.
-        let hear = self.who_hears(record).await?;
+        // Before the store follows, because a deletion takes the names of the
+        // owners away. A pass that stops half way starts here again.
+        if record.flags.insert(TOLD.into()) {
+            self.tell_merged(record, &commit).await?;
+            self.store.put_pr(record).await?;
+        }
         // Not only the files of this pull request: a person can have merged
         // something else since the last look at the main branch.
         self.sync().await?;
@@ -2050,6 +2101,44 @@ impl Engine {
             // Staged text that did not make it into the merge.
             self.store.discard_version(hash).await?;
         }
+        self.after_delete(record).await?;
+        self.forget_unused(&record.sources, &record.id).await?;
+        forget_nodes(record);
+        self.forget_asked(&record.id).await?;
+        self.note_sample(record, &commit).await?;
+        record.state = PrState::Merged;
+        record.applied = true;
+        self.store.put_pr(record).await?;
+        // Last, because a vote can come at any time before.
+        self.forget_votes(record).await?;
+        self.count_cards(record).await
+    }
+
+    /// The audit log and the owners hear about a merge.
+    async fn tell_merged(&self, record: &PrRecord, commit: &str) -> Result<()> {
+        let mut notices = Vec::new();
+        for to in self.who_hears(record).await? {
+            notices.push(Notice {
+                kind: "merged".into(),
+                to,
+                title: format!("Merged at {}: {}", record.level, record.title),
+                detail: json!({ "pr": record.id, "commit": commit, "level": record.level }),
+            });
+        }
+        for op in record.ops.iter().filter(|_| record.kind == PrKind::Sweep) {
+            if let Op::PutCard { pointer: p, .. } = op
+                && p.note.as_deref() == Some(EXPIRED)
+                && let Some(card) = self.store.get_card(&p.id).await?
+            {
+                notices.push(Notice {
+                    kind: "proposal_expired".into(),
+                    to: card.content.owner,
+                    // No text: its event can be off the record since.
+                    title: format!("Proposal {} ran out without a decision", p.id),
+                    detail: json!({ "card": p.id, "review_by": card.pointer.review_by }),
+                });
+            }
+        }
         // Every reader can see the record. The audit log keeps all of it.
         let merged = json!({
             "commit": commit,
@@ -2059,36 +2148,10 @@ impl Engine {
             "reviews": record.reviews,
             "sources": record.sources,
         });
-        self.after_delete(record).await?;
-        self.forget_unused(&record.sources, &record.id).await?;
-        if writes_about_cards(record) {
-            forget_reasons(record);
-        }
-        record.state = PrState::Merged;
-        record.applied = true;
-        self.store.put_pr(record).await?;
-        self.forget_asked(&record.id).await?;
-        self.forget_votes(record).await?;
-
-        self.count_cards(record).await?;
-        self.bump("merged", 1).await;
-        let ai_only = record
-            .reviews
-            .iter()
-            .all(|r| matches!(r.approver, Approver::Ai(_)));
         self.audit("merge-bot", "merge", &record.id, merged).await;
-        for to in hear {
-            self.notifier
-                .notify(Notice {
-                    kind: "merged".into(),
-                    to,
-                    title: format!("Merged at {}: {}", record.level, record.title),
-                    detail: json!({ "pr": record.id, "commit": commit, "level": record.level }),
-                })
-                .await;
-        }
-        if ai_only && record.kind == PrKind::Ingest {
-            self.audit_sample(record).await?;
+        self.bump("merged", 1).await;
+        for notice in notices {
+            self.notifier.notify(notice).await;
         }
         Ok(())
     }
@@ -2219,9 +2282,10 @@ impl Engine {
         let holds = self.store.list_holds().await?;
         let open = self.store.list_prs(true).await?;
         for key in events {
-            let Some(mut doc) = self.store.get_source(key).await? else {
+            let Some((mut doc, false)) = self.record_of(key).await? else {
                 continue;
             };
+            let before = doc.clone();
             let (Some(event), SourceOutcome::Carded { cards, pr }) = (&doc.event, &doc.outcome)
             else {
                 continue;
@@ -2230,8 +2294,7 @@ impl Engine {
             let rejected = pr.as_deref() == Some(ended) || holds.iter().any(|h| h.id == ended);
             let mark = mark_of(event);
             let has_it = |c: &CardContent| c.links.contains(&mark);
-            let mut needed = self.comes_again(&doc).await?
-                || (holds.iter()).any(|h| h.id != ended && h.cards.iter().any(has_it));
+            let mut needed = (holds.iter()).any(|h| h.id != ended && h.cards.iter().any(has_it));
             for id in cards {
                 let card = self.unchecked.get_card(id).await?;
                 needed |= card.is_some_and(|c| is_changed(&c) || has_it(&c.content));
@@ -2255,7 +2318,8 @@ impl Engine {
                     doc.forget_text();
                 }
             }
-            self.store.put_source(doc).await?;
+            // With a newer record the event has moved on.
+            self.store.replace_source(doc, Some(&before)).await?;
         }
         Ok(())
     }
@@ -2329,20 +2393,21 @@ impl Engine {
     ) -> Result<()> {
         self.discard(&record.staged, Some(&record.id)).await?;
         self.forget_unused(&record.sources, &record.id).await?;
-        if !refused || writes_about_cards(record) {
+        forget_nodes(record);
+        if !refused {
             forget_reasons(record);
         }
         if record.replaced_by.is_none() {
             self.renew_again(record).await?;
         }
+        self.forget_asked(&record.id).await?;
+        self.audit("merge-bot", "pr.close", &record.id, json!({ "why": why }))
+            .await;
         record.state = PrState::Closed;
         record.applied = true;
         self.store.put_pr(record).await?;
-        self.forget_asked(&record.id).await?;
-        self.forget_votes(record).await?;
-        self.audit("merge-bot", "pr.close", &record.id, json!({ "why": why }))
-            .await;
-        Ok(())
+        // Last, because a vote can come at any time before.
+        self.forget_votes(record).await
     }
 }
 

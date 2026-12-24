@@ -896,6 +896,37 @@ impl Store for PgStore {
         Ok(())
     }
 
+    async fn replace_source(&self, doc: SourceDoc, known: Option<&SourceDoc>) -> Result<bool> {
+        let mut tx = self.pool.begin().answer().await?;
+        let there: Option<String> =
+            sqlx::query_scalar("select doc::text from ygg_sources where key = $1 for update")
+                .bind(&doc.key)
+                .fetch_optional(&mut *tx)
+                .answer()
+                .await?;
+        let there: Option<SourceDoc> = there.map(|d| from_json(&d)).transpose()?;
+        if there.as_ref() != known {
+            return Ok(false);
+        }
+        // Nothing can lock a row that is not there yet. The first one wins.
+        let sql = if known.is_some() {
+            "update ygg_sources set content_hash = $2, has_text = $3, doc = $4::json where key = $1"
+        } else {
+            "insert into ygg_sources (key, content_hash, has_text, doc) \
+             values ($1, $2, $3, $4::json) on conflict (key) do nothing"
+        };
+        let done = sqlx::query(sql)
+            .bind(&doc.key)
+            .bind(&doc.content_hash)
+            .bind(doc.event.is_some())
+            .bind(to_json(&doc)?)
+            .execute(&mut *tx)
+            .answer()
+            .await?;
+        tx.commit().answer().await?;
+        Ok(done.rows_affected() == 1)
+    }
+
     async fn get_source(&self, key: &str) -> Result<Option<SourceDoc>> {
         self.doc("select doc::text from ygg_sources where key = $1", key)
             .await

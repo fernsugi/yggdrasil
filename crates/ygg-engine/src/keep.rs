@@ -2,9 +2,9 @@
 //! the queue waits for an answer, and longer than a lease lives. A background
 //! task says "still at work" until the pass ends.
 
+use crate::turn::Turn;
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
@@ -106,12 +106,13 @@ async fn keep(queue: Arc<dyn Queue>, open: Arc<Mutex<BTreeMap<String, Delivery>>
 /// A lease that stays ours while a pass runs. After the pass it is not given
 /// back: it runs out by itself, so the same server normally goes on.
 pub(crate) struct Lease {
-    lost: Arc<AtomicBool>,
+    turn: Arc<Turn>,
     _beat: Beat,
 }
 
 impl Lease {
-    /// Take the lease. `None` when another server has it.
+    /// Take the lease. `None` when another server has it. `store` is the plain
+    /// one.
     pub async fn take(
         store: Arc<dyn Store>,
         name: &'static str,
@@ -120,21 +121,27 @@ impl Lease {
         if !store.try_lease(name, holder, LEASE).await? {
             return Ok(None);
         }
-        let lost = Arc::new(AtomicBool::new(false));
-        let beat = tokio::spawn(renew(store, name, holder.to_string(), lost.clone()));
+        let turn = Turn::start(store.clone(), name).await?;
+        let beat = tokio::spawn(renew(store, name, holder.to_string(), turn.clone()));
         Ok(Some(Self {
-            lost,
+            turn,
             _beat: Beat(beat),
         }))
     }
 
+    /// Do the work of the pass. It can change the store and the forge only as
+    /// long as no other server has taken over.
+    pub async fn run<T>(&self, work: impl Future<Output = T>) -> T {
+        self.turn.run(work).await
+    }
+
     /// True when another server can have the lease by now. The pass must stop.
     pub fn lost(&self) -> bool {
-        self.lost.load(Ordering::Relaxed)
+        self.turn.is_over()
     }
 }
 
-async fn renew(store: Arc<dyn Store>, name: &str, holder: String, lost: Arc<AtomicBool>) {
+async fn renew(store: Arc<dyn Store>, name: &str, holder: String, turn: Arc<Turn>) {
     let mut good = Instant::now();
     loop {
         tokio::time::sleep(LEASE / 5).await;
@@ -153,13 +160,13 @@ async fn renew(store: Arc<dyn Store>, name: &str, holder: String, lost: Arc<Atom
             }
         }
     }
-    lost.store(true, Ordering::Relaxed);
+    turn.end();
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use ygg_core::ports::ManualClock;
     use ygg_queue::EmbeddedQueue;
     use ygg_store::MemoryStore;

@@ -48,9 +48,6 @@ impl Engine {
         // A name that no event can have would never fit.
         Event::validate_key(source, external)?;
         check_person(person)?;
-        self.store
-            .kv_put(IDENTITY, &format!("{source}:{external}"), json!(person))
-            .await?;
         self.audit(
             &actor.id,
             "admin.map_identity",
@@ -58,7 +55,9 @@ impl Engine {
             json!({ "person": person }),
         )
         .await;
-        Ok(())
+        self.store
+            .kv_put(IDENTITY, &format!("{source}:{external}"), json!(person))
+            .await
     }
 
     /// The person of an account, when an admin mapped it.

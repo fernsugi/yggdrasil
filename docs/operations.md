@@ -155,8 +155,12 @@ An event stays in the queue until its pull request exists.
 - **GitHub:** a fine-grained token for this one repository with "contents" and
   "pull requests" (read and write).
 - Do not put a branch protection on the main branch that stops the service
-  account. The review happens in Yggdrasil. If you want people to review in the
-  forge too, add `human:<group>` to a level instead.
+  account.
+- The review happens in Yggdrasil. An approval that somebody clicks in the forge
+  does not count. When people must review, add `human:<group>` to a level. They
+  answer with the tool `approve_change`.
+- Let only the service account merge. A merge by hand in the forge skips the
+  review, and Yggdrasil takes over what is on the main branch.
 - Leave merge commits on. Yggdrasil merges with a merge commit.
 
 GitHub allows 5000 requests in an hour. The merge bot needs about 3 in each pass
@@ -180,6 +184,13 @@ A common split:
 
 When a process is killed, its leases end after five minutes. Until then no
 other process merges. After a normal stop there is no wait.
+
+A process can also stand still, for example when its machine is paused. After
+five minutes another process does its work. When the first one goes on, it looks
+before each write if that happened, and stops its pass. When the pause comes
+right between this look and a write, this one write still happens, and it is too
+late. Then the next pass compares the store with every file of the main branch
+and repairs it.
 
 Without workers in the server you can run each pass by hand or from cron:
 
@@ -253,7 +264,8 @@ text to the people who may read it.
 A webhook notice is a JSON body `{id, at, kind, to, title, detail}`. It is signed
 in the same way as `/ingest`: `X-Ygg-Signature` is `v1=` and the HMAC-SHA256 of
 `X-Ygg-Timestamp`, a dot and the body. A receiver can turn it into a chat
-message or a mail.
+message or a mail. After a crash the same notice can come again, with another
+`id`. A notice that waited for the webhook in the moment of the crash is lost.
 
 **Logs** go to standard error, as text or JSON. They hold no card text and no
 secrets.
@@ -311,7 +323,7 @@ sources again.
 | New decisions do not show up | By default the pipeline runs once an hour (`batch.window_minutes`). Then `health` and `ygg_queue_depth`. |
 | HTTP 403 for everyone after a change of the proxy | `allowed_hosts` and the `Host` header |
 | A connector is `refused` | its `last_error` in `health` says why |
-| The store and the main branch do not match | `yggd job sync` |
+| The store and the main branch do not match | `yggd job sync`. It compares the store with every file of the main branch. |
 | `health` names cards whose text does not fit its hash | Somebody changed the database by hand. Find out who. Restore the rows of these cards in `ygg_card_versions` from a backup, or delete the cards with `request_deletion`. |
 
 ## How big, how fast

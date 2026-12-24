@@ -124,6 +124,7 @@ store! {
     search_vector(query: &[f32], k: usize, scope: SearchScope) -> Vec<Hit>;
     search_text(query: &str, k: usize, scope: SearchScope) -> Vec<Hit>;
     put_source(doc: SourceDoc) -> ();
+    replace_source(doc: SourceDoc, known: Option<&SourceDoc>) -> bool;
     get_source(key: &str) -> Option<SourceDoc>;
     find_source_by_hash(content_hash: &str) -> Option<SourceDoc>;
     delete_source(key: &str) -> ();

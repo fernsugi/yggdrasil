@@ -903,7 +903,7 @@ impl YggServer {
                     "upkeep" => serde_json::to_value(e.run_upkeep().await?)?,
                     "redteam" => serde_json::to_value(e.run_redteam().await?)?,
                     "sync" => {
-                        let r = e.sync().await?;
+                        let r = e.sync_all().await?;
                         json!({ "applied": r.applied, "missing": r.missing, "removed": r.removed })
                     }
                     other => return Err(Error::invalid(format!("unknown job {other:?}"))),

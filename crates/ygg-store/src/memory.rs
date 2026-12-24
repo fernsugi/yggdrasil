@@ -471,6 +471,15 @@ impl Store for MemoryStore {
         Ok(())
     }
 
+    async fn replace_source(&self, doc: SourceDoc, known: Option<&SourceDoc>) -> Result<bool> {
+        let mut inner = self.write();
+        let unchanged = inner.sources.get(&doc.key) == known;
+        if unchanged {
+            inner.sources.insert(doc.key.clone(), doc);
+        }
+        Ok(unchanged)
+    }
+
     async fn get_source(&self, key: &str) -> Result<Option<SourceDoc>> {
         Ok(self.lock().sources.get(key).cloned())
     }

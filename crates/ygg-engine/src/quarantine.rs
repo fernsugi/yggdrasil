@@ -80,6 +80,7 @@ impl Engine {
         {
             return Ok(last.id);
         }
+        let l = self.newest_main().await?;
         let card = self.unchecked.get_card(id).await?;
         let CardRecord {
             node, mut pointer, ..
@@ -110,6 +111,7 @@ impl Engine {
         let seed = format!("quarantine:{id}:{}", new.at.timestamp_micros());
         let pr = self
             .open_change(
+                &l,
                 kind,
                 new.team.as_deref(),
                 new.by.as_deref(),
@@ -131,16 +133,20 @@ impl Engine {
 
     /// Open the pull request that ends a quarantine of the main branch. The
     /// card gets the state that the rest of its pointer tells.
-    async fn open_release(&self, card: CardRecord, by: &str, why: &str) -> Result<String> {
-        let mut pointer = card.pointer;
-        let id = pointer.id.clone();
+    async fn open_release(&self, id: &CardId, by: &str, why: &str) -> Result<String> {
+        let l = self.newest_main().await?;
+        let card = self.unchecked.get_card(id).await?;
+        let CardRecord {
+            node, mut pointer, ..
+        } = card.ok_or_else(|| Error::not_found(format!("card {id}")))?;
         pointer
             .note
             .take_if(|n| [QUARANTINED, AUDIT_FAILED].contains(&n.as_str()));
         pointer.status = pointer.usual_status();
-        let ops = put_all(BTreeMap::from([(id.clone(), (card.node, pointer))]));
+        let ops = put_all(BTreeMap::from([(id.clone(), (node, pointer))]));
         let pr = self
             .open_change(
+                &l,
                 PrKind::Admin,
                 None,
                 Some(by),
@@ -149,7 +155,7 @@ impl Engine {
                 ops,
                 vec![],
                 vec![],
-                &format!("release:{id}:{}", self.loaded().head),
+                &format!("release:{id}:{}", l.head),
                 BTreeSet::new(),
             )
             .await?;
@@ -166,12 +172,16 @@ impl Engine {
         why: &str,
     ) -> Result<Option<String>> {
         let id = card.pointer.id.clone();
-        if card.pointer.status == CardStatus::Quarantined {
-            return Ok(Some(self.open_release(card, by, why).await?));
-        }
+        let merged = card.pointer.status == CardStatus::Quarantined;
         let note = self.store.kv_get(ns::QUARANTINE, id.as_str()).await?;
-        if note.is_none() {
+        if !merged && note.is_none() {
             return Err(Error::invalid(format!("card {id} is not in quarantine")));
+        }
+        let detail = json!({ "reason": why });
+        self.audit(by, "admin.release_quarantine", id.as_str(), detail)
+            .await;
+        if merged {
+            return Ok(Some(self.open_release(&id, by, why).await?));
         }
         self.show_again(&id, by, why).await?;
         Ok(None)
@@ -213,10 +223,6 @@ impl Engine {
             if last.is_none_or(|last| last.id != record.id) {
                 continue;
             }
-            let id = CardId::parse(&key)?;
-            if self.unchecked.get_card(&id).await?.is_some() {
-                self.show_again(&id, "merge-bot", why).await?;
-            }
             for to in BTreeSet::from([note.by.as_deref().unwrap_or("admin"), "admin"]) {
                 self.notifier
                     .notify(Notice {
@@ -229,6 +235,10 @@ impl Engine {
                         detail: json!({ "card": key, "pr": record.id }),
                     })
                     .await;
+            }
+            let id = CardId::parse(&key)?;
+            if self.unchecked.get_card(&id).await?.is_some() {
+                self.show_again(&id, "merge-bot", why).await?;
             }
         }
         Ok(())
@@ -264,7 +274,7 @@ impl Engine {
                 Some(ended) if on_main => {
                     // It was merged at the same moment.
                     let ended: Ended = serde_json::from_value(ended)?;
-                    self.open_release(card, &ended.by, &ended.why).await?;
+                    self.open_release(&id, &ended.by, &ended.why).await?;
                 }
                 Some(_) => {
                     if let Some(mut open) = last.filter(|r| r.state == PrState::Open) {

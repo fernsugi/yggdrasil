@@ -4,10 +4,10 @@ A working file for the AI or person that continues the implementation.
 Keep it current: update it each time you stop. Remove it (or move what is
 still useful into `docs/`) before the implementation pull request is merged.
 
-- Last update: 2026-12-23 (sixth session)
+- Last update: 2026-12-24 (seventh session)
 - Branch: `feat/implementation`, made from `main` at `a52ad0e`
 - State of the branch: all eight CI jobs are green. One of them starts the whole
-  compose stack and sends a decision through it. About 870 Rust tests and
+  compose stack and sends a decision through it. About 1,000 Rust tests and
   111 Python tests pass, and the adapter tests pass against real servers.
 
 ## 1. The job
@@ -53,7 +53,7 @@ How this is read (the owner agreed):
 | Memory store, PostgreSQL store, conformance suite | `crates/ygg-store` | done |
 | Embedded queue, NATS queue, conformance suite | `crates/ygg-queue` | done |
 | Local, Gitea/Forgejo and GitHub forges, conformance suite | `crates/ygg-forge` | done |
-| Engine | `crates/ygg-engine` | done; the second review found about 80 gaps, and all are closed. A third review with fresh eyes comes next |
+| Engine | `crates/ygg-engine` | done; the second review found about 80 gaps, and all are closed. The crash tests stop, break or delay every single step. A third review with fresh eyes comes next |
 | MCP gateway | `crates/ygg-mcp` | done |
 | Connectors: WASM sandbox, packages, webhooks, drop folders, recordings, MCP servers as sources | `crates/ygg-connect`, `connectors/` | done |
 | Server binary | `crates/yggd` | done |
@@ -68,9 +68,9 @@ still here and the worktree is gone, build that part again.
 
 | Part | Worktree and branch |
 |---|---|
+| The last cases of text that goes off the record, found by random histories | `.claude/worktrees/privacy`, `wip/privacy` |
 | Word search in PostgreSQL that stays near 200 ms with 300,000 texts | `.claude/worktrees/words`, `wip/words` |
 | The last features: people read a draft that names them and can stop it (`review_queue`, `get_change`, `flag`), `get_policy`, long source texts in parts, owners see their flagged cards, links to related cards of other branches, an end for the log of reads (`retention.read_log_days`), fewer store calls in `find`. Tests: `tests/drafts.rs`, `ygg-mcp/tests/tools.rs` | `.claude/worktrees/last`, `wip/last` |
-| The tests of the reviewers in their first form, also `tests/crash.rs` (a stop or an error at each step) | `.claude/worktrees/review`, `wip/review` |
 
 How a part is landed: a second agent reviews it as an attacker and fixes what
 it can prove. Then the lead brings the diff to `feat/implementation` as one
@@ -93,9 +93,13 @@ step small, commit often, push after each finished part.
 - `ygg-core/src/tree.rs`: the tree in Git:
   `tree/<top>/<2-hex bucket>/<node-id>/{node.yaml,cards.jsonl}`. Nodes have a
   fixed id and a `parent` pointer, so a move is a one-line change.
-- `ygg-engine/src/`: `engine.rs`, `pipeline.rs` (`submit`, `run_pipeline`),
-  `review.rs` (the merge bot), `off_record.rs`, `describe.rs` (one renderer for
-  all pull request texts), `walk.rs`, `find.rs`, `upkeep.rs`, `admin.rs`.
+- `ygg-engine/src/`: `engine.rs` (`sync`, `sync_all`), `pipeline.rs` (`submit`,
+  `run_pipeline`), `review.rs` (the merge bot), `opening.rs` (open a pull request),
+  `fit.rs` (fit a plan to the newest main branch), `relate.rs` (duplicates,
+  updates, conflicts), `again.rs` (events that come a second time),
+  `off_record.rs`, `describe.rs` (one renderer for all pull request texts),
+  `walk.rs`, `find.rs`, `upkeep.rs`, `admin.rs`, `turn.rs` (only the newest pass
+  writes), `keep.rs` (leases), `checked.rs` (the store that the engine uses).
 - `<slot crate>/src/testkit.rs`: the conformance suite of that slot. Every new
   adapter must pass it (`testkit::run_all`).
 - `ygg-mcp/src/server.rs`: the tool table and dispatch. `auth.rs`: sign-in.
@@ -107,14 +111,10 @@ step small, commit often, push after each finished part.
 
 ## 5. Next steps, in order
 
-1. Land the rows of "Work in progress": the word search, then the last features.
-   Afterwards:
-   - `tests/histories.rs`: add the step "the answer to opening a pull request
-     gets lost" (`forge.lose_open_answers`). Then run some hundred random
-     histories (`YGG_TEST_EXPLORE=500`).
-   - `tests/graph.rs`: a test that an event off the record finds its card after
-     the node of the card was split.
-2. Run `tests/crash.rs` of `wip/review` on the result and close what it finds.
+1. Land the rows of "Work in progress": the text off the record, the word search,
+   then the last features.
+2. Run the long tests on the result (see `CONTRIBUTING.md`) and close what they
+   find.
 3. A third review of the whole engine with fresh eyes: look for ways around the
    rules, text that stays after a deletion, and work that gets lost.
 4. Write what is not built into `docs/status.md`, all of it.

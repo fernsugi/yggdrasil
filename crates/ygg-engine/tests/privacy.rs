@@ -823,6 +823,28 @@ async fn an_event_can_come_again_while_its_empty_pull_request_waits() {
 }
 
 #[tokio::test]
+async fn the_same_text_counts_also_for_a_card_that_is_held() {
+    let main = SlowWriter::new(0);
+    main.set("invoices", Trouble::Unsupported);
+    let w = World::with(Setup {
+        reviewers: Some(reviewers(main.clone())),
+        ..Default::default()
+    })
+    .await;
+    // One of the two decisions merges, a reviewer refuses the other one.
+    let both = format!("{TIMEOUT} We agreed to pay vendor invoices within 30 days.");
+    w.say("google-meet", "rec-1", "payments", &both).await;
+    w.settle().await;
+    main.trouble.lock().unwrap().clear();
+    assert_eq!(w.store.card_count().await.unwrap(), 1);
+    w.say("zoom", "z-9", "payments", &both).await;
+    w.settle().await;
+    let (cards, _) = carded(&w, "zoom:z-9").await;
+    assert_eq!(cards.len(), 2);
+    assert_eq!(w.store.card_count().await.unwrap(), 2);
+}
+
+#[tokio::test]
 async fn an_event_comes_again_also_when_its_other_card_waits() {
     let main = SlowWriter::new(0);
     let w = World::with(Setup {
@@ -1507,6 +1529,8 @@ impl Dice {
 struct Plain {
     /// It does not see that two cards say the same.
     blind: AtomicBool,
+    /// It refuses this many cards, and it quotes them.
+    refuses: AtomicUsize,
     /// Something that happens while the model works, after some calls.
     meanwhile: Mutex<Option<(usize, BoxFuture<'static, ()>)>>,
 }
@@ -1578,6 +1602,11 @@ impl Writer for Plain {
     }
     async fn verify(&self, card: &CardContent, sources: &[String]) -> Result<Verdict> {
         self.work().await;
+        let left = self.refuses.load(Ordering::SeqCst);
+        if left > 0 {
+            self.refuses.store(left - 1, Ordering::SeqCst);
+            return Ok(Verdict::fail(format!("nobody says {:?}", card.title)));
+        }
         let says = |line: &str| {
             let same = |name| fact(line, name) == fact(&card.what, name);
             same("topic") && same("value")
@@ -1625,7 +1654,12 @@ impl Embedder for Plain {
     }
 }
 
-/// An event of a random history, with words that only it has.
+fn topic(card: &CardContent) -> Option<usize> {
+    number(&card.what, "topic")
+}
+
+/// What an event of a random history says, with words that only it has. Some
+/// events say two things.
 #[derive(Clone, Debug)]
 struct Told {
     key: String,
@@ -1652,6 +1686,8 @@ struct History {
     faults: Faults,
     /// The events that are off the record, and how many notices were out then.
     gone: Arc<Mutex<BTreeMap<String, usize>>>,
+    /// A person asked to delete a card about these topics.
+    deleted: BTreeSet<usize>,
     /// The events that became cards, in the order in which they were read.
     read: Vec<(String, Vec<CardId>)>,
     /// Cards that say the same stand next to each other.
@@ -1687,6 +1723,7 @@ impl History {
             writer,
             faults: Faults::default(),
             gone: Arc::default(),
+            deleted: BTreeSet::new(),
             read: vec![],
             vague: false,
             topics: 0,
@@ -1699,7 +1736,7 @@ impl History {
     }
 
     fn note(&mut self, text: impl Into<String>) {
-        self.log.push(text.into());
+        self.log.push(text.into().replace('\n', " / "));
     }
 
     fn new_topic(&mut self) -> usize {
@@ -1707,20 +1744,16 @@ impl History {
         self.topics
     }
 
-    /// An event about a new topic, or about one that came before.
-    async fn tell(&mut self) {
-        let n = self.told.len();
-        let source = ["slack", "zoom", "github"][self.dice.roll(3)];
-        let (key, own) = (format!("{source}:e-{n}"), format!("own{n}x"));
-        let mut text = format!("text{n}x");
+    /// A decision about a new topic, or about one that came before.
+    fn decide(&mut self, key: &str, own: &str, n: usize) -> (String, Told) {
         self.values += 1;
         let mut value = self.values;
         let old = self.dice.pick(&self.told);
-        let kind = self.dice.roll(9);
+        let kind = self.dice.roll(8);
         let (topic, says) = match (kind, &old) {
             (0 | 1, _) | (_, None) => (self.new_topic(), "We decided"),
             // The confidential filter holds it.
-            (6, _) => (self.new_topic(), "We decided the merger,"),
+            (2, _) => (self.new_topic(), "We decided the merger,"),
             (3, Some(old)) => (old.topic, "We changed"),
             (4, Some(old)) => (old.topic, "We are against it:"),
             (5, Some(old)) => (old.topic, "We propose"),
@@ -1729,31 +1762,55 @@ impl History {
                 (old.topic, "Again,")
             }
         };
-        let mut content = format!("{says} payment topic{topic} value{value} {text}.");
-        let same_text = old.filter(|old| kind == 2 && !old.confirms);
-        if let Some(old) = &same_text {
+        let text = format!("text{n}x");
+        let content = format!("{says} payment topic{topic} value{value} {text}.");
+        let told = Told {
+            key: key.to_string(),
+            text,
+            own: own.to_string(),
+            topic,
+            value,
+            unclear: matches!(kind, 4 | 5),
+            refused: false,
+            confirms: false,
+        };
+        (content, told)
+    }
+
+    async fn tell(&mut self) {
+        let n = self.told.len();
+        let source = ["slack", "zoom", "github"][self.dice.roll(3)];
+        let (key, own) = (format!("{source}:e-{n}"), format!("own{n}x"));
+        let old = self.dice.pick(&self.told).filter(|old| !old.confirms);
+        let kind = self.dice.roll(8);
+        let (mut content, mut told) = (String::new(), Vec::new());
+        if let Some(old) = old.filter(|_| kind == 0) {
             // The same text from another tool.
             let doc = self.w.store.get_source(&old.key).await.unwrap();
             let Some(event) = doc.and_then(|d| d.event) else {
                 return;
             };
-            (content, text) = (event.content, old.text.clone());
+            content = event.content;
+            told.extend(self.told.iter().filter(|t| t.key == old.key).cloned());
+            for told in &mut told {
+                (told.key, told.own) = (key.clone(), own.clone());
+                (told.unclear, told.refused) = (true, false);
+            }
+        } else {
+            for i in 0..if kind < 3 { 2 } else { 1 } {
+                let (says, next) = self.decide(&key, &own, n + i);
+                if told.iter().all(|t: &Told| t.topic != next.topic) {
+                    content = format!("{content}\n{says}").trim().to_string();
+                    told.push(next);
+                }
+            }
         }
         let mut event = of(&self.w, &key, &["emp-1", &own], &content);
         event.links = vec![Link::new(source, format!("https://files.example/{own}"))];
         event.team = Some(["payments", "platform"][self.dice.roll(2)].into());
         self.note(format!("{key} ({:?}): {content}", event.team));
         self.submit(&Actor::system("connector"), event).await;
-        self.told.push(Told {
-            key,
-            text,
-            own,
-            topic,
-            value,
-            unclear: matches!(kind, 4 | 5) || same_text.is_some(),
-            refused: false,
-            confirms: false,
-        });
+        self.told.extend(told);
     }
 
     /// A source system tries again when the queue or the database is away.
@@ -1765,13 +1822,19 @@ impl History {
         self.w.clock.advance(chrono::Duration::minutes(1));
     }
 
-    /// The cards of the events so far.
+    /// The merged cards of the events so far.
     async fn cards(&self) -> Vec<(CardId, Told)> {
         let mut out = Vec::new();
         for told in &self.told {
             let doc = self.w.store.get_source(&told.key).await.unwrap();
-            if let Some(SourceOutcome::Carded { cards, .. }) = doc.map(|d| d.outcome) {
-                out.extend(cards.into_iter().map(|c| (c, told.clone())));
+            let Some(SourceOutcome::Carded { cards, .. }) = doc.map(|d| d.outcome) else {
+                continue;
+            };
+            for id in cards {
+                let card = card(&self.w, &id).await;
+                if card.is_some_and(|c| topic(&c.content) == Some(told.topic)) {
+                    out.push((id, told.clone()));
+                }
             }
         }
         out
@@ -1782,9 +1845,6 @@ impl History {
         let Some((id, about)) = self.dice.pick(&cards) else {
             return;
         };
-        if card(&self.w, &id).await.is_none() {
-            return;
-        }
         let n = self.told.len();
         let own = format!("own{n}x");
         let key = format!("harness:confirm-{id}-{n}");
@@ -1875,14 +1935,13 @@ impl History {
 
     async fn delete(&mut self) {
         let cards = self.cards().await;
-        let Some((id, _)) = self.dice.pick(&cards) else {
+        let Some((id, about)) = self.dice.pick(&cards) else {
             return;
         };
-        if card(&self.w, &id).await.is_some() {
-            let who = Actor::member("emp-1");
-            let pr = self.w.engine.request_deletion(&who, &id, "wrong").await;
-            self.note(format!("delete {id}: {pr:?}"));
-        }
+        let who = Actor::member("emp-1");
+        let pr = self.w.engine.request_deletion(&who, &id, "wrong").await;
+        self.note(format!("delete {id}: {pr:?}"));
+        self.deleted.insert(about.topic);
     }
 
     async fn decide_holds(&mut self) {
@@ -1898,13 +1957,16 @@ impl History {
                 }
                 self.faults.clear();
             }
-            let key = hold.event.map(|e| e.key());
-            for told in self
-                .told
-                .iter_mut()
-                .filter(|t| Some(&t.key) == key.as_ref())
-            {
+            let mut keys = hold.sources;
+            keys.extend(hold.event.map(|e| e.key()));
+            let about: Vec<_> = hold.cards.iter().filter_map(topic).collect();
+            let held = |t: &&mut Told| {
+                keys.contains(&t.key) && (about.is_empty() || about.contains(&t.topic))
+            };
+            for told in self.told.iter_mut().filter(held) {
                 told.refused |= !yes;
+                // Nobody compares a released card with the others.
+                told.unclear |= !hold.cards.is_empty();
             }
         }
     }
@@ -1957,9 +2019,10 @@ impl History {
         self.note(format!("a person merges {}: {}: {done:?}", pr.id, pr.title));
     }
 
-    /// The next call of the forge or of the queue fails.
+    /// The next call of the forge or of the queue fails, or a reviewer refuses
+    /// the next cards.
     async fn trouble(&mut self) {
-        let what = self.dice.roll(6);
+        let what = self.dice.roll(9);
         let forge = &self.w.flaky_forge;
         let next = match what {
             0 => &forge.fail_opens,
@@ -1967,7 +2030,12 @@ impl History {
             2 => &forge.fail_closes,
             3 => &forge.lose_close_answers,
             4 => &self.w.flaky_queue.fail_acks,
-            _ => &self.w.flaky_queue.fail_publishes,
+            5 => &self.w.flaky_queue.fail_publishes,
+            _ => {
+                self.writer.refuses.store(what - 5, Ordering::SeqCst);
+                self.note(format!("a reviewer refuses {} cards", what - 5));
+                return;
+            }
         };
         next.store(1, Ordering::SeqCst);
         self.note(format!("trouble {what}"));
@@ -2189,12 +2257,13 @@ impl History {
         };
         let gone = self.gone.lock().unwrap().clone();
         let since = gone.get(name).copied();
-        let deleted =
-            !own.is_empty() && own.iter().all(|c| cards.get(c).is_some_and(|c| c.deleted));
-        if told.unclear || told.refused || deleted {
+        let is_deleted = |c: &CardId| cards.get(c).is_some_and(|c| c.deleted);
+        let deleted = !own.is_empty() && own.iter().all(is_deleted);
+        let asked = self.deleted.contains(&told.topic);
+        if told.unclear || told.refused || deleted || asked {
             unclear.insert(told.topic);
         }
-        if since.is_some() || (deleted && !told.confirms) {
+        if since.is_some() || deleted {
             let mut words = vec![&told.own];
             let mut others = self.told.iter();
             let others =
@@ -2207,12 +2276,17 @@ impl History {
             for word in words {
                 for place in traces(&self.w, word).await {
                     // The record of a pull request has the nodes that Git has.
-                    // The audit log says who did something and why, and for a
-                    // week the store counts the cards that somebody added.
-                    let stays = place.starts_with("store.prs") && place.contains(".node.")
-                        || place.starts_with("store.audit") && place.contains(".actor: ")
-                        || place.starts_with("store.audit") && place.contains(".reason: ")
-                        || place.starts_with("store.counters: the key authorcards:");
+                    // After a deletion it also has who sent the event, as Git
+                    // does. For a week the store counts the cards that somebody
+                    // added. The audit log says who did something and why, and
+                    // a comment says why a card was refused.
+                    let record = place.starts_with("store.prs");
+                    let audit = place.starts_with("store.audit");
+                    let stays = record && place.contains(".node.")
+                        || record && since.is_none() && place.contains(".author: ")
+                        || place.starts_with("store.counters: the key authorcards:")
+                        || audit && (place.contains(".actor: ") || place.contains(".reason: "))
+                        || (audit || place.contains("comments")) && place.contains("nobody says");
                     if !stays {
                         self.wrong.push(format!("{name} is gone, but {place}"));
                     }
@@ -2235,15 +2309,21 @@ impl History {
                 return;
             }
         }
+        // The other thing that the event says can still have its card.
+        let two = self.told.iter().filter(|t| t.key == *name).count() == 2;
         // Nobody can confirm a card that is gone.
         let mut confirmed = cards.values().filter(|c| name.contains(c.id.as_str()));
         let nothing_to_confirm = told.confirms && confirmed.any(|c| c.deleted);
-        let mut found = own.is_empty() && (told.refused || nothing_to_confirm);
+        let mut found = told.refused && (two || own.is_empty());
+        found |= nothing_to_confirm && own.is_empty();
+        found |= two && asked && own.iter().any(is_deleted);
         for id in own {
             // The newest card of a chain, or one before it, names the event.
             let mut at = card(&self.w, id).await;
             while let Some(c) = at {
-                found |= told.confirms || c.content.source_keys().any(|key| key == name);
+                found |= told.confirms
+                    || topic(&c.content) == Some(told.topic)
+                        && c.content.source_keys().any(|key| key == name);
                 at = match &c.pointer.superseded_by {
                     Some(next) => card(&self.w, next).await,
                     None => None,

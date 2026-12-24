@@ -573,6 +573,32 @@ async fn sources(s: &dyn Store) {
     assert!(s.get_source("none:none").await.unwrap().is_none());
     s.delete_source(&doc.key).await.unwrap();
     assert!(s.get_source(&doc.key).await.unwrap().is_none());
+
+    // Two processes write the same document. The second one has read an old one.
+    let other = SourceDoc {
+        outcome: SourceOutcome::Rejected,
+        ..doc.clone()
+    };
+    let replace = async |new: &SourceDoc, known| s.replace_source(new.clone(), known).await;
+    assert!(!replace(&doc, Some(&other)).await.unwrap(), "nothing there");
+    assert!(replace(&doc, None).await.unwrap());
+    assert!(!replace(&other, None).await.unwrap());
+    assert!(!replace(&other, Some(&other)).await.unwrap());
+    let there = async || s.get_source(&doc.key).await.unwrap();
+    assert_eq!(there().await.as_ref(), Some(&doc));
+    assert!(replace(&other, Some(&doc)).await.unwrap());
+    assert_eq!(there().await.as_ref(), Some(&other));
+    // At the same time: one of them wins.
+    for known in [Some(&other), None] {
+        if known.is_none() {
+            s.delete_source(&doc.key).await.unwrap();
+        }
+        let once = || replace(&doc, known);
+        let (a, b, c, d) = tokio::join!(once(), once(), once(), once());
+        let won = [a, b, c, d].into_iter().filter(|w| *w.as_ref().unwrap());
+        assert_eq!(won.count(), 1);
+        s.put_source(other.clone()).await.unwrap();
+    }
 }
 
 async fn nodes(s: &dyn Store) {

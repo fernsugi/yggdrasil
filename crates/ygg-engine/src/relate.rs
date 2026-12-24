@@ -13,12 +13,12 @@ use crate::review::relations;
 use chrono::{DateTime, NaiveDate, Utc};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use ygg_core::Result;
 use ygg_core::card::{CardContent, CardStatus, Pointer, VersionState};
 use ygg_core::ids::{CardId, ContentHash, NodeId};
 use ygg_core::math::cosine;
 use ygg_core::policy::AutoF32;
 use ygg_core::ports::{Hit, PrKind, PrState, Relation, SearchScope};
+use ygg_core::{Error, Result};
 
 /// The mark of the pull request that relates cards that count again.
 pub(crate) const COMPARES: &str = "compares";
@@ -55,6 +55,18 @@ pub(crate) struct Related {
     /// Open pull requests with a similar card. The answer depends on them, so
     /// nothing was compared.
     pub waits: BTreeSet<String>,
+}
+
+/// The models compared this card while it was the newest one. Another merge can
+/// have replaced it since. Then the comparison is worth nothing.
+pub(crate) fn still_newest(card: &Planned, new: &CardId) -> Result<()> {
+    match &card.pointer.superseded_by {
+        Some(by) if by != new => Err(Error::Conflict(format!(
+            "card {} was replaced while it was compared",
+            card.content.id
+        ))),
+        _ => Ok(()),
+    }
 }
 
 fn add(list: &mut Vec<CardId>, id: &CardId) {
@@ -265,19 +277,18 @@ impl Engine {
                 self.store.kv_delete(ns::RETURNED, &key).await?;
             }
         }
-        let (ops, staged) = plan.into_change();
-        if ops.is_empty() {
+        let change = plan.into_change();
+        if change.ops.is_empty() {
             return Ok(());
         }
-        let seed = format!("returned:{}:{}", l.head, ops.len());
-        self.open_change(
+        let seed = format!("returned:{}:{}", l.head, change.ops.len());
+        self.open_planned(
             PrKind::Sweep,
             None,
             None,
             "Compare cards that count again".into(),
             "These cards count again, because a quarantine ended or because the card that replaced them is gone. Other cards came in the meantime.".into(),
-            ops,
-            staged,
+            change,
             vec![],
             &seed,
             BTreeSet::from([COMPARES.to_string()]),
@@ -528,6 +539,7 @@ impl Engine {
         } else {
             for other in &related.conflicts {
                 if let Some(mut other) = self.current(batch, plan, other).await? {
+                    still_newest(&other, &id)?;
                     add(&mut other.pointer.conflicts_with, &id);
                     other.pointer.set_usual_status();
                     add(&mut card.pointer.conflicts_with, &other.content.id);
@@ -561,6 +573,7 @@ impl Engine {
         let Some(mut old) = self.current(batch, plan, old).await? else {
             return Ok(());
         };
+        still_newest(&old, &card.content.id)?;
         let id = &old.content.id;
         card.pointer.conflicts_with.retain(|c| c != id);
         for other in std::mem::take(&mut old.pointer.conflicts_with) {

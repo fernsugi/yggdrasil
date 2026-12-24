@@ -47,6 +47,21 @@ impl Engine {
             .is_some_and(|note| note.fits(doc)))
     }
 
+    /// The record of an event, and if the pipeline must process the event again.
+    /// Both are from the same moment. Use this before you change the record:
+    /// another worker can write a new one at any time, and that one counts.
+    pub(crate) async fn record_of(&self, key: &str) -> Result<Option<(SourceDoc, bool)>> {
+        let mut doc = self.store.get_source(key).await?;
+        while let Some(known) = doc {
+            let again = self.comes_again(&known).await?;
+            doc = self.store.get_source(key).await?;
+            if doc.as_ref() == Some(&known) {
+                return Ok(Some((known, again)));
+            }
+        }
+        Ok(None)
+    }
+
     /// Note that the events of a pull request must be processed again: all of
     /// them, or those of some cards. They leave its record, so what becomes of
     /// it no longer concerns them. [`Engine::send_again`] puts them on the

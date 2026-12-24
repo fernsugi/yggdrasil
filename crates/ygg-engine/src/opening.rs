@@ -61,15 +61,14 @@ impl Engine {
         mut record: PrRecord,
         info: &PrInfo,
     ) -> Result<PrRecord> {
+        if let Some(known) = self.store.get_pr(&info.id).await? {
+            // Another worker found it. It can even be merged by now.
+            self.store.kv_delete(ns::OPENING, name).await?;
+            return Ok(known);
+        }
         record.id = info.id.clone();
         record.head = info.head_commit.clone();
         described(&mut record);
-        self.store.put_pr(&record).await?;
-        for hash in &record.staged {
-            self.store.set_version_pr(hash, Some(&record.id)).await?;
-        }
-        self.check_sources(record.sources.iter().map(String::as_str))
-            .await?;
         self.audit(
             record.author.as_deref().unwrap_or("pipeline"),
             "pr.open",
@@ -77,6 +76,14 @@ impl Engine {
             json!({ "kind": record.kind.as_str(), "team": record.team, "branch": record.branch, "ops": record.ops.len() }),
         )
         .await;
+        // Before the record is there: when this one replaces another pull
+        // request, the end of that one must not delete the text.
+        for hash in &record.staged {
+            self.store.set_version_pr(hash, Some(&record.id)).await?;
+        }
+        self.store.put_pr(&record).await?;
+        self.check_sources(record.sources.iter().map(String::as_str))
+            .await?;
         self.store.kv_delete(ns::OPENING, name).await?;
         Ok(record)
     }
@@ -97,8 +104,27 @@ impl Engine {
             return self.put_opened(name, record, &info).await.map(Some);
         }
         self.store.kv_delete(ns::OPENING, name).await?;
-        let ours = |r: &PrRecord| r.kind != PrKind::External && r.state == PrState::Open;
-        Ok(known.filter(ours))
+        match known {
+            Some(known) if self.is_same(&known, &record).await? => Ok(Some(known)),
+            _ => Ok(None),
+        }
+    }
+
+    /// Does this pull request bring what we ask for? An older one with the same
+    /// name can wait for its end: its events left it, or they come again.
+    async fn is_same(&self, known: &PrRecord, asked: &PrRecord) -> Result<bool> {
+        if known.kind == PrKind::External || known.state != PrState::Open {
+            return Ok(false);
+        }
+        for key in &asked.sources {
+            let doc = self.store.get_source(key).await?;
+            if !known.sources.contains(key)
+                || matches!(doc, Some(doc) if self.comes_again(&doc).await?)
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Does a pull request have the files that we asked for, and no others?

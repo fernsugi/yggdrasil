@@ -198,17 +198,17 @@ deleted before its reminder, also when the server was off for days.
 | `dedup.similarity_threshold` | `auto` | How similar two cards must be to be compared, 0 to 1. `auto` fits the embedding model. |
 | `dedup.max_candidates` | 5 | How many similar cards are compared. |
 | `tree.max_children` | 16 | A node with more is split. |
-| `tree.min_children` | 4 | A node with fewer is merged into a neighbor. |
+| `tree.min_children` | 4 | A node at the end of a branch with fewer cards is merged into a neighbor that has room. |
 | `tree.summary_max_tokens` | 100 | Longest summary of a node. |
 | `batch.window_minutes` | 60 | One pull request per team in this time. 0 = at once. |
 | `batch.max_events` | 200 | Most events in one batch. |
 | `batch.parallel` | 8 | How many events, or checks of cards, go to the models at the same time. |
 | `proposed.review_days` | 30 | Days until a proposed card must be decided. |
-| `audit.sample_rate` | 0.01 | Share of AI-only merges that are checked again. |
+| `audit.sample_rate` | 0.01 | Share of AI-only merges that are checked again. It needs an `auditor` in the program's config. By default there is none. |
 | `audit.penalty_days` | 14 | Days with a stricter level after a failed check. |
 | `limits.reads_per_minute` | 120 | Read calls per person and minute. |
 | `limits.cards_per_day` | 5000 | Cards per person and day. More is a bulk read: refused, and the admins get a notice. |
-| `limits.answer_max_tokens` | 2000 | Longest answer of a read tool. |
+| `limits.answer_max_tokens` | 2000 | Longest answer of `find` and `search`. A caller can ask for another length (`max_tokens`). |
 | `retention.staged_gc_hours` | 72 | Text without an open pull request is deleted after this time. |
 | `retention.hold_hours` | 168 | A held item is deleted after this time. |
 | `find.search_k` | 24 | Candidates from each search. |
@@ -254,7 +254,8 @@ change of the policy, so it gets the review of the highest level.
 
 ## The tree
 
-The top levels of the tree are fixed: only a pull request at the highest level
-changes them. Use the tool `propose_nodes`. Below them the tree keeps itself in
+The top levels of the tree are fixed. The upkeep never changes them, also not
+their summaries. By default a pull request that changes them is reviewed at the
+highest level. Use the tool `propose_nodes`. Below them the tree keeps itself in
 shape. Do not copy your organization chart into the tree: teams change more
 often than topics.

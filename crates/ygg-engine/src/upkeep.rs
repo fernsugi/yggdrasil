@@ -5,6 +5,7 @@
 use crate::ask;
 use crate::describe::node_name;
 use crate::engine::{Engine, MUST_RENEW, ns};
+use crate::fit::Change;
 use crate::keep::Lease;
 use crate::off_record::MERGED_DUPLICATE;
 use crate::pipeline::{Plan, Planned};
@@ -18,8 +19,10 @@ use ygg_core::Result;
 use ygg_core::card::{CardRecord, CardStatus, EXPIRED};
 use ygg_core::ids::{CardId, ContentHash, NodeId, sha256_hex};
 use ygg_core::math::{cosine, split_groups};
-use ygg_core::policy::AutoF32;
-use ygg_core::ports::{Brief, Hold, Notice, PrKind, PrRecord, PrState, Relation, SearchScope};
+use ygg_core::policy::{Approver, AutoF32};
+use ygg_core::ports::{
+    Brief, Hold, Notice, PrKind, PrRecord, PrState, Relation, SearchScope, SourceOutcome,
+};
 use ygg_core::repo::{CardsFile, Op};
 use ygg_core::text::truncate_chars;
 use ygg_core::tree::{NodeMeta, cards_file};
@@ -110,23 +113,57 @@ fn texts_of(record: &PrRecord) -> impl Iterator<Item = &ContentHash> {
 }
 
 impl Engine {
-    /// The independent check of a sample of AI-only merges. A failed check
-    /// hides the cards at once, makes the branch stricter for some time,
-    /// lowers the trust in the source and puts the cards into quarantine.
-    pub(crate) async fn audit_sample(&self, record: &PrRecord) -> Result<()> {
+    /// Another model checks a sample of the merges that no person approved.
+    /// Note that this one is in the sample. The check itself comes at the end
+    /// of a pass, and a pass can stop before.
+    pub(crate) async fn note_sample(&self, record: &PrRecord, commit: &str) -> Result<()> {
+        let mut reviews = record.reviews.iter();
+        let ai_only = reviews.all(|r| matches!(r.approver, Approver::Ai(_)));
+        if self.models.auditor.is_none() || !ai_only || record.kind != PrKind::Ingest {
+            return Ok(());
+        }
+        // The sample depends only on the merge, so anyone can check it later.
+        let draw = u64::from_str_radix(&sha256_hex(format!("{}:{commit}", record.id))[..12], 16)
+            .unwrap_or(0) as f64
+            / (1u64 << 48) as f64;
+        if draw < f64::from(self.loaded().policy.settings.audit.sample_rate) {
+            self.store
+                .kv_put(ns::SAMPLE, &record.id, json!(commit))
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Check the merges of the sample.
+    pub(crate) async fn check_samples(&self) -> Result<()> {
+        for (pr, _) in self.store.kv_list(ns::SAMPLE).await? {
+            if let Some(record) = self.store.get_pr(&pr).await? {
+                if !record.applied {
+                    // The next pass finishes this merge first.
+                    continue;
+                }
+                if let Err(e) = Box::pin(self.audit_sample(&record)).await {
+                    self.note_error("review.sample", &pr, &e).await;
+                    if e.is_retryable() {
+                        return Ok(());
+                    }
+                }
+            }
+            self.store.kv_delete(ns::SAMPLE, &pr).await?;
+        }
+        Ok(())
+    }
+
+    /// The independent check of one merge. When it fails, the cards are hidden
+    /// at once and go into quarantine, the branch gets stricter for some time,
+    /// and the trust in the source sinks. Safe to run again when it stopped
+    /// half way.
+    async fn audit_sample(&self, record: &PrRecord) -> Result<()> {
         let Some(auditor) = &self.models.auditor else {
             return Ok(());
         };
         let l = self.loaded();
         let audit = &l.policy.settings.audit;
-        let commit = record.merged_commit.clone().unwrap_or_default();
-        // The sample depends only on the merge, so anyone can check it later.
-        let draw = u64::from_str_radix(&sha256_hex(format!("{}:{commit}", record.id))[..12], 16)
-            .unwrap_or(0) as f64
-            / (1u64 << 48) as f64;
-        if draw >= f64::from(audit.sample_rate) {
-            return Ok(());
-        }
         let mut checked = 0usize;
         let mut failed: Vec<(CardRecord, String)> = Vec::new();
         for op in &record.ops {
@@ -139,7 +176,7 @@ impl Engine {
             let Some(card) = self.store.get_card(&pointer.id).await? else {
                 continue;
             };
-            if card.pointer.hash != pointer.hash {
+            if card.pointer.hash != pointer.hash || card.pointer.status == CardStatus::Quarantined {
                 continue;
             }
             let texts = self.source_texts(card.content.source_keys()).await?;
@@ -172,7 +209,19 @@ impl Engine {
             return Ok(());
         }
         let until = self.now() + ChronoDuration::days(i64::from(audit.penalty_days));
-        let mut prs = Vec::new();
+        let cards: Vec<&CardId> = failed.iter().map(|(c, _)| &c.content.id).collect();
+        self.notifier
+            .notify(Notice {
+                kind: "audit_failed".into(),
+                to: record.team.clone().unwrap_or_else(|| "admin".into()),
+                title: format!(
+                    "{} cards go into quarantine after a failed audit of pull request {}",
+                    failed.len(),
+                    record.id
+                ),
+                detail: json!({ "audited_pr": record.id, "cards": cards, "strict_until": until }),
+            })
+            .await;
         for (card, why) in &failed {
             if let Some(top) = l.tree.top_of(&card.node) {
                 self.store
@@ -186,20 +235,8 @@ impl Engine {
                 at: self.now(),
                 pr: None,
             };
-            prs.extend(self.start_quarantine(&card.content.id, new).await?);
+            self.start_quarantine(&card.content.id, new).await?;
         }
-        self.notifier
-            .notify(Notice {
-                kind: "audit_failed".into(),
-                to: record.team.clone().unwrap_or_else(|| "admin".into()),
-                title: format!(
-                    "{} cards are in quarantine after a failed audit of pull request {}",
-                    failed.len(),
-                    record.id
-                ),
-                detail: json!({ "audited_pr": record.id, "quarantine_prs": prs, "strict_until": until }),
-            })
-            .await;
         Ok(())
     }
 
@@ -211,10 +248,23 @@ impl Engine {
         if !self.loaded().has_policy {
             return Ok(report);
         }
-        let Some(lease) = Lease::take(self.store.clone(), "upkeep", &self.instance).await? else {
+        let lease = Lease::take(self.unchecked.clone(), "upkeep", &self.instance).await?;
+        let Some(lease) = lease else {
             return Ok(report);
         };
-        self.cleanup(&mut report).await?;
+        match lease
+            .run(Box::pin(self.upkeep_all(&lease, &mut report)))
+            .await
+        {
+            // Another process goes on with the rest.
+            Err(_) if lease.lost() => {}
+            done => done?,
+        }
+        Ok(report)
+    }
+
+    async fn upkeep_all(&self, lease: &Lease, report: &mut UpkeepReport) -> Result<()> {
+        self.cleanup(report).await?;
         // One structure change at a time: wait until the last one is merged.
         let busy = self
             .store
@@ -223,23 +273,23 @@ impl Engine {
             .iter()
             .any(|r| r.kind == PrKind::Upkeep && r.state == PrState::Open);
         // Each step can wait long for models. Look at the switches in between.
-        if self.may_go_on(&lease).await?
+        if self.may_go_on(lease).await?
             && !busy
-            && let Some(pr) = self.maintain_tree().await?
+            && let Some(pr) = Box::pin(self.maintain_tree()).await?
         {
             report.prs.push(pr);
         }
-        if self.may_go_on(&lease).await?
+        if self.may_go_on(lease).await?
             && let Some(pr) = self.sweep_proposed().await?
         {
             report.prs.push(pr);
         }
-        if self.may_go_on(&lease).await?
-            && let Some(pr) = self.sweep_duplicates().await?
+        if self.may_go_on(lease).await?
+            && let Some(pr) = Box::pin(self.sweep_duplicates()).await?
         {
             report.prs.push(pr);
         }
-        Ok(report)
+        Ok(())
     }
 
     async fn may_go_on(&self, lease: &Lease) -> Result<bool> {
@@ -270,7 +320,39 @@ impl Engine {
             }
         }
         self.forget_openings(before).await?;
+        self.forget_ended().await?;
         self.clean_holds(report).await
+    }
+
+    /// The notes about an event go when it is done, and the notes about a pull
+    /// request when it ends. A process can have stopped right before that, or
+    /// it wrote a note after another process had done the work.
+    async fn forget_ended(&self) -> Result<()> {
+        for ns in [ns::FAILURES, ns::WAITS] {
+            for (event, _) in self.store.kv_list(ns).await? {
+                if let Some((_, false)) = self.record_of(&event).await? {
+                    self.store.kv_delete(ns, &event).await?;
+                }
+            }
+        }
+        let mut notes = Vec::new();
+        for ns in [ns::ASKED, ns::VOTES] {
+            let keys = self.store.kv_list(ns).await?.into_iter();
+            notes.extend(keys.map(|(key, _)| (ns, key)));
+        }
+        if notes.is_empty() {
+            return Ok(());
+        }
+        // Read after the notes: a pull request is on record before its notes.
+        let pending = self.store.list_prs(true).await?;
+        let pending: BTreeSet<&str> = pending.iter().map(|r| r.id.as_str()).collect();
+        for (ns, key) in &notes {
+            let pr = key.split('\n').next().unwrap_or(key);
+            if !pending.contains(pr) {
+                self.store.kv_delete(ns, key).await?;
+            }
+        }
+        Ok(())
     }
 
     /// Remind the owners of held items, and delete the items that nobody
@@ -314,41 +396,41 @@ impl Engine {
 
     /// Nobody decided a held item in time. Delete it and tell its owner.
     async fn expire(&self, hold: &Hold, report: &mut UpkeepReport) -> Result<()> {
-        let mut dropped = true;
+        let doc = match &hold.event {
+            Some(event) => self.record_of(&event.key()).await?,
+            None => None,
+        };
+        if let Some((_, true)) = doc {
+            // Its owner released it. It is on the queue.
+            return Ok(());
+        }
+        let still = doc.is_none_or(|(d, _)| matches!(d.outcome, SourceOutcome::Held { .. }));
+        if still {
+            // First, so the owner also hears about it when this stops half way.
+            self.audit(
+                "upkeep",
+                "hold.expire",
+                &hold.id,
+                json!({ "reason": hold.reason, "owner": hold.owner }),
+            )
+            .await;
+            self.notifier
+                .notify(Notice {
+                    kind: "hold_expired".into(),
+                    to: hold.owner.clone(),
+                    title: "A held item is deleted, because nobody decided it in time".into(),
+                    detail: json!({ "hold": hold.id, "reason": hold.reason }),
+                })
+                .await;
+            report.holds_expired += 1;
+        }
         if let Some(event) = &hold.event {
-            let doc = self.store.get_source(&event.key()).await?;
-            if let Some(doc) = doc
-                && self.comes_again(&doc).await?
-            {
-                // Its owner released it. It is on the queue.
-                return Ok(());
-            }
             let why = "the hold ran out without a decision";
-            dropped = self.drop_held(event, why).await?;
+            self.drop_held(event, why).await?;
         }
         self.forget_unused(&hold.sources, &hold.id).await?;
         self.store.remove_hold(&hold.id).await?;
-        self.store.kv_delete(ns::REMINDED, &hold.id).await?;
-        if !dropped {
-            return Ok(());
-        }
-        self.audit(
-            "upkeep",
-            "hold.expire",
-            &hold.id,
-            json!({ "reason": hold.reason, "owner": hold.owner }),
-        )
-        .await;
-        self.notifier
-            .notify(Notice {
-                kind: "hold_expired".into(),
-                to: hold.owner.clone(),
-                title: "A held item was deleted, because nobody decided it in time".into(),
-                detail: json!({ "hold": hold.id, "reason": hold.reason }),
-            })
-            .await;
-        report.holds_expired += 1;
-        Ok(())
+        self.store.kv_delete(ns::REMINDED, &hold.id).await
     }
 
     /// Keep each node between the smallest and the largest size, and keep
@@ -701,15 +783,19 @@ impl Engine {
             l.head,
             sha256_hex(serde_json::to_vec(&ops)?)
         );
+        let change = Change {
+            ops,
+            tree: Some(l.clone()),
+            ..Change::default()
+        };
         let pr = self
-            .open_change(
+            .open_planned(
                 PrKind::Upkeep,
                 None,
                 None,
                 title,
                 body,
-                ops,
-                vec![],
+                change,
                 vec![],
                 &seed,
                 flags,
@@ -763,8 +849,8 @@ impl Engine {
         if self.sweep_waits("Expire ").await? {
             return Ok(None);
         }
+        let l = self.newest_main().await?;
         let today = self.now().date_naive();
-        let mut notices = Vec::new();
         let mut ops = Vec::new();
         let mut lines = Vec::new();
         for (key, value) in self.store.kv_list(ns::PROPOSED).await? {
@@ -802,13 +888,6 @@ impl Engine {
                 node: card.node,
                 pointer: p,
             });
-            notices.push(Notice {
-                kind: "proposal_expired".into(),
-                to: card.content.owner.clone(),
-                // No text: its event can be off the record since.
-                title: format!("Proposal {id} ran out without a decision"),
-                detail: json!({ "card": id, "review_by": due }),
-            });
         }
         if ops.is_empty() {
             return Ok(None);
@@ -824,6 +903,7 @@ impl Engine {
         );
         let pr = self
             .open_change(
+                &l,
                 PrKind::Sweep,
                 None,
                 None,
@@ -836,9 +916,6 @@ impl Engine {
                 BTreeSet::new(),
             )
             .await?;
-        for notice in notices {
-            self.notifier.notify(notice).await;
-        }
         Ok(Some(pr.id))
     }
 
@@ -938,17 +1015,16 @@ impl Engine {
             "These active cards record the same decision. The older card stays and gets the sources of the newer one.\n\n{}",
             lines.join("\n")
         );
-        let (ops, staged) = plan.into_change();
-        let seed = format!("dups:{}", sha256_hex(serde_json::to_vec(&ops)?));
+        let change = plan.into_change();
+        let seed = format!("dups:{}", sha256_hex(serde_json::to_vec(&change.ops)?));
         let pr = self
-            .open_change(
+            .open_planned(
                 PrKind::Sweep,
                 None,
                 None,
                 title,
                 body,
-                ops,
-                staged,
+                change,
                 vec![],
                 &seed,
                 BTreeSet::new(),

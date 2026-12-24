@@ -34,6 +34,10 @@ const TIME_PER_FILE: Duration = Duration::from_millis(100);
 
 /// What Git says when two pushes change one branch at the same time.
 const LOCKED: &str = "cannot lock ref";
+/// What Gitea and Forgejo say when Git refused a push and told the reason only
+/// to them. The other push can be done already, or a hook refuses without a
+/// word.
+const SILENT: [&str; 2] = ["\"message\":\"push is rejected\"", "\"message\":\"\""];
 
 /// Where the tree repository is, on a Gitea or Forgejo server.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -549,6 +553,15 @@ impl GiteaForge {
             Error::Denied(m) if m.contains(LOCKED) => Error::Conflict(m),
             e => e,
         });
+        let sent = match sent {
+            Err(Error::Denied(m))
+                if SILENT.iter().any(|s| m.contains(s))
+                    && (parent.is_none() || self.tip(branch).await?.as_deref() != parent) =>
+            {
+                Err(Error::Conflict(m))
+            }
+            sent => sent,
+        };
         match sent {
             Err(e) if e.is_retryable() => match self.landed(branch, parent, message).await {
                 Ok(Some(sha)) => Ok(sha),

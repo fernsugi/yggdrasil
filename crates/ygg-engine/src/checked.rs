@@ -9,8 +9,12 @@
 //!
 //! The pointer of such a card is still good. What needs only pointers reads
 //! `Engine::unchecked`, so the card can still be moved, hidden and deleted.
+//!
+//! What changes the store also goes through here: a pass does it only in its
+//! turn (see [`crate::turn`]).
 
 use crate::engine::{Engine, audit_entry, ns};
+use crate::turn::still_ours;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -86,11 +90,16 @@ impl Checked {
 macro_rules! store {
     (
         checked { $($checked:tt)* }
+        in_turn { $($change:ident($($what:ident: $kind:ty),*);)* }
         passed_on { $($name:ident($($arg:ident: $ty:ty),*) -> $out:ty;)* }
     ) => {
         #[async_trait]
         impl Store for Checked {
             $($checked)*
+            $(async fn $change(&self, $($what: $kind),*) -> Result<()> {
+                still_ours().await?;
+                self.inner.$change($($what),*).await
+            })*
             $(async fn $name(&self, $($arg: $ty),*) -> Result<$out> {
                 self.inner.$name($($arg),*).await
             })*
@@ -122,38 +131,49 @@ store! {
             let cards = self.inner.replaced_by(id).await?;
             Ok(self.only_fitting(cards).await)
         }
+
+        async fn apply_pointer(&self, node: &NodeId, pointer: &Pointer) -> Result<Applied> {
+            still_ours().await?;
+            self.inner.apply_pointer(node, pointer).await
+        }
+
+        async fn replace_source(&self, doc: SourceDoc, known: Option<&SourceDoc>) -> Result<bool> {
+            still_ours().await?;
+            self.inner.replace_source(doc, known).await
+        }
+    }
+    in_turn {
+        put_version(v: CardVersion);
+        set_version_pr(hash: &ContentHash, pr: Option<&str>);
+        discard_version(hash: &ContentHash);
+        drop_old_versions(id: &CardId);
+        remove_card(id: &CardId, at: DateTime<Utc>);
+        set_hidden(id: &CardId, hidden: bool);
+        put_source(doc: SourceDoc);
+        delete_source(key: &str);
+        put_node(node: &NodeMeta);
+        remove_node(id: &NodeId);
+        put_hold(hold: Hold);
+        remove_hold(id: &str);
+        put_pr(record: &PrRecord);
+        kv_put(ns: &str, key: &str, value: Value);
+        kv_delete(ns: &str, key: &str);
     }
     passed_on {
-        put_version(v: CardVersion) -> ();
-        set_version_pr(hash: &ContentHash, pr: Option<&str>) -> ();
-        discard_version(hash: &ContentHash) -> ();
-        drop_old_versions(id: &CardId) -> ();
         staged_before(before: DateTime<Utc>) -> Vec<(ContentHash, Option<String>)>;
-        apply_pointer(node: &NodeId, pointer: &Pointer) -> Applied;
-        remove_card(id: &CardId, at: DateTime<Utc>) -> ();
         card_count() -> u64;
-        set_hidden(id: &CardId, hidden: bool) -> ();
         search_vector(query: &[f32], k: usize, scope: SearchScope) -> Vec<Hit>;
         search_text(query: &str, k: usize, scope: SearchScope) -> Vec<Hit>;
-        put_source(doc: SourceDoc) -> ();
         get_source(key: &str) -> Option<SourceDoc>;
         find_source_by_hash(content_hash: &str) -> Option<SourceDoc>;
-        delete_source(key: &str) -> ();
-        put_node(node: &NodeMeta) -> ();
-        remove_node(id: &NodeId) -> ();
         nodes() -> Vec<NodeMeta>;
-        put_hold(hold: Hold) -> ();
         get_hold(id: &str) -> Option<Hold>;
         list_holds() -> Vec<Hold>;
-        remove_hold(id: &str) -> ();
-        put_pr(record: &PrRecord) -> ();
         get_pr(id: &str) -> Option<PrRecord>;
         list_prs(pending: bool) -> Vec<PrRecord>;
         audit(entry: AuditEntry) -> ();
         audit_query(query: &AuditQuery) -> Vec<AuditEntry>;
         kv_get(ns: &str, key: &str) -> Option<Value>;
-        kv_put(ns: &str, key: &str, value: Value) -> ();
-        kv_delete(ns: &str, key: &str) -> ();
         kv_list(ns: &str) -> Vec<(String, Value)>;
         incr(key: &str, by: u64, ttl: Duration) -> u64;
         try_lease(name: &str, holder: &str, ttl: Duration) -> bool;

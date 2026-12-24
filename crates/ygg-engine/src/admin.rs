@@ -201,6 +201,17 @@ impl Engine {
             .await?
             .ok_or_else(|| Error::not_found(format!("hold {id}")))?;
         Self::owner_or_admin(actor, &hold.owner)?;
+        if release && hold.event.is_none() {
+            // The description of a pull request tells it.
+            self.check_words("the reason", reason).await?;
+        }
+        self.audit(
+            &actor.id,
+            "admin.resolve_hold",
+            id,
+            json!({ "release": release, "reason": reason, "hold_reason": hold.reason }),
+        )
+        .await;
         let mut result = if release {
             "released".to_string()
         } else {
@@ -232,8 +243,7 @@ impl Engine {
                 // Cards that did not get through their review. The owner
                 // vouches for them, and the change is marked: people who said
                 // no decide again, or the rules pick a higher level.
-                self.check_words("the reason", reason).await?;
-                let l = self.loaded();
+                let l = self.newest_main().await?;
                 let mut ops = Vec::new();
                 let mut staged = Vec::new();
                 let mut sources = hold.sources.clone();
@@ -289,6 +299,7 @@ impl Engine {
                 } else {
                     let pr = self
                         .open_change(
+                            &l,
                             PrKind::Admin,
                             Some(&hold.team),
                             Some(&actor.id),
@@ -308,13 +319,6 @@ impl Engine {
             (None, false) => self.forget_unused(&hold.sources, id).await?,
         }
         self.store.remove_hold(id).await?;
-        self.audit(
-            &actor.id,
-            "admin.resolve_hold",
-            id,
-            json!({ "release": release, "reason": reason, "hold_reason": hold.reason }),
-        )
-        .await;
         Ok(result)
     }
 
@@ -386,6 +390,13 @@ impl Engine {
             level: Some(record.level.clone()),
         });
         let reviews: Vec<Review> = reviews.collect();
+        self.audit(
+            &actor.id,
+            "admin.approve",
+            pr,
+            json!({ "approve": approve, "reason": reason, "level": record.level }),
+        )
+        .await;
         for review in &reviews {
             self.put_vote(&record, review.clone()).await?;
         }
@@ -398,13 +409,6 @@ impl Engine {
             self.forget_votes(&now).await?;
             return Err(ended);
         }
-        self.audit(
-            &actor.id,
-            "admin.approve",
-            pr,
-            json!({ "approve": approve, "reason": reason, "level": record.level }),
-        )
-        .await;
         Ok(())
     }
 
@@ -418,7 +422,7 @@ impl Engine {
     ) -> Result<String> {
         actor.require(Scope::Admin)?;
         Policy::validate_file(name, yaml)?;
-        let l = self.loaded();
+        let l = self.newest_main().await?;
         let old = self
             .forge
             .read(&l.head, &config_file(name))
@@ -440,6 +444,13 @@ impl Engine {
             let new: Vec<&str> = diff.lines().filter_map(|l| l.strip_prefix("+ ")).collect();
             self.check_words("the text", &new.join("\n")).await?;
         }
+        self.audit(
+            &actor.id,
+            "admin.propose_config",
+            name,
+            json!({ "reason": reason }),
+        )
+        .await;
         let title = format!("Change the policy file `{name}`");
         let body = format!("Proposed by `{}`: {reason}\n\n```diff\n{diff}```", actor.id);
         let ops = vec![Op::PutConfig {
@@ -449,6 +460,7 @@ impl Engine {
         let seed = format!("config:{name}:{}", sha256_hex(yaml.as_bytes()));
         let pr = self
             .open_change(
+                &l,
                 PrKind::Admin,
                 None,
                 Some(&actor.id),
@@ -461,13 +473,6 @@ impl Engine {
                 BTreeSet::new(),
             )
             .await?;
-        self.audit(
-            &actor.id,
-            "admin.propose_config",
-            name,
-            json!({ "pr": pr.id, "reason": reason }),
-        )
-        .await;
         Ok(pr.id)
     }
 
@@ -484,8 +489,9 @@ impl Engine {
             return Err(Error::invalid("nothing to change"));
         }
         self.check_words("the reason", reason).await?;
-        let l = self.loaded();
+        let l = self.newest_main().await?;
         let mut ops = Vec::new();
+        let mut nodes = Vec::new();
         for node in put {
             let node = node.normalized(l.policy.settings.tree.summary_max_tokens)?;
             let old: Vec<&str> = l
@@ -497,14 +503,23 @@ impl Engine {
             let new: Vec<&str> = node.words().filter(|w| !old.contains(w)).collect();
             self.check_words(&format!("node {}", node.id), &new.join("\n"))
                 .await?;
+            nodes.push(node.id.clone());
             ops.push(Op::PutNode { node });
         }
+        self.audit(
+            &actor.id,
+            "admin.propose_nodes",
+            "",
+            json!({ "put": nodes, "remove": remove, "reason": reason }),
+        )
+        .await;
         ops.extend(remove.into_iter().map(|id| Op::RemoveNode { id }));
         let title = format!("Change {} tree nodes", ops.len());
         let body = format!("Proposed by `{}`: {reason}", actor.id);
         let seed = format!("nodes:{}", sha256_hex(serde_json::to_vec(&ops)?));
         let pr = self
             .open_change(
+                &l,
                 PrKind::Admin,
                 None,
                 Some(&actor.id),
@@ -517,13 +532,6 @@ impl Engine {
                 BTreeSet::new(),
             )
             .await?;
-        self.audit(
-            &actor.id,
-            "admin.propose_nodes",
-            &pr.id,
-            json!({ "reason": reason }),
-        )
-        .await;
         Ok(pr.id)
     }
 
@@ -537,6 +545,7 @@ impl Engine {
         reason: &str,
     ) -> Result<String> {
         actor.require(Scope::Write)?;
+        let l = self.newest_main().await?;
         // Who asks needs the right for the card that goes.
         let kept = self.kept_card(card).await?.map(|c| c.pointer.id);
         let card = kept.as_ref().unwrap_or(card);
@@ -556,6 +565,13 @@ impl Engine {
             None => return Err(self.no_card(card).await),
         }
         self.check_words("the reason", reason).await?;
+        self.audit(
+            &actor.id,
+            "admin.request_deletion",
+            card.as_str(),
+            json!({ "reason": reason }),
+        )
+        .await;
         let title = format!("Delete card `{card}`");
         let about = format!(
             "Deletion asked for by `{}`: {reason}\n\nWhen this merges, the content store deletes all text of the card. Git keeps only its id.",
@@ -564,6 +580,7 @@ impl Engine {
         let mark = format!("{DELETES}{card}");
         let pr = self
             .open_change(
+                &l,
                 PrKind::Admin,
                 None,
                 Some(&actor.id),
@@ -576,13 +593,6 @@ impl Engine {
                 BTreeSet::from([mark.clone()]),
             )
             .await?;
-        self.audit(
-            &actor.id,
-            "admin.request_deletion",
-            card.as_str(),
-            json!({ "pr": pr.id, "reason": reason }),
-        )
-        .await;
         Ok(pr.id)
     }
 
@@ -638,15 +648,7 @@ impl Engine {
         };
         Self::owner_or_admin(actor, &record.content.owner)?;
         self.check_words("the reason", reason).await?;
-        let pr = self.end_quarantine(record, &actor.id, reason).await?;
-        self.audit(
-            &actor.id,
-            "admin.release_quarantine",
-            card.as_str(),
-            json!({ "pr": pr, "reason": reason }),
-        )
-        .await;
-        Ok(pr)
+        self.end_quarantine(record, &actor.id, reason).await
     }
 
     /// The emergency stop. Acts at once. `scope` is `ingest`, `merge` or `all`.
@@ -668,9 +670,6 @@ impl Engine {
                 )));
             }
         };
-        for name in names {
-            self.store.kv_put(ns::FLAGS, name, json!(on)).await?;
-        }
         self.audit(
             &actor.id,
             "admin.emergency_stop",
@@ -678,6 +677,9 @@ impl Engine {
             json!({ "on": on, "reason": reason }),
         )
         .await;
+        for name in names {
+            self.store.kv_put(ns::FLAGS, name, json!(on)).await?;
+        }
         self.notifier
             .notify(Notice {
                 kind: "emergency_stop".into(),
@@ -698,13 +700,6 @@ impl Engine {
         let Some(record) = self.store.get_card(card).await? else {
             return Err(self.no_card(card).await);
         };
-        self.store
-            .kv_put(
-                ns::FLAGGED,
-                card.as_str(),
-                json!({ "by": actor.id, "reason": reason, "at": self.now() }),
-            )
-            .await?;
         self.audit(
             &actor.id,
             "write.flag",
@@ -712,6 +707,13 @@ impl Engine {
             json!({ "reason": reason }),
         )
         .await;
+        self.store
+            .kv_put(
+                ns::FLAGGED,
+                card.as_str(),
+                json!({ "by": actor.id, "reason": reason, "at": self.now() }),
+            )
+            .await?;
         self.notifier
             .notify(Notice {
                 kind: "flagged".into(),
@@ -726,10 +728,9 @@ impl Engine {
     /// Clear a flag after it was handled.
     pub async fn clear_flag(&self, actor: &Actor, card: &CardId) -> Result<()> {
         actor.require(Scope::Admin)?;
-        self.store.kv_delete(ns::FLAGGED, card.as_str()).await?;
         self.audit(&actor.id, "admin.clear_flag", card.as_str(), json!({}))
             .await;
-        Ok(())
+        self.store.kv_delete(ns::FLAGGED, card.as_str()).await
     }
 
     /// Everyone who can read the forge can read what a tool writes there. So

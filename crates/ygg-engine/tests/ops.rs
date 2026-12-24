@@ -3,6 +3,7 @@
 
 mod common;
 
+use common::state::assert_whole;
 use common::*;
 use serde_json::json;
 use std::sync::Arc;
@@ -887,8 +888,8 @@ async fn proposals_that_nobody_decides_expire() {
     w.clock.advance(chrono::Duration::days(3));
     let up = w.engine.run_upkeep().await.unwrap();
     assert_eq!(up.prs.len(), 1);
-    assert_eq!(w.notices.count("proposal_expired"), 1);
     w.settle().await;
+    assert_eq!(w.notices.count("proposal_expired"), 1);
     let after = w.engine.get_card(&reader(), &card.id).await.unwrap();
     assert_eq!(after.status, CardStatus::Superseded);
     assert!(
@@ -1019,6 +1020,39 @@ async fn cleanup_removes_text_without_a_pull_request() {
 }
 
 /// An event of the team `strategy` waits for a decision. Gives its hold.
+#[tokio::test]
+async fn cleanup_removes_the_notes_about_finished_work() {
+    let w = World::with(with_leads()).await;
+    w.say("slack", "t-1", "payments", TIMEOUT).await;
+    w.cycle().await;
+    vote(&w, "1").await;
+    w.settle().await;
+    w.say("slack", "t-2", "payments", CANARY).await;
+    w.cycle().await;
+    // A process stopped right before it removed these, or a vote came late.
+    for pr in ["1", "2"] {
+        let vote = format!("{pr}\nlate");
+        w.store.kv_put("votes", &vote, json!({})).await.unwrap();
+        w.store.kv_put("asked", pr, json!({})).await.unwrap();
+    }
+    // A slow process wrote these after another one had done the event.
+    for event in ["slack:t-1", "slack:t-3"] {
+        w.store.kv_put("waits", event, json!(["1"])).await.unwrap();
+        w.store.kv_put("failures", event, json!({})).await.unwrap();
+    }
+    w.engine.run_upkeep().await.unwrap();
+    for (ns, left) in [
+        ("votes", "2\nlate"),
+        ("asked", "2"),
+        ("waits", "slack:t-3"),
+        ("failures", "slack:t-3"),
+    ] {
+        let notes = w.store.kv_list(ns).await.unwrap();
+        let keys: Vec<&str> = notes.iter().map(|(key, _)| key.as_str()).collect();
+        assert_eq!(keys, [left]);
+    }
+}
+
 async fn hold_a_merger(w: &World) -> String {
     let text = "We agreed the merger closes in March.";
     w.say("slack", "t-1", "strategy", text).await;
@@ -1252,12 +1286,50 @@ async fn a_restart_and_a_merge_in_the_forge_are_both_picked_up() {
     );
     lost.start().await.unwrap();
     assert_eq!(w.notices.count("missing_content"), 1);
+    // The next one says so only when it looks at every file.
+    assert!(lost.sync().await.unwrap().missing.is_empty());
+    assert_eq!(lost.sync_all().await.unwrap().missing.len(), 1);
     assert_eq!(empty.card_count().await.unwrap(), 0);
     assert_eq!(
         lost.loaded().tree.len(),
         3,
         "the tree itself comes back from Git"
     );
+}
+
+#[tokio::test]
+async fn a_full_sync_repairs_a_store_that_does_not_say_the_same_as_git() {
+    let w = World::new().await;
+    w.say("slack", "t-1", "payments", TIMEOUT).await;
+    w.settle().await;
+    let right = card_of(&w, "slack:t-1").await;
+    for (node, _) in w.store.kv_list("dirty").await.unwrap() {
+        w.store.kv_delete("dirty", &node).await.unwrap();
+    }
+    let dirty = async || w.store.kv_list("dirty").await.unwrap().len();
+
+    // Nothing to repair: no node needs a new summary.
+    let report = w.engine.sync_all().await.unwrap();
+    assert_eq!((report.applied, report.removed.len()), (1, 0));
+    assert_eq!(dirty().await, 0);
+
+    // Somebody changes the state and the place of the card in the database.
+    let mut wrong = right.pointer.clone();
+    wrong.status = CardStatus::Superseded;
+    let nodes = w.store.nodes().await.unwrap();
+    let other = nodes.iter().find(|n| n.id != right.node).unwrap();
+    w.store.apply_pointer(&other.id, &wrong).await.unwrap();
+    let report = w.engine.sync().await.unwrap();
+    assert_eq!(report.applied, 0, "no file changed");
+    assert_eq!(card_of(&w, "slack:t-1").await.pointer, wrong);
+
+    let report = w.engine.sync_all().await.unwrap();
+    assert_eq!((report.applied, report.removed.len()), (1, 0));
+    assert_eq!(card_of(&w, "slack:t-1").await, right);
+    assert_eq!(dirty().await, 1);
+    assert_eq!(w.notices.count("cards_removed"), 0);
+    w.settle().await;
+    assert_whole(&w).await;
 }
 
 #[tokio::test]

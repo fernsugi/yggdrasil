@@ -1240,25 +1240,16 @@ async fn a_token_with_too_few_rights_is_found_at_the_start() {
     assert_eq!(status, 204, "the test user must be deleted");
 }
 
-/// A real server gets into this state when a request ends between its commit
-/// and its own notes about it (seen with Gitea 1.27 and `kill -9`).
-#[tokio::test]
-async fn a_first_commit_that_was_cut_off_is_explained() {
-    let app = axum::Router::new().fallback(|request: Request| async move {
-        let path = request
-            .uri()
-            .path()
-            .strip_prefix("/api/v1/repos/acme/memory");
-        let (status, body) = match (request.method().as_str(), path.unwrap()) {
-            ("GET", "") => (200, json!({ "empty": true })),
-            ("GET", "/git/refs/heads/main") => (200, json!([{ "ref": "refs/heads/main" }])),
-            ("POST", "/contents") => (422, json!({ "message": "repository file already exists" })),
-            _ => (404, json!({ "message": "not found" })),
-        };
-        Response::builder()
-            .status(status)
-            .body(Body::from(body.to_string()))
-            .unwrap()
+/// A made-up server. `answer` gets the method and the path in the repository.
+async fn made_up(
+    answer: impl Fn(&str, &str) -> (u16, Value) + Clone + Send + Sync + 'static,
+) -> GiteaForge {
+    let app = axum::Router::new().fallback(move |request: Request| {
+        let path = request.uri().path();
+        let path = path.strip_prefix("/api/v1/repos/acme/memory").unwrap();
+        let (status, body) = answer(request.method().as_str(), path);
+        let answer = Response::builder().status(status);
+        std::future::ready(answer.body(Body::from(body.to_string())).unwrap())
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let config = GiteaConfig {
@@ -1269,7 +1260,20 @@ async fn a_first_commit_that_was_cut_off_is_explained() {
         branch: "main".into(),
     };
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let f = GiteaForge::connect(config, |_| Some("x".into())).unwrap();
+    GiteaForge::connect(config, |_| Some("x".into())).unwrap()
+}
+
+/// A real server gets into this state when a request ends between its commit
+/// and its own notes about it (seen with Gitea 1.27 and `kill -9`).
+#[tokio::test]
+async fn a_first_commit_that_was_cut_off_is_explained() {
+    let f = made_up(|method, path| match (method, path) {
+        ("GET", "") => (200, json!({ "empty": true })),
+        ("GET", "/git/refs/heads/main") => (200, json!([{ "ref": "refs/heads/main" }])),
+        ("POST", "/contents") => (422, json!({ "message": "repository file already exists" })),
+        _ => (404, json!({ "message": "not found" })),
+    })
+    .await;
     let e = f.init(vec![put("a", "1")], "first").await.unwrap_err();
     assert!(matches!(e, Error::Conflict(_)), "{e}");
     let e = e.to_string();
@@ -1277,6 +1281,48 @@ async fn a_first_commit_that_was_cut_off_is_explained() {
         e.contains("acme/memory was cut off") && e.contains("Delete the repository"),
         "{e}"
     );
+}
+
+/// Under load Gitea 1.27 says only this when another push was faster.
+#[tokio::test]
+async fn a_push_that_is_refused_without_a_reason_was_too_late_or_is_forbidden() {
+    let (old, new) = ("a".repeat(40), "b".repeat(40));
+    let silent = "push is rejected";
+    // What the server says, what the branch has then, and what that means.
+    let table = [
+        (silent, &new, "conflict"),
+        ("", &new, "conflict"),
+        (silent, &old, "denied"),
+        ("", &old, "denied"),
+        ("no permission to write", &new, "denied"),
+    ];
+    for (why, tip, expected) in table {
+        let (head, now) = (old.clone(), tip.clone());
+        let f = made_up(move |method, path| match (method, path) {
+            ("GET", "/pulls/1") => {
+                let side =
+                    |name: &str| json!({ "label": name, "ref": name, "sha": head, "repo_id": 1 });
+                let pull = json!({ "number": 1, "title": "One", "state": "open", "merge_base": head, "base": side("main"), "head": side("ygg/one") });
+                (200, pull)
+            }
+            ("GET", "/pulls/1/commits") => (200, json!([])),
+            ("GET", "/branches/ygg/one") => (200, json!({ "commit": { "id": now } })),
+            ("GET", path) if path.starts_with("/git/commits/") => {
+                let text = json!({ "message": "theirs", "author": null });
+                (200, json!({ "sha": now, "commit": text, "parents": [] }))
+            }
+            ("POST", "/contents") => (403, json!({ "message": why })),
+            _ => (404, json!({ "message": "not found" })),
+        })
+        .await;
+        let sent = f.commit_to_pr("1", &old, vec![put("a", "1")], "ours").await;
+        let got = match sent {
+            Err(Error::Conflict(_)) => "conflict",
+            Err(Error::Denied(_)) => "denied",
+            other => panic!("{why:?}: {other:?}"),
+        };
+        assert_eq!(got, expected, "{why:?}, the branch has {tip}");
+    }
 }
 
 type Hook = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;

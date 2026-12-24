@@ -8,9 +8,10 @@
 use crate::actor::{Actor, Scope};
 use crate::ask;
 use crate::engine::{Engine, Loaded, ns};
+use crate::fit::Change;
 use crate::keep::InWork;
 use crate::off_record::MERGED_DUPLICATE;
-use crate::relate::{Related, Said};
+use crate::relate::{Related, Said, still_newest};
 use crate::walk::chunks;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use futures::{FutureExt as _, StreamExt as _};
@@ -68,7 +69,7 @@ fn retry_wait(failures: u64) -> Duration {
 async fn contained<T>(work: impl Future<Output = Result<T>>) -> Result<T> {
     // The text of a panic can hold a part of the event. It stays in the
     // error output of the process and does not go to the audit log.
-    AssertUnwindSafe(work)
+    AssertUnwindSafe(Box::pin(work))
         .catch_unwind()
         .await
         .unwrap_or_else(|_| Err(Error::internal("a bug: the work on this event panicked")))
@@ -106,12 +107,15 @@ pub(crate) struct Planned {
     pub content: CardContent,
     /// An emergency quarantine hides it.
     pub hidden: bool,
+    /// Its pointer as it was merged when the plan began. `None`: it is new.
+    pub merged: Option<Pointer>,
 }
 
 impl From<CardRecord> for Planned {
     fn from(card: CardRecord) -> Self {
         Self {
             node: card.node,
+            merged: Some(card.pointer.clone()),
             pointer: card.pointer,
             content: card.content,
             hidden: card.hidden,
@@ -150,14 +154,20 @@ impl Plan {
         self.planned.insert(card.content.id.clone(), card);
     }
 
-    /// The operations of a pull request, and the text that it stages.
-    pub(crate) fn into_change(self) -> (Vec<Op>, Vec<ContentHash>) {
-        let cards = self.planned.into_values();
-        let ops = cards.map(|c| Op::PutCard {
-            node: c.node,
-            pointer: c.pointer,
-        });
-        (ops.collect(), self.staged)
+    /// What the pull request of this plan changes.
+    pub(crate) fn into_change(self) -> Change {
+        let mut change = Change {
+            staged: self.staged,
+            ..Change::default()
+        };
+        for (id, card) in self.planned {
+            change.cards.insert(id, card.merged);
+            change.ops.push(Op::PutCard {
+                node: card.node,
+                pointer: card.pointer,
+            });
+        }
+        change
     }
 
     fn absorb(&mut self, other: Plan) {
@@ -229,6 +239,26 @@ fn same_words(a: &Event, b: &Event) -> bool {
     a.title == b.title && a.hints == b.hints && a.content_hash() == b.content_hash()
 }
 
+/// Two workers finished the same event. The first record stays, and it names
+/// the cards of both.
+fn both(mut first: SourceDoc, second: SourceDoc) -> SourceDoc {
+    if let SourceOutcome::Carded { cards, pr } = &mut first.outcome
+        && let SourceOutcome::Carded {
+            cards: more,
+            pr: its,
+        } = second.outcome
+    {
+        let known = cards.len();
+        cards.extend(more);
+        let mut seen = BTreeSet::new();
+        cards.retain(|c| seen.insert(c.clone()));
+        if cards.len() > known {
+            *pr = its;
+        }
+    }
+    first
+}
+
 /// The events of one team in one pass. They become one pull request.
 struct Batch {
     team: String,
@@ -246,6 +276,21 @@ impl Batch {
             plan: Plan::default(),
             waiting: Vec::new(),
             texts: BTreeMap::new(),
+        }
+    }
+
+    fn has(&self, event: &Event) -> bool {
+        let key = event.key();
+        self.waiting.iter().any(|(item, _)| item.event.key() == key)
+    }
+
+    /// Does the pull request of this batch bring one of these cards?
+    fn brings(&self, outcome: &Outcome) -> bool {
+        match outcome {
+            Outcome::Carded(cards) | Outcome::Same(cards) => {
+                cards.iter().any(|c| self.plan.planned.contains_key(c))
+            }
+            _ => false,
         }
     }
 }
@@ -393,7 +438,7 @@ impl Engine {
             while let Some((item, read)) = read_items.recv().await {
                 let team = item.event.team_or_default();
                 if let Some(done) = batch.take_if(|b| b.team != team) {
-                    self.close_batch(&pass, done, &work, &mut report).await;
+                    Box::pin(self.close_batch(&pass, done, &work, &mut report)).await;
                 }
                 if !stopped.load(Ordering::Relaxed)
                     && self.flag("stop.ingest").await.unwrap_or(true)
@@ -406,7 +451,7 @@ impl Engine {
                     continue;
                 }
                 let batch = batch.get_or_insert_with(|| Batch::new(team));
-                match self.plan_item(&pass, batch, &item, read).await {
+                match Box::pin(self.plan_item(&pass, batch, &item, read)).await {
                     Ok((outcome, plan)) => {
                         failures_in_a_row = 0;
                         self.last_event_ok
@@ -427,7 +472,7 @@ impl Engine {
                 }
             }
             if let Some(done) = batch {
-                self.close_batch(&pass, done, &work, &mut report).await;
+                Box::pin(self.close_batch(&pass, done, &work, &mut report)).await;
             }
         };
         tokio::join!(reader, planner);
@@ -467,9 +512,7 @@ impl Engine {
         }
 
         // Check 1: the same event again (a retry or a resent webhook).
-        if let Some(doc) = self.store.get_source(&key).await?
-            && !self.comes_again(&doc).await?
-        {
+        if self.is_done(event).await? {
             return Ok(Read::Seen);
         }
         if let Some(record) = pass.carried.get(&key) {
@@ -582,9 +625,11 @@ impl Engine {
         contained(async {
             let event = &item.event;
             let mut read = match read? {
+                read @ (Read::Seen | Read::OffRecord(_)) => read,
+                // Delivered twice, and the first one waits in this batch. Or
+                // another worker finished it while the models read.
+                _ if batch.has(event) || self.is_done(event).await? => Read::Seen,
                 Read::Later => match batch.texts.get(&event.content_hash()) {
-                    // Delivered twice. The first one is in this batch.
-                    Some((first, _)) if first.key() == event.key() => Read::Seen,
                     Some((first, cards))
                         if same_words(first, event) && !pass.carried.contains_key(&event.key()) =>
                     {
@@ -620,6 +665,16 @@ impl Engine {
         .await
     }
 
+    /// An event is on record, and nothing asks for it again. The queue gives an
+    /// event to another worker when one stands still for too long. So this can
+    /// also become true while this worker has it.
+    async fn is_done(&self, event: &Event) -> Result<bool> {
+        match self.store.get_source(&event.key()).await? {
+            Some(doc) => Ok(!self.comes_again(&doc).await?),
+            None => Ok(false),
+        }
+    }
+
     /// The open pull requests that an event waits for, as an earlier pass
     /// noted them. A rebuilt one goes on under another id.
     async fn still_waits(&self, key: &str) -> Result<BTreeSet<String>> {
@@ -641,8 +696,8 @@ impl Engine {
     }
 
     /// An event says the same words as an earlier one: it becomes a source of
-    /// the same cards. `None` when the words are news again, because something
-    /// said in between replaced a card, or because no card is left.
+    /// the same cards. `None` when the words are news again: something said in
+    /// between replaced a card, or a card is held or deleted.
     async fn plan_same(
         &self,
         batch: &Plan,
@@ -654,12 +709,11 @@ impl Engine {
         let mut plan = Plan::default();
         for id in &first.cards {
             let Some(card) = self.kept(batch, &plan, id).await? else {
-                // Linked now, the source would get lost.
-                if let Some(pr) = &first.pr
-                    && self.is_open(pr).await?
-                {
-                    waits.insert(pr.clone());
-                }
+                match &first.pr {
+                    // Linked now, the source would get lost.
+                    Some(pr) if self.is_open(pr).await? => waits.insert(pr.clone()),
+                    _ => return Ok(None),
+                };
                 continue;
             };
             if card.pointer.usual_status() == CardStatus::Superseded {
@@ -840,7 +894,7 @@ impl Engine {
             }
             _ => {}
         }
-        if plan.planned.is_empty() {
+        if plan.planned.is_empty() && !batch.brings(&outcome) {
             self.record(&item, outcome, None, work, report).await;
         } else {
             batch.plan.absorb(plan);
@@ -950,9 +1004,10 @@ impl Engine {
             return;
         }
         // The emergency stop can come while the models read. An event can also
-        // be taken off the record then: plan the others again without it.
+        // be taken off the record then, or another worker finished it: plan
+        // the others again without it.
         if self.flag("stop.ingest").await.unwrap_or(true)
-            || self.any_off_record(&waiting).await.unwrap_or(true)
+            || self.any_ended(&waiting).await.unwrap_or(true)
         {
             if let Err(e) = self.discard(&plan.staged, None).await {
                 self.note_error("pipeline.discard", &team, &e).await;
@@ -979,18 +1034,17 @@ impl Engine {
         );
         let about = format!("Batch of {} events for team `{team}`.", keys.len());
         let seed = format!("{team}\n{}", keys.join("\n"));
-        let (ops, staged) = plan.into_change();
-        let planned = staged.clone();
+        let change = plan.into_change();
+        let planned = change.staged.clone();
         let opened = async {
             let record = self
-                .open_change(
+                .open_planned(
                     PrKind::Ingest,
                     Some(&team),
                     author.as_deref(),
                     title,
                     about,
-                    ops,
-                    staged,
+                    change,
                     keys,
                     &seed,
                     BTreeSet::from([format!("{COMPARED_WITH}{}", pass.loaded.head)]),
@@ -1010,8 +1064,7 @@ impl Engine {
             }
             Ok::<_, Error>(record)
         };
-        let opened = opened.await;
-        match opened {
+        match opened.await {
             Ok(record) => {
                 report.prs.push(record.id.clone());
                 for (item, outcome) in waiting {
@@ -1030,9 +1083,10 @@ impl Engine {
         }
     }
 
-    async fn any_off_record(&self, waiting: &[(Item, Outcome)]) -> Result<bool> {
+    async fn any_ended(&self, waiting: &[(Item, Outcome)]) -> Result<bool> {
         for (item, _) in waiting {
-            if self.off_record(&item.event).await?.is_some() {
+            let event = &item.event;
+            if self.is_done(event).await? || self.off_record(event).await?.is_some() {
                 return Ok(true);
             }
         }
@@ -1119,8 +1173,13 @@ impl Engine {
             outcome,
             at: self.now(),
         };
+        if let Some(reason) = dropped {
+            let detail = json!({ "reason": reason });
+            self.audit("pipeline", "event.drop", &event.key(), detail)
+                .await;
+        }
         let recorded = async {
-            self.store.put_source(doc).await?;
+            self.put_on_record(doc).await?;
             // The request to take it off the record can have come just now.
             if let Some(by) = self.off_record(event).await? {
                 self.take_off_record(&event.key(), &by, Some(event)).await?;
@@ -1130,15 +1189,30 @@ impl Engine {
         match recorded.await {
             Ok(()) => {
                 *counter += 1;
-                if let Some(reason) = dropped {
-                    let detail = json!({ "reason": reason });
-                    self.audit("pipeline", "event.drop", &event.key(), detail)
-                        .await;
-                }
                 work.ack(&item.delivery).await;
             }
             Err(e) => self.not_recorded(item, &e, work, report).await,
         }
+    }
+
+    /// What another worker found meanwhile counts: people can have seen it. But
+    /// the record names each card that has the event.
+    async fn put_on_record(&self, doc: SourceDoc) -> Result<()> {
+        for _ in 0..10 {
+            let before = self.record_of(&doc.key).await?;
+            let new = match &before {
+                Some((before, false)) => both(before.clone(), doc.clone()),
+                _ => doc.clone(),
+            };
+            let known = before.as_ref().map(|(before, _)| before);
+            if self.store.replace_source(new, known).await? {
+                return Ok(());
+            }
+        }
+        let key = &doc.key;
+        Err(Error::Conflict(format!(
+            "others change the record of {key}"
+        )))
     }
 
     /// The store did not take the record of an event. It comes again soon.
@@ -1429,6 +1503,7 @@ impl Engine {
             pointer,
             content,
             hidden: false,
+            merged: None,
         };
         self.fit_in(batch, plan, card, &related).await?;
         Ok(BTreeSet::new())
@@ -1448,6 +1523,7 @@ impl Engine {
     ) -> Result<()> {
         let missing = || Error::Conflict(format!("card {same} vanished"));
         let card = self.current(batch, plan, same).await?.ok_or_else(missing)?;
+        still_newest(&card, same)?;
         self.plan_link(plan, &card, event).await?;
         self.set_idea(same, &event.key(), proposed).await?;
         let known = &card.pointer.conflicts_with;
@@ -1463,10 +1539,85 @@ impl Engine {
         Ok(())
     }
 
-    /// Open a pull request for a list of operations and record it. `about`
-    /// starts its description; the text of the changed cards follows.
+    /// Open a pull request for a list of operations and record it. `l` is the
+    /// main branch from before the operations were planned, see
+    /// [`Engine::newest_main`]. `about` starts the description; the text of the
+    /// changed cards follows.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn open_change(
         &self,
+        l: &Loaded,
+        kind: PrKind,
+        team: Option<&str>,
+        author: Option<&str>,
+        title: String,
+        about: String,
+        ops: Vec<Op>,
+        staged: Vec<ContentHash>,
+        sources: Vec<String>,
+        seed: &str,
+        flags: BTreeSet<String>,
+    ) -> Result<PrRecord> {
+        let name = branch_of(kind, seed);
+        if let Some(record) = self.opened_before(&name).await? {
+            return self.keep_opened(record, &staged).await;
+        }
+        Box::pin(self.open_on(
+            l, name, kind, team, author, title, about, ops, staged, sources, flags,
+        ))
+        .await
+    }
+
+    /// Like [`Engine::open_change`], for a change that took time to plan. It
+    /// starts at the newest commit, so it is fitted to that first.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn open_planned(
+        &self,
+        kind: PrKind,
+        team: Option<&str>,
+        author: Option<&str>,
+        title: String,
+        about: String,
+        change: Change,
+        sources: Vec<String>,
+        seed: &str,
+        flags: BTreeSet<String>,
+    ) -> Result<PrRecord> {
+        let name = branch_of(kind, seed);
+        if let Some(record) = self.opened_before(&name).await? {
+            return self.keep_opened(record, &change.staged).await;
+        }
+        let l = self.newest_main().await?;
+        let staged = change.staged.clone();
+        let ops = match self.fit_to_main(&l, kind, change).await {
+            Ok(ops) => ops,
+            Err(e) => {
+                // It is planned again, with texts of its own.
+                self.discard(&staged, None).await?;
+                return Err(e);
+            }
+        };
+        Box::pin(self.open_on(
+            &l, name, kind, team, author, title, about, ops, staged, sources, flags,
+        ))
+        .await
+    }
+
+    /// The change has its pull request already. Texts that only this try staged
+    /// go.
+    async fn keep_opened(&self, record: PrRecord, staged: &[ContentHash]) -> Result<PrRecord> {
+        let other = staged.iter().filter(|h| !record.staged.contains(h));
+        self.discard(&other.cloned().collect::<Vec<_>>(), None)
+            .await?;
+        Ok(record)
+    }
+
+    /// Open the pull request on a branch that starts at the commit of `l`.
+    #[allow(clippy::too_many_arguments)]
+    async fn open_on(
+        &self,
+        l: &Loaded,
+        name: String,
         kind: PrKind,
         team: Option<&str>,
         author: Option<&str>,
@@ -1475,19 +1626,8 @@ impl Engine {
         ops: Vec<Op>,
         staged: Vec<ContentHash>,
         mut sources: Vec<String>,
-        seed: &str,
         flags: BTreeSet<String>,
     ) -> Result<PrRecord> {
-        let name = branch_of(kind, seed);
-        if let Some(record) = self.opened_before(&name).await? {
-            let other = staged.into_iter().filter(|h| !record.staged.contains(h));
-            self.discard(&other.collect::<Vec<_>>(), None).await?;
-            return Ok(record);
-        }
-        // Another process can have merged. The cards in the store are from the
-        // newest commit then, so the change has to start there too.
-        self.refresh().await?;
-        let l = self.loaded();
         let mut ws = Workspace::new(l.tree.clone());
         let mut before = BTreeMap::new();
         let needed = Workspace::needed_paths(&l.tree, &ops);
@@ -1496,7 +1636,13 @@ impl Engine {
             before.extend(content.clone().map(|c| (path.clone(), c)));
             ws.load(path.clone(), content);
         }
-        ws.apply_all(&ops)?;
+        if let Err(e) = ws.apply_all(&ops) {
+            // The cards of a newer commit do not have to fit to this one.
+            return Err(match self.loaded().head == l.head {
+                true => e,
+                false => Error::Conflict(format!("the main branch moved: {e}")),
+            });
+        }
         let changes = ws.changes();
         if changes.is_empty() {
             return Err(Error::invalid("the change has no effect"));
@@ -1565,6 +1711,10 @@ impl Engine {
         self.note_opening(&name, &record, &changes).await?;
         let info = match self.forge.open_pr(new(&record)).await {
             Err(Error::Conflict(_)) => {
+                // Another worker had the same change and was faster.
+                if let Some(known) = self.opened_before(&name).await? {
+                    return self.keep_opened(known, &record.staged).await;
+                }
                 // Somebody has a branch with this name. It is not ours.
                 let other = uuid::Uuid::new_v4().simple().to_string();
                 record.branch = format!("{name}-{}", &other[..6]);

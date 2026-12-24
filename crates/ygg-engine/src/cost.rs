@@ -277,13 +277,19 @@ impl Engine {
 
     /// Make one row of each day that is over, and delete very old days.
     async fn join_days(&self, today: NaiveDate) -> Result<()> {
-        let Some(lease) = Lease::take(self.store.clone(), NS, &self.instance).await? else {
+        let lease = Lease::take(self.unchecked.clone(), NS, &self.instance).await?;
+        let Some(lease) = lease else {
             return Ok(());
         };
+        match lease.run(self.join_rows(today)).await {
+            // Another process goes on with the rest.
+            Err(_) if lease.lost() => Ok(()),
+            done => done,
+        }
+    }
+
+    async fn join_rows(&self, today: NaiveDate) -> Result<()> {
         for (day, rows) in self.rows().await? {
-            if lease.lost() {
-                return Ok(());
-            }
             let age = (today - day).num_days();
             let key = |process: &str| format!("{day}/{process}");
             if age > i64::from(KEEP_DAYS) {

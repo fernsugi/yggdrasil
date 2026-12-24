@@ -631,6 +631,10 @@ pub trait Store: Send + Sync {
     // -- source documents
     /// Save or replace a source document.
     async fn put_source(&self, doc: SourceDoc) -> Result<()>;
+    /// Save a source document when the store still has `known` for its key, or
+    /// nothing when that is `None`. False when another process was faster: then
+    /// nothing changes.
+    async fn replace_source(&self, doc: SourceDoc, known: Option<&SourceDoc>) -> Result<bool>;
     /// Read a source document by event key.
     async fn get_source(&self, key: &str) -> Result<Option<SourceDoc>>;
     /// Find a source document with text by the hash of its text.

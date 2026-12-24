@@ -15,7 +15,7 @@ use std::time::Duration;
 use tokio::sync::Semaphore;
 use ygg_core::card::{CardContent, CardRecord, Draft};
 use ygg_core::event::{Event, EventKind, Hints};
-use ygg_core::ids::{CardId, NodeId};
+use ygg_core::ids::{CardId, ContentHash, NodeId};
 use ygg_core::policy;
 use ygg_core::ports::{
     Answer, Brief, Comparison, Decider, Delivery, Embedder, Forge, ManualClock, Merged, NewPr,
@@ -795,6 +795,12 @@ impl World {
         out
     }
 
+    /// The staged texts, each with its pull request.
+    pub async fn staged(&self) -> Vec<(ContentHash, Option<String>)> {
+        let all = self.engine.now() + chrono::Duration::days(1);
+        self.store.staged_before(all).await.unwrap()
+    }
+
     /// Let delayed queue messages become visible again.
     pub async fn redeliver(&self) {
         tokio::time::pause();
@@ -821,6 +827,7 @@ pub struct SlowWriter {
     wait: Duration,
     /// When set, each call waits for a permit.
     pub gate: Option<Semaphore>,
+    only: Option<&'static str>,
     /// Texts with this word give trouble.
     pub trouble: Mutex<BTreeMap<&'static str, Trouble>>,
     /// Calls in work, and the most at one time.
@@ -841,10 +848,18 @@ impl SlowWriter {
         Arc::new(Self::build(0, Some(Semaphore::new(0))))
     }
 
+    /// Only the calls about texts with this word wait for the gate.
+    pub fn gated_for(word: &'static str) -> Arc<Self> {
+        let mut writer = Self::build(0, Some(Semaphore::new(0)));
+        writer.only = Some(word);
+        Arc::new(writer)
+    }
+
     fn build(wait_ms: u64, gate: Option<Semaphore>) -> Self {
         Self {
             wait: Duration::from_millis(wait_ms),
             gate,
+            only: None,
             trouble: Mutex::default(),
             now: AtomicUsize::new(0),
             most: AtomicUsize::new(0),
@@ -872,7 +887,9 @@ impl SlowWriter {
         let now = self.now.fetch_add(1, Ordering::SeqCst) + 1;
         self.most.fetch_max(now, Ordering::SeqCst);
         tokio::time::sleep(self.wait).await;
-        if let Some(gate) = &self.gate {
+        if let Some(gate) = &self.gate
+            && self.only.is_none_or(|word| text.contains(word))
+        {
             gate.acquire().await.unwrap().forget();
         }
         self.now.fetch_sub(1, Ordering::SeqCst);

@@ -29,6 +29,19 @@ cargo test --workspace
 scripts/test-servers.sh stop
 ```
 
+Two tests of the engine can look for trouble much longer than in a normal run.
+Use them after a change of the pipeline, the merge bot or the upkeep:
+
+```bash
+# Random histories: people, votes, deletions and servers that fail.
+YGG_TEST_EXPLORE=500 cargo test -p ygg-engine --test histories
+# Short stories. Each call to the store, the queue and the forge goes wrong once.
+YGG_TEST_EXPLORE=100000 cargo test -p ygg-engine --test crash
+```
+
+A failure names the seed or the call. `YGG_TEST_SEED=17` and `YGG_TEST_CALL=17`
+repeat only this one.
+
 The machine-learning tools have their own tests: `python -m pytest ml/tests`.
 
 ## Rules for code
