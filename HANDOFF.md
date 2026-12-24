@@ -4,10 +4,10 @@ A working file for the AI or person that continues the implementation.
 Keep it current: update it each time you stop. Remove it (or move what is
 still useful into `docs/`) before the implementation pull request is merged.
 
-- Last update: 2026-12-24 (seventh session)
+- Last update: 2026-12-24 (eighth session)
 - Branch: `feat/implementation`, made from `main` at `a52ad0e`
 - State of the branch: all eight CI jobs are green. One of them starts the whole
-  compose stack and sends a decision through it. About 1,000 Rust tests and
+  compose stack and sends a decision through it. About 1,100 Rust tests and
   111 Python tests pass, and the adapter tests pass against real servers.
 
 ## 1. The job
@@ -53,7 +53,7 @@ How this is read (the owner agreed):
 | Memory store, PostgreSQL store, conformance suite | `crates/ygg-store` | done |
 | Embedded queue, NATS queue, conformance suite | `crates/ygg-queue` | done |
 | Local, Gitea/Forgejo and GitHub forges, conformance suite | `crates/ygg-forge` | done |
-| Engine | `crates/ygg-engine` | done; the second review found about 80 gaps, and all are closed. The crash tests stop, break or delay every single step. A third review with fresh eyes comes next |
+| Engine | `crates/ygg-engine` | done; three reviews found about 110 gaps, and all are closed, each with a test that fails on the code before. The crash tests stop, break or delay every single step |
 | MCP gateway | `crates/ygg-mcp` | done |
 | Connectors: WASM sandbox, packages, webhooks, drop folders, recordings, MCP servers as sources | `crates/ygg-connect`, `connectors/` | done |
 | Server binary | `crates/yggd` | done |
@@ -62,19 +62,12 @@ How this is read (the owner agreed):
 
 ### Work in progress
 
-Built by agents in local git worktrees. Only `feat/implementation` is pushed.
-What is not on that branch on GitHub does not exist: when a row below is
-still here and the worktree is gone, build that part again.
-
-| Part | Worktree and branch |
-|---|---|
-| The last cases of text that goes off the record, found by random histories | `.claude/worktrees/privacy`, `wip/privacy` |
-| Word search in PostgreSQL that stays near 200 ms with 300,000 texts | `.claude/worktrees/words`, `wip/words` |
-| The last features: people read a draft that names them and can stop it (`review_queue`, `get_change`, `flag`), `get_policy`, long source texts in parts, owners see their flagged cards, links to related cards of other branches, an end for the log of reads (`retention.read_log_days`), fewer store calls in `find`. Tests: `tests/drafts.rs`, `ygg-mcp/tests/tools.rs` | `.claude/worktrees/last`, `wip/last` |
+Nothing. All parts are on `feat/implementation`.
 
 How a part is landed: a second agent reviews it as an attacker and fixes what
 it can prove. Then the lead brings the diff to `feat/implementation` as one
-commit, runs all checks, audits and pushes.
+commit, runs all checks, audits and pushes. Work that is only in a local git
+worktree does not exist for the next session: land early.
 
 The account has a usage limit that can stop all agents at once. Keep each
 step small, commit often, push after each finished part.
@@ -98,8 +91,10 @@ step small, commit often, push after each finished part.
   `fit.rs` (fit a plan to the newest main branch), `relate.rs` (duplicates,
   updates, conflicts), `again.rs` (events that come a second time),
   `off_record.rs`, `describe.rs` (one renderer for all pull request texts),
-  `walk.rs`, `find.rs`, `upkeep.rs`, `admin.rs`, `turn.rs` (only the newest pass
-  writes), `keep.rs` (leases), `checked.rs` (the store that the engine uses).
+  `walk.rs`, `find.rs`, `upkeep.rs`, `left.rs` (what upkeep does not propose
+  again), `drafts.rs` (who reads a card before its merge), `admin.rs`, `turn.rs`
+  (only the newest pass writes), `keep.rs` (leases), `astray.rs` (files in a wrong
+  folder), `checked.rs` (the store that the engine uses).
 - `<slot crate>/src/testkit.rs`: the conformance suite of that slot. Every new
   adapter must pass it (`testkit::run_all`).
 - `ygg-mcp/src/server.rs`: the tool table and dispatch. `auth.rs`: sign-in.
@@ -111,18 +106,19 @@ step small, commit often, push after each finished part.
 
 ## 5. Next steps, in order
 
-1. Land the rows of "Work in progress": the text off the record, the word search,
-   then the last features.
-2. Run the long tests on the result (see `CONTRIBUTING.md`) and close what they
+1. Measure the word search on a calm machine, and write the numbers into
+   `docs/operations.md` ("How big, how fast") and `docs/status.md` ("Size").
+2. A review with fresh eyes of what the third one did not read: the adapters
+   (`ygg-store`, `ygg-queue`, `ygg-forge`, `ygg-models`), the connectors
+   (`ygg-connect`, `connectors/`), `yggd`. And of the last repairs of the engine.
+3. Run the long tests on the result (see `CONTRIBUTING.md`) and close what they
    find.
-3. A third review of the whole engine with fresh eyes: look for ways around the
-   rules, text that stays after a deletion, and work that gets lost.
-4. Write what is not built into `docs/status.md`, all of it.
-5. Check the docs against the final code.
-6. Verify everything once more: all tests with real servers, clippy, fmt,
+4. Check the docs against the final code. Write what is not built into
+   `docs/status.md`, all of it.
+5. Verify everything once more: all tests with real servers, clippy, fmt,
    `cargo deny check`, the official Python MCP client, answer time and size
    (target: less than 1 s, less than 2,000 tokens), the audit of section 9.
-7. ONE pull request from `feat/implementation` to `main` with an honest summary:
+6. ONE pull request from `feat/implementation` to `main` with an honest summary:
    built, verified, not verified, different from the design. **Do not merge.**
 
 ## 6. To state in the pull request

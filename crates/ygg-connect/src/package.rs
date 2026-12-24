@@ -9,7 +9,7 @@
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-use ygg_core::event::EventKind;
+use ygg_core::event::{EventKind, is_slug};
 use ygg_core::policy::ConnectorEntry;
 use ygg_core::{Error, Result};
 
@@ -62,14 +62,6 @@ pub struct Manifest {
 
 fn any_language() -> Vec<String> {
     vec!["*".into()]
-}
-
-fn is_slug(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 64
-        && s.bytes().all(|b| {
-            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.')
-        })
 }
 
 impl Manifest {

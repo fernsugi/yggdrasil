@@ -5,8 +5,9 @@
 use crate::ask;
 use crate::describe::node_name;
 use crate::engine::{Engine, MUST_RENEW, ns};
-use crate::fit::Change;
+use crate::fit::{Change, is_told};
 use crate::keep::Lease;
+use crate::left::RENEWS;
 use crate::off_record::MERGED_DUPLICATE;
 use crate::pipeline::{Plan, Planned};
 use crate::quarantine::Quarantine;
@@ -24,12 +25,9 @@ use ygg_core::ports::{
     Brief, Hold, Notice, PrKind, PrRecord, PrState, Relation, SearchScope, SourceOutcome,
 };
 use ygg_core::repo::{CardsFile, Op};
-use ygg_core::text::truncate_chars;
+use ygg_core::text::{contains_phrase, has_address, sentences, truncate_chars};
 use ygg_core::tree::{NodeMeta, cards_file};
 
-/// The mark of an upkeep pull request that writes the summary of a node again
-/// because a card is deleted. The id of the node follows.
-const RENEWS: &str = "renews:";
 /// Most structure changes in one upkeep pull request.
 const MAX_STRUCTURE_STEPS: usize = 6;
 /// Most summary refreshes in one upkeep pull request.
@@ -101,6 +99,46 @@ const CONTROLS: &[&str] = &[
 /// language, and it tells nothing about these cards.
 fn unnamed(node: &NodeMeta) -> bool {
     node.title == node.id.as_str()
+}
+
+/// Take what names a person out of the text of a node: it stays in Git for
+/// good. A title that names somebody becomes the id of the node.
+fn without_people(text: Brief, id: &NodeId, people: &BTreeSet<String>) -> Brief {
+    let named = |text: &str| {
+        let text = text.to_lowercase();
+        has_address(&text) || people.iter().any(|p| contains_phrase(&text, p))
+    };
+    let summary = sentences(&text.summary);
+    let summary: Vec<&str> = summary.into_iter().filter(|s| !named(s)).collect();
+    Brief {
+        summary: summary.join(" "),
+        title: match named(&text.title) {
+            true => id.to_string(),
+            false => text.title,
+        },
+    }
+}
+
+/// The people of these cards, in lower case.
+fn people_of<'a>(cards: impl IntoIterator<Item = &'a CardRecord>) -> BTreeSet<String> {
+    let people = cards.into_iter().flat_map(|c| &c.content.people);
+    people.map(|p| p.to_lowercase()).collect()
+}
+
+/// What the text of a node tells about its cards. A hidden card is not in
+/// there, and neither is one that something newer replaced.
+fn briefs_of<'a>(cards: impl IntoIterator<Item = &'a CardRecord>) -> Vec<Brief> {
+    let cards = cards.into_iter();
+    let cards = cards.filter(|c| is_told(c) && c.pointer.counts());
+    let brief = |c: &CardRecord| Brief {
+        title: c.content.title.clone(),
+        summary: truncate_chars(&c.content.what, 200),
+    };
+    cards.map(brief).collect()
+}
+
+fn card_id(card: &CardRecord) -> CardId {
+    card.pointer.id.clone()
 }
 
 /// The card texts that a pull request needs.
@@ -264,32 +302,26 @@ impl Engine {
     }
 
     async fn upkeep_all(&self, lease: &Lease, report: &mut UpkeepReport) -> Result<()> {
-        self.cleanup(report).await?;
-        // One structure change at a time: wait until the last one is merged.
-        let busy = self
-            .store
-            .list_prs(true)
-            .await?
-            .iter()
-            .any(|r| r.kind == PrKind::Upkeep && r.state == PrState::Open);
-        // Each step can wait long for models. Look at the switches in between.
-        if self.may_go_on(lease).await?
-            && !busy
-            && let Some(pr) = Box::pin(self.maintain_tree()).await?
-        {
-            report.prs.push(pr);
+        // A job that fails does not stop the others. The caller hears of the
+        // first error.
+        let mut done = self.cleanup(report).await;
+        // Each job can wait long for models. Look at the switches in between.
+        for job in 0..3 {
+            if !self.may_go_on(lease).await? {
+                break;
+            }
+            let opened = match job {
+                0 => Box::pin(self.maintain_tree()).await,
+                1 => Box::pin(self.sweep_proposed()).await,
+                _ => Box::pin(self.sweep_duplicates()).await,
+            };
+            match opened {
+                Ok(pr) => report.prs.extend(pr),
+                Err(e) if done.is_ok() => done = Err(e),
+                Err(e) => self.note_error("upkeep", "", &e).await,
+            }
         }
-        if self.may_go_on(lease).await?
-            && let Some(pr) = self.sweep_proposed().await?
-        {
-            report.prs.push(pr);
-        }
-        if self.may_go_on(lease).await?
-            && let Some(pr) = Box::pin(self.sweep_duplicates()).await?
-        {
-            report.prs.push(pr);
-        }
-        Ok(())
+        done
     }
 
     async fn may_go_on(&self, lease: &Lease) -> Result<bool> {
@@ -320,7 +352,13 @@ impl Engine {
             }
         }
         self.forget_openings(before).await?;
+        if retention.read_log_days > 0 {
+            let before = self.now() - ChronoDuration::days(i64::from(retention.read_log_days));
+            self.store.drop_reads_before(before).await?;
+        }
         self.forget_ended().await?;
+        self.forget_left().await?;
+        self.forget_flags(before).await?;
         self.clean_holds(report).await
     }
 
@@ -360,6 +398,36 @@ impl Engine {
             }
         }
         Ok(())
+    }
+
+    /// What a person reported about a card goes when the card is not there: it
+    /// never merged, and its pull request ended before the merge bot saw the
+    /// report. An event that comes again can bring the card back, so an old
+    /// report waits for that until `before`.
+    async fn forget_flags(&self, before: DateTime<Utc>) -> Result<()> {
+        for (key, note) in self.store.kv_list(ns::FLAGGED).await? {
+            let at = serde_json::from_value::<DateTime<Utc>>(note["at"].clone());
+            if at.is_ok_and(|at| at >= before) {
+                continue;
+            }
+            let gone = match CardId::parse(&key) {
+                Ok(id) => self.unchecked.get_card(&id).await?.is_none() && !self.waits(&id).await?,
+                Err(_) => true,
+            };
+            if gone {
+                self.store.kv_delete(ns::FLAGGED, &key).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Is this new card in an open pull request, or held?
+    async fn waits(&self, card: &CardId) -> Result<bool> {
+        let open = self.store.list_prs(true).await?;
+        let mut ops = open.iter().flat_map(|r| &r.ops);
+        let brings = ops.any(|op| matches!(op, Op::PutCard { pointer, .. } if pointer.id == *card));
+        let holds = self.store.list_holds().await?;
+        Ok(brings || holds.iter().any(|h| h.cards.iter().any(|c| c.id == *card)))
     }
 
     /// Remind the owners of held items, and delete the items that nobody
@@ -443,21 +511,35 @@ impl Engine {
     /// Keep each node between the smallest and the largest size, and keep
     /// summaries fresh. Gives the id of the pull request, if one was needed.
     pub async fn maintain_tree(&self) -> Result<Option<String>> {
+        // One structure change at a time: wait until the last one is merged.
+        let open = self.store.list_prs(true).await?;
+        let waits = |r: &PrRecord| r.kind == PrKind::Upkeep && r.state == PrState::Open;
+        if open.iter().any(waits) {
+            return Ok(None);
+        }
         let l = self.loaded();
+        let left = self.left().await?;
+        // People chose the top level of the tree, also when nobody marked it.
+        let fixed = |n: &NodeMeta| n.fixed || n.parent.is_none();
         let t = &l.policy.settings.tree;
         let mut ops: Vec<Op> = Vec::new();
         let mut notes: Vec<String> = Vec::new();
         let mut steps = 0usize;
         let mut touched: BTreeSet<NodeId> = BTreeSet::new();
+        // The cards that the new texts tell about.
+        let mut told: BTreeSet<CardId> = BTreeSet::new();
         let nodes: Vec<NodeMeta> = l.tree.iter().cloned().collect();
 
         // Leaves with too many cards: split by meaning.
-        for node in nodes.iter().filter(|n| l.tree.is_leaf(&n.id)) {
+        'leaves: for node in nodes.iter().filter(|n| l.tree.is_leaf(&n.id)) {
             if steps >= MAX_STRUCTURE_STEPS {
                 break;
             }
             let cards = self.store.cards_in_node(&node.id).await?;
-            if cards.len() <= t.max_children {
+            if cards.len() <= t.max_children
+                || left.node(&node.id, cards.len())
+                || left.failed(node.id.as_str(), self.now())
+            {
                 continue;
             }
             let mut vectors = Vec::with_capacity(cards.len());
@@ -476,26 +558,26 @@ impl Engine {
                 continue;
             }
             let mut first_child: Option<NodeId> = None;
+            let mut split: Vec<Op> = Vec::new();
             for (gi, group) in groups.iter().enumerate() {
-                let briefs: Vec<Brief> = group
-                    .iter()
-                    .map(|&i| Brief {
-                        title: cards[i].content.title.clone(),
-                        summary: truncate_chars(&cards[i].content.what, 200),
-                    })
-                    .collect();
-                let brief = self
-                    .models
-                    .writer
-                    .summarize(None, &briefs, t.summary_max_tokens)
-                    .await?;
                 let mut ids: Vec<&str> = group
                     .iter()
                     .map(|&i| cards[i].content.id.as_str())
                     .collect();
                 ids.sort_unstable();
+                let id = NodeId::derive(&format!("{}:{gi}:{}", node.id, ids.join(",")));
+                let briefs = briefs_of(group.iter().map(|&i| &cards[i]));
+                let brief = match self.summary(&id, None, &briefs, t.summary_max_tokens).await {
+                    Ok(brief) => brief,
+                    Err(e) => {
+                        self.models_failed(node.id.as_str(), e).await?;
+                        continue 'leaves;
+                    }
+                };
+                let people = people_of(group.iter().map(|&i| &cards[i]));
+                let brief = without_people(brief, &id, &people);
                 let child = NodeMeta {
-                    id: NodeId::derive(&format!("{}:{gi}:{}", node.id, ids.join(","))),
+                    id,
                     parent: Some(node.id.clone()),
                     title: brief.title,
                     summary: brief.summary,
@@ -503,11 +585,11 @@ impl Engine {
                     fixed: false,
                 }
                 .normalized(t.summary_max_tokens)?;
-                ops.push(Op::PutNode {
+                split.push(Op::PutNode {
                     node: child.clone(),
                 });
                 for &i in group {
-                    ops.push(Op::MoveCard {
+                    split.push(Op::MoveCard {
                         card: cards[i].content.id.clone(),
                         from: node.id.clone(),
                         to: child.id.clone(),
@@ -526,13 +608,16 @@ impl Engine {
                     .iter()
                     .filter(|p| !live.contains(&p.id))
                 {
-                    ops.push(Op::MoveCard {
+                    split.push(Op::MoveCard {
                         card: p.id.clone(),
                         from: node.id.clone(),
                         to: first.clone(),
                     });
                 }
             }
+            self.models_answered(&left, node.id.as_str()).await?;
+            told.extend(cards.iter().filter(|c| is_told(c)).map(card_id));
+            ops.extend(split);
             notes.push(format!(
                 "Split {}: {} cards into {} groups by meaning.",
                 node_name(node),
@@ -544,19 +629,35 @@ impl Engine {
         }
 
         // Inner nodes with too many child nodes: add a level of groups.
-        for node in nodes.iter().filter(|n| !l.tree.is_leaf(&n.id)) {
+        'inner: for node in nodes.iter().filter(|n| !l.tree.is_leaf(&n.id)) {
             if steps >= MAX_STRUCTURE_STEPS {
                 break;
             }
-            let children = l.tree.child_nodes(Some(&node.id));
-            if children.len() <= t.max_children {
+            let mut children = l.tree.child_nodes(Some(&node.id));
+            if children.len() <= t.max_children
+                || left.node(&node.id, children.len())
+                || left.failed(node.id.as_str(), self.now())
+            {
+                continue;
+            }
+            // A fixed node stays where it is. The others must be enough for two
+            // groups. A tree with more fixed nodes than that stays as wide as
+            // people made it.
+            children.retain(|c| !c.fixed);
+            if children.len() < 2 * t.min_children.max(2) {
                 continue;
             }
             let texts: Vec<String> = children
                 .iter()
                 .map(|c| format!("{}\n{}", c.title, c.summary))
                 .collect();
-            let vectors = self.models.embedder.embed(&texts).await?;
+            let vectors = match self.models.embedder.embed(&texts).await {
+                Ok(vectors) => vectors,
+                Err(e) => {
+                    self.models_failed(node.id.as_str(), e).await?;
+                    continue;
+                }
+            };
             let want = children
                 .len()
                 .div_ceil((t.max_children * 3 / 4).max(2))
@@ -565,23 +666,28 @@ impl Engine {
             if groups.len() < 2 {
                 continue;
             }
+            let mut grouped: Vec<Op> = Vec::new();
             for (gi, group) in groups.iter().enumerate() {
-                let briefs: Vec<Brief> = group
-                    .iter()
-                    .map(|&i| Brief {
-                        title: children[i].title.clone(),
-                        summary: children[i].summary.clone(),
+                let named = group.iter().map(|&i| children[i]).filter(|c| !unnamed(c));
+                let briefs: Vec<Brief> = named
+                    .map(|c| Brief {
+                        title: c.title.clone(),
+                        summary: c.summary.clone(),
                     })
                     .collect();
-                let brief = self
-                    .models
-                    .writer
-                    .summarize(None, &briefs, t.summary_max_tokens)
-                    .await?;
                 let mut ids: Vec<&str> = group.iter().map(|&i| children[i].id.as_str()).collect();
                 ids.sort_unstable();
+                let id = NodeId::derive(&format!("{}:{gi}:{}", node.id, ids.join(",")));
+                let brief = match self.summary(&id, None, &briefs, t.summary_max_tokens).await {
+                    Ok(brief) => brief,
+                    Err(e) => {
+                        self.models_failed(node.id.as_str(), e).await?;
+                        continue 'inner;
+                    }
+                };
+                let brief = without_people(brief, &id, &BTreeSet::new());
                 let mid = NodeMeta {
-                    id: NodeId::derive(&format!("{}:{gi}:{}", node.id, ids.join(","))),
+                    id,
                     parent: Some(node.id.clone()),
                     title: brief.title,
                     summary: brief.summary,
@@ -589,14 +695,16 @@ impl Engine {
                     fixed: false,
                 }
                 .normalized(t.summary_max_tokens)?;
-                ops.push(Op::PutNode { node: mid.clone() });
+                grouped.push(Op::PutNode { node: mid.clone() });
                 for &i in group {
                     let mut moved = children[i].clone();
                     moved.parent = Some(mid.id.clone());
-                    touched.insert(moved.id.clone());
-                    ops.push(Op::PutNode { node: moved });
+                    grouped.push(Op::PutNode { node: moved });
                 }
             }
+            self.models_answered(&left, node.id.as_str()).await?;
+            touched.extend(children.iter().map(|c| c.id.clone()));
+            ops.extend(grouped);
             notes.push(format!(
                 "Grouped the {} child nodes of {} into {} groups.",
                 children.len(),
@@ -609,16 +717,20 @@ impl Engine {
 
         // Small leaves that are not fixed: move their cards to the most
         // similar sibling leaf and remove them.
-        for node in nodes.iter().filter(|n| !n.fixed && l.tree.is_leaf(&n.id)) {
+        for node in nodes.iter().filter(|n| !fixed(n) && l.tree.is_leaf(&n.id)) {
             if steps >= MAX_STRUCTURE_STEPS {
                 break;
             }
-            if touched.contains(&node.id) {
+            if touched.contains(&node.id) || left.failed(node.id.as_str(), self.now()) {
                 continue;
             }
             // Count every pointer in Git, also those of deleted cards.
             let cards = self.pointers_of(&l, &node.id).await?;
             if cards.len() >= t.min_children {
+                continue;
+            }
+            let live = cards.iter().filter(|p| !p.deleted).count();
+            if left.node(&node.id, live) {
                 continue;
             }
             let siblings: Vec<&NodeMeta> = l
@@ -636,26 +748,27 @@ impl Engine {
                 steps += 1;
                 continue;
             }
-            let own = self
-                .models
-                .embedder
-                .embed(&[format!("{}\n{}", node.title, node.summary)])
-                .await?
-                .pop()
-                .unwrap_or_default();
-            let mut best: Option<(&NodeMeta, f32)> = None;
+            let mut fits = vec![node];
             for s in siblings {
-                if self.pointers_of(&l, &s.id).await?.len() + cards.len() > t.max_children {
+                if self.pointers_of(&l, &s.id).await?.len() + cards.len() <= t.max_children {
+                    fits.push(s);
+                }
+            }
+            if fits.len() == 1 {
+                continue;
+            }
+            let texts = fits.iter().map(|n| format!("{}\n{}", n.title, n.summary));
+            let vectors = match self.models.embedder.embed(&texts.collect::<Vec<_>>()).await {
+                Ok(vectors) => vectors,
+                Err(e) => {
+                    self.models_failed(node.id.as_str(), e).await?;
                     continue;
                 }
-                let v = self
-                    .models
-                    .embedder
-                    .embed(&[format!("{}\n{}", s.title, s.summary)])
-                    .await?
-                    .pop()
-                    .unwrap_or_default();
-                let score = cosine(&own, &v);
+            };
+            self.models_answered(&left, node.id.as_str()).await?;
+            let mut best: Option<(&NodeMeta, f32)> = None;
+            for (s, v) in fits.into_iter().zip(&vectors).skip(1) {
+                let score = cosine(&vectors[0], v);
                 if best.is_none_or(|(_, b)| score > b) {
                     best = Some((s, score));
                 }
@@ -702,29 +815,23 @@ impl Engine {
                 self.store.kv_delete(ns::DIRTY, &key).await?;
                 continue;
             };
-            if node.fixed || touched.contains(&id) {
+            if fixed(node) || touched.contains(&id) {
                 // Fixed nodes keep the text that the organization gave them.
-                if node.fixed {
+                if fixed(node) {
                     self.store.kv_delete(ns::DIRTY, &key).await?;
                 }
                 continue;
             }
+            let what = format!("text of {id}");
+            if left.text(&id, self.now()) || left.failed(&what, self.now()) {
+                continue;
+            }
+            let mut people = BTreeSet::new();
+            let mut cards = Vec::new();
             let briefs: Vec<Brief> = if l.tree.is_leaf(&id) {
-                self.store
-                    .cards_in_node(&id)
-                    .await?
-                    .into_iter()
-                    .filter(|c| {
-                        matches!(
-                            c.pointer.status,
-                            CardStatus::Active | CardStatus::Proposed | CardStatus::Conflict
-                        )
-                    })
-                    .map(|c| Brief {
-                        title: c.content.title,
-                        summary: truncate_chars(&c.content.what, 200),
-                    })
-                    .collect()
+                cards = self.store.cards_in_node(&id).await?;
+                people = people_of(&cards);
+                briefs_of(&cards)
             } else {
                 l.tree
                     .child_nodes(Some(&id))
@@ -747,19 +854,20 @@ impl Engine {
             if !must && (briefs.is_empty() || !enough) {
                 continue;
             }
-            let brief = if briefs.is_empty() {
-                Brief {
-                    title: id.to_string(),
-                    summary: String::new(),
+            // A deleted card can be in the old title too.
+            let title = (!must && !unnamed(node)).then_some(node.title.as_str());
+            let brief = match self
+                .summary(&id, title, &briefs, t.summary_max_tokens)
+                .await
+            {
+                Ok(brief) => without_people(brief, &id, &people),
+                Err(e) => {
+                    self.models_failed(&what, e).await?;
+                    continue;
                 }
-            } else {
-                // A deleted card can be in the old title too.
-                let title = (!must && !unnamed(node)).then_some(node.title.as_str());
-                self.models
-                    .writer
-                    .summarize(title, &briefs, t.summary_max_tokens)
-                    .await?
             };
+            self.models_answered(&left, &what).await?;
+            told.extend(cards.iter().filter(|c| is_told(c)).map(card_id));
             done.push((key, count));
             if brief.summary != node.summary || brief.title != node.title {
                 let mut next = node.clone();
@@ -793,6 +901,7 @@ impl Engine {
         let change = Change {
             ops,
             tree: Some(l.clone()),
+            told,
             ..Change::default()
         };
         let pr = self
@@ -810,6 +919,24 @@ impl Engine {
             .await?;
         self.forget_changes(&done).await?;
         Ok(Some(pr.id))
+    }
+
+    /// The writer model gives a node its text. A node with nothing to tell gets
+    /// its id as title.
+    async fn summary(
+        &self,
+        id: &NodeId,
+        title: Option<&str>,
+        briefs: &[Brief],
+        max: usize,
+    ) -> Result<Brief> {
+        if briefs.is_empty() {
+            return Ok(Brief {
+                title: id.to_string(),
+                summary: String::new(),
+            });
+        }
+        self.models.writer.summarize(title, briefs, max).await
     }
 
     /// These changes are in the summaries now. Something can have come since:
@@ -857,6 +984,7 @@ impl Engine {
             return Ok(None);
         }
         let l = self.newest_main().await?;
+        let left = self.left().await?;
         let today = self.now().date_naive();
         let mut ops = Vec::new();
         let mut lines = Vec::new();
@@ -873,6 +1001,9 @@ impl Engine {
             let Ok(id) = CardId::parse(&key) else {
                 continue;
             };
+            if left.proposal(&id, due) {
+                continue;
+            }
             let Some(card) = self.store.get_card(&id).await? else {
                 if self.unchecked.get_card(&id).await?.is_none() {
                     self.store.kv_delete(ns::PROPOSED, &key).await?;
@@ -954,10 +1085,12 @@ impl Engine {
             .and_then(|v| v.as_u64())
             .unwrap_or(0) as usize;
         let nothing = Plan::default();
+        let left = self.left().await?;
         let mut plan = Plan::default();
         let mut lines = Vec::new();
         let mut visited = 0usize;
-        for step in 0..leaves.len().min(64) {
+        let mut failed = None;
+        'leaves: for step in 0..leaves.len().min(64) {
             let leaf = &leaves[(cursor + step) % leaves.len()];
             visited = step + 1;
             for card in self.store.cards_in_node(leaf).await? {
@@ -993,7 +1126,24 @@ impl Engine {
                     } else {
                         (other, one)
                     };
-                    if self.compare(&keep.content, &dup.content).await? != Relation::Same {
+                    let what = format!("{} and {}", id, hit.id);
+                    if left.pair(&keep.content, &dup.content) || left.failed(&what, self.now()) {
+                        continue;
+                    }
+                    let relation = match self.compare(&keep.content, &dup.content).await {
+                        Ok(relation) => relation,
+                        Err(e) => {
+                            if let Err(e) = self.models_failed(&what, e).await {
+                                // The next pass goes on at this leaf.
+                                failed = Some(e);
+                                visited = step;
+                                break 'leaves;
+                            }
+                            continue;
+                        }
+                    };
+                    self.models_answered(&left, &what).await?;
+                    if relation != Relation::Same {
                         continue;
                     }
                     lines.push(format!(
@@ -1015,7 +1165,7 @@ impl Engine {
             )
             .await?;
         if lines.is_empty() {
-            return Ok(None);
+            return failed.map_or(Ok(None), Err);
         }
         let title = format!("Merge {} duplicate cards", lines.len());
         let body = format!(
@@ -1163,5 +1313,37 @@ impl Engine {
                 .await;
         }
         Ok(report)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_text_of_a_node_names_nobody() {
+        let id = NodeId::parse("n-1").unwrap();
+        let people: BTreeSet<String> = ["emp-7", "sam lee", "田中"].map(String::from).into();
+        let clean = |title: &str, summary: &str| {
+            let text = Brief {
+                title: title.into(),
+                summary: summary.into(),
+            };
+            let text = without_people(text, &id, &people);
+            (text.title, text.summary)
+        };
+        let good = ("Refunds".into(), "Limits of refunds. See emp-70.".into());
+        assert_eq!(clean("Refunds", "Limits of refunds. See emp-70."), good);
+        assert_eq!(
+            clean(
+                "Refunds",
+                "Limits of refunds. Sam Lee owns them. Ask pay@example.com."
+            ),
+            ("Refunds".into(), "Limits of refunds.".into())
+        );
+        assert_eq!(
+            clean("Decisions of EMP-7", "返金の上限。田中が決めた。"),
+            ("n-1".into(), "返金の上限。".into())
+        );
     }
 }

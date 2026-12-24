@@ -7,6 +7,7 @@ use ygg_core::Result;
 use ygg_core::card::{CardContent, CardStatus, Pointer};
 use ygg_core::ids::{CardId, NodeId};
 use ygg_core::math::line_diff;
+use ygg_core::policy::Connectors;
 use ygg_core::ports::PrKind;
 use ygg_core::repo::{PrDiff, node_bytes};
 use ygg_core::text::{normalize_ws, sentences};
@@ -98,8 +99,9 @@ pub(crate) fn parts(sections: &[Section], max: usize) -> Vec<String> {
     parts
 }
 
-/// Free text for a heading. As code it cannot be a link or call somebody.
-fn code(text: &str) -> String {
+/// Free text of a person or a model, for one line in the forge. As code it
+/// cannot be a link, call somebody, or hide what comes after it.
+pub(crate) fn code(text: &str) -> String {
     format!("`{}`", normalize_ws(text).replace('`', "'"))
 }
 
@@ -258,6 +260,19 @@ fn state_lines(p: &Pointer) -> String {
     out
 }
 
+/// What a new allowlist lets connectors do, in plain words. The code says it,
+/// so it is true whatever the text of the change says.
+fn connector_changes(old: Option<&str>, new: Option<&str>) -> Option<Section> {
+    let parse = |yaml: Option<&str>| yaml.map_or(Ok(Connectors::default()), Connectors::parse);
+    // The review refuses a file that nobody can read.
+    let new = parse(new).ok()?;
+    let changes = new.changes_from(&parse(old).unwrap_or_default());
+    (!changes.is_empty()).then(|| Section {
+        head: "What this changes for the connectors".into(),
+        lines: changes.iter().map(|c| format!("  {c}\n")).collect(),
+    })
+}
+
 fn card_lines(p: &Pointer, c: Option<&CardContent>) -> String {
     c.map(text_lines).unwrap_or_default() + &state_lines(p)
 }
@@ -365,10 +380,13 @@ impl Engine {
             out.push(Section::new(head, &file(n), ""));
         }
         for (name, new) in &diff.config_changed {
-            let old = diff.config_before.get(name);
+            let old = diff.config_before.get(name).map(String::as_str);
+            if name == "connectors" {
+                out.extend(connector_changes(old, new.as_deref()));
+            }
             out.push(Section::new(
                 format!("Policy file: {}", code(name)),
-                old.map_or("", String::as_str),
+                old.unwrap_or_default(),
                 new.as_deref().unwrap_or_default(),
             ));
         }

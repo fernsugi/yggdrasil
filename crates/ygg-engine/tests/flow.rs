@@ -262,10 +262,10 @@ async fn the_same_text_from_two_tools_is_one_card_with_two_sources() {
     ));
     let text = w
         .engine
-        .get_source(&Actor::member("emp-9"), "zoom:z-9")
+        .get_source(&Actor::member("emp-9"), "zoom:z-9", 0, None)
         .await
         .unwrap();
-    assert_eq!(text.source, "zoom");
+    assert_eq!((&*text.item.source, text.next_offset), ("zoom", None));
 }
 
 #[tokio::test]

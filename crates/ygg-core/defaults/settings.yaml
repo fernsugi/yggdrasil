@@ -18,6 +18,10 @@ batch:
 proposed:
   # A proposed card must be decided within this many days.
   review_days: 30
+drafts:
+  # New cards wait this many hours before the merge, so that the people in them
+  # can read them first. Each of them gets a message. 0 = no wait.
+  wait_hours: 0
 audit:
   # Share of AI-only merges that an independent model checks again.
   sample_rate: 0.01
@@ -30,10 +34,13 @@ limits:
 retention:
   staged_gc_hours: 72
   hold_hours: 168
+  # The audit log keeps who read and asked what for this many days. 0 = always.
+  # All other entries stay.
+  read_log_days: 180
 find:
   search_k: 24
   beam: 2
   results: 5
   # How long a search waits for a model, in milliseconds. After that it
   # answers without the part that needs the model.
-  model_timeout_ms: 3000
+  model_timeout_ms: 800

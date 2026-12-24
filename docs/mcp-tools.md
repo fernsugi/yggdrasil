@@ -46,7 +46,7 @@ Read one card by its id: the full decision with its reason, people, links and st
 
 ### `browse`
 
-List what is right below a tree node: child nodes, or cards. No node gives the top level.
+List what is right below a tree node: child nodes, or cards. No node gives the top level. `node` in the answer is the node itself, as `propose_nodes` takes it.
 
 | Argument | Type | Meaning |
 |---|---|---|
@@ -54,15 +54,17 @@ List what is right below a tree node: child nodes, or cards. No node gives the t
 
 ### `get_source`
 
-Read the stored source text of a card (a transcript, a thread). Use the `source` link of the card. Counts as ten cards against your daily limit.
+Read the stored source text of a card (a transcript, a thread). Use the `source` link of the card. Before the card is merged, only people who can read its draft get the text. A long text comes in parts: go on with `next_offset` when you need more. Each part counts as ten cards against your daily limit.
 
 | Argument | Type | Meaning |
 |---|---|---|
 | `key` (required) | string | Source key from a card link, for example slack:t-77 |
+| `limit` | integer, 1 to 100000 | Characters in this part (default 20000) |
+| `offset` | integer, at least 0 | Start of a long text at this character (default 0) |
 
 ### `get_change`
 
-Read the record of a pull request: level, reasons, reviews, state.
+Read the record of a pull request: level, reasons, reviews, state. While it is open, `cards` has the new texts of the cards that name you or belong to your team, and all of them when you decide about it.
 
 | Argument | Type | Meaning |
 |---|---|---|
@@ -70,9 +72,12 @@ Read the record of a pull request: level, reasons, reviews, state.
 
 ### `review_queue`
 
-List what waits for a decision that you can make: held items of your teams and pull requests that wait for a group you are in. Admins see everything.
+List what waits for a decision that you can make: held items, pull requests that wait for a group you are in, and cards of your teams that are in conflict, in quarantine or reported. `drafts` are new cards that name you and are not merged yet: read them with `get_change`. Admins see everything. A long held text is cut: read all of it with `hold`.
 
-No arguments.
+| Argument | Type | Meaning |
+|---|---|---|
+| `hold` | string | Give only this held item, with its text |
+| `offset` | integer, at least 0 | Start of a long text at this character (default 0) |
 
 ### `whoami`
 
@@ -92,7 +97,7 @@ Record a decision, a change or work information. It goes through the filters and
 |---|---|---|
 | `what` (required) | string | What was decided, what changed, or the information. One decision. |
 | `decided` | date | Day of the decision (YYYY-MM-DD). Default: today. |
-| `id` | string | Your own id for this entry. The same id is stored only once. |
+| `id` | string | Your own id for this entry. The same id from you is stored only once. For `off_the_record`, use the id from the key in the answer. |
 | `kind` | one of `decision`, `change`, `info` | Default: decision. |
 | `lang` | string | Language code of the text, if you know it. |
 | `links` | list of objects | Links as one-entry objects, for example {"github": "payments/pull/4821"}. The kinds `source` and `confirmed-by` belong to Yggdrasil. |
@@ -123,7 +128,7 @@ Confirm a card as someone who was part of the decision. Adds you as a person on 
 
 ### `flag`
 
-Report a problem with a card (wrong, outdated, should not be here). The owner sees it in the review queue.
+Report a problem with a card (wrong, outdated, should not be here). The owner sees it in the review queue. A new card that names you and is not merged yet leaves its pull request then, and waits for its owner.
 
 | Argument | Type | Meaning |
 |---|---|---|
@@ -132,7 +137,7 @@ Report a problem with a card (wrong, outdated, should not be here). The owner se
 
 ### `comment`
 
-Add a comment to a pull request.
+Add a comment to a pull request. It appears as a quote, with your person id.
 
 | Argument | Type | Meaning |
 |---|---|---|
@@ -186,6 +191,14 @@ As the owner: release a quarantined card after you checked it.
 | `card` (required) | string | Card id, for example dc-2026-12-03-7f3a9c21ab |
 | `reason` (required) | string | Why. Goes into the audit log and the pull request, so no credentials and nothing confidential. |
 
+### `clear_flag`
+
+As the owner: clear a problem report on a card after you handled it.
+
+| Argument | Type | Meaning |
+|---|---|---|
+| `card` (required) | string | Card id, for example dc-2026-12-03-7f3a9c21ab |
+
 ## Permission `ingest`
 
 For connectors and other services.
@@ -202,9 +215,17 @@ For connectors: submit one event in the standard event format.
 
 Run the system. Policy changes are pull requests too.
 
+### `get_policy`
+
+Read the complete text of a policy file on the main branch. Start from it when you write a new text for `propose_policy`.
+
+| Argument | Type | Meaning |
+|---|---|---|
+| `name` (required) | one of `levels`, `filters`, `settings`, `connectors` |  |
+
 ### `propose_policy`
 
-Propose new text for a policy file (levels, filters, settings, connectors). Becomes a pull request at the guard level.
+Propose new text for a policy file. It replaces the whole file: a list that you leave out is empty then. Becomes a pull request at the guard level.
 
 | Argument | Type | Meaning |
 |---|---|---|
@@ -268,14 +289,6 @@ Record that an account in a source system belongs to a person id.
 | `source` (required) | string | Source system, for example slack |
 | `external` (required) | string | Account id in that system |
 | `person` (required) | string | Person id in the organization |
-
-### `clear_flag`
-
-Clear a problem report on a card after it was handled.
-
-| Argument | Type | Meaning |
-|---|---|---|
-| `card` (required) | string | Card id, for example dc-2026-12-03-7f3a9c21ab |
 
 ### `run_job`
 

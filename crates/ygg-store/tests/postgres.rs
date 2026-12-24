@@ -155,6 +155,15 @@ async fn has_extension(db: &Db, name: &str) -> bool {
         .unwrap()
 }
 
+/// The word searches of this server with the names of their indexes.
+async fn word_searches(db: &Db) -> Vec<(WordSearch, &'static str)> {
+    let mut out = vec![(WordSearch::Trgm, "ygg_card_versions_trgm")];
+    if has_extension(db, "pgroonga").await {
+        out.push((WordSearch::Pgroonga, "ygg_card_versions_pgroonga"));
+    }
+    out
+}
+
 #[tokio::test]
 async fn passes_the_store_suite() {
     with_db(|db| async move {
@@ -512,7 +521,7 @@ async fn the_audit_log_is_append_only() {
             id: "1".into(),
             at: start(),
             actor: "emp-1".into(),
-            action: "read.find".into(),
+            action: "merge".into(),
             // Long text and a NUL character must not lose the entry.
             target: format!("a\0b{}", "long ".repeat(5000)),
             detail: json!({"q": "\0"}),
@@ -539,6 +548,14 @@ async fn the_audit_log_is_append_only() {
             let err = run(&mut c, sql).await.unwrap_err();
             assert!(err.to_string().contains("append-only"), "{sql}: {err}");
         }
+        // Only what says who read what can go. One call takes all of it, also
+        // when it is more than one step deletes.
+        let reads = "insert into ygg_audit (id, at, actor, action, target, detail) \
+             select 'r' || n, '2026-01-01', 'emp-1', 'read.find', '', '{}' \
+             from generate_series(1, 20001) n";
+        run(&mut c, reads).await.unwrap();
+        assert_eq!(s.drop_reads_before(start()).await.unwrap(), 20001);
+        assert_eq!(s.audit_query(&AuditQuery::default()).await.unwrap(), all);
     })
     .await;
 }
@@ -673,6 +690,255 @@ async fn word_search_ranks_and_does_not_read_wildcards() {
         assert!(hits.len() == 1 && hits[0].staged && hits[0].status.is_none());
         s.set_hidden(&ids[2], true).await.unwrap();
         assert!(search("logistics").await.is_empty());
+    })
+    .await;
+}
+
+/// The texts of a large store that have "zeppelin".
+const ZEPPELINS: [usize; 7] = [3, 2000, 3997, 5994, 7991, 9988, 11985];
+
+/// A store that is too large for a search to look at each text. Every text has
+/// "the team of the shop has", two of 5 have "mango" and one of 3 "papaya". The
+/// arguments are SQL for the text with the number `i`.
+async fn large_store(db: &Db, state: &str, hidden: &str, deleted: &str) -> PgStore {
+    let s = db.open().await;
+    let mut c = db.sql().await;
+    let (index, definition): (String, String) = sqlx::query_as(
+        "select indexname::text, indexdef from pg_indexes where schemaname = $1 \
+         and indexname in ('ygg_card_versions_trgm', 'ygg_card_versions_pgroonga')",
+    )
+    .bind(db.schema())
+    .fetch_one(&mut c)
+    .await
+    .unwrap();
+    let texts = format!(
+        "create temp table texts as \
+           select 'dc-' || lpad(i::text, 6, '0') as id, {state} as state, {hidden} as hidden, \
+             {deleted} as deleted, 'sha256:' || encode(sha256(i::text::bytea), 'hex') as hash, \
+             ' the team of the shop has' || case when i % 5 < 2 then ' mango' else '' end \
+               || case when i % 3 = 0 then ' papaya' else '' end \
+               || case when i % 1997 = 3 then ' zeppelin' else '' end \
+               || case when i = 5000 then ' 決済の障害' else '' end \
+               || repeat(' filler', 180 + i % 40) || ' ' as text \
+           from generate_series(0, 11999) i; \
+         insert into ygg_card_versions \
+             (hash, card_id, content, search_text, embedding, state, staged_at) \
+           select hash, id, '{{}}', text, array_fill(0, array[{DIM}])::vector, state, now() from texts; \
+         insert into ygg_cards (id, hash, node, status, pointer, deleted, hidden) \
+           select id, hash, 'eng', 'active', '{{}}', deleted, hidden from texts \
+           where state <> 'staged'"
+    );
+    // To make the index after the texts is much faster. PGroonga locks the
+    // indexes of other tests for that, so each step is a transaction of its own.
+    for sql in [&format!("drop index {index}"), &texts, &definition] {
+        run(&mut c, sql).await.unwrap();
+    }
+    s
+}
+
+/// The numbers of the texts that a search finds, best first. The same question
+/// must give the same answer again.
+async fn found(s: &PgStore, question: &str, scope: SearchScope) -> Vec<usize> {
+    let hits = s.search_text(question, 30, scope).await.unwrap();
+    assert_eq!(s.search_text(question, 30, scope).await.unwrap(), hits);
+    assert!(hits.windows(2).all(|w| w[0].score >= w[1].score));
+    hits.iter()
+        .map(|h| h.id.as_str()[3..].parse().unwrap())
+        .collect()
+}
+
+fn sorted(mut numbers: Vec<usize>) -> Vec<usize> {
+    numbers.sort_unstable();
+    numbers
+}
+
+#[tokio::test]
+async fn a_large_store_finds_rare_words_and_words_together() {
+    with_db(|db| async move {
+        let s = large_store(&db, "'active'", "false", "false").await;
+        let scope = SearchScope::default();
+        let both = |i: &usize| i % 5 < 2 && i.is_multiple_of(3);
+
+        // Common words choose nothing next to a rare one.
+        let hits = found(&s, "has the team of the shop a zeppelin", scope).await;
+        assert_eq!(sorted(hits), ZEPPELINS);
+        let hits = found(&s, "has the team of the shop a mango or a papaya", scope).await;
+        assert!(hits.len() == 30 && hits.iter().all(both), "{hits:?}");
+        let hits = found(&s, "has the team of the shop", scope).await;
+        assert_eq!(hits.len(), 30, "there is no other word");
+        assert_eq!(found(&s, "決済の障害", scope).await, [5000]);
+
+        // The last of 64 words is as good as the first.
+        let long: String = (0..61).map(|i| format!("unknown{i} ")).collect();
+        let hits = found(&s, &format!("{long} mango papaya zeppelin"), scope).await;
+        assert_eq!(sorted(hits[..7].to_vec()), ZEPPELINS);
+        assert!(hits.len() == 30 && hits[7..].iter().all(both), "{hits:?}");
+    })
+    .await;
+}
+
+/// One text of ten is visible: those with a 1 at the end.
+#[tokio::test]
+async fn hidden_deleted_and_retired_texts_take_no_places_in_a_large_store() {
+    with_db(|db| async move {
+        let s = large_store(
+            &db,
+            "case when i % 10 > 6 then 'retired' else 'active' end",
+            "i % 10 in (0, 2, 3)",
+            "i % 10 in (4, 5, 6)",
+        )
+        .await;
+        for question in [
+            "has the team of the shop",
+            "has the shop a mango or a papaya",
+        ] {
+            let hits = found(&s, question, SearchScope::default()).await;
+            assert!(
+                hits.len() == 30 && hits.iter().all(|i| i % 10 == 1),
+                "{question}: {hits:?}"
+            );
+        }
+        for (hidden, want) in [(false, vec![7991]), (true, vec![3, 2000, 7991])] {
+            let scope = SearchScope {
+                staged: false,
+                hidden,
+            };
+            let hits = found(&s, "has the team of the shop a zeppelin", scope).await;
+            assert_eq!(sorted(hits), want);
+        }
+    })
+    .await;
+}
+
+/// One text of four is staged.
+#[tokio::test]
+async fn staged_texts_of_a_large_store_come_only_when_asked_for() {
+    with_db(|db| async move {
+        let state = "case when i % 4 = 0 then 'staged' else 'active' end";
+        let s = large_store(&db, state, "false", "false").await;
+        let merged = SearchScope::default();
+        let all = SearchScope {
+            staged: true,
+            hidden: false,
+        };
+        let rare = "has the team of the shop a zeppelin";
+        assert_eq!(
+            sorted(found(&s, rare, merged).await),
+            [3, 3997, 5994, 7991, 11985]
+        );
+        assert_eq!(sorted(found(&s, rare, all).await), ZEPPELINS);
+        let hits = found(&s, "has the team of the shop", merged).await;
+        assert!(
+            hits.len() == 30 && hits.iter().all(|i| i % 4 != 0),
+            "{hits:?}"
+        );
+    })
+    .await;
+}
+
+/// With its usual settings the server would read all texts and all cards.
+#[tokio::test]
+async fn a_large_store_is_searched_through_its_indexes() {
+    with_db(|mut db| async move {
+        db.config.word_search = WordSearch::Trgm;
+        let s = large_store(&db, "'active'", "false", "false").await;
+        let mut c = db.sql().await;
+        run(&mut c, "analyze ygg_card_versions, ygg_cards")
+            .await
+            .unwrap();
+        let unknown: String = (0..30)
+            .map(|i| format!("averylongunknownword{i} "))
+            .collect();
+        let hits = found(&s, &format!("{unknown} zeppelin"), SearchScope::default()).await;
+        assert_eq!(sorted(hits), ZEPPELINS);
+        let hits = found(&s, "the mango and the papaya", SearchScope::default()).await;
+        assert_eq!(hits.len(), 30);
+        s.close().await;
+        wait_for_index_use(&db, "ygg_card_versions_trgm").await;
+        // The new index read all texts once. A search reads only its sample.
+        let rows = "select sum(seq_tup_read)::bigint from pg_stat_user_tables \
+                    where schemaname = current_schema()";
+        let rows = count(&mut c, rows).await;
+        assert!(rows < 2 * 12_000, "{rows}");
+    })
+    .await;
+}
+
+/// A list of new texts would be read again for each term of a search.
+#[tokio::test]
+async fn new_texts_go_into_the_trigram_index_at_once() {
+    with_db(|mut db| async move {
+        db.config.word_search = WordSearch::Trgm;
+        let s = db.open().await;
+        let c = testkit::content("index", "New", "A text for the index");
+        merge(&s, &c, testkit::axis(DIM, 0)).await;
+        let mut c = db.sql().await;
+        let waiting = "select gin_clean_pending_list('ygg_card_versions_trgm')";
+        assert_eq!(count(&mut c, waiting).await, 0);
+    })
+    .await;
+}
+
+/// An index that takes `hr` for a part of a word gives nearly all texts.
+#[tokio::test]
+async fn a_short_word_takes_only_its_own_texts_from_the_index() {
+    with_db(|mut db| async move {
+        for (word_search, index) in word_searches(&db).await {
+            db.config.word_search = word_search;
+            let s = db.open().await;
+            for (id, what) in [
+                ("short", "Ask the HR team"),
+                ("part", "Three threads through"),
+            ] {
+                let c = testkit::content(id, "Rule", what);
+                merge(&s, &c, testkit::axis(DIM, 0)).await;
+            }
+            let mut c = db.sql().await;
+            run(&mut c, "set enable_seqscan = off").await.unwrap();
+            let plan: Vec<String> = sqlx::query_scalar(
+                "explain (analyze) select 1 from ygg_card_versions where search_text like '% hr %'",
+            )
+            .fetch_all(&mut c)
+            .await
+            .unwrap();
+            let plan = plan.join("\n");
+            assert!(plan.contains(index), "{plan}");
+            assert!(!plan.contains("Rows Removed"), "{plan}");
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_word_index_of_an_earlier_version_is_made_again_once() {
+    with_db(|mut db| async move {
+        let mut c = db.sql().await;
+        for (word_search, index) in word_searches(&db).await {
+            db.config.word_search = word_search;
+            db.open().await;
+            let old = match word_search {
+                WordSearch::Trgm => "gin (search_text gin_trgm_ops)",
+                _ => {
+                    "pgroonga (search_text) \
+                     with (tokenizer = 'TokenBigramSplitSymbolAlphaDigit')"
+                }
+            };
+            let old = format!(
+                "drop index {index}; create index {index} on ygg_card_versions using {old}"
+            );
+            run(&mut c, &old).await.unwrap();
+            let id = format!("select '{index}'::regclass::oid::bigint");
+            let old = count(&mut c, &id).await;
+            db.open().await;
+            let new = count(&mut c, &id).await;
+            assert_ne!(new, old, "{index}");
+            db.open().await;
+            assert_eq!(
+                count(&mut c, &id).await,
+                new,
+                "a normal start keeps {index}"
+            );
+        }
     })
     .await;
 }

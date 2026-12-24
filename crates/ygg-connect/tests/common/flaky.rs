@@ -1,5 +1,6 @@
 //! A store and a queue with outages that a test switches on.
 
+use chrono::{DateTime, Utc};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -117,11 +118,13 @@ store! {
     apply_pointer(node: &NodeId, pointer: &Pointer) -> Applied;
     remove_card(id: &CardId, at: chrono::DateTime<chrono::Utc>) -> ();
     get_card(id: &CardId) -> Option<CardRecord>;
+    get_cards(ids: &[CardId]) -> Vec<CardRecord>;
     cards_in_node(node: &NodeId) -> Vec<CardRecord>;
     replaced_by(id: &CardId) -> Vec<CardRecord>;
     card_count() -> u64;
     set_hidden(id: &CardId, hidden: bool) -> ();
     search_vector(query: &[f32], k: usize, scope: SearchScope) -> Vec<Hit>;
+    search_nodes(query: &[f32], nodes: &[NodeId]) -> Vec<Hit>;
     search_text(query: &str, k: usize, scope: SearchScope) -> Vec<Hit>;
     put_source(doc: SourceDoc) -> ();
     replace_source(doc: SourceDoc, known: Option<&SourceDoc>) -> bool;
@@ -140,6 +143,7 @@ store! {
     list_prs(pending: bool) -> Vec<PrRecord>;
     audit(entry: AuditEntry) -> ();
     audit_query(query: &AuditQuery) -> Vec<AuditEntry>;
+    drop_reads_before(before: DateTime<Utc>) -> u64;
     kv_get(ns: &str, key: &str) -> Option<Value>;
     kv_put(ns: &str, key: &str, value: Value) -> ();
     kv_delete(ns: &str, key: &str) -> ();

@@ -2,11 +2,17 @@
 
 mod common;
 
+use async_trait::async_trait;
 use common::*;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
-use ygg_core::ports::{AuditQuery, HoldReason, PrState, Queue, SourceOutcome, Store};
+use ygg_core::ports::{
+    Answer, AuditQuery, Decider, HoldReason, PrState, Question, Queue, SourceOutcome, Store,
+};
+use ygg_core::{Error, Result};
 use ygg_engine::{Actor, Scope};
+use ygg_models::BaselineDecider;
 
 const TIMEOUT: &str = "We decided to set the payment API timeout to 10s because slow calls blocked the queue in the outage.";
 
@@ -64,6 +70,51 @@ async fn slow_models_read_many_events_at_once_and_no_event_is_delivered_twice() 
     assert_eq!(writer.extracts.lock().unwrap().len(), 12);
     assert_eq!(writer.most.load(Ordering::SeqCst), 4, "as many as allowed");
     assert_eq!(w.queue.depth().await.unwrap(), 0);
+}
+
+/// Models behind HTTP: each request has a time limit. Like the HTTP client, the
+/// future looks at its limit first. When nobody asks for the answer in time, it
+/// is lost, also when it is there.
+struct Remote {
+    /// The place of a new card in the tree takes this long.
+    place: Duration,
+}
+
+async fn request(answer: Duration, limit: Duration) -> Result<()> {
+    tokio::select! {
+        biased;
+        () = tokio::time::sleep(limit) => Err(Error::external("timed out")),
+        () = tokio::time::sleep(answer) => Ok(()),
+    }
+}
+
+#[async_trait]
+impl Decider for Remote {
+    fn id(&self) -> String {
+        "test/remote".into()
+    }
+    async fn decide(&self, state: &str, questions: &[Question]) -> Result<Vec<Answer>> {
+        if questions.iter().any(|q| q.id == "branch") {
+            tokio::time::sleep(self.place).await;
+        } else {
+            request(Duration::from_millis(50), Duration::from_millis(800)).await?;
+        }
+        BaselineDecider.decide(state, questions).await
+    }
+}
+
+#[tokio::test]
+async fn an_answer_is_heard_while_other_events_are_planned() {
+    let setup = Setup {
+        decider: Some(Arc::new(Remote {
+            place: Duration::from_millis(200),
+        })),
+        ..Default::default()
+    };
+    let w = World::with(setup.settings("batch: { parallel: 8 }")).await;
+    say_topics(&w, 12).await;
+    let report = w.engine.run_pipeline().await.unwrap();
+    assert_eq!((report.events, report.failed, report.carded), (12, 0, 12));
 }
 
 #[tokio::test]

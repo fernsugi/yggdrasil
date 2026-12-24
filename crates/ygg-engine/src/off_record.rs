@@ -136,6 +136,13 @@ impl Removal {
         card.links.contains(&self.mark)
     }
 
+    /// Must this event leave a text that is not merged? The mark of a
+    /// confirmation names only the person, who can have confirmed others too.
+    fn concerns(&self, card: &CardContent) -> bool {
+        let other = |about: &CardId| *about != card.id && !self.cards.contains(&card.id);
+        self.is_in(card) && !self.about.as_ref().is_some_and(other)
+    }
+
     /// Does a merged card have something from this event? A text that somebody
     /// changed in the database does not say it. Then the record of the event
     /// counts.
@@ -388,7 +395,7 @@ impl Engine {
         self.store.kv_delete(ns::CLEARED, key).await?;
         self.store.kv_delete(ns::GONE, key).await?;
         self.clear_holds(key, &removal).await?;
-        self.clear_staged(&removal.mark).await?;
+        self.clear_staged_of(&removal).await?;
         Ok(removal)
     }
 
@@ -414,13 +421,13 @@ impl Engine {
                 self.store.remove_hold(&hold.id).await?;
                 continue;
             }
-            if !hold.cards.iter().any(|c| removal.is_in(c)) {
+            if !hold.cards.iter().any(|c| removal.concerns(c)) {
                 continue;
             }
             hold.sources.retain(|k| k != key);
             let mut left = Vec::new();
             for card in std::mem::take(&mut hold.cards) {
-                if !removal.is_in(&card) {
+                if !removal.concerns(&card) {
                     left.push(card);
                 } else if let Some(rest) = self.without(key, removal, &card).await? {
                     left.push(rest);
@@ -428,7 +435,10 @@ impl Engine {
                     // The merge bot looks at the events of the merged card.
                     let known = match self.unchecked.get_card(&card.id).await? {
                         Some(merged) => self.events_of(&merged).await?,
-                        None => BTreeSet::new(),
+                        None => {
+                            self.forget_flag(&card.id).await?;
+                            BTreeSet::new()
+                        }
                     };
                     self.again_without(&hold, &card, &known).await?;
                 }
@@ -442,7 +452,14 @@ impl Engine {
     /// Delete the staged texts of an event that no open pull request has, for
     /// example because the forge was away. A pull request that opens at this
     /// moment and needs such a text is cleaned when it is on record.
-    pub(crate) async fn clear_staged(&self, mark: &Link) -> Result<()> {
+    pub(crate) async fn clear_staged(&self, key: &str) -> Result<()> {
+        self.clear_staged_of(&Removal::new(key, "")).await
+    }
+
+    /// A new text of a card that is merged with this event stays: the pipeline
+    /// made it from the merged one, and opens the pull request at the end of its
+    /// batch. It goes when the merged card has nothing of the event any more.
+    async fn clear_staged_of(&self, removal: &Removal) -> Result<()> {
         let open = self.store.list_prs(true).await?;
         let until = self.now() + Duration::days(1);
         for (hash, pr) in self.store.staged_before(until).await? {
@@ -450,12 +467,18 @@ impl Engine {
                 continue;
             }
             if let Some(version) = self.unchecked.get_version(&hash).await?
-                && version.content.links.contains(mark)
+                && removal.concerns(&version.content)
+                && !self.is_merged_with(removal, &version.content.id).await?
             {
                 self.store.discard_version(&hash).await?;
             }
         }
         Ok(())
+    }
+
+    /// A card that never merged is gone. So is what a person reported about it.
+    async fn forget_flag(&self, card: &CardId) -> Result<()> {
+        self.store.kv_delete(ns::FLAGGED, card.as_str()).await
     }
 
     /// A held card waits for its owner. Its event can be off the record since.
@@ -728,7 +751,14 @@ impl Engine {
             json!({ "cards": cards, "requeued": again }),
         )
         .await;
-        self.drop_cards(record, files, &why, Leave::OffRecord).await
+        self.drop_cards(record, files, &why, Leave::OffRecord)
+            .await?;
+        for card in cards {
+            if self.unchecked.get_card(card).await?.is_none() {
+                self.forget_flag(card).await?;
+            }
+        }
+        Ok(())
     }
 
     async fn is_merged_with(&self, removal: &Removal, card: &CardId) -> Result<bool> {

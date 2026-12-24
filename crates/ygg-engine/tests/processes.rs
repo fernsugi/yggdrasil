@@ -5,13 +5,15 @@ mod common;
 use common::state::{assert_whole, finish, merge_by_hand};
 use common::{
     CANARY, NEWER, Setup, SlowWriter, TIMEOUT, World, card, card_of, carded, deliver_again, doc,
-    node, reviewers, sources,
+    node, reviewers, seed, sources,
 };
-use std::sync::Arc;
+use futures::FutureExt as _;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use ygg_core::NodeId;
 use ygg_core::ports::{Forge, PrState, Store};
+use ygg_core::tree::Tree;
 use ygg_engine::{Actor, Engine, FindOptions};
 use ygg_models::BaselineWriter;
 
@@ -145,6 +147,95 @@ async fn a_merge_bot_that_waits_or_takes_over_knows_the_newest_policy() {
         "the second process has the lease now"
     );
     assert_eq!(second.loaded().head, w.forge.head().await.unwrap().unwrap());
+}
+
+/// The file of the policy is noted as known, but this process never read it.
+#[tokio::test]
+async fn a_new_policy_counts_after_a_sync_that_stopped_before_its_end() {
+    for takes_over in [true, false] {
+        let mut w = World::new().await;
+        let faults = w.with_outages().await;
+        let second = another(&w).await;
+        let admin = World::admin();
+        let short = "find: { results: 2 }\n";
+        let proposed = w
+            .engine
+            .propose_config(&admin, "settings", short, "shorter");
+        proposed.await.unwrap();
+        // The store goes away right before the note of the new commit.
+        faults.lose("kv_put \"sync\"");
+        let _ = w.engine.run_review().await;
+        faults.clear();
+        assert_ne!(
+            w.engine.synced().await.unwrap(),
+            w.forge.head().await.unwrap()
+        );
+
+        let next = if takes_over {
+            w.engine.release_leases().await;
+            &second
+        } else {
+            // A tool call comes before the next pass.
+            w.engine.refresh().await.unwrap();
+            &w.engine
+        };
+        next.run_review().await.unwrap();
+        assert_eq!(next.loaded().head, w.forge.head().await.unwrap().unwrap());
+        assert_eq!(next.loaded().policy.settings.find.results, 2);
+    }
+}
+
+/// Another process starts or reads the tree while this one brings it in line.
+#[tokio::test]
+async fn the_tree_is_whole_at_every_moment_of_a_sync() {
+    let mut nodes = seed();
+    // Upkeep groups the many nodes below this one.
+    for i in 0..18 {
+        let topic = ["database storage", "frontend browser"][i % 2];
+        let mut n = node(&format!("sub-{i}"), Some("engineering"), topic, topic);
+        n.fixed = false;
+        nodes.push(n);
+    }
+    for (id, parent) in [("a", "finance"), ("b", "a"), ("c", "b"), ("d", "people")] {
+        nodes.push(node(id, Some(parent), id, "Budget and invoices."));
+    }
+    nodes.push(node("e", Some("d"), "e", "Hiring."));
+    let mut w = World::with(Setup {
+        nodes: Some(nodes),
+        ..Default::default()
+    })
+    .await;
+    let faults = w.with_outages().await;
+    let broken = Arc::new(Mutex::new(Vec::new()));
+    let (store, found) = (w.store.clone(), broken.clone());
+    faults.set(move |call| {
+        let nodes = store.nodes().now_or_never().unwrap().unwrap();
+        if let Err(e) = Tree::build(nodes) {
+            found.lock().unwrap().push(format!("{e}, before {call}"));
+        }
+        None
+    });
+
+    w.engine.run_upkeep().await.unwrap();
+    w.settle().await;
+    let tree = &w.engine.loaded().tree;
+    let engineering = NodeId::parse("engineering").unwrap();
+    assert_eq!(tree.child_nodes(Some(&engineering)).len(), 2);
+    // People turn one branch around, and take a level out of another one.
+    let changed = [("c", "finance"), ("a", "c"), ("e", "people")];
+    let changed = changed.map(|(id, parent)| node(id, Some(parent), id, "Budget."));
+    let gone = vec![NodeId::parse("d").unwrap()];
+    let admin = World::admin();
+    let proposed = w
+        .engine
+        .propose_nodes(&admin, changed.to_vec(), gone, "better");
+    proposed.await.unwrap();
+    w.settle().await;
+    let tree = &w.engine.loaded().tree;
+    let path = tree.path_titles(&NodeId::parse("b").unwrap());
+    assert_eq!(path, ["Finance", "c", "a", "b"]);
+    assert_eq!(*broken.lock().unwrap(), Vec::<String>::new());
+    assert_whole(&w).await;
 }
 
 #[tokio::test]

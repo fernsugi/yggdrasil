@@ -42,6 +42,15 @@ pub fn truncate_chars(s: &str, max: usize) -> String {
     out
 }
 
+/// A part of a long text: up to `max` characters from the character `offset`
+/// on, and where the next part starts. `None` when this is the last part.
+pub fn part(s: &str, offset: usize, max: usize) -> (String, Option<usize>) {
+    let mut rest = s.chars().skip(offset);
+    let part: String = rest.by_ref().take(max).collect();
+    let next = rest.next().map(|_| offset + max);
+    (part, next)
+}
+
 /// Cut `s` so that its estimated token count is at most `max_tokens`.
 pub fn truncate_tokens(s: &str, max_tokens: usize) -> String {
     if estimate_tokens(s) <= max_tokens {
@@ -149,6 +158,19 @@ pub fn contains_phrase(haystack: &str, phrase: &str) -> bool {
     false
 }
 
+/// True when an e-mail address is in the text.
+pub fn has_address(s: &str) -> bool {
+    s.match_indices('@').any(|(at, _)| {
+        let name = s[..at].chars().next_back();
+        let host = s[at + 1..].split(|c: char| !c.is_alphanumeric() && c != '.' && c != '-');
+        let mut parts = host.take(1).flat_map(|h| h.split('.'));
+        name.is_some_and(char::is_alphanumeric)
+            && parts.next().is_some_and(|first| !first.is_empty())
+            // `tool@1.2` is a version.
+            && parts.any(|part| part.starts_with(char::is_alphabetic))
+    })
+}
+
 /// Detect the language of `s`. Returns an ISO 639-1 code when one exists,
 /// otherwise the ISO 639-3 code. `None` when the text is too short to tell.
 pub fn detect_lang(s: &str) -> Option<String> {
@@ -239,6 +261,28 @@ fn iso639_1(code3: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_addresses() {
+        for yes in [
+            "ask sam@example.com",
+            "<pay.team@mail.example.co.jp>.",
+            "x@例え.jp",
+        ] {
+            assert!(has_address(yes), "{yes}");
+        }
+        for no in [
+            "",
+            "@team",
+            "a @ b.c",
+            "tool@1.2.3",
+            "you@home",
+            "at@.com",
+            "10 @ 5.example",
+        ] {
+            assert!(!has_address(no), "{no}");
+        }
+    }
 
     #[test]
     fn tokens_and_truncate() {

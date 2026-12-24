@@ -411,6 +411,8 @@ pub enum HoldReason {
     Secret,
     /// A reviewer found claims that the sources do not support.
     Unverified,
+    /// A person in the card says that it is wrong.
+    Disputed,
     /// The pipeline failed on this item several times.
     Failed,
     /// A person deleted or refused a card of this event. The event was read
@@ -440,8 +442,8 @@ pub struct Hold {
     /// The cards, for card holds.
     #[serde(default)]
     pub cards: Vec<CardContent>,
-    /// The level where people refused the cards. After a release people decide
-    /// there again.
+    /// The level where people refused the cards, or what the event gave before.
+    /// After a release people decide there again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub level: Option<String>,
     /// When the hold was made.
@@ -618,6 +620,9 @@ pub trait Store: Send + Sync {
     /// another card, [`CardContent::missing`] stands in its place: the pointer
     /// still counts.
     async fn get_card(&self, id: &CardId) -> Result<Option<CardRecord>>;
+    /// Read several merged cards at once, in any order. A card that
+    /// [`Self::get_card`] does not find is not in the answer.
+    async fn get_cards(&self, ids: &[CardId]) -> Result<Vec<CardRecord>>;
     /// The merged cards of one node.
     async fn cards_in_node(&self, node: &NodeId) -> Result<Vec<CardRecord>>;
     /// The merged cards that name this card as the one that replaced them.
@@ -628,6 +633,9 @@ pub trait Store: Send + Sync {
     async fn set_hidden(&self, id: &CardId, hidden: bool) -> Result<()>;
     /// Search by meaning. Best first.
     async fn search_vector(&self, query: &[f32], k: usize, scope: SearchScope) -> Result<Vec<Hit>>;
+    /// Compare every merged card of these nodes with a query, by meaning. Best
+    /// first. Cards that an emergency quarantine hides are not in the answer.
+    async fn search_nodes(&self, query: &[f32], nodes: &[NodeId]) -> Result<Vec<Hit>>;
     /// Search by words. Best first.
     async fn search_text(&self, query: &str, k: usize, scope: SearchScope) -> Result<Vec<Hit>>;
 
@@ -676,6 +684,9 @@ pub trait Store: Send + Sync {
     async fn audit(&self, entry: AuditEntry) -> Result<()>;
     /// Read entries, newest first.
     async fn audit_query(&self, query: &AuditQuery) -> Result<Vec<AuditEntry>>;
+    /// Delete the entries about reads (`read.…`) that are older than `before`.
+    /// They say who asked what. All other entries stay. Gives how many went.
+    async fn drop_reads_before(&self, before: DateTime<Utc>) -> Result<u64>;
 
     // -- small shared state
     /// Read a value.

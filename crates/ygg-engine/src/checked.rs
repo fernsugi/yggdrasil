@@ -122,6 +122,11 @@ store! {
             Ok(self.only_fitting(card.into_iter().collect()).await.pop())
         }
 
+        async fn get_cards(&self, ids: &[CardId]) -> Result<Vec<CardRecord>> {
+            let cards = self.inner.get_cards(ids).await?;
+            Ok(self.only_fitting(cards).await)
+        }
+
         async fn cards_in_node(&self, node: &NodeId) -> Result<Vec<CardRecord>> {
             let cards = self.inner.cards_in_node(node).await?;
             Ok(self.only_fitting(cards).await)
@@ -163,6 +168,7 @@ store! {
         staged_before(before: DateTime<Utc>) -> Vec<(ContentHash, Option<String>)>;
         card_count() -> u64;
         search_vector(query: &[f32], k: usize, scope: SearchScope) -> Vec<Hit>;
+        search_nodes(query: &[f32], nodes: &[NodeId]) -> Vec<Hit>;
         search_text(query: &str, k: usize, scope: SearchScope) -> Vec<Hit>;
         get_source(key: &str) -> Option<SourceDoc>;
         find_source_by_hash(content_hash: &str) -> Option<SourceDoc>;
@@ -173,6 +179,7 @@ store! {
         list_prs(pending: bool) -> Vec<PrRecord>;
         audit(entry: AuditEntry) -> ();
         audit_query(query: &AuditQuery) -> Vec<AuditEntry>;
+        drop_reads_before(before: DateTime<Utc>) -> u64;
         kv_get(ns: &str, key: &str) -> Option<Value>;
         kv_list(ns: &str) -> Vec<(String, Value)>;
         incr(key: &str, by: u64, ttl: Duration) -> u64;

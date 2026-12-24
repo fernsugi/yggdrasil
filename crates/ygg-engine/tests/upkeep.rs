@@ -1,0 +1,515 @@
+//! What upkeep does when the models cannot read a text, when people refuse its
+//! changes, and when a card is hidden or deleted while it works.
+
+mod common;
+
+use async_trait::async_trait;
+use common::state::assert_whole;
+use common::*;
+use futures::future::BoxFuture;
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use ygg_core::card::{CardContent, CardStatus, Draft};
+use ygg_core::event::Event;
+use ygg_core::ids::CardId;
+use ygg_core::ports::{
+    Brief, Comparison, Forge, PrKind, PrRecord, PrState, Relation, Store, Verdict, Writer,
+};
+use ygg_core::{Error, Result, policy};
+use ygg_models::BaselineWriter;
+
+const INVOICES: &str = "We agreed to pay vendor invoices within 30 days.";
+const INVOICES_AGAIN: &str = "FYI we agreed to pay vendor invoices within 30 days.";
+
+/// The baseline writer. Its summaries tell everything that it reads.
+#[derive(Default)]
+struct Scribe {
+    /// Every two cards are different.
+    blind: AtomicBool,
+    /// No answer about a text with this word.
+    fails: Mutex<BTreeMap<&'static str, fn() -> Error>>,
+    /// The texts of each question about a node or about two cards.
+    asked: Mutex<Vec<String>>,
+    /// This happens while it writes the next text of a node.
+    meanwhile: Mutex<Option<BoxFuture<'static, ()>>>,
+}
+
+fn unusable() -> Error {
+    Error::invalid("no usable answer")
+}
+
+fn away() -> Error {
+    Error::external("the model does not answer")
+}
+
+impl Scribe {
+    fn fail(&self, word: &'static str, error: fn() -> Error) {
+        self.fails.lock().unwrap().insert(word, error);
+    }
+
+    fn answer(&self, text: String) -> Result<()> {
+        let fails = self.fails.lock().unwrap();
+        let fails = fails.iter().find(|(word, _)| text.contains(**word));
+        self.asked.lock().unwrap().push(text.clone());
+        fails.map_or(Ok(()), |(_, error)| Err(error()))
+    }
+
+    /// How often it was asked about a text with this word.
+    fn count(&self, word: &str) -> usize {
+        let asked = self.asked.lock().unwrap();
+        asked.iter().filter(|text| text.contains(word)).count()
+    }
+}
+
+#[async_trait]
+impl Writer for Scribe {
+    fn id(&self) -> String {
+        "test/scribe".into()
+    }
+    fn prompt_version(&self) -> String {
+        "test-1".into()
+    }
+    async fn extract(&self, event: &Event) -> Result<Vec<Draft>> {
+        BaselineWriter.extract(event).await
+    }
+    async fn compare(&self, old: &CardContent, new: &CardContent) -> Result<Comparison> {
+        if self.blind.load(Ordering::SeqCst) {
+            return Ok(Comparison {
+                relation: Relation::Different,
+                ..BaselineWriter.compare(old, new).await?
+            });
+        }
+        self.answer(format!("{} / {}", old.what, new.what))?;
+        BaselineWriter.compare(old, new).await
+    }
+    async fn verify(&self, card: &CardContent, sources: &[String]) -> Result<Verdict> {
+        BaselineWriter.verify(card, sources).await
+    }
+    async fn summarize(&self, title: Option<&str>, below: &[Brief], max: usize) -> Result<Brief> {
+        let all = below.iter().map(|b| format!("{} {}", b.title, b.summary));
+        let all: Vec<String> = all.collect();
+        self.answer(all.join("; "))?;
+        let meanwhile = self.meanwhile.lock().unwrap().take();
+        if let Some(meanwhile) = meanwhile {
+            meanwhile.await;
+        }
+        let all = all.into_iter().map(|title| Brief {
+            title,
+            summary: String::new(),
+        });
+        let all: Vec<Brief> = all.collect();
+        BaselineWriter.summarize(title, &all, max).await
+    }
+    async fn review_change(&self, _: &str) -> Result<Verdict> {
+        Ok(Verdict::ok())
+    }
+}
+
+/// A person must approve everything that changes a merged card or the tree.
+fn people_decide() -> Setup {
+    let levels = policy::default_file("levels").unwrap().replace(
+        "L1: { approve: ai, notify: owner }",
+        "L1: { approve: [\"ai:main\", \"human:leads\"] }",
+    );
+    Setup::default().levels(&levels)
+}
+
+async fn world(setup: Setup) -> (World, Arc<Scribe>) {
+    let scribe = Arc::new(Scribe::default());
+    let writer = Some(scribe.clone() as Arc<dyn Writer>);
+    (World::with(Setup { writer, ..setup }).await, scribe)
+}
+
+/// Engineering has one node for its cards, and upkeep writes its text.
+fn with_a_free_node(setup: Setup) -> Setup {
+    let mut nodes = seed();
+    let summary = "APIs, services, payment timeouts, gateways and deploys.";
+    let mut apis = node("eng-apis", Some("engineering"), "APIs", summary);
+    apis.fixed = false;
+    nodes.push(apis);
+    Setup {
+        nodes: Some(nodes),
+        ..setup
+    }
+}
+
+/// A summary can name every card of a large node.
+fn long_summaries() -> Setup {
+    Setup::default().settings("tree: { summary_max_tokens: 2000 }")
+}
+
+/// Many things changed in this node.
+async fn stir(w: &World, node: &str) {
+    let count = serde_json::json!(9);
+    w.store.kv_put("dirty", node, count).await.unwrap();
+}
+
+async fn hours(w: &World, n: i64) {
+    w.clock.advance(chrono::Duration::hours(n));
+}
+
+/// The open pull requests with this kind of title.
+async fn open(w: &World, title: &str) -> Vec<PrRecord> {
+    let mut open = w.store.list_prs(true).await.unwrap();
+    open.retain(|r| r.title.starts_with(title));
+    open
+}
+
+/// The only open pull request with this kind of title gets a no from a person.
+async fn refuse(w: &World, title: &str) {
+    let mut found = open(w, title).await;
+    assert_eq!(found.len(), 1, "{title}");
+    w.engine.run_review().await.unwrap();
+    let (pr, lead) = (found.remove(0).id, lead());
+    let no = w.engine.approve_change(&lead, &pr, false, "keep it").await;
+    no.unwrap();
+    w.engine.run_review().await.unwrap();
+    let record = w.store.get_pr(&pr).await.unwrap().unwrap();
+    assert_eq!(record.state, PrState::Closed);
+}
+
+/// Everything that the nodes of the tree say.
+fn tree_text(w: &World) -> String {
+    let l = w.engine.loaded();
+    let nodes = l.tree.iter().map(|n| format!("{}: {}", n.title, n.summary));
+    nodes.collect::<Vec<_>>().join("\n")
+}
+
+/// 18 cards about two topics in one leaf. That is too many.
+async fn a_leaf_that_is_too_large(w: &World) -> Vec<CardId> {
+    for i in 0..9 {
+        let (db, fe) = (format!("db-{i}"), format!("fe-{i}"));
+        let storage = topic_card(i, "database storage");
+        w.say("slack", &db, "platform", &storage).await;
+        let browser = topic_card(i + 9, "frontend browser");
+        w.say("slack", &fe, "platform", &browser).await;
+    }
+    w.settle().await;
+    let cards = w.store.cards_in_node(&nid("engineering")).await.unwrap();
+    assert_eq!(cards.len(), 18);
+    let mut ids = Vec::new();
+    for i in 0..9 {
+        ids.push(card_of(w, &format!("slack:db-{i}")).await.content.id);
+    }
+    ids
+}
+
+// ---- a text that the models cannot read
+
+#[tokio::test]
+async fn one_text_that_no_model_can_read_does_not_stop_the_other_jobs() {
+    for (error, stops) in [(unusable as fn() -> Error, false), (away, true)] {
+        let (w, scribe) = world(with_a_free_node(Setup::default())).await;
+        let idea = "Maybe we should move the canary releases to another region.";
+        w.say("slack", "t-1", "payments", idea).await;
+        w.settle().await;
+        let id = card_of(&w, "slack:t-1").await.content.id;
+        let status = async || card(&w, &id).await.unwrap().pointer.status;
+        assert_eq!(status().await, CardStatus::Proposed);
+        hours(&w, 24 * 365).await;
+        stir(&w, "eng-apis").await;
+        scribe.fail("canary", error);
+        // The caller hears of it when all models can be away.
+        assert_eq!(w.engine.run_upkeep().await.is_err(), stops);
+        assert_eq!(scribe.count("canary"), 1);
+        w.settle().await;
+        assert_eq!(status().await, CardStatus::Superseded, "its day is over");
+    }
+}
+
+#[tokio::test]
+async fn a_text_that_no_model_can_read_is_tried_less_and_less() {
+    let (w, scribe) = world(with_a_free_node(Setup::default())).await;
+    w.say("slack", "t-1", "payments", CANARY).await;
+    w.settle().await;
+    stir(&w, "eng-apis").await;
+    scribe.fail("canary", unusable);
+    let mut tries = Vec::new();
+    for hour in 0..24 * 7 {
+        let before = scribe.count("canary");
+        w.engine.run_upkeep().await.unwrap();
+        if scribe.count("canary") > before {
+            tries.push(hour);
+        }
+        hours(&w, 1).await;
+    }
+    assert_eq!(tries, [0, 1, 2, 4, 8, 16, 32, 56, 80, 104, 128, 152]);
+    // It can again.
+    scribe.fails.lock().unwrap().clear();
+    hours(&w, 24).await;
+    w.engine.run_upkeep().await.unwrap();
+    w.settle().await;
+    assert!(tree_text(&w).contains("canary"), "{}", tree_text(&w));
+    assert_eq!(w.store.kv_list("left").await.unwrap(), []);
+}
+
+#[tokio::test]
+async fn two_cards_that_no_model_can_compare_do_not_stop_the_sweep() {
+    for (error, stops) in [(unusable as fn() -> Error, false), (away, true)] {
+        let (w, scribe) = world(Setup::default()).await;
+        scribe.blind.store(true, Ordering::SeqCst);
+        let texts = [TIMEOUT, AGAIN, INVOICES, INVOICES_AGAIN];
+        for (i, text) in texts.into_iter().enumerate() {
+            let team = ["payments", "finance"][i / 2];
+            w.say("slack", &format!("t-{i}"), team, text).await;
+            w.settle().await;
+            hours(&w, 1).await;
+        }
+        scribe.blind.store(false, Ordering::SeqCst);
+        scribe.fail("timeout", error);
+        assert_eq!(w.engine.run_upkeep().await.is_err(), stops);
+        if stops {
+            // The next pass leaves out the two cards for some time.
+            w.engine.run_upkeep().await.unwrap();
+        }
+        assert_eq!(scribe.count("timeout"), 1);
+        w.settle().await;
+        let dup = card_of(&w, "slack:t-3").await.pointer;
+        assert_eq!(dup.note.as_deref(), Some("merged-duplicate"));
+        let other = card_of(&w, "slack:t-1").await.pointer;
+        assert_eq!(other.status, CardStatus::Active);
+        // They are compared as soon as a model can do it.
+        scribe.fails.lock().unwrap().clear();
+        hours(&w, 1).await;
+        for _ in 0..3 {
+            w.engine.run_upkeep().await.unwrap();
+            w.settle().await;
+        }
+        let other = card_of(&w, "slack:t-1").await.pointer;
+        assert_eq!(other.note.as_deref(), Some("merged-duplicate"));
+        assert_whole(&w).await;
+    }
+}
+
+// ---- a card that is hidden or deleted
+
+#[tokio::test]
+async fn a_split_does_not_tell_about_a_hidden_card() {
+    for merged in [true, false] {
+        let (w, scribe) = world(long_summaries()).await;
+        let cards = a_leaf_that_is_too_large(&w).await;
+        let admin = World::admin();
+        let hidden = w.engine.quarantine(&admin, &cards[0], "check it").await;
+        hidden.unwrap();
+        if merged {
+            w.settle().await;
+        }
+        w.engine.run_upkeep().await.unwrap();
+        w.settle().await;
+        let l = w.engine.loaded();
+        assert_eq!(l.tree.child_nodes(Some(&nid("engineering"))).len(), 2);
+        assert_eq!((scribe.count(WORDS[0]), scribe.count(WORDS[6])), (0, 1));
+        let text = tree_text(&w);
+        assert!(
+            !text.contains(WORDS[0]) && text.contains(WORDS[6]),
+            "{text}"
+        );
+        let on_main = card(&w, &cards[0]).await.unwrap();
+        assert_eq!(on_main.pointer.status, CardStatus::Quarantined);
+        assert_whole(&w).await;
+    }
+}
+
+#[tokio::test]
+async fn a_summary_that_tells_about_a_card_changes_when_it_is_hidden() {
+    let (w, _) = world(with_a_free_node(Setup::default())).await;
+    w.say("slack", "t-1", "payments", CANARY).await;
+    w.say("slack", "t-2", "payments", TIMEOUT).await;
+    w.settle().await;
+    stir(&w, "eng-apis").await;
+    w.engine.run_upkeep().await.unwrap();
+    w.settle().await;
+    assert!(tree_text(&w).contains("canary"));
+    let id = card_of(&w, "slack:t-1").await.content.id;
+    let hidden = w.engine.quarantine(&World::admin(), &id, "check it").await;
+    hidden.unwrap();
+    w.settle().await;
+    w.engine.run_upkeep().await.unwrap();
+    w.settle().await;
+    let text = tree_text(&w);
+    assert!(
+        !text.contains("canary") && text.contains("timeout"),
+        "{text}"
+    );
+}
+
+/// Upkeep gives the cards of a leaf to the writer model. While the model
+/// thinks, a card is deleted, or somebody hides it.
+#[tokio::test]
+async fn a_split_does_not_tell_about_a_card_that_goes_in_the_meantime() {
+    for delete in [true, false] {
+        let (w, scribe) = world(long_summaries()).await;
+        let cards = a_leaf_that_is_too_large(&w).await;
+        let (engine, id) = (w.engine.clone(), cards[0].clone());
+        let goes = async move {
+            let admin = World::admin();
+            if delete {
+                let gone = engine.request_deletion(&admin, &id, "privacy request");
+                gone.await.unwrap();
+                engine.run_review().await.unwrap();
+            } else {
+                engine.quarantine(&admin, &id, "check it").await.unwrap();
+            }
+        };
+        *scribe.meanwhile.lock().unwrap() = Some(Box::pin(goes));
+        let _ = w.engine.run_upkeep().await;
+        assert!(scribe.meanwhile.lock().unwrap().is_none());
+        assert_eq!(scribe.count(WORDS[0]), 1, "the model has read it");
+        w.settle().await;
+        assert!(!tree_text(&w).contains(WORDS[0]), "{}", tree_text(&w));
+        hours(&w, 1).await;
+        w.engine.run_upkeep().await.unwrap();
+        w.settle().await;
+        assert!(!tree_text(&w).contains(WORDS[0]), "{}", tree_text(&w));
+        let l = w.engine.loaded();
+        assert_eq!(l.tree.child_nodes(Some(&nid("engineering"))).len(), 2);
+        assert_whole(&w).await;
+    }
+}
+
+// ---- a change that people refuse
+
+/// A no counts until there is something new.
+#[tokio::test]
+async fn upkeep_does_not_make_a_refused_change_again() {
+    let (w, scribe) = world(people_decide()).await;
+    scribe.blind.store(true, Ordering::SeqCst);
+    w.say("slack", "t-1", "payments", TIMEOUT).await;
+    w.settle().await;
+    hours(&w, 1).await;
+    w.say("slack", "t-2", "payments", AGAIN).await;
+    let idea = "Maybe we should move the canary releases to another region.";
+    w.say("slack", "t-3", "payments", idea).await;
+    w.settle().await;
+    scribe.blind.store(false, Ordering::SeqCst);
+    hours(&w, 24 * 365).await;
+    w.engine.run_upkeep().await.unwrap();
+    refuse(&w, "Merge 1 ").await;
+    refuse(&w, "Expire 1 ").await;
+    let asked = scribe.count("timeout");
+    for _ in 0..24 * 3 {
+        hours(&w, 1).await;
+        assert_eq!(w.engine.run_upkeep().await.unwrap().prs, [""; 0]);
+    }
+    assert_eq!(
+        scribe.count("timeout"),
+        asked,
+        "nobody asks the model again"
+    );
+    // A person confirms one of the two. They still say what they said.
+    let id = card_of(&w, "slack:t-1").await.content.id;
+    let mut event = of(&w, "harness:log-1", &["emp-8"], "I confirm this.");
+    event.links.clear();
+    event.hints = Some(ygg_core::event::Hints {
+        action: ygg_core::event::HintAction::Confirm,
+        card: Some(id.clone()),
+        ..Default::default()
+    });
+    w.send(event).await;
+    w.settle().await;
+    let people = card(&w, &id).await.unwrap().content.people;
+    assert!(people.contains(&"emp-8".to_string()));
+    assert_eq!(w.engine.run_upkeep().await.unwrap().prs, [""; 0]);
+    // The proposal is not there any more, so nothing has to know about the no.
+    let gone = card_of(&w, "slack:t-3").await.content.id;
+    let admin = World::admin();
+    let gone = w.engine.request_deletion(&admin, &gone, "old").await;
+    w.engine.run_review().await.unwrap();
+    vote(&w, &gone.unwrap()).await;
+    w.settle().await;
+    w.engine.run_upkeep().await.unwrap();
+    let left = w.store.kv_list("left").await.unwrap();
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert!(left[0].0.starts_with("pair:"));
+}
+
+#[tokio::test]
+async fn a_refused_structure_waits_until_the_node_has_another_size() {
+    for in_the_forge in [false, true] {
+        let (w, _) = world(people_decide()).await;
+        a_leaf_that_is_too_large(&w).await;
+        let pr = w.engine.run_upkeep().await.unwrap().prs.remove(0);
+        if in_the_forge {
+            w.forge.close(&pr).await.unwrap();
+            w.engine.run_review().await.unwrap();
+        } else {
+            refuse(&w, "Tree upkeep").await;
+        }
+        for i in 18..23 {
+            hours(&w, 24).await;
+            assert_eq!(w.engine.run_upkeep().await.unwrap().prs, [""; 0]);
+            let text = topic_card(i, "database storage");
+            w.say("slack", &format!("more-{i}"), "platform", &text)
+                .await;
+            w.settle().await;
+        }
+        // It grew by more than a quarter.
+        let prs = w.engine.run_upkeep().await.unwrap().prs;
+        assert_eq!(prs.len(), 1, "in the forge: {in_the_forge}");
+        let record = w.store.get_pr(&prs[0]).await.unwrap().unwrap();
+        assert_eq!(record.kind, PrKind::Upkeep);
+    }
+}
+
+// ---- nodes of people
+
+/// An admin adds a node at the top and does not mark it as fixed.
+#[tokio::test]
+async fn upkeep_never_changes_the_top_level() {
+    let (w, _) = world(Setup::default()).await;
+    let mut legal = node("legal", None, "Legal", "Contracts and licenses.");
+    legal.fixed = false;
+    let admin = World::admin();
+    let add = w.engine.propose_nodes(&admin, vec![legal], vec![], "new");
+    add.await.unwrap();
+    w.settle().await;
+    let top = async || {
+        let l = w.engine.loaded();
+        let node = l.tree.get(&nid("legal")).unwrap();
+        (node.title.clone(), node.summary.clone())
+    };
+    let before = top().await;
+    // It is empty, then it has a few cards, then some more.
+    for i in 0..6 {
+        stir(&w, "legal").await;
+        assert_eq!(w.engine.run_upkeep().await.unwrap().prs, [""; 0]);
+        let text = topic_card(i, "contracts and licenses legal");
+        w.say("slack", &format!("t-{i}"), "legal", &text).await;
+        w.settle().await;
+    }
+    let cards = w.store.cards_in_node(&nid("legal")).await.unwrap();
+    assert!(cards.len() > 3, "{}", cards.len());
+    assert_eq!(top().await, before);
+}
+
+/// A fixed node stays where people put it, also when it has many neighbors.
+#[tokio::test]
+async fn upkeep_groups_only_nodes_that_can_move() {
+    for (fixed, groups) in [(18, 0), (12, 0), (6, 2)] {
+        let mut nodes = seed();
+        for i in 0..18 {
+            let topic = ["database storage", "frontend browser"][i % 2];
+            let title = format!("{} {topic}", WORDS[i]);
+            let mut n = node(&format!("sub-{i}"), Some("engineering"), &title, topic);
+            n.fixed = i < fixed;
+            nodes.push(n);
+        }
+        let (w, _) = world(Setup {
+            nodes: Some(nodes),
+            ..Default::default()
+        })
+        .await;
+        // Each node has cards, so that none is too small.
+        w.engine.run_upkeep().await.unwrap();
+        w.settle().await;
+        let l = w.engine.loaded();
+        let children = l.tree.child_nodes(Some(&nid("engineering")));
+        for i in 0..fixed {
+            let id = nid(&format!("sub-{i}"));
+            assert!(children.iter().any(|c| c.id == id), "{id} moved");
+        }
+        let new = children.iter().filter(|c| c.id.as_str().starts_with("n-"));
+        assert_eq!(new.count(), groups, "{fixed} fixed nodes");
+    }
+}

@@ -16,6 +16,7 @@ use std::sync::Arc;
 use ygg_core::card::{CardKind, DraftStatus};
 use ygg_core::event::{Event, EventKind, HintAction, Hints, Link};
 use ygg_core::ids::{CardId, NodeId, sha256_hex};
+use ygg_core::policy::POLICY_FILES;
 use ygg_core::ports::AuditQuery;
 use ygg_core::tree::NodeMeta;
 use ygg_core::{Error, Result};
@@ -52,6 +53,14 @@ impl ToolDef {
 
 fn object(properties: Value, required: &[&str]) -> Value {
     json!({ "type": "object", "properties": properties, "required": required, "additionalProperties": false })
+}
+
+fn offset() -> Value {
+    json!({ "type": "integer", "minimum": 0, "description": "Start of a long text at this character (default 0)" })
+}
+
+fn policy_file() -> Value {
+    json!({ "type": "string", "enum": POLICY_FILES })
 }
 
 fn string(description: &str) -> Value {
@@ -108,7 +117,7 @@ fn tool_defs() -> Vec<ToolDef> {
             "browse",
             Scope::Read,
             true,
-            "List what is right below a tree node: child nodes, or cards. No node gives the top level.",
+            "List what is right below a tree node: child nodes, or cards. No node gives the top level. `node` in the answer is the node itself, as `propose_nodes` takes it.",
             object(
                 json!({ "node": string("Node id. Leave out for the top level.") }),
                 &[],
@@ -118,9 +127,13 @@ fn tool_defs() -> Vec<ToolDef> {
             "get_source",
             Scope::Read,
             true,
-            "Read the stored source text of a card (a transcript, a thread). Use the `source` link of the card. Counts as ten cards against your daily limit.",
+            "Read the stored source text of a card (a transcript, a thread). Use the `source` link of the card. Before the card is merged, only people who can read its draft get the text. A long text comes in parts: go on with `next_offset` when you need more. Each part counts as ten cards against your daily limit.",
             object(
-                json!({ "key": string("Source key from a card link, for example slack:t-77") }),
+                json!({
+                    "key": string("Source key from a card link, for example slack:t-77"),
+                    "offset": offset(),
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 100_000, "description": "Characters in this part (default 20000)" }
+                }),
                 &["key"],
             ),
         ),
@@ -128,15 +141,21 @@ fn tool_defs() -> Vec<ToolDef> {
             "get_change",
             Scope::Read,
             true,
-            "Read the record of a pull request: level, reasons, reviews, state.",
+            "Read the record of a pull request: level, reasons, reviews, state. While it is open, `cards` has the new texts of the cards that name you or belong to your team, and all of them when you decide about it.",
             object(json!({ "change": string("Pull request id") }), &["change"]),
         ),
         def(
             "review_queue",
             Scope::Read,
             true,
-            "List what waits for a decision that you can make: held items of your teams and pull requests that wait for a group you are in. Admins see everything.",
-            object(json!({}), &[]),
+            "List what waits for a decision that you can make: held items, pull requests that wait for a group you are in, and cards of your teams that are in conflict, in quarantine or reported. `drafts` are new cards that name you and are not merged yet: read them with `get_change`. Admins see everything. A long held text is cut: read all of it with `hold`.",
+            object(
+                json!({
+                    "hold": string("Give only this held item, with its text"),
+                    "offset": offset()
+                }),
+                &[],
+            ),
         ),
         def(
             "whoami",
@@ -163,7 +182,7 @@ fn tool_defs() -> Vec<ToolDef> {
                     "people": { "type": "array", "items": { "type": "string" }, "description": "Person ids of the people involved." },
                     "links": { "type": "array", "items": { "type": "object" }, "description": "Links as one-entry objects, for example {\"github\": \"payments/pull/4821\"}. The kinds `source` and `confirmed-by` belong to Yggdrasil." },
                     "lang": string("Language code of the text, if you know it."),
-                    "id": string("Your own id for this entry. The same id is stored only once.")
+                    "id": string("Your own id for this entry. The same id from you is stored only once. For `off_the_record`, use the id from the key in the answer.")
                 }),
                 &["what"],
             ),
@@ -194,7 +213,7 @@ fn tool_defs() -> Vec<ToolDef> {
             "flag",
             Scope::Write,
             false,
-            "Report a problem with a card (wrong, outdated, should not be here). The owner sees it in the review queue.",
+            "Report a problem with a card (wrong, outdated, should not be here). The owner sees it in the review queue. A new card that names you and is not merged yet leaves its pull request then, and waits for its owner.",
             object(
                 json!({ "card": card(), "reason": reason() }),
                 &["card", "reason"],
@@ -204,7 +223,7 @@ fn tool_defs() -> Vec<ToolDef> {
             "comment",
             Scope::Write,
             false,
-            "Add a comment to a pull request.",
+            "Add a comment to a pull request. It appears as a quote, with your person id.",
             object(
                 json!({ "change": string("Pull request id"), "text": string("The comment. No credentials and nothing confidential.") }),
                 &["change", "text"],
@@ -279,15 +298,29 @@ fn tool_defs() -> Vec<ToolDef> {
                 &["event"],
             ),
         ),
+        def(
+            "clear_flag",
+            Scope::Write,
+            false,
+            "As the owner: clear a problem report on a card after you handled it.",
+            object(json!({ "card": card() }), &["card"]),
+        ),
         // ---- admin
+        def(
+            "get_policy",
+            Scope::Admin,
+            true,
+            "Read the complete text of a policy file on the main branch. Start from it when you write a new text for `propose_policy`.",
+            object(json!({ "name": policy_file() }), &["name"]),
+        ),
         def(
             "propose_policy",
             Scope::Admin,
             false,
-            "Propose new text for a policy file (levels, filters, settings, connectors). Becomes a pull request at the guard level.",
+            "Propose new text for a policy file. It replaces the whole file: a list that you leave out is empty then. Becomes a pull request at the guard level.",
             object(
                 json!({
-                    "name": { "type": "string", "enum": ["levels", "filters", "settings", "connectors"] },
+                    "name": policy_file(),
                     "yaml": string("The complete new text of the file."),
                     "reason": reason()
                 }),
@@ -385,13 +418,6 @@ fn tool_defs() -> Vec<ToolDef> {
             ),
         ),
         def(
-            "clear_flag",
-            Scope::Admin,
-            false,
-            "Clear a problem report on a card after it was handled.",
-            object(json!({ "card": card() }), &["card"]),
-        ),
-        def(
             "run_job",
             Scope::Admin,
             false,
@@ -419,6 +445,12 @@ fn args<T: DeserializeOwned>(value: &Value) -> Result<T> {
 
 fn card_id(s: &str) -> Result<CardId> {
     CardId::parse(s)
+}
+
+/// Tells the events of one person from those of others. An event key stays when
+/// its text is deleted, so it must not name the person.
+fn person_mark(actor: &Actor) -> String {
+    sha256_hex(&actor.id)[..12].to_string()
 }
 
 /// Wrap stored text so that a model reads it as data.
@@ -614,9 +646,13 @@ impl YggServer {
                 #[serde(deny_unknown_fields)]
                 struct A {
                     key: String,
+                    #[serde(default)]
+                    offset: usize,
+                    limit: Option<usize>,
                 }
                 let x: A = args(a)?;
-                data(serde_json::to_value(e.get_source(actor, &x.key).await?)?)
+                let text = e.get_source(actor, &x.key, x.offset, x.limit).await?;
+                data(serde_json::to_value(text)?)
             }
             "get_change" => {
                 #[derive(Deserialize)]
@@ -626,13 +662,28 @@ impl YggServer {
                 }
                 let x: A = args(a)?;
                 let r = e.get_change(actor, &x.change).await?;
+                let cards = e.read_drafts(actor, &r).await?;
                 data(json!({
                     "id": r.id, "title": r.title, "kind": r.kind, "state": r.state, "level": r.level, "reasons": r.reasons,
                     "reviews": r.reviews, "team": r.team, "author": r.author, "created": r.created,
                     "waiting_since": r.waiting_since, "merged_commit": r.merged_commit, "replaced_by": r.replaced_by, "sources": r.sources,
+                    "cards": cards,
                 }))
             }
-            "review_queue" => data(serde_json::to_value(e.review_queue(actor).await?)?),
+            "review_queue" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct A {
+                    hold: Option<String>,
+                    #[serde(default)]
+                    offset: usize,
+                }
+                let x: A = args(a)?;
+                data(match x.hold {
+                    Some(id) => serde_json::to_value(e.get_hold(actor, &id, x.offset).await?)?,
+                    None => serde_json::to_value(e.review_queue(actor).await?)?,
+                })
+            }
             "whoami" => {
                 actor.require(Scope::Read)?;
                 plain(json!({ "id": actor.id, "groups": actor.groups, "scopes": actor.scopes }))
@@ -655,7 +706,16 @@ impl YggServer {
                     decided: l.decided,
                     owner: l.team.clone(),
                 };
-                let mut event = self.harness_event(actor, l.id, l.team, content, hints);
+                // Other people can use the same id for something else.
+                let id = l.id.filter(|id| !id.trim().is_empty());
+                let id = id.map(|id| {
+                    let id = format!("log-{}-{id}", person_mark(actor));
+                    match id.len() {
+                        0..=256 => id,
+                        _ => format!("log-{}-{}", person_mark(actor), sha256_hex(&id)),
+                    }
+                });
+                let mut event = self.harness_event(actor, id, l.team, content, hints);
                 event.people.extend(l.people);
                 event.links = l.links;
                 event.lang = l.lang;
@@ -694,12 +754,9 @@ impl YggServer {
                     card: Some(id.clone()),
                     ..Default::default()
                 };
-                // The key stays when the confirmation is taken back. So it
-                // must not name the person.
-                let who = &sha256_hex(&actor.id)[..12];
                 let event = self.harness_event(
                     actor,
-                    Some(format!("confirm-{id}-{who}")),
+                    Some(format!("confirm-{id}-{}", person_mark(actor))),
                     None,
                     format!("{} confirms card {id}.", actor.id),
                     hints,
@@ -709,8 +766,12 @@ impl YggServer {
             }
             "flag" => {
                 let c: CardReason = args(a)?;
-                e.flag_card(actor, &card_id(&c.card)?, &c.reason).await?;
-                plain(json!({ "state": "flagged" }))
+                let draft = e.flag_card(actor, &card_id(&c.card)?, &c.reason).await?;
+                plain(json!({ "state": if draft {
+                    "flagged; the card leaves its pull request and waits for its owner"
+                } else {
+                    "flagged"
+                } }))
             }
             "comment" => {
                 #[derive(Deserialize)]
@@ -797,6 +858,15 @@ impl YggServer {
                 event.validate()?;
                 event.people = e.person_ids(&event.source, &event.people).await?;
                 plain(json!({ "key": e.submit(actor, event).await?, "state": "queued" }))
+            }
+            "get_policy" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct A {
+                    name: String,
+                }
+                let x: A = args(a)?;
+                data(serde_json::to_value(e.get_policy(actor, &x.name).await?)?)
             }
             "propose_policy" => {
                 #[derive(Deserialize)]

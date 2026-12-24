@@ -3,10 +3,14 @@
 //! models that tests can steer.
 #![allow(dead_code)]
 
+#[path = "../../../ygg-connect/tests/common/flaky.rs"]
+pub mod flaky;
 pub mod state;
 
 use async_trait::async_trait;
 use chrono::{TimeZone, Utc};
+use flaky::{Faults, FlakyStore};
+use futures::future::BoxFuture;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -41,6 +45,38 @@ pub const AGAIN: &str = "FYI we agreed the payment API timeout is 10s now.";
 /// It replaces `NEWER`.
 pub const LATER: &str =
     "We decided to change the payment API timeout to 20s because 15s was still too short.";
+
+/// Words with no digits and no overlap, to build cards that are about the
+/// same topic but are not duplicates of each other.
+pub const WORDS: &[&str] = &[
+    "amber", "birch", "cedar", "delta", "ember", "fjord", "grove", "heron", "ivory", "jasper",
+    "kelp", "lotus", "maple", "nectar", "onyx", "pearl", "quartz", "raven", "sable", "tulip",
+    "umber", "violet", "willow", "xenon", "yarrow", "zephyr", "acorn", "basil", "clover", "dahlia",
+    "elder", "fennel", "garnet", "hazel", "iris", "juniper", "kiwi", "lilac", "mango", "nutmeg",
+    "olive", "poppy", "quince", "rowan", "sage", "thyme", "urchin", "vetch", "walnut", "yucca",
+    "zinnia", "alder", "bamboo", "cactus", "daisy", "elm", "fern", "ginger", "holly", "indigo",
+    "jade", "kale", "lemon", "mint", "nettle", "orchid", "pine", "reed", "sorrel", "teak",
+    "vanilla", "wasabi", "yam", "aspen", "beech", "coral", "dune", "ebony", "flint", "gorse",
+    "heath", "isle", "jet", "knoll", "larch", "moss", "nook", "opal", "plum", "quill", "ridge",
+    "slate", "tarn", "vale", "wren", "yew", "zest", "arbor", "bloom", "crest", "drift", "eaves",
+    "frost", "glade", "haven", "inlet", "jetty", "keel", "ledge", "marsh", "notch", "oasis",
+    "prairie", "quay", "rapids", "shoal", "thicket", "upland", "verge", "weir", "atoll", "bluff",
+    "cairn", "harbor", "islet", "jungle", "kiln", "lagoon", "meadow", "nova", "orbit", "pebble",
+    "quiver", "ripple", "summit", "timber", "vortex", "whisper", "yonder", "zodiac", "anchor",
+    "beacon", "candle", "dapple",
+];
+
+pub fn topic_card(i: usize, topic: &str) -> String {
+    let w = &WORDS[i * 6..i * 6 + 6];
+    format!(
+        "We decided: {} {} {} {} {} {} {topic} services.",
+        w[0], w[1], w[2], w[3], w[4], w[5]
+    )
+}
+
+pub fn nid(s: &str) -> NodeId {
+    NodeId::parse(s).unwrap()
+}
 
 pub fn reader() -> Actor {
     Actor::member("emp-9")
@@ -396,6 +432,8 @@ pub struct FlakyForge {
     pub without_text: Mutex<BTreeSet<String>>,
     /// The server does not answer at all.
     pub down: AtomicBool,
+    /// This happens while the server closes the next pull request.
+    pub at_close: Mutex<Option<BoxFuture<'static, ()>>>,
 }
 
 /// Take one from a counter. False when it is empty.
@@ -494,6 +532,10 @@ impl Forge for FlakyForge {
     async fn close(&self, id: &str) -> Result<()> {
         if take(&self.fail_closes) {
             return Err(Error::external("the forge is away"));
+        }
+        let meanwhile = self.at_close.lock().unwrap().take();
+        if let Some(meanwhile) = meanwhile {
+            meanwhile.await;
         }
         self.inner.close(id).await?;
         if take(&self.lose_close_answers) {
@@ -648,6 +690,7 @@ impl World {
             unlisted: Mutex::default(),
             without_text: Mutex::default(),
             down: AtomicBool::new(false),
+            at_close: Mutex::default(),
         });
         let engine = Arc::new(Engine::new(
             store.clone(),
@@ -770,6 +813,18 @@ impl World {
         );
         engine.start().await.unwrap();
         self.engine = Arc::new(engine);
+    }
+
+    /// The process starts again, on a store with outages that a test switches
+    /// on.
+    pub async fn with_outages(&mut self) -> Faults {
+        let faults = Faults::default();
+        let store = FlakyStore {
+            inner: self.store.clone(),
+            faults: faults.clone(),
+        };
+        self.restart(Arc::new(store)).await;
+        faults
     }
 
     /// The process stops, somebody edits the file of the content store, and

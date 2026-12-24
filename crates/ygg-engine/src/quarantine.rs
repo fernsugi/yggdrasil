@@ -6,6 +6,7 @@
 //! merge bot looks at the notes at the start of each pass. The main branch
 //! takes over from there, and the note goes.
 
+use crate::describe::code;
 use crate::engine::{Engine, ns};
 use crate::off_record::put_all;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -63,13 +64,29 @@ impl Engine {
         self.store.kv_put(ns::QUARANTINE, key, json!(new)).await?;
         self.store.kv_delete(ns::ENDED, key).await?;
         self.store.set_hidden(card, true).await?;
-        match self.open_quarantine(card, new).await {
+        let opened = self.open_quarantine(card, new.clone()).await;
+        if self.quarantined_since(key).await? < Some(new.at) {
+            // The merge bot finished an earlier release at this moment, and
+            // took this quarantine for the one that ended.
+            new.pr = opened.as_ref().ok().cloned();
+            self.store.kv_put(ns::QUARANTINE, key, json!(new)).await?;
+            self.store.set_hidden(card, true).await?;
+        }
+        match opened {
             Ok(pr) => Ok(Some(pr)),
             Err(e) => {
                 self.note_error("quarantine", key, &e).await;
                 Ok(None)
             }
         }
+    }
+
+    /// When the newest quarantine of a card began that is not on the main
+    /// branch yet.
+    async fn quarantined_since(&self, key: &str) -> Result<Option<DateTime<Utc>>> {
+        let note = self.store.kv_get(ns::QUARANTINE, key).await?;
+        let note = note.and_then(|v| serde_json::from_value::<Quarantine>(v).ok());
+        Ok(note.map(|note| note.at))
     }
 
     /// The pull request of a quarantine: the one that is open, or a new one.
@@ -91,10 +108,10 @@ impl Engine {
                 // An emergency does not wait for other words. Often the card is
                 // hidden because of the same words.
                 let why = match self.check_words("the reason", &new.why).await {
-                    Ok(()) => &new.why,
+                    Ok(()) => new.why.as_str(),
                     Err(_) => "the reason is in the audit log",
                 };
-                let about = format!("Quarantined by `{by}`: {why}");
+                let about = format!("Quarantined by {}: {}", code(by), code(why));
                 (PrKind::Admin, QUARANTINED, about)
             }
             None => (
@@ -102,7 +119,7 @@ impl Engine {
                 AUDIT_FAILED,
                 format!(
                     "An independent model checked this card after its merge. Its sources do not support it: {}",
-                    new.why
+                    code(&new.why)
                 ),
             ),
         };
@@ -151,7 +168,7 @@ impl Engine {
                 None,
                 Some(by),
                 format!("Release card `{id}` from quarantine"),
-                format!("Checked and released by `{by}`: {why}"),
+                format!("Checked and released by {}: {}", code(by), code(why)),
                 ops,
                 vec![],
                 vec![],
@@ -282,8 +299,16 @@ impl Engine {
                         self.on_closed(&mut open, "the card was released", false)
                             .await?;
                     }
+                    // The forge took its time. Somebody can have hidden the
+                    // card again since: the next pass sees to that.
+                    if self.quarantined_since(key).await? != Some(note.at) {
+                        return Ok(());
+                    }
                     self.store.set_hidden(&id, false).await?;
-                    self.compare_later(&id).await?;
+                    self.compare_later(&id, false).await?;
+                    if self.quarantined_since(key).await? != Some(note.at) {
+                        return self.store.set_hidden(&id, true).await;
+                    }
                 }
                 // The main branch tells from now on.
                 None if on_main || state == Some((PrState::Merged, true)) => {}

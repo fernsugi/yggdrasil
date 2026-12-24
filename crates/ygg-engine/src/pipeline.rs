@@ -12,11 +12,13 @@ use crate::fit::Change;
 use crate::keep::InWork;
 use crate::off_record::MERGED_DUPLICATE;
 use crate::relate::{Related, Said, still_newest};
+use crate::review::REFUSED;
 use crate::walk::chunks;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use futures::stream::FuturesOrdered;
 use futures::{FutureExt as _, StreamExt as _};
 use serde_json::json;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,7 +26,7 @@ use std::time::Duration;
 use ygg_core::card::{
     CardContent, CardRecord, CardStatus, CardVersion, Draft, DraftStatus, Pointer,
 };
-use ygg_core::event::{Event, HintAction, Link};
+use ygg_core::event::{Event, HintAction, Link, is_slug};
 use ygg_core::ids::{CardId, ContentHash, NodeId, sha256_hex};
 use ygg_core::ports::{
     Delivery, Hold, HoldReason, NewPr, Notice, PrKind, PrRecord, PrState, SourceDoc, SourceOutcome,
@@ -189,6 +191,8 @@ struct Item {
     event: Event,
     /// An earlier event of the same pass has the same text.
     twin: bool,
+    /// It comes again, and people refused what it gave before: the level.
+    refused: Option<String>,
 }
 
 /// What all events of one pass share.
@@ -264,6 +268,8 @@ fn both(mut first: SourceDoc, second: SourceDoc) -> SourceDoc {
 /// The events of one team in one pass. They become one pull request.
 struct Batch {
     team: String,
+    /// The level where people refused what these events gave before.
+    refused: Option<String>,
     plan: Plan,
     /// Events that wait for the pull request.
     waiting: Vec<(Item, Outcome)>,
@@ -272,9 +278,10 @@ struct Batch {
 }
 
 impl Batch {
-    fn new(team: &str) -> Self {
+    fn new(team: &str, refused: Option<String>) -> Self {
         Self {
             team: team.to_string(),
+            refused,
             plan: Plan::default(),
             waiting: Vec::new(),
             texts: BTreeMap::new(),
@@ -400,11 +407,21 @@ impl Engine {
                 .map_err(Error::from)
                 .and_then(|e| e.validate().map(|()| e))
             {
-                Ok(event) => items.push(Item {
-                    delivery,
-                    event,
-                    twin: false,
-                }),
+                Ok(event) => {
+                    let mut item = Item {
+                        delivery,
+                        event,
+                        twin: false,
+                        refused: None,
+                    };
+                    match self.keep_owner(&mut item.event).await {
+                        Ok(()) => items.push(item),
+                        Err(e) => {
+                            self.take_failure(&loaded, item, &e, &work, &mut report)
+                                .await;
+                        }
+                    }
+                }
                 Err(e) => {
                     // A message that is not an event can never succeed. Drop it, on the record.
                     self.note_error("pipeline.bad_message", &delivery.id, &e)
@@ -414,8 +431,16 @@ impl Engine {
             }
         }
         report.events = items.len();
-        let team_and_time = |i: &Item| (i.event.team_or_default().to_string(), i.event.time);
-        items.sort_by_cached_key(team_and_time);
+        if !items.is_empty() {
+            let refused = self.refused_events().await?;
+            for item in &mut items {
+                item.refused = refused.get(&item.event.key()).cloned();
+            }
+        }
+        items.sort_by_cached_key(|i| {
+            let team = i.event.team_or_default().to_string();
+            (team, i.refused.clone(), i.event.time)
+        });
         let mut texts = BTreeSet::new();
         for item in &mut items {
             item.twin = !texts.insert(item.event.content_hash());
@@ -423,14 +448,30 @@ impl Engine {
 
         let stopped = &pass.stopped;
         let (send, mut read_items) = tokio::sync::mpsc::channel(1);
+        let parallel = settings.parallel.max(1);
         let reader = async {
             let send = send;
-            let mut reads = futures::stream::iter(items)
-                .map(|item| self.read_item(&pass, item))
-                .buffered(settings.parallel);
-            while let Some(read) = reads.next().await {
-                if send.send(read).await.is_err() {
-                    break;
+            let mut items = items.into_iter();
+            let mut reads = FuturesOrdered::new();
+            // What is read, and waits for the planner. The other reads must go
+            // on in this time: a request that nobody looks at for a while
+            // counts as timed out, although its answer is there.
+            let mut ready = VecDeque::new();
+            loop {
+                while reads.len() + ready.len() < parallel
+                    && let Some(item) = items.next()
+                {
+                    reads.push_back(self.read_item(&pass, item));
+                }
+                tokio::select! {
+                    place = send.reserve(), if !ready.is_empty() => {
+                        let (Ok(place), Some(read)) = (place, ready.pop_front()) else {
+                            break;
+                        };
+                        place.send(read);
+                    }
+                    Some(read) = reads.next() => ready.push_back(read),
+                    else => break,
                 }
             }
         };
@@ -439,7 +480,8 @@ impl Engine {
             let mut failures_in_a_row = 0;
             while let Some((item, read)) = read_items.recv().await {
                 let team = item.event.team_or_default();
-                if let Some(done) = batch.take_if(|b| b.team != team) {
+                let other = |b: &mut Batch| b.team != team || b.refused != item.refused;
+                if let Some(done) = batch.take_if(other) {
                     Box::pin(self.close_batch(&pass, done, &work, &mut report)).await;
                 }
                 if !stopped.load(Ordering::Relaxed)
@@ -452,7 +494,7 @@ impl Engine {
                     work.nack(&item.delivery, PUT_BACK).await;
                     continue;
                 }
-                let batch = batch.get_or_insert_with(|| Batch::new(team));
+                let batch = batch.get_or_insert_with(|| Batch::new(team, item.refused.clone()));
                 match Box::pin(self.plan_item(&pass, batch, &item, read)).await {
                     Ok((outcome, plan)) => {
                         failures_in_a_row = 0;
@@ -479,6 +521,23 @@ impl Engine {
         };
         tokio::join!(reader, planner);
         Ok(report)
+    }
+
+    /// A person who changes or confirms a card does not have to know whose it
+    /// is. Without a team the event belongs to the owner of the card.
+    async fn keep_owner(&self, event: &mut Event) -> Result<()> {
+        let Some(hints) = event.hints.as_mut().filter(|_| event.team.is_none()) else {
+            return Ok(());
+        };
+        if let Some(id) = &hints.card
+            && let Some(card) = self.store.get_card(id).await?
+        {
+            let owner = card.content.owner;
+            // An owner can be a name that no team can have.
+            event.team = Some(owner.clone()).filter(|o| is_slug(o));
+            hints.owner.get_or_insert(owner);
+        }
+        Ok(())
     }
 
     /// The events of the open pull requests of the pipeline.
@@ -661,8 +720,14 @@ impl Engine {
                 }
                 read = self.read_text(&pass.loaded, event).await?;
             }
-            self.plan_event(&pass.loaded, &batch.plan, event, read)
-                .await
+            self.plan_event(
+                &pass.loaded,
+                &batch.plan,
+                event,
+                read,
+                item.refused.as_deref(),
+            )
+            .await
         })
         .await
     }
@@ -780,6 +845,7 @@ impl Engine {
         batch: &Plan,
         event: &Event,
         read: Read,
+        refused: Option<&str>,
     ) -> Result<(Outcome, Plan)> {
         let mut plan = Plan::default();
         plan.said.insert(event.key(), event.time);
@@ -794,7 +860,8 @@ impl Engine {
             Read::WaitFor(prs) => Outcome::WaitsFor(prs),
             Read::Drop(why) => Outcome::Dropped(why),
             Read::Hold(reason, detail) => {
-                Outcome::Held(self.hold_event(l, event, reason, &detail).await?)
+                let hold = self.hold_event(l, event, reason, &detail, refused).await?;
+                Outcome::Held(hold)
             }
             Read::Confirm(id) => match self.kept(batch, &plan, &id).await? {
                 Some(cur) => {
@@ -824,7 +891,7 @@ impl Engine {
                     }
                 }
                 for card in plan.asks.take().into_iter().flatten() {
-                    self.hold_new_card(event, card).await?;
+                    self.hold_new_card(event, card, refused).await?;
                 }
                 if plan.cards.is_empty() {
                     Outcome::Empty
@@ -936,8 +1003,9 @@ impl Engine {
         };
         if failures.own >= MOST_OWN_FAILURES || failures.all >= MOST_FAILURES {
             let detail = format!("failed {} times: {e}", failures.all);
+            let refused = item.refused.as_deref();
             match self
-                .hold_event(l, &item.event, HoldReason::Failed, &detail)
+                .hold_event(l, &item.event, HoldReason::Failed, &detail, refused)
                 .await
             {
                 Ok(id) => {
@@ -1008,6 +1076,7 @@ impl Engine {
     ) {
         let Batch {
             team,
+            refused,
             plan,
             mut waiting,
             ..
@@ -1044,7 +1113,12 @@ impl Engine {
             "[{team}] {} new, {} updated, {} linked, {} in conflict",
             plan.new, plan.updated, plan.linked, plan.conflicts
         );
-        let about = format!("Batch of {} events for team `{team}`.", keys.len());
+        let mut about = format!("Batch of {} events for team `{team}`.", keys.len());
+        let mut marks = BTreeSet::from([format!("{COMPARED_WITH}{}", pass.loaded.head)]);
+        if let Some(level) = &refused {
+            about += &format!(" People refused these events at {level} before.");
+            marks.insert(format!("{REFUSED}{level}"));
+        }
         let seed = format!("{team}\n{}", keys.join("\n"));
         let change = plan.into_change();
         let planned = change.staged.clone();
@@ -1059,7 +1133,7 @@ impl Engine {
                     change,
                     keys,
                     &seed,
-                    BTreeSet::from([format!("{COMPARED_WITH}{}", pass.loaded.head)]),
+                    marks,
                 )
                 .await?;
             if record.staged != planned {
@@ -1284,12 +1358,14 @@ impl Engine {
     }
 
     /// Hold an event for its owner. The text waits in the hold, nowhere else.
+    /// `refused`: the level where people said no to what it gave before.
     pub(crate) async fn hold_event(
         &self,
         l: &Loaded,
         event: &Event,
         reason: HoldReason,
         detail: &str,
+        refused: Option<&str>,
     ) -> Result<String> {
         let id = format!("hold-{}", uuid::Uuid::now_v7().simple());
         let owner = event.team_or_default().to_string();
@@ -1302,7 +1378,7 @@ impl Engine {
             event: Some(event.clone()),
             sources: vec![],
             cards: vec![],
-            level: None,
+            level: refused.map(str::to_string),
             created: self.now(),
             expires: self.now()
                 + ChronoDuration::hours(i64::from(l.policy.settings.retention.hold_hours)),
@@ -1492,7 +1568,7 @@ impl Engine {
             Some(node) => node,
             None => self.place(&l.tree, &content.search_text()).await?,
         };
-        let hash = self.stage(plan, &content, embedding).await?;
+        let hash = self.stage(plan, &content, embedding.clone()).await?;
         let mut pointer = Pointer::new(content.id.clone(), hash, CardStatus::Active);
         pointer.review_by = proposed.then(|| self.review_day(event.time));
         self.set_idea(&content.id, &key, proposed).await?;
@@ -1511,7 +1587,15 @@ impl Engine {
             hidden: false,
             merged: None,
         };
+        let id = card.content.id.clone();
         self.fit_in(batch, plan, card, &related).await?;
+        if let Some(mut card) = self.current(batch, plan, &id).await? {
+            let others = self.elsewhere(l, batch, plan, &card, &embedding).await?;
+            if !others.is_empty() {
+                card.pointer.see_also.extend(others);
+                plan.put(card);
+            }
+        }
         Ok(BTreeSet::new())
     }
 
@@ -1674,10 +1758,11 @@ impl Engine {
             if self.unchecked.get_card(&p.id).await?.is_some() {
                 // Taken for a new card, its next state could not be compared
                 // with the one of the main branch.
-                return Err(Error::Conflict(format!(
-                    "another process brings in a merge with card {} at this moment, try again",
-                    p.id
-                )));
+                let why = match self.astray().await?.is_empty() {
+                    true => "another process brings in a merge with it at this moment, try again",
+                    false => "somebody must first move files on the main branch, see `health`",
+                };
+                return Err(Error::Conflict(format!("card {}: {why}", p.id)));
             }
         }
         let body = self.body(&about, kind, ws.tree(), &diff).await?;

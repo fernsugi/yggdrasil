@@ -6,20 +6,23 @@ use crate::engine::Engine;
 use chrono::{NaiveDate, Timelike};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 use ygg_core::card::{CardKind, CardRecord, CardStatus};
 use ygg_core::event::{Event, Link};
 use ygg_core::ids::{CardId, NodeId};
-use ygg_core::math::{cosine, rrf};
+use ygg_core::math::rrf;
 use ygg_core::ports::{Notice, SearchScope};
-use ygg_core::text::{estimate_tokens, truncate_chars};
-use ygg_core::tree::Tree;
+use ygg_core::text::{estimate_tokens, part, truncate_chars};
+use ygg_core::tree::{NodeMeta, Tree};
 use ygg_core::{Error, Result};
 
 /// Names of the parts of a search that need a model.
 const MEANING: &str = "search by meaning";
 const WALK: &str = "tree walk";
+/// How many times a search goes from a replaced card to the one that replaced
+/// it.
+const MAX_REPLACED: usize = 8;
 
 /// Options of a find call.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -138,6 +141,49 @@ pub struct FindResult {
     pub unavailable: Vec<String>,
 }
 
+/// Characters of a long text in one answer.
+const PART_CHARS: usize = 20_000;
+/// The most characters that a caller can ask for.
+const MAX_PART_CHARS: usize = 100_000;
+
+/// Something whose long text is cut to one part.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Part<T> {
+    /// The item with this part of its text.
+    #[serde(flatten)]
+    pub item: T,
+    /// Characters of the whole text.
+    pub chars: usize,
+    /// Where the next part starts. `None` after the last one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_offset: Option<usize>,
+}
+
+impl Part<()> {
+    /// Cut a text to the part that starts at this character.
+    pub(crate) fn cut(text: Option<&mut String>, offset: usize, max: Option<usize>) -> Self {
+        let max = max.unwrap_or(PART_CHARS).clamp(1, MAX_PART_CHARS);
+        let (mut chars, mut next_offset) = (0, None);
+        if let Some(text) = text {
+            chars = text.chars().count();
+            (*text, next_offset) = part(text, offset, max);
+        }
+        Self {
+            item: (),
+            chars,
+            next_offset,
+        }
+    }
+
+    pub(crate) fn of<T>(self, item: T) -> Part<T> {
+        Part {
+            item,
+            chars: self.chars,
+            next_offset: self.next_offset,
+        }
+    }
+}
+
 /// One child in a browse answer.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BrowseNode {
@@ -147,6 +193,12 @@ pub struct BrowseNode {
     pub title: String,
     /// Summary.
     pub summary: String,
+    /// The owner of this branch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    /// True for a node that the organization fixed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fixed: bool,
     /// True when the node holds cards (not nodes).
     pub leaf: bool,
 }
@@ -167,16 +219,37 @@ pub struct BrowseCard {
 pub struct Browse {
     /// Titles from the top level down to this node. Empty for the root.
     pub path: Vec<String>,
+    /// The node itself, in the form that `propose_nodes` takes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<NodeMeta>,
     /// Child nodes.
     pub nodes: Vec<BrowseNode>,
     /// Cards, when the node is a leaf.
     pub cards: Vec<BrowseCard>,
 }
 
+/// The newest decision after this card, or the card itself.
+fn newest<'a>(cards: &'a BTreeMap<CardId, CardRecord>, id: &CardId) -> Option<&'a CardRecord> {
+    let mut card = cards.get(id)?;
+    for _ in 0..MAX_REPLACED {
+        if card.pointer.status != CardStatus::Superseded {
+            break;
+        }
+        card = cards.get(card.pointer.superseded_by.as_ref()?)?;
+    }
+    (card.pointer.status != CardStatus::Superseded).then_some(card)
+}
+
 impl Engine {
     /// The check at the start of every read call: the permission, the calls
     /// per minute, and whether the user is already over the daily budget.
     async fn read_start(&self, actor: &Actor) -> Result<()> {
+        self.read_call(actor).await?;
+        self.read_count(actor, 0).await
+    }
+
+    /// Count a call against the limit per minute.
+    pub(crate) async fn read_call(&self, actor: &Actor) -> Result<()> {
         actor.require(Scope::Read)?;
         let limits = &self.loaded().policy.settings.limits;
         let now = self.now();
@@ -194,12 +267,12 @@ impl Engine {
                 retry_after: Duration::from_secs(u64::from(60 - now.second().min(59))),
             });
         }
-        self.read_count(actor, 0).await
+        Ok(())
     }
 
     /// Count the cards that a read call returns against the daily budget of
     /// the user. Crossing the budget is a bulk read: refuse and tell the admins.
-    async fn read_count(&self, actor: &Actor, cards: u64) -> Result<()> {
+    pub(crate) async fn read_count(&self, actor: &Actor, cards: u64) -> Result<()> {
         let limits = &self.loaded().policy.settings.limits;
         let now = self.now();
         let day = now.format("%Y%m%d");
@@ -238,6 +311,26 @@ impl Engine {
         Ok(())
     }
 
+    /// Read these cards, and with `newer` also the cards that replaced them.
+    async fn read_cards(
+        &self,
+        mut ids: Vec<CardId>,
+        newer: bool,
+    ) -> Result<BTreeMap<CardId, CardRecord>> {
+        let mut cards = BTreeMap::new();
+        for _ in 0..=MAX_REPLACED {
+            if ids.is_empty() {
+                break;
+            }
+            let found = self.store.get_cards(&ids).await?;
+            let by = |c: &CardRecord| c.pointer.superseded_by.clone();
+            ids = found.iter().filter_map(by).collect();
+            cards.extend(found.into_iter().map(|c| (c.pointer.id.clone(), c)));
+            ids.retain(|id| newer && !cards.contains_key(id));
+        }
+        Ok(cards)
+    }
+
     /// Turn ranked card ids into answer cards: follow replacements, hide what
     /// must be hidden, rank decided above proposed, fit the token budget.
     async fn answer(
@@ -257,37 +350,28 @@ impl Engine {
             .max(200);
         let mut out: Vec<Found> = Vec::new();
         let mut seen = BTreeSet::new();
-        for (id, score) in ranked {
+        for part in ranked.chunks(limit * 2) {
             if out.len() >= limit * 2 {
                 break;
             }
-            let Some(mut card) = self.store.get_card(&id).await? else {
-                continue;
-            };
-            if card.pointer.status == CardStatus::Superseded && !opts.include_superseded {
-                // Give the newest decision, not the replaced one.
-                let mut steps = 0;
-                while card.pointer.status == CardStatus::Superseded && steps < 8 {
-                    let Some(next) = card.pointer.superseded_by.clone() else {
-                        break;
-                    };
-                    let Some(newer) = self.store.get_card(&next).await? else {
-                        break;
-                    };
-                    card = newer;
-                    steps += 1;
+            let ids = part.iter().map(|(id, _)| id.clone()).collect();
+            let cards = self.read_cards(ids, !opts.include_superseded).await?;
+            for (id, score) in part {
+                let card = match opts.include_superseded {
+                    true => cards.get(id),
+                    // Give the newest decision, not the replaced one.
+                    false => newest(&cards, id),
+                };
+                if let Some(card) = card
+                    && !card.hidden
+                    && card.pointer.status != CardStatus::Quarantined
+                    && seen.insert(card.content.id.clone())
+                {
+                    out.push(Found::from_record(card.clone(), tree, *score));
                 }
-                if card.pointer.status == CardStatus::Superseded {
-                    continue;
-                }
-            }
-            if card.hidden || card.pointer.status == CardStatus::Quarantined {
-                continue;
-            }
-            if seen.insert(card.content.id.clone()) {
-                out.push(Found::from_record(card, tree, score));
             }
         }
+        out.truncate(limit * 2);
         // Among the relevant cards: decided first, then proposed.
         out.sort_by(|a, b| {
             a.status
@@ -395,25 +479,16 @@ impl Engine {
         let (embedding, by_meaning) = meaning.unwrap_or_default();
 
         let floor = self.models.embedder.relevance_floor();
-        let mut hops = 0;
-        let mut by_walk: Vec<(CardId, f32)> = Vec::new();
-        for reached in walk.unwrap_or_default() {
-            hops = hops.max(reached.hops);
-            if embedding.is_empty() {
-                continue; // Nothing says which cards of the leaf are close.
-            }
-            for card in self.store.cards_in_node(&reached.node).await? {
-                // Only its vector counts here.
-                if let Some(v) = self.unchecked.get_version(&card.pointer.hash).await? {
-                    let score = cosine(&embedding, &v.embedding);
-                    if score >= floor {
-                        by_walk.push((card.content.id, score));
-                    }
-                }
-            }
-        }
-        by_walk.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        let by_walk: Vec<CardId> = by_walk.into_iter().map(|(id, _)| id).collect();
+        let reached = walk.unwrap_or_default();
+        let hops = reached.iter().map(|r| r.hops).max().unwrap_or(0);
+        let leaves: Vec<NodeId> = reached.into_iter().map(|r| r.node).collect();
+        // Without the vector nothing says which cards of a leaf are close.
+        let by_walk = match embedding.is_empty() || leaves.is_empty() {
+            true => vec![],
+            false => self.store.search_nodes(&embedding, &leaves).await?,
+        };
+        let near = by_walk.into_iter().filter(|h| h.score >= floor);
+        let by_walk: Vec<CardId> = near.map(|h| h.id).collect();
 
         let ranked = rrf(&[by_meaning, by_words, by_walk]);
         let (results, truncated) = self.answer(&l.tree, ranked, opts).await?;
@@ -513,11 +588,11 @@ impl Engine {
     pub async fn browse(&self, actor: &Actor, node: Option<&NodeId>) -> Result<Browse> {
         self.read_start(actor).await?;
         let l = self.loaded();
-        if let Some(n) = node
-            && l.tree.get(n).is_none()
-        {
-            return Err(Error::not_found(format!("node {n}")));
-        }
+        let this = node.map(|n| {
+            let found = l.tree.get(n).cloned();
+            found.ok_or_else(|| Error::not_found(format!("node {n}")))
+        });
+        let this = this.transpose()?;
         let nodes = l
             .tree
             .child_nodes(node)
@@ -526,6 +601,8 @@ impl Engine {
                 id: c.id.clone(),
                 title: c.title.clone(),
                 summary: c.summary.clone(),
+                owner: c.owner.clone(),
+                fixed: c.fixed,
                 leaf: l.tree.is_leaf(&c.id),
             })
             .collect();
@@ -557,20 +634,32 @@ impl Engine {
         .await;
         Ok(Browse {
             path: node.map(|n| l.tree.path_titles(n)).unwrap_or_default(),
+            node: this,
             nodes,
             cards,
         })
     }
 
-    /// Read the stored text of a source (a transcript, a thread). Counts as
-    /// ten cards against the daily limit, because it is much more text.
-    pub async fn get_source(&self, actor: &Actor, key: &str) -> Result<Event> {
+    /// Read the stored text of a source (a transcript, a thread), from the
+    /// character `offset` on. Counts as ten cards against the daily limit,
+    /// because it is much more text.
+    pub async fn get_source(
+        &self,
+        actor: &Actor,
+        key: &str,
+        offset: usize,
+        max: Option<usize>,
+    ) -> Result<Part<Event>> {
         self.read_start(actor).await?;
-        // One answer for all: a held event is a secret of its owner.
-        let doc = self.store.get_source(key).await?;
-        let event = doc
-            .and_then(|doc| doc.event)
-            .ok_or_else(|| Error::not_found(format!("source {key}: no text is kept")))?;
+        // One answer for all: a held event is a secret of its owner, and a
+        // draft one of the people in it.
+        let event = match self.store.get_source(key).await? {
+            Some(doc) if self.reads_source(actor, &doc).await? => doc.event,
+            _ => None,
+        };
+        let mut event =
+            event.ok_or_else(|| Error::not_found(format!("source {key}: no text is kept")))?;
+        let part = Part::cut(Some(&mut event.content), offset, max);
         self.read_count(actor, 10).await?;
         self.audit(
             &actor.id,
@@ -579,6 +668,6 @@ impl Engine {
             json!({ "bytes": event.content.len() }),
         )
         .await;
-        Ok(event)
+        Ok(part.of(event))
     }
 }

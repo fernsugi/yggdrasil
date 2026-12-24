@@ -7,11 +7,11 @@
 
 use crate::engine::{Engine, ns};
 use crate::off_record::{cards_of, mark_of};
-use crate::review::forget_reasons;
+use crate::review::{forget_reasons, refused};
 use chrono::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use ygg_core::card::{CardContent, Draft};
 use ygg_core::event::Event;
 use ygg_core::ids::{CardId, sha256_hex};
@@ -26,6 +26,10 @@ struct Again {
     from: String,
     /// True when it is on the queue.
     sent: bool,
+    /// The level where people refused what this event gave. The new pull
+    /// request must know it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    refused: Option<String>,
 }
 
 impl Again {
@@ -93,6 +97,9 @@ impl Engine {
         record: &mut PrRecord,
         only_cards: Option<&BTreeSet<&CardId>>,
     ) -> Result<usize> {
+        // The last word of the people comes along.
+        self.take_votes(record).await?;
+        let refused = refused(&self.loaded().policy.levels, record);
         let mut noted = BTreeSet::new();
         for key in &record.sources {
             let Some(doc) = self.store.get_source(key).await? else {
@@ -111,7 +118,8 @@ impl Engine {
                 continue;
             }
             let same = |now: &SourceDoc| *now == doc;
-            if !self.again_after(key, &record.id, same).await? {
+            let refused = refused.as_deref();
+            if !self.again_after(key, &record.id, refused, same).await? {
                 // Another process works on this event. The next pass looks.
                 return Err(changes(key));
             }
@@ -142,11 +150,13 @@ impl Engine {
 
     /// A pull request or a hold took cards of another event away. This event
     /// supported them too: note that it must be processed again, so that it
-    /// gives its own. False when that is not so any more (`still`).
+    /// gives its own. `refused`: the level where people said no to them. False
+    /// when that is not so any more (`still`).
     pub(crate) async fn again_after(
         &self,
         key: &str,
         from: &str,
+        refused: Option<&str>,
         still: impl Fn(&SourceDoc) -> bool,
     ) -> Result<bool> {
         let change = |before: Option<(SourceDoc, bool)>| {
@@ -163,9 +173,21 @@ impl Engine {
         let note = Again {
             from: from.to_string(),
             sent: false,
+            refused: refused.map(str::to_string),
         };
         self.store.kv_put(ns::AGAIN, key, json!(note)).await?;
         Ok(true)
+    }
+
+    /// The events that come again although people refused what they gave, each
+    /// with the level where they did.
+    pub(crate) async fn refused_events(&self) -> Result<BTreeMap<String, String>> {
+        let notes = self.store.kv_list(ns::AGAIN).await?.into_iter();
+        let notes = notes.filter_map(|(key, note)| {
+            let note = serde_json::from_value::<Again>(note).ok()?;
+            Some((key, note.refused?))
+        });
+        Ok(notes.collect())
     }
 
     /// A held card goes, but nobody decided about it. So its events give their
@@ -181,7 +203,8 @@ impl Engine {
             let has_it = |doc: &SourceDoc| cards_of(doc).contains(&card.id);
             let is_source = |e: &Event| mark_of(e).kind == "source";
             let gives = |doc: &SourceDoc| has_it(doc) && doc.event.as_ref().is_some_and(is_source);
-            if !self.again_after(key, &hold.id, gives).await? {
+            let refused = hold.level.as_deref();
+            if !self.again_after(key, &hold.id, refused, gives).await? {
                 self.change_record(key, |before| {
                     let (mut doc, _) = before?;
                     let confirms = doc.event.as_ref().is_some_and(|e| !is_source(e));
@@ -259,7 +282,13 @@ impl Engine {
     }
 
     /// Hold one new card of an event. The event and its other cards go on.
-    pub(crate) async fn hold_new_card(&self, event: &Event, card: CardContent) -> Result<()> {
+    /// `refused`: the level where people said no to what the event gave before.
+    pub(crate) async fn hold_new_card(
+        &self,
+        event: &Event,
+        card: CardContent,
+        refused: Option<&str>,
+    ) -> Result<()> {
         let (key, owner) = (event.key(), card.owner.clone());
         // The same id again when the event is tried again.
         let id = format!("hold-{}", &sha256_hex(format!("{key}#{}", card.id))[..32]);
@@ -275,7 +304,7 @@ impl Engine {
                 event: None,
                 sources: vec![key.clone()],
                 cards: vec![card.clone()],
-                level: None,
+                level: refused.map(str::to_string),
                 created: self.now(),
                 expires: self.now() + Duration::hours(i64::from(hours)),
             })
@@ -314,7 +343,7 @@ impl Engine {
                 self.store.kv_delete(ns::AGAIN, &key).await?;
             } else if let Some(event) = doc.event.filter(|_| !note.sent) {
                 self.leave_open(&key).await?;
-                self.publish_again(&event, note.from).await?;
+                self.publish_again(&event, note).await?;
             }
         }
         Ok(())
@@ -333,7 +362,7 @@ impl Engine {
 
     /// The owner released this event from a hold: process it. False when that
     /// was done before.
-    pub(crate) async fn release_event(&self, event: &Event, hold: &str) -> Result<bool> {
+    pub(crate) async fn release_event(&self, event: &Event, hold: &Hold) -> Result<bool> {
         let (key, at) = (event.key(), self.now());
         // The document can name another hold of the same event, or be missing
         // after a crash.
@@ -343,22 +372,28 @@ impl Engine {
                 key: key.clone(),
                 content_hash: String::new(),
                 event: None,
-                outcome: SourceOutcome::Held { hold: hold.into() },
+                outcome: SourceOutcome::Held {
+                    hold: hold.id.clone(),
+                },
                 at,
             })
         };
         let new = self.change_record(&key, change).await?;
         if new {
-            self.publish_again(event, hold.into()).await?;
+            let note = Again {
+                from: hold.id.clone(),
+                sent: false,
+                refused: hold.level.clone(),
+            };
+            self.publish_again(event, note).await?;
         }
         Ok(new)
     }
 
-    async fn publish_again(&self, event: &Event, from: String) -> Result<()> {
+    async fn publish_again(&self, event: &Event, mut note: Again) -> Result<()> {
         // Twice on the queue is fine: the second one is skipped. Never on the
         // queue would be a lost event. So the mark comes last.
         let key = event.key();
-        let mut note = Again { from, sent: false };
         self.store.kv_put(ns::AGAIN, &key, json!(note)).await?;
         let subject = format!("ygg.events.{}", event.team_or_default());
         self.queue

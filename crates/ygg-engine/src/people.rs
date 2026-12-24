@@ -30,9 +30,19 @@ pub fn check_person(id: &str) -> Result<()> {
     Ok(())
 }
 
+/// The start of the id of an account that nobody mapped.
+const OPAQUE: &str = "ext-";
+
 /// Always the same id for an account that nobody mapped.
 fn opaque(source: &str, account: &str) -> String {
-    format!("ext-{}", &sha256_hex(format!("{source}:{account}"))[..12])
+    let hash = sha256_hex(format!("{source}:{account}"));
+    format!("{OPAQUE}{}", &hash[..12])
+}
+
+/// Nobody knows who this is, so nobody can tell this person anything.
+pub(crate) fn is_opaque(id: &str) -> bool {
+    let hash = id.strip_prefix(OPAQUE);
+    hash.is_some_and(|h| h.len() == 12 && h.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 impl Engine {
@@ -102,6 +112,15 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unknown_account_is_seen_as_one() {
+        let unknown = opaque("slack", "sam@example.com");
+        assert!(is_opaque(&unknown), "{unknown}");
+        for known in ["emp-1", "ext-sales", "ext-", "0123456789ab"] {
+            assert!(!is_opaque(known), "{known}");
+        }
+    }
 
     #[test]
     fn a_person_id_is_no_address() {

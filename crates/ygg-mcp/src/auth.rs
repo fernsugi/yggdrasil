@@ -7,8 +7,9 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::RwLock;
+use tokio::time::Instant;
 use ygg_core::{Error, Result};
 use ygg_engine::{Actor, Scope};
 
@@ -88,8 +89,25 @@ pub fn token_hash(token: &str) -> String {
 struct Oidc {
     cfg: OidcConfig,
     http: reqwest::Client,
-    keys: RwLock<Option<(JwkSet, Instant)>>,
+    keys: RwLock<Option<Keys>>,
 }
+
+/// The keys of the identity provider.
+#[derive(Clone)]
+struct Keys {
+    set: JwkSet,
+    /// When they were fetched, and when that was tried last.
+    fetched: Instant,
+    tried: Instant,
+}
+
+/// How often the keys are fetched at most.
+const KEYS_PAUSE: Duration = Duration::from_secs(30);
+/// How long the keys count. A withdrawn key must not work much longer.
+const KEYS_LAST: Duration = Duration::from_secs(3600);
+/// The same for a token that does not name its key. When its signature is
+/// wrong, nothing tells that the provider has a new key.
+const KEYS_LAST_UNNAMED: Duration = Duration::from_secs(60);
 
 /// Signing algorithms that are accepted. Symmetric ones (HS*) are not: with
 /// published keys they would let anyone sign a token.
@@ -143,17 +161,36 @@ impl Oidc {
             .map_err(Error::external)
     }
 
-    /// The key set. Fetched again when a key id is unknown, at most every 30 seconds.
+    /// The key set. Fetched again when a key id is unknown or when the set is
+    /// old, at most every 30 seconds. When the provider is away, the last set
+    /// still counts.
     async fn keys(&self, need_kid: Option<&str>) -> Result<JwkSet> {
-        if let Some((set, at)) = &*self.keys.read().await {
-            let has = need_kid.is_none_or(|k| set.find(k).is_some());
-            if has || at.elapsed() < Duration::from_secs(30) {
-                return Ok(set.clone());
+        let last = self.keys.read().await.clone();
+        if let Some(keys) = &last {
+            let good = match need_kid {
+                Some(kid) => keys.set.find(kid).is_some() && keys.fetched.elapsed() < KEYS_LAST,
+                None => keys.fetched.elapsed() < KEYS_LAST_UNNAMED,
+            };
+            if good || keys.tried.elapsed() < KEYS_PAUSE {
+                return Ok(keys.set.clone());
             }
         }
-        let set = self.fetch_keys().await?;
-        *self.keys.write().await = Some((set.clone(), Instant::now()));
-        Ok(set)
+        let fetched = self.fetch_keys().await;
+        let now = Instant::now();
+        let keys = match (fetched, last) {
+            (Ok(set), _) => Keys {
+                set,
+                fetched: now,
+                tried: now,
+            },
+            (Err(e), Some(last)) => {
+                tracing::warn!(error = %e, "cannot fetch the keys of the identity provider");
+                Keys { tried: now, ..last }
+            }
+            (Err(e), None) => return Err(e),
+        };
+        *self.keys.write().await = Some(keys.clone());
+        Ok(keys.set)
     }
 
     async fn verify(&self, token: &str) -> Result<Actor> {

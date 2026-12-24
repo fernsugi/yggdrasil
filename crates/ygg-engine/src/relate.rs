@@ -10,7 +10,7 @@ use crate::ask;
 use crate::engine::{Engine, Loaded, ns};
 use crate::pipeline::{Plan, Planned};
 use crate::review::relations;
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, NaiveDate, Utc};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use ygg_core::card::{CardContent, CardStatus, Pointer, VersionState};
@@ -19,6 +19,9 @@ use ygg_core::math::cosine;
 use ygg_core::policy::AutoF32;
 use ygg_core::ports::{Hit, PrKind, PrState, Relation, SearchScope};
 use ygg_core::{Error, Result};
+
+/// A card names at most this many cards of other branches.
+const ELSEWHERE: usize = 3;
 
 /// The mark of the pull request that relates cards that count again.
 pub(crate) const COMPARES: &str = "compares";
@@ -76,6 +79,13 @@ fn add(list: &mut Vec<CardId>, id: &CardId) {
 }
 
 impl Engine {
+    fn duplicate_threshold(&self, l: &Loaded) -> f32 {
+        match l.policy.settings.dedup.similarity_threshold {
+            AutoF32::Auto => self.models.embedder.duplicate_threshold(),
+            AutoF32::Value(v) => v,
+        }
+    }
+
     /// Cards that are similar by meaning, widened by a word search. The most
     /// similar one comes first.
     pub(crate) async fn similar(
@@ -86,10 +96,7 @@ impl Engine {
         staged: bool,
     ) -> Result<Vec<Hit>> {
         let dedup = &l.policy.settings.dedup;
-        let threshold = match dedup.similarity_threshold {
-            AutoF32::Auto => self.models.embedder.duplicate_threshold(),
-            AutoF32::Value(v) => v,
-        };
+        let threshold = self.duplicate_threshold(l);
         let scope = SearchScope {
             staged,
             hidden: false,
@@ -116,6 +123,50 @@ impl Engine {
         }
         hits.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
         Ok(hits)
+    }
+
+    /// Merged cards about the same topic in other top-level branches. The new
+    /// card names them, because who reads one branch does not see the others.
+    pub(crate) async fn elsewhere(
+        &self,
+        l: &Loaded,
+        batch: &Plan,
+        plan: &Plan,
+        card: &Planned,
+        embedding: &[f32],
+    ) -> Result<Vec<CardId>> {
+        let max = l.policy.settings.dedup.max_candidates;
+        let near = 0.8 * self.duplicate_threshold(l);
+        let hits = self
+            .store
+            .search_vector(embedding, max * 3, SearchScope::default())
+            .await?;
+        let top = l.tree.top_of(&card.node);
+        let mut out = Vec::new();
+        let mut asked = 0;
+        for hit in hits.iter().filter(|h| h.score >= near) {
+            if out.len() == ELSEWHERE || asked == max {
+                break;
+            }
+            if hit.id == card.content.id || relations(&card.pointer).any(|id| *id == hit.id) {
+                continue;
+            }
+            let Some(other) = self.current(batch, plan, &hit.id).await? else {
+                continue;
+            };
+            let counts = matches!(
+                other.pointer.status,
+                CardStatus::Active | CardStatus::Conflict
+            );
+            if !counts || other.hidden || l.tree.top_of(&other.node) == top {
+                continue;
+            }
+            asked += 1;
+            if self.same_topic(&other.content, &card.content).await? >= ask::ELSEWHERE_MIN {
+                out.push(hit.id.clone());
+            }
+        }
+        Ok(out)
     }
 
     /// Find what a new card has to do with the cards that are there. With
@@ -250,10 +301,11 @@ impl Engine {
 
     /// This card counts again: its quarantine ended, or what replaced it is
     /// gone. The cards that came in the meantime did not look at it, so the
-    /// merge bot compares them in its next pass.
-    pub(crate) async fn compare_later(&self, card: &CardId) -> Result<()> {
-        let at = json!({ "at": self.now() });
-        self.store.kv_put(ns::RETURNED, card.as_str(), at).await
+    /// merge bot compares them in its next pass. `soon`: the store does not
+    /// have its new pointer yet.
+    pub(crate) async fn compare_later(&self, card: &CardId, soon: bool) -> Result<()> {
+        let note = json!({ "at": self.now(), "soon": soon });
+        self.store.kv_put(ns::RETURNED, card.as_str(), note).await
     }
 
     /// Compare the cards that count again. What has to change comes with one
@@ -270,12 +322,24 @@ impl Engine {
         let l = self.loaded();
         let nothing = Plan::default();
         let mut plan = Plan::default();
-        for (key, _) in returned {
+        for (key, note) in returned {
             let id = CardId::parse(&key)?;
-            let changed = self.compare_card(&l, &nothing, &mut plan, &id).await?;
-            if !changed {
-                self.store.kv_delete(ns::RETURNED, &key).await?;
+            if note["soon"] == json!(true) {
+                let at = serde_json::from_value::<DateTime<Utc>>(note["at"].clone());
+                let new = at.is_ok_and(|at| self.now() - at < ChronoDuration::hours(1));
+                let card = self.unchecked.get_card(&id).await?;
+                if card.is_some_and(|c| c.pointer.counts()) {
+                    self.compare_later(&id, false).await?;
+                } else if new {
+                    // A sync applies its new pointer at this moment, or does it
+                    // when it goes on.
+                    continue;
+                }
             }
+            if self.compare_card(&l, &nothing, &mut plan, &id).await? {
+                continue;
+            }
+            self.store.kv_delete(ns::RETURNED, &key).await?;
         }
         let change = plan.into_change();
         if change.ops.is_empty() {
@@ -353,17 +417,25 @@ impl Engine {
         first: &CardContent,
         second: &CardContent,
     ) -> Result<Relation> {
-        if self.models.decider.semantic() {
-            let a = self
-                .models
-                .decider
-                .decide(&ask::pair(first, second), &[ask::same_topic()])
-                .await?;
-            if a.first().is_some_and(|a| a.yes() < ask::SAME_TOPIC_MIN) {
-                return Ok(Relation::Different);
-            }
+        if self.same_topic(first, second).await? < ask::SAME_TOPIC_MIN {
+            return Ok(Relation::Different);
         }
         Ok(self.models.writer.compare(first, second).await?.relation)
+    }
+
+    /// How sure is the decision model that two cards are about the same topic?
+    /// Without a real model nobody can say no.
+    async fn same_topic(&self, first: &CardContent, second: &CardContent) -> Result<f32> {
+        if !self.models.decider.semantic() {
+            return Ok(1.0);
+        }
+        let text = ask::pair(first, second);
+        let answers = self
+            .models
+            .decider
+            .decide(&text, &[ask::same_topic()])
+            .await?;
+        Ok(answers.first().map_or(1.0, |a| a.yes()))
     }
 
     /// When a card was last said to be so: the time of its newest source that

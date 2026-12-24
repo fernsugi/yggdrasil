@@ -5,7 +5,7 @@
 use crate::admin::{NO_CREDENTIALS, has_credential};
 use crate::asked::{Asked, Check};
 use crate::checked::is_changed;
-use crate::describe::{parts, source_only};
+use crate::describe::{code, parts, source_only};
 use crate::engine::{Engine, Loaded, Reviewer, ns};
 use crate::keep::Lease;
 use crate::off_record::{MERGED_DUPLICATE, brought, cards_of, mark_of};
@@ -42,6 +42,9 @@ const PUSHED: &str = "pushed";
 /// The mark of a pull request with a description of ours, with the commit that
 /// the description tells about.
 const DESCRIBED: &str = "described:";
+/// The mark of an open pull request whose description told about a card that is
+/// deleted since. So it must be written again.
+const TOLD_DELETED: &str = "told-deleted";
 /// The mark of cards that their owner released after people refused them, with
 /// the level where they did.
 pub(crate) const REFUSED: &str = "refused:";
@@ -84,10 +87,18 @@ pub(crate) struct Loaded2 {
 pub(crate) enum Leave {
     /// The sources do not support them. Their owner decides.
     Held,
+    /// A person in them says that they are wrong. Their owner decides.
+    Disputed,
     /// Their events are processed again.
     Again,
     /// A source of them was taken off the record.
     OffRecord,
+}
+
+/// The owner of the branch that a node is in: its own, or the nearest above.
+fn branch_owner<'a>(tree: &'a Tree, node: &NodeId) -> Option<&'a str> {
+    let path = tree.path(node).into_iter();
+    path.rev().find_map(|n| n.owner.as_deref())
 }
 
 /// The people who say no. That counts until somebody overrules it.
@@ -124,6 +135,15 @@ pub(crate) fn is_described(record: &PrRecord) -> bool {
         .contains(&format!("{DESCRIBED}{}", record.head))
 }
 
+/// The title for the description. Somebody who opened a pull request in the
+/// forge can have written anything there.
+fn title_of(record: &PrRecord) -> String {
+    match record.kind {
+        PrKind::External => code(&record.title),
+        _ => record.title.clone(),
+    }
+}
+
 /// The level where people refused this in an earlier pull request.
 fn refused_before(record: &PrRecord) -> Option<&str> {
     let mut marks = record.flags.iter();
@@ -131,7 +151,7 @@ fn refused_before(record: &PrRecord) -> Option<&str> {
 }
 
 /// The level where people refused this, as long as nobody overruled them.
-fn refused(levels: &Levels, record: &PrRecord) -> Option<String> {
+pub(crate) fn refused(levels: &Levels, record: &PrRecord) -> Option<String> {
     let at = levels.refused(&record.level, refused_before(record), &record.reviews);
     at.map(str::to_string)
 }
@@ -457,7 +477,7 @@ impl Engine {
         }
         // Someone merged in the forge, or pushed: bring the store in line first.
         let head = self.forge.head().await?;
-        if head.is_some() && (head != self.synced().await? || self.must_sync_all().await?) {
+        if head.is_some() && (head != self.synced().await? || self.must_sync().await?) {
             self.sync().await?;
         }
         // Another process can have merged since the last pass of this one.
@@ -609,6 +629,7 @@ impl Engine {
             }
             PrState::Closed => {
                 self.wipe(&record, CLOSED).await?;
+                self.leave_alone(&record).await?;
                 self.on_refused(&mut record, "closed in the forge").await?;
                 report.rejected.push(record.id.clone());
             }
@@ -784,6 +805,18 @@ impl Engine {
         self.add_deleted_sources(&mut record.sources, &record.ops)
             .await?;
         self.describe_again(&mut record, &l.tree, diff).await?;
+        self.tell_people(&mut record).await?;
+        let disputed = self.disputed(&record, diff).await?;
+        if !disputed.is_empty() {
+            self.drop_cards(&mut record, &files, &disputed, Leave::Disputed)
+                .await?;
+            for (card, _) in &disputed {
+                self.store.kv_delete(ns::FLAGGED, card.as_str()).await?;
+            }
+            self.store.put_pr(&record).await?;
+            report.waiting.push(record.id);
+            return Ok(());
+        }
 
         // 2. Level: the highest of the rules, the AI and the level so far.
         let mut asked = self.asked(&record.id).await?;
@@ -864,7 +897,10 @@ impl Engine {
                 let Some(next) = next else {
                     let level = record.level.clone();
                     let noes = record.reviews.iter().filter(|r| !r.approve);
-                    let why = noes.map(|r| format!("{} ({}): {}", r.approver, r.by, r.reason));
+                    let why = noes.map(|r| {
+                        let [by, reason] = [&r.by, &r.reason].map(|text| code(text));
+                        format!("{} ({by}): {reason}", r.approver)
+                    });
                     let before = refused_before(&record);
                     let why: Vec<String> = why
                         .chain(before.map(|at| format!("people refused it at {at} before")))
@@ -887,6 +923,7 @@ impl Engine {
                     )
                     .await;
                     self.close(&record, &note).await?;
+                    self.leave_alone(&record).await?;
                     self.on_refused(&mut record, &format!("rejected at {level}"))
                         .await?;
                     report.rejected.push(record.id);
@@ -955,15 +992,16 @@ impl Engine {
     }
 
     /// People vote about what the description says. So it is written again
-    /// after commits that we did not make, and for a pull request that somebody
-    /// opened in the forge.
+    /// after commits that we did not make, for a pull request that somebody
+    /// opened in the forge, and when a card that it tells about is deleted.
     async fn describe_again(
         &self,
         record: &mut PrRecord,
         tree: &Tree,
         diff: &PrDiff,
     ) -> Result<()> {
-        if is_described(record) {
+        let gone = record.flags.remove(TOLD_DELETED);
+        if is_described(record) && !gone {
             return Ok(());
         }
         let external = record.kind == PrKind::External;
@@ -971,12 +1009,14 @@ impl Engine {
         // The forge itself shows nodes and policy files. So without a card the
         // words of the person who opened it stay.
         if !external || !first || diff.pointers_after().next().is_some() {
-            let why = if external {
+            let why = if gone {
+                "A card that was named here before is deleted now."
+            } else if external {
                 "Somebody opened this pull request in the forge. Their own words are in the history of this description."
             } else {
                 "New commits came after it was opened."
             };
-            let about = format!("{}\n\n{why}", record.title);
+            let about = format!("{}\n\n{why}", title_of(record));
             let body = self.body(&about, record.kind, tree, diff).await?;
             self.forge.set_body(&record.id, &body).await?;
         }
@@ -1357,10 +1397,15 @@ impl Engine {
                 continue;
             };
             dropped.push(p.hash.clone());
-            if why == Leave::Held
+            let reason = match why {
+                Leave::Held => Some(HoldReason::Unverified),
+                Leave::Disputed => Some(HoldReason::Disputed),
+                Leave::Again | Leave::OffRecord => None,
+            };
+            if let Some(reason) = reason
                 && let Some(v) = self.store.get_version(&p.hash).await?
             {
-                self.hold_card(record, v.content, issue).await?;
+                self.hold_card(record, v.content, reason, issue).await?;
             }
         }
         // Each event of a batch that changed the card gave it a new text.
@@ -1381,17 +1426,18 @@ impl Engine {
         let left = PrDiff::from_files(&files.before, &after);
         let about = format!(
             "{}\n\nSome cards left this pull request after it was opened.",
-            record.title
+            title_of(record)
         );
         let tree = &self.loaded().tree;
         let body = self.body(&about, record.kind, tree, &left).await?;
         self.forge.set_body(&record.id, &body).await?;
         let names: Vec<String> = cards
             .iter()
-            .map(|(c, why)| format!("`{c}`: {why}"))
+            .map(|(c, why)| format!("`{c}`: {}", code(why)))
             .collect();
         let note = match why {
             Leave::Held => "The sources do not support them. They wait for their owner.",
+            Leave::Disputed => "They wait for their owner.",
             Leave::Again => "They are processed again.",
             Leave::OffRecord => "What other sources say about it is processed again.",
         };
@@ -1426,7 +1472,13 @@ impl Engine {
     }
 
     /// Give the text of a card that did not get through to its owner.
-    async fn hold_card(&self, record: &PrRecord, card: CardContent, detail: &str) -> Result<()> {
+    async fn hold_card(
+        &self,
+        record: &PrRecord,
+        card: CardContent,
+        reason: HoldReason,
+        detail: &str,
+    ) -> Result<()> {
         let card = self.without_old_confirmations(record, card).await?;
         // The same id again when an earlier try stopped half way.
         let hash = sha256_hex(format!("{}#{}", record.id, card.id));
@@ -1448,7 +1500,7 @@ impl Engine {
         self.store
             .put_hold(Hold {
                 id: id.clone(),
-                reason: HoldReason::Unverified,
+                reason,
                 detail: detail.to_string(),
                 owner: card.owner.clone(),
                 team: record.team.clone().unwrap_or_else(|| card.owner.clone()),
@@ -1464,16 +1516,22 @@ impl Engine {
             "merge-bot",
             "hold.create",
             &id,
-            json!({ "reason": "unverified", "card": card.id, "detail": detail, "pr": record.id }),
+            json!({ "reason": reason, "card": card.id, "detail": detail, "pr": record.id }),
         )
         .await;
         self.notifier
             .notify(Notice {
                 kind: "hold".into(),
                 to: card.owner.clone(),
-                title: "A card was not verified and waits for your decision".into(),
+                title: match reason {
+                    HoldReason::Disputed => {
+                        "A person in a card says that it is wrong. It waits for your decision"
+                    }
+                    _ => "A card was not verified and waits for your decision",
+                }
+                .into(),
                 // What the reviewer found can quote the card.
-                detail: json!({ "hold": id, "reason": HoldReason::Unverified, "card": card.id }),
+                detail: json!({ "hold": id, "reason": reason, "card": card.id }),
             })
             .await;
         self.check_held(&card).await
@@ -1485,7 +1543,8 @@ impl Engine {
             if record.staged.contains(&p.hash)
                 && let Some(v) = self.store.get_version(&p.hash).await?
             {
-                self.hold_card(record, v.content, detail).await?;
+                self.hold_card(record, v.content, HoldReason::Unverified, detail)
+                    .await?;
             }
         }
         Ok(())
@@ -1625,6 +1684,13 @@ impl Engine {
         report: &mut ReviewReport,
     ) -> Result<()> {
         let l = self.loaded();
+        let not_before = self.not_before(&record).await?;
+        if not_before.is_some_and(|at| self.now() < at) {
+            // The people in the new cards have time to read them.
+            self.store.put_pr(&record).await?;
+            report.waiting.push(record.id);
+            return Ok(());
+        }
         if record.kind == PrKind::Ingest {
             let related = self.recheck(&l, &record, &files.diff).await?;
             if !related.is_empty() {
@@ -1670,9 +1736,13 @@ impl Engine {
             record.level,
             reviewers.join(", ")
         );
-        // The reviews can take a long time. The emergency stop counts now, and
-        // so does an event that was taken off the record.
-        if self.flag("stop.merge").await? || self.brings_off_record(&record, &files.diff).await? {
+        // The reviews can take a long time. The emergency stop counts now. So
+        // does an event that was taken off the record, and what a person in a
+        // new card reported about it.
+        if self.flag("stop.merge").await?
+            || self.brings_off_record(&record, &files.diff).await?
+            || !self.disputed(&record, &files.diff).await?.is_empty()
+        {
             self.store.put_pr(&record).await?;
             report.waiting.push(record.id);
             return Ok(());
@@ -2166,8 +2236,9 @@ impl Engine {
         Ok(())
     }
 
-    /// Who hears about a merge. `owner` stands for the team of the change and
-    /// for the owner of each card that it touches, before and after.
+    /// Who hears about a merge. `owner` stands for the team of the change, for
+    /// the owner of each card that it touches, before and after, and for the
+    /// owner of each branch where it changes the tree.
     async fn who_hears(&self, record: &PrRecord) -> Result<BTreeSet<String>> {
         let l = self.loaded();
         let names = l.policy.levels.notify(&record.level);
@@ -2180,6 +2251,17 @@ impl Engine {
             let (id, new) = match op {
                 Op::PutCard { pointer, .. } => (&pointer.id, self.text_of(pointer).await?),
                 Op::MoveCard { card, .. } => (card, None),
+                Op::PutNode { node } => {
+                    let old = branch_owner(&l.tree, &node.id);
+                    let above = || node.parent.as_ref().and_then(|p| branch_owner(&l.tree, p));
+                    owners.extend(old.map(str::to_string));
+                    owners.extend(node.owner.clone().or_else(|| above().map(str::to_string)));
+                    continue;
+                }
+                Op::RemoveNode { id } => {
+                    owners.extend(branch_owner(&l.tree, id).map(str::to_string));
+                    continue;
+                }
                 _ => continue,
             };
             let old = self.store.get_card(id).await?.map(|c| c.content);
@@ -2262,7 +2344,7 @@ impl Engine {
                 let confirms = hints.is_some_and(|h| h.action == HintAction::Confirm);
                 !confirms && cards_of(doc).iter().any(|c| gone.contains(c))
             };
-            self.again_after(key, &record.id, gives).await?;
+            self.again_after(key, &record.id, None, gives).await?;
         }
         for mut old in self.store.list_prs(false).await? {
             // The description of a card names the cards that it is related to.
@@ -2272,13 +2354,18 @@ impl Engine {
                 }
                 _ => false,
             });
-            if !mentions || (old.state == PrState::Open && old.id != record.id) {
+            if !mentions {
                 continue;
             }
             if old.state != PrState::Closed {
                 self.wipe(&old, DELETED).await?;
             }
-            if old.id != record.id && forget_reasons(&mut old) {
+            if old.state == PrState::Open && old.id != record.id {
+                // It goes on. The next look at it writes what is left.
+                old.flags.insert(TOLD_DELETED.into());
+                forget_reasons(&mut old);
+                self.store.put_pr(&old).await?;
+            } else if old.id != record.id && forget_reasons(&mut old) {
                 self.store.put_pr(&old).await?;
             }
         }
@@ -2332,7 +2419,7 @@ impl Engine {
                     }
                     // The mark of a confirmation names only a person.
                     if mark.kind == "source" {
-                        self.clear_staged(&mark).await?;
+                        self.clear_staged(key).await?;
                     }
                     self.store.kv_delete(ns::GONE, key).await?;
                     doc.forget_text();

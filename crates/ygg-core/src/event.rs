@@ -195,7 +195,8 @@ pub struct Event {
     pub submitted_by: Option<String>,
 }
 
-fn is_slug(s: &str) -> bool {
+/// The form of a source and of a team: 1 to 64 of a-z, 0-9, '-', '_' and '.'.
+pub fn is_slug(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 64
         && s.bytes().all(|b| {

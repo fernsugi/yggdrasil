@@ -10,7 +10,7 @@ What is built, how it is tested, and what is missing. The
 | Part | Tested with |
 |---|---|
 | Engine: filters, extraction, four duplicate checks, conflicts, placement, merge bot with levels, votes, audit samples, quarantine, trust, "off the record", deletion, upkeep of the tree, red team | several hundred tests, with slots that fail on purpose and processes that stop in the middle |
-| MCP gateway: 29 tools, tokens, OpenID Connect, limits, audit, metrics | an MCP client in Rust, the official Python client by hand |
+| MCP gateway: 30 tools, tokens, OpenID Connect, limits, audit, metrics | an MCP client in Rust, the official Python client by hand |
 | Content store: memory, PostgreSQL with pgvector, PGroonga or pg_trgm | real server (PostgreSQL 16 and 17) |
 | Queue: file, NATS JetStream | real server |
 | Forge: local Git, Gitea, Forgejo | real server |
@@ -64,9 +64,9 @@ Everything that the design wants and the code does not do.
 | From the design | Now |
 |---|---|
 | Read permissions for each team, or "restrict" for NDA text | Everyone who signs in can read all cards. The confidential filter can only hold a text back. |
-| People review drafts of their meetings before the merge | They can act after the merge: `flag`, `off_the_record`, `request_deletion`. |
+| People review drafts of their meetings before the merge | They can read a draft and stop it with `flag`. But by default a change does not wait for them: set `drafts.wait_hours`. |
 | Approvals with the button of the forge | Only the tool `approve_change` counts. A merge or a close in the forge counts. |
-| An owner for each top-level branch | The field `owner` of a node has no effect. Notices go to the team of the card. |
+| An owner for each top-level branch | The field `owner` of a node only says who gets a notice when the branch changes. The team of a card decides about the card. |
 
 **Models and cost**
 
@@ -82,5 +82,4 @@ Everything that the design wants and the code does not do.
 |---|---|
 | Two fixed levels | The default tree has one. Your own seed file can fix more. |
 | 4 to 16 children everywhere | More than 16 top-level nodes are never grouped. A node with fewer than 4 child nodes stays. |
-| Links to related cards in other branches (`see_also`) | Only a proposal points to the card that it would change. |
-| Administration with tools only | No tool shows the text of a policy file. Read it in the forge. |
+| Links to related cards in other branches (`see_also`) | A new card names up to 3 cards about the same topic that are merged by then. An older card does not get a link to a newer one. |

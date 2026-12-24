@@ -6,7 +6,10 @@
 use crate::actor::{Actor, Scope};
 use crate::again::is_carded;
 use crate::checked::is_changed;
+use crate::describe::code;
+use crate::drafts::Draft;
 use crate::engine::{CONNECTOR_STATE, Engine, Loaded, ns};
+use crate::find::Part;
 use crate::off_record::{DELETES, people_in};
 use crate::quarantine::Quarantine;
 use crate::review::{REFUSED, is_described, state_of};
@@ -18,12 +21,15 @@ use ygg_core::card::{CardContent, CardStatus, CardVersion, Pointer};
 use ygg_core::event::Event;
 use ygg_core::ids::{CardId, NodeId, sha256_hex};
 use ygg_core::math::line_diff;
-use ygg_core::policy::{ApprovalState, Approver, ConnectorEntry, Connectors, Policy, Review};
+use ygg_core::policy::{
+    ApprovalState, Approver, ConnectorEntry, Connectors, Policy, Review, default_file,
+};
 use ygg_core::ports::{
     AuditEntry, AuditQuery, Hold, HoldReason, Notice, PrKind, PrRecord, PrState, SourceDoc,
     SourceOutcome, Usage,
 };
 use ygg_core::repo::Op;
+use ygg_core::text::truncate_chars;
 use ygg_core::tree::{NodeMeta, config_file};
 use ygg_core::{Error, Result};
 
@@ -53,10 +59,13 @@ pub struct Waiting {
 /// Everything that needs a decision.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ReviewQueue {
-    /// Held items.
+    /// Held items. Of a long text only the start: [`Engine::get_hold`] gives
+    /// all of it.
     pub holds: Vec<Hold>,
     /// Pull requests that wait for an approval.
     pub waiting: Vec<Waiting>,
+    /// Pull requests with new cards that name the caller.
+    pub drafts: Vec<Draft>,
     /// Cards in conflict.
     pub conflicts: Vec<String>,
     /// Quarantined cards.
@@ -95,6 +104,21 @@ pub struct Health {
     pub recent_errors: Vec<AuditEntry>,
 }
 
+/// A policy file on the main branch.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PolicyFile {
+    /// Its name, for example `filters`.
+    pub name: String,
+    /// The complete text.
+    pub yaml: String,
+    /// The main branch has no such file, so this is the text that Yggdrasil
+    /// brings along.
+    pub built_in: bool,
+}
+
+/// Characters of a held text in the review queue.
+const PREVIEW_CHARS: usize = 600;
+
 /// Why nobody can vote on this pull request any more.
 fn not_open(record: &PrRecord) -> Option<Error> {
     let id = &record.id;
@@ -123,10 +147,10 @@ pub(crate) fn has_credential(l: &Loaded, name: &str, text: &str) -> bool {
 pub(crate) const NO_CREDENTIALS: &str = "holds something that looks like a credential. A policy file must not hold one: name it under `secrets` of the connector, and give yggd its value in the environment";
 
 impl Engine {
-    /// Everything that waits for a decision. Admins see all of it; other
-    /// actors see what they own.
+    /// Everything that waits for a decision. Admins see all of it, other
+    /// actors what they own, and the drafts that name them.
     pub async fn review_queue(&self, actor: &Actor) -> Result<ReviewQueue> {
-        actor.require(Scope::Read)?;
+        self.read_call(actor).await?;
         if let Err(e) = self.refresh().await {
             tracing::warn!(error = %e, "the review queue shows an older policy");
         }
@@ -167,19 +191,24 @@ impl Engine {
                 });
             }
         }
-        if actor.is_admin() {
-            q.conflicts = self
-                .store
-                .kv_list(ns::CONFLICT)
-                .await?
-                .into_iter()
-                .map(|(k, _)| k)
-                .collect();
-            let mut quarantined = self.hidden_cards().await?;
-            let merged = self.store.kv_list(ns::QUARANTINED).await?;
-            quarantined.extend(merged.into_iter().map(|(k, _)| k));
-            q.quarantined = quarantined.into_iter().collect();
-            q.flagged = self.store.kv_list(ns::FLAGGED).await?;
+        q.drafts = self.drafts_about(actor).await?;
+        for (card, _) in self.store.kv_list(ns::CONFLICT).await? {
+            if self.decides_about(actor, &card).await? {
+                q.conflicts.push(card);
+            }
+        }
+        let mut quarantined = self.hidden_cards().await?;
+        let merged = self.store.kv_list(ns::QUARANTINED).await?;
+        quarantined.extend(merged.into_iter().map(|(k, _)| k));
+        for card in quarantined {
+            if self.decides_about(actor, &card).await? {
+                q.quarantined.push(card);
+            }
+        }
+        for (card, note) in self.store.kv_list(ns::FLAGGED).await? {
+            if self.decides_about(actor, &card).await? {
+                q.flagged.push((card, note));
+            }
         }
         if !q.holds.is_empty() {
             // Such a text can be confidential. So it is on record who saw it.
@@ -187,7 +216,44 @@ impl Engine {
             self.audit(&actor.id, "read.holds", "", json!({ "holds": holds }))
                 .await;
         }
+        for hold in &mut q.holds {
+            let cards = hold.cards.iter_mut();
+            let texts = cards.flat_map(|c| [&mut c.what, &mut c.why]);
+            for text in texts.chain(hold.event.as_mut().map(|e| &mut e.content)) {
+                *text = truncate_chars(text, PREVIEW_CHARS);
+            }
+        }
         Ok(q)
+    }
+
+    /// Does this person decide about a merged card? Its owner and admins do. A
+    /// text that somebody changed names no owner.
+    async fn decides_about(&self, actor: &Actor, card: &str) -> Result<bool> {
+        if actor.is_admin() {
+            return Ok(true);
+        }
+        let card = self.store.get_card(&CardId::parse(card)?).await?;
+        Ok(card.is_some_and(|c| Self::owner_or_admin(actor, &c.content.owner).is_ok()))
+    }
+
+    /// Read a held item before the decision about it. Of a long text of an
+    /// event it gives a part.
+    pub async fn get_hold(&self, actor: &Actor, id: &str, offset: usize) -> Result<Part<Hold>> {
+        self.read_call(actor).await?;
+        let mut hold = self.held(actor, id).await?;
+        let text = hold.event.as_mut().map(|e| &mut e.content);
+        let part = Part::cut(text, offset, None);
+        self.audit(&actor.id, "read.holds", "", json!({ "holds": [id] }))
+            .await;
+        Ok(part.of(hold))
+    }
+
+    /// A held item that this person decides about.
+    async fn held(&self, actor: &Actor, id: &str) -> Result<Hold> {
+        let hold = self.store.get_hold(id).await?;
+        let hold = hold.ok_or_else(|| Error::not_found(format!("hold {id}")))?;
+        Self::owner_or_admin(actor, &hold.owner)?;
+        Ok(hold)
     }
 
     /// Decide a held item: release it into the pipeline, or discard it.
@@ -199,12 +265,7 @@ impl Engine {
         reason: &str,
     ) -> Result<String> {
         actor.require(Scope::Write)?;
-        let hold = self
-            .store
-            .get_hold(id)
-            .await?
-            .ok_or_else(|| Error::not_found(format!("hold {id}")))?;
-        Self::owner_or_admin(actor, &hold.owner)?;
+        let hold = self.held(actor, id).await?;
         if release && hold.event.is_none() {
             // The description of a pull request tells it.
             self.check_words("the reason", reason).await?;
@@ -237,7 +298,7 @@ impl Engine {
                             json!({ "by": actor.id, "at": self.now(), "reason": reason }),
                         )
                         .await?;
-                    if !self.release_event(event, id).await? {
+                    if !self.release_event(event, &hold).await? {
                         self.store.kv_delete(ns::CLEARED, &key).await?;
                         result = PROCESSED.into();
                     }
@@ -298,8 +359,10 @@ impl Engine {
                 };
                 let title = format!("Release {} cards {why}", hold.cards.len());
                 let about = format!(
-                    "Released by `{}`: {reason}\n\nHeld because: {}",
-                    actor.id, hold.detail
+                    "Released by {}: {}\n\nHeld because: {}",
+                    code(&actor.id),
+                    code(reason),
+                    code(&hold.detail)
                 );
                 if ops.is_empty() {
                     result = "released; the main branch has these cards already".into();
@@ -421,6 +484,25 @@ impl Engine {
         Ok(())
     }
 
+    /// Read a policy file. Who writes a new text starts from this one.
+    pub async fn get_policy(&self, actor: &Actor, name: &str) -> Result<PolicyFile> {
+        actor.require(Scope::Admin)?;
+        let built_in = default_file(name)
+            .ok_or_else(|| Error::invalid(format!("there is no policy file {name:?}")))?;
+        self.refresh().await?;
+        let text = self.policy_text(&self.loaded().head, name).await?;
+        Ok(PolicyFile {
+            name: name.to_string(),
+            built_in: text.is_none(),
+            yaml: text.unwrap_or_else(|| built_in.to_string()),
+        })
+    }
+
+    async fn policy_text(&self, head: &str, name: &str) -> Result<Option<String>> {
+        let bytes = self.forge.read(head, &config_file(name)).await?;
+        Ok(bytes.map(|b| String::from_utf8_lossy(&b).into_owned()))
+    }
+
     /// Propose new text for a policy file. Gives the pull request id.
     pub async fn propose_config(
         &self,
@@ -432,12 +514,7 @@ impl Engine {
         actor.require(Scope::Admin)?;
         Policy::validate_file(name, yaml)?;
         let l = self.newest_main().await?;
-        let old = self
-            .forge
-            .read(&l.head, &config_file(name))
-            .await?
-            .map(|b| String::from_utf8_lossy(&b).into_owned())
-            .unwrap_or_default();
+        let old = self.policy_text(&l.head, name).await?.unwrap_or_default();
         if old == yaml {
             return Err(Error::invalid(
                 "the new text is the same as the current text",
@@ -461,7 +538,7 @@ impl Engine {
         )
         .await;
         let title = format!("Change the policy file `{name}`");
-        let body = format!("Proposed by `{}`: {reason}\n\n```diff\n{diff}```", actor.id);
+        let body = format!("Proposed by {}: {}", code(&actor.id), code(reason));
         let ops = vec![Op::PutConfig {
             name: name.to_string(),
             content: yaml.to_string(),
@@ -524,7 +601,7 @@ impl Engine {
         .await;
         ops.extend(remove.into_iter().map(|id| Op::RemoveNode { id }));
         let title = format!("Change {} tree nodes", ops.len());
-        let body = format!("Proposed by `{}`: {reason}", actor.id);
+        let body = format!("Proposed by {}: {}", code(&actor.id), code(reason));
         let seed = format!("nodes:{}", sha256_hex(serde_json::to_vec(&ops)?));
         let pr = self
             .open_change(
@@ -583,8 +660,9 @@ impl Engine {
         .await;
         let title = format!("Delete card `{card}`");
         let about = format!(
-            "Deletion asked for by `{}`: {reason}\n\nWhen this merges, the content store deletes all text of the card. Git keeps only its id.",
-            actor.id
+            "Deletion asked for by {}: {}\n\nWhen this merges, the content store deletes all text of the card. Git keeps only its id.",
+            code(&actor.id),
+            code(reason)
         );
         let mark = format!("{DELETES}{card}");
         let pr = self
@@ -703,11 +781,24 @@ impl Engine {
         Ok(())
     }
 
-    /// Report a problem with a card. It shows up in the review queue.
-    pub async fn flag_card(&self, actor: &Actor, card: &CardId, reason: &str) -> Result<()> {
+    /// Report a problem with a card. It shows up in the review queue of its
+    /// owner. A card that is not merged yet leaves its pull request then, when
+    /// the report is from a person in it, and waits for its owner. True for
+    /// such a draft.
+    pub async fn flag_card(&self, actor: &Actor, card: &CardId, reason: &str) -> Result<bool> {
         actor.require(Scope::Write)?;
-        let Some(record) = self.store.get_card(card).await? else {
-            return Err(self.no_card(card).await);
+        let merged = self.store.get_card(card).await?.map(|c| c.content);
+        let is_draft = merged.is_none();
+        let text = match merged {
+            Some(text) => text,
+            None => {
+                let Some(draft) = self.draft_of(actor, card).await? else {
+                    return Err(self.no_card(card).await);
+                };
+                // The merge bot says in the forge why the card left.
+                self.check_words("the reason", reason).await?;
+                draft
+            }
         };
         self.audit(
             &actor.id,
@@ -726,17 +817,23 @@ impl Engine {
         self.notifier
             .notify(Notice {
                 kind: "flagged".into(),
-                to: record.content.owner,
+                to: text.owner,
                 title: format!("{} reported a problem with card {card}", actor.id),
                 detail: json!({ "card": card, "reason": reason }),
             })
             .await;
-        Ok(())
+        Ok(is_draft)
     }
 
     /// Clear a flag after it was handled.
     pub async fn clear_flag(&self, actor: &Actor, card: &CardId) -> Result<()> {
-        actor.require(Scope::Admin)?;
+        actor.require(Scope::Write)?;
+        if !actor.is_admin() {
+            let Some(merged) = self.store.get_card(card).await? else {
+                return Err(self.no_card(card).await);
+            };
+            Self::owner_or_admin(actor, &merged.content.owner)?;
+        }
         self.audit(&actor.id, "admin.clear_flag", card.as_str(), json!({}))
             .await;
         self.store.kv_delete(ns::FLAGGED, card.as_str()).await
@@ -789,22 +886,27 @@ impl Engine {
             return Err(Error::not_found(format!("pull request {pr}")));
         }
         self.check_words("the comment", text).await?;
-        self.forge
-            .comment(pr, &format!("**{}**: {text}", actor.id))
-            .await?;
+        // The service account writes for all people. So every line of the text
+        // has a mark, and only the first line can name a person.
+        let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        let quoted: Vec<String> = text.lines().map(|line| format!("> {line}")).collect();
+        let text = format!("{} wrote:\n\n{}", code(&actor.id), quoted.join("\n"));
+        self.forge.comment(pr, &text).await?;
         self.audit(&actor.id, "write.comment", pr, json!({})).await;
         Ok(())
     }
 
     /// Read a pull request record.
     pub async fn get_change(&self, actor: &Actor, pr: &str) -> Result<PrRecord> {
-        actor.require(Scope::Read)?;
+        self.read_call(actor).await?;
         let mut record = self
             .store
             .get_pr(pr)
             .await?
             .ok_or_else(|| Error::not_found(format!("pull request {pr}")))?;
         add_votes(&mut record, &self.votes().await?);
+        self.audit(&actor.id, "read.get_change", pr, json!({}))
+            .await;
         Ok(record)
     }
 
@@ -921,6 +1023,15 @@ impl Engine {
         if !changed.is_empty() {
             let cards: Vec<&str> = changed.iter().map(CardId::as_str).collect();
             warnings.push(format!("the text of these cards does not fit its hash: {}. Somebody changed it in the database, and nobody can read these cards now. Restore the text from a backup, or delete the cards with request_deletion", cards.join(", ")));
+        }
+        let astray = self.astray().await?;
+        if !astray.is_empty() {
+            let files = astray.iter().map(|(path, place)| match place.as_str() {
+                "" => format!("{path} (there is no such node)"),
+                place => format!("{path} (it belongs to {place})"),
+            });
+            let files: Vec<String> = files.collect();
+            warnings.push(format!("these files of the main branch are in the wrong folder, so changes of their cards wait: {}. Move them in the forge", files.join(", ")));
         }
         let errors = AuditQuery {
             action: Some("error.".into()),

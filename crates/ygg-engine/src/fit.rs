@@ -7,7 +7,7 @@ use crate::engine::{Engine, Loaded};
 use crate::review::{crossed, merge_pointer};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use ygg_core::card::Pointer;
+use ygg_core::card::{CardRecord, CardStatus, Pointer};
 use ygg_core::ids::{CardId, ContentHash, NodeId};
 use ygg_core::ports::PrKind;
 use ygg_core::repo::Op;
@@ -24,12 +24,19 @@ pub(crate) struct Change {
     pub cards: BTreeMap<CardId, Option<Pointer>>,
     /// The tree, when the plan is about nodes.
     pub tree: Option<Arc<Loaded>>,
+    /// The cards that its new nodes tell about.
+    pub told: BTreeSet<CardId>,
 }
 
 fn moved(what: impl std::fmt::Display) -> Error {
     Error::Conflict(format!(
         "{what} changed on the main branch while this change was planned"
     ))
+}
+
+/// Can the text of a node tell about this card?
+pub(crate) fn is_told(card: &CardRecord) -> bool {
+    !card.hidden && card.pointer.status != CardStatus::Quarantined
 }
 
 impl Engine {
@@ -72,6 +79,13 @@ impl Engine {
                 },
                 op => op,
             });
+        }
+        for id in &change.told {
+            // It can be deleted or hidden since. Then nobody may read it there.
+            let card = self.unchecked.get_card(id).await?;
+            if !card.is_some_and(|c| is_told(&c)) {
+                return Err(moved(format!("card {id}")));
+            }
         }
         if change.tree.is_some() {
             // The upkeep empties a node completely.

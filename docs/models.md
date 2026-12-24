@@ -245,7 +245,11 @@ model of that slot: do not give real confidential texts to a hosted model.
   servers find it by themselves. `cached_tokens` says how much came from the cache.
 - `batch.parallel` in `config/settings.yaml` says how many texts go to the models
   at the same time (default 8). Lower it for a small server or a low rate limit.
-- The search waits 3 seconds for a model, then it answers without it
-  (`find.model_timeout_ms`).
+- The search waits 0.8 seconds for a model, then it answers without it. So a
+  search stays under a second. The walk through the tree asks the decision model
+  once for each level of the tree. A small model on your own server is fast
+  enough. A large hosted model is often not: then the answers say
+  `unavailable: ["tree"]`. Give it more time (`find.model_timeout_ms` in
+  `config/settings.yaml`), for example 3000.
 - What happens when a model is slow or away:
   [Architecture](architecture.md#when-something-does-not-work).

@@ -9,8 +9,8 @@ use serde_json::json;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use ygg_core::card::{CardStatus, CardVersion};
-use ygg_core::event::{HintAction, Hints};
-use ygg_core::ids::NodeId;
+use ygg_core::event::{Event, HintAction, Hints};
+use ygg_core::ids::CardId;
 use ygg_core::ports::{
     Forge, Merged, NewPr, Notice, PrKind, PrState, Queue, Relation, SourceOutcome, Store, Writer,
 };
@@ -26,36 +26,6 @@ const TIMEOUT: &str = "We decided to set the payment API timeout to 10s because 
 fn reader() -> Actor {
     Actor::member("emp-9")
 }
-fn nid(s: &str) -> NodeId {
-    NodeId::parse(s).unwrap()
-}
-
-/// Words with no digits and no overlap, to build cards that are about the
-/// same topic but are not duplicates of each other.
-const WORDS: &[&str] = &[
-    "amber", "birch", "cedar", "delta", "ember", "fjord", "grove", "heron", "ivory", "jasper",
-    "kelp", "lotus", "maple", "nectar", "onyx", "pearl", "quartz", "raven", "sable", "tulip",
-    "umber", "violet", "willow", "xenon", "yarrow", "zephyr", "acorn", "basil", "clover", "dahlia",
-    "elder", "fennel", "garnet", "hazel", "iris", "juniper", "kiwi", "lilac", "mango", "nutmeg",
-    "olive", "poppy", "quince", "rowan", "sage", "thyme", "urchin", "vetch", "walnut", "yucca",
-    "zinnia", "alder", "bamboo", "cactus", "daisy", "elm", "fern", "ginger", "holly", "indigo",
-    "jade", "kale", "lemon", "mint", "nettle", "orchid", "pine", "reed", "sorrel", "teak",
-    "vanilla", "wasabi", "yam", "aspen", "beech", "coral", "dune", "ebony", "flint", "gorse",
-    "heath", "isle", "jet", "knoll", "larch", "moss", "nook", "opal", "plum", "quill", "ridge",
-    "slate", "tarn", "vale", "wren", "yew", "zest", "arbor", "bloom", "crest", "drift", "eaves",
-    "frost", "glade", "haven", "inlet", "jetty", "keel", "ledge", "marsh", "notch", "oasis",
-    "prairie", "quay", "rapids", "shoal", "thicket", "upland", "verge", "weir", "atoll", "bluff",
-    "cairn",
-];
-
-fn topic_card(i: usize, topic: &str) -> String {
-    let w = &WORDS[i * 6..i * 6 + 6];
-    format!(
-        "We decided: {} {} {} {} {} {} {topic} services.",
-        w[0], w[1], w[2], w[3], w[4], w[5]
-    )
-}
-
 #[tokio::test]
 async fn a_leaf_with_too_many_cards_is_split_by_meaning() {
     let w = World::new().await;
@@ -280,7 +250,7 @@ async fn a_deletion_request_removes_the_text_everywhere() {
         "the source text is gone too"
     );
     assert!(matches!(
-        w.engine.get_source(&reader(), "slack:t-1").await,
+        w.engine.get_source(&reader(), "slack:t-1", 0, None).await,
         Err(Error::NotFound(_))
     ));
     assert!(
@@ -484,6 +454,21 @@ async fn read_limits_stop_bulk_reads_and_tell_the_admins() {
             .results
             .is_empty()
     );
+    w.clock.advance(chrono::Duration::seconds(61));
+
+    // Every tool that reads counts, also when it has nothing for this person.
+    let change = async || w.engine.get_change(&user, "1").await.map(drop);
+    let queue = async || w.engine.review_queue(&user).await.map(drop);
+    let hold = async || w.engine.get_hold(&user, "none", 0).await.map(drop);
+    change().await.unwrap();
+    queue().await.unwrap();
+    assert!(matches!(hold().await, Err(Error::NotFound(_))));
+    for call in [change().await, queue().await, hold().await] {
+        assert!(matches!(call, Err(Error::RateLimited { .. })), "{call:?}");
+    }
+    let read = w.audited("read.get_change").await;
+    assert_eq!(read.len(), 1, "{read:?}");
+    assert_eq!((&*read[0].actor, &*read[0].target), ("emp-42", "1"));
     w.clock.advance(chrono::Duration::seconds(61));
 
     // Three cards a day: the call that crosses the line is refused and reported.
@@ -1214,6 +1199,62 @@ async fn people_can_update_and_confirm_cards_through_their_harness() {
         (new.title.as_str(), new.status),
         ("Checkout wait time", CardStatus::Active)
     );
+}
+
+/// An event about a card of the team `payments`, from somebody who names no
+/// team.
+fn about(w: &World, id: &str, action: HintAction, card: &CardId, what: &str) -> Event {
+    let mut event = w.event("harness", id, "", what);
+    event.team = None;
+    event.links.clear();
+    event.hints = Some(Hints {
+        action,
+        card: Some(card.clone()),
+        what: Some(what.into()),
+        ..Default::default()
+    });
+    event
+}
+
+#[tokio::test]
+async fn a_card_keeps_its_owner_when_a_person_changes_it() {
+    let w = World::new().await;
+    w.say("slack", "t-1", "payments", TIMEOUT).await;
+    w.settle().await;
+    let id = card_of(&w, "slack:t-1").await.content.id;
+    let member = Actor::member("emp-8");
+
+    let confirm = about(&w, "log-1", HintAction::Confirm, &id, "I confirm this.");
+    w.engine.submit(&member, confirm).await.unwrap();
+    let pass = w.engine.run_pipeline().await.unwrap();
+    let change = w.engine.get_change(&reader(), &pass.prs[0]).await.unwrap();
+    assert_eq!(change.team.as_deref(), Some("payments"));
+    w.settle().await;
+
+    let update = about(&w, "log-2", HintAction::Update, &id, NEWER);
+    w.engine.submit(&member, update).await.unwrap();
+    w.settle().await;
+    let new = card_of(&w, "harness:log-2").await;
+    assert_eq!(new.content.owner, "payments");
+    let old = w.engine.get_card(&reader(), &id).await.unwrap();
+    assert_eq!(old.superseded_by, Some(new.content.id.clone()));
+
+    // A text that must wait goes to the same people.
+    let merger = "We agreed the merger closes in March.";
+    let update = about(&w, "log-3", HintAction::Update, &new.content.id, merger);
+    w.engine.submit(&member, update).await.unwrap();
+    w.settle().await;
+    let holds = w.store.list_holds().await.unwrap();
+    assert_eq!(holds.len(), 1);
+    assert_eq!(holds[0].owner, "payments");
+
+    // Who names a team means it.
+    let mut update = about(&w, "log-4", HintAction::Update, &new.content.id, TIMEOUT);
+    update.team = Some("platform".into());
+    w.engine.submit(&member, update).await.unwrap();
+    w.settle().await;
+    let owner = card_of(&w, "harness:log-4").await.content.owner;
+    assert_eq!(owner, "platform");
 }
 
 #[tokio::test]

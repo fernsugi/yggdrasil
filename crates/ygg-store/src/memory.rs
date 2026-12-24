@@ -376,6 +376,13 @@ impl Store for MemoryStore {
         Ok(s.cards.get(id).and_then(|placed| s.record(placed)))
     }
 
+    async fn get_cards(&self, ids: &[CardId]) -> Result<Vec<CardRecord>> {
+        let s = self.lock();
+        let ids: BTreeSet<&CardId> = ids.iter().collect();
+        let placed = ids.into_iter().filter_map(|id| s.cards.get(id));
+        Ok(placed.filter_map(|p| s.record(p)).collect())
+    }
+
     async fn cards_in_node(&self, node: &NodeId) -> Result<Vec<CardRecord>> {
         let s = self.lock();
         let here = s.cards.values().filter(|p| p.node == *node);
@@ -425,6 +432,25 @@ impl Store for MemoryStore {
             })
             .collect();
         Ok(top_k(hits, k))
+    }
+
+    async fn search_nodes(&self, query: &[f32], nodes: &[NodeId]) -> Result<Vec<Hit>> {
+        let s = self.lock();
+        let here = s.cards.values().filter(|p| nodes.contains(&p.node));
+        let hits = here
+            .filter_map(|p| {
+                let v = s.versions.get(&p.pointer.hash)?;
+                let (staged, status) = s.visible(v, SearchScope::default())?;
+                Some(Hit {
+                    id: v.content.id.clone(),
+                    hash: v.hash.clone(),
+                    score: cosine(query, &v.embedding),
+                    staged,
+                    status,
+                })
+            })
+            .collect();
+        Ok(top_k(hits, usize::MAX))
     }
 
     async fn search_text(&self, query: &str, k: usize, scope: SearchScope) -> Result<Vec<Hit>> {
@@ -563,6 +589,16 @@ impl Store for MemoryStore {
             s.audit.drain(..extra);
         }
         Ok(())
+    }
+
+    async fn drop_reads_before(&self, before: DateTime<Utc>) -> Result<u64> {
+        let old = |e: &AuditEntry| e.at < before && e.action.starts_with("read.");
+        // Without a change there is nothing to write to the snapshot.
+        let n = self.lock().audit.iter().filter(|e| old(e)).count();
+        if n > 0 {
+            self.write().audit.retain(|e| !old(e));
+        }
+        Ok(n as u64)
     }
 
     async fn audit_query(&self, q: &AuditQuery) -> Result<Vec<AuditEntry>> {

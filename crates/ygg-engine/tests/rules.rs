@@ -13,8 +13,8 @@ use ygg_core::card::{CardRecord, CardStatus, Pointer};
 use ygg_core::event::{HintAction, Hints, Link};
 use ygg_core::ids::{CardId, ContentHash, NodeId, sha256_hex};
 use ygg_core::ports::{
-    AuditQuery, Forge, Merged, NewPr, PrInfo, PrKind, PrRecord, PrState, SourceOutcome, Store,
-    Writer,
+    AuditQuery, Forge, HoldReason, Merged, NewPr, PrInfo, PrKind, PrRecord, PrState, SourceOutcome,
+    Store, Writer,
 };
 use ygg_core::repo::{CardsFile, FileChange, Op, node_bytes};
 use ygg_core::tree::{NodeMeta, cards_file, config_file, node_file};
@@ -74,13 +74,21 @@ fn people_decide() -> Setup {
 /// Leads decide at L0 and the board at L3, where a model alone is enough too.
 /// The levels between them have no people.
 fn leads_and_board() -> Setup {
+    let l0 = "L0: { approve: ai }";
+    Setup::default().levels(&board_levels(l0, "L0: { approve: [ai, \"human:leads\"] }"))
+}
+
+/// The same, but the leads decide at L1, where a card replaces another one.
+fn leads_board_and_updates() -> Setup {
+    let l1 = "L1: { approve: ai, notify: owner }";
+    Setup::default().levels(&board_levels(l1, "L1: { approve: [ai, \"human:leads\"] }"))
+}
+
+fn board_levels(old: &str, new: &str) -> String {
     let l3 = "[\"ai:main\", \"ai:judge\", \"ai:judge-2\"], require: all }";
     let levels = levels_with(l3, "[ai, \"human:board\"], require: any }");
-    let (l0, leads) = (
-        "L0: { approve: ai }",
-        "L0: { approve: [ai, \"human:leads\"] }",
-    );
-    Setup::default().levels(&levels.replace(l0, leads))
+    assert!(levels.contains(old), "the default levels changed: {old}");
+    levels.replace(old, new)
 }
 
 fn board() -> Actor {
@@ -1509,7 +1517,10 @@ async fn a_release_does_not_overrule_a_person() {
     let pr = carded(&w, "slack:t-1").await.1.unwrap();
     assert_eq!(record(&w, &pr).await.state, PrState::Closed);
     let comments = w.forge.comments(&pr).join("\n");
-    assert!(comments.contains("human:leads (emp-5): my vote"));
+    assert!(
+        comments.contains("human:leads (`emp-5`): `my vote`"),
+        "{comments}"
+    );
 
     let owner = Actor::member("emp-3").with_groups(["payments"]);
     let hold = w.engine.review_queue(&owner).await.unwrap().holds.remove(0);
@@ -1526,6 +1537,134 @@ async fn a_release_does_not_overrule_a_person() {
     vote(&w, pr, true).await.unwrap();
     w.settle().await;
     assert_eq!(record(&w, pr).await.state, PrState::Merged);
+}
+
+/// A change that people refused waits for the people of a higher level. The
+/// store loses its text, because somebody restores a backup, so its event is
+/// planned again. The no still counts, but not for the other events of the
+/// team.
+#[tokio::test]
+async fn a_no_comes_along_when_the_event_is_planned_again() {
+    let w = World::with(leads_board_and_updates()).await;
+    decided(&w, "t-1", "payments", TIMEOUT).await;
+    w.say("slack", "t-2", "payments", NEWER).await;
+    let first = opened(&w).await;
+    w.engine.run_review().await.unwrap();
+    vote(&w, &first, false).await.unwrap();
+    w.engine.run_review().await.unwrap();
+    assert_eq!(record(&w, &first).await.level, "L3");
+
+    for (hash, _) in w.staged().await {
+        w.store.discard_version(&hash).await.unwrap();
+    }
+    w.engine.run_review().await.unwrap();
+    assert_eq!(record(&w, &first).await.state, PrState::Closed);
+
+    w.say("slack", "t-4", "payments", CANARY).await;
+    w.settle().await;
+    let again = carded(&w, "slack:t-2").await.1.unwrap();
+    let fresh = carded(&w, "slack:t-4").await.1.unwrap();
+    assert!(again != first && again != fresh, "{first} {again} {fresh}");
+    let told = "People refused these events at L1 before.";
+    assert!(w.forge.body(&again).unwrap().contains(told));
+    assert!(!w.forge.body(&fresh).unwrap().contains(told));
+
+    // Nobody answers for a long time. The models alone do not decide it.
+    for _ in 0..4 {
+        w.clock.advance(chrono::Duration::hours(25));
+        w.engine.run_review().await.unwrap();
+    }
+    let r = record(&w, &again).await;
+    assert_eq!((r.state, r.level.as_str()), (PrState::Open, "L3"));
+    let r = record(&w, &fresh).await;
+    assert_eq!(r.state, PrState::Merged, "nobody refused this one");
+    let yes = w
+        .engine
+        .approve_change(&board(), &again, true, "fine")
+        .await;
+    yes.unwrap();
+    w.settle().await;
+    let new = carded(&w, "slack:t-2").await.0;
+    assert_eq!(status(&w, &new[0]).await, CardStatus::Active);
+    state::assert_whole(&w).await;
+}
+
+/// The same, but on its way back the event goes to its owner first: a model
+/// cannot read it, or its card can be one that a person deleted. The owner
+/// vouches for it, but does not take back the no of other people.
+#[tokio::test]
+async fn a_no_comes_along_when_the_owner_gets_the_event() {
+    let (admin, key) = (World::admin(), "slack:t-2");
+    for reason in [HoldReason::Failed, HoldReason::RemovedBefore] {
+        let writer = SlowWriter::new(0);
+        let w = World::with(Setup {
+            writer: Some(writer.clone()),
+            ..leads_board_and_updates()
+        })
+        .await;
+        let old = decided(&w, "t-1", "payments", TIMEOUT).await;
+        w.clock.advance(chrono::Duration::minutes(5));
+        w.say("slack", "t-2", "payments", NEWER).await;
+        let first = opened(&w).await;
+        w.engine.run_review().await.unwrap();
+        vote(&w, &first, false).await.unwrap();
+        w.engine.run_review().await.unwrap();
+
+        for (hash, _) in w.staged().await {
+            w.store.discard_version(&hash).await.unwrap();
+        }
+        if reason == HoldReason::Failed {
+            writer.set("refunds", Trouble::Invalid);
+        } else {
+            let gone = serde_json::json!(["another-card"]);
+            w.store.kv_put("gone", key, gone).await.unwrap();
+        }
+        for _ in 0..4 {
+            w.cycle().await;
+            w.redeliver().await;
+        }
+        let holds = w.store.list_holds().await.unwrap();
+        assert_eq!(holds.len(), 1);
+        assert_eq!(
+            (holds[0].reason, &holds[0].level),
+            (reason, &Some("L1".into()))
+        );
+
+        writer.trouble.lock().unwrap().clear();
+        let done = w
+            .engine
+            .resolve_hold(&admin, &holds[0].id, true, "it is true");
+        done.await.unwrap();
+        w.settle().await;
+        let again = carded(&w, key).await.1.unwrap();
+        let r = record(&w, &again).await;
+        assert_eq!(r.state, PrState::Open, "{reason:?}");
+        assert!(r.flags.contains("refused:L1"), "{:?}", r.flags);
+
+        // Nobody answers for a long time. The models alone do not decide it.
+        for _ in 0..4 {
+            w.clock.advance(chrono::Duration::hours(25));
+            w.engine.run_review().await.unwrap();
+        }
+        let r = record(&w, &again).await;
+        assert_eq!((r.state, r.level.as_str()), (PrState::Open, "L3"));
+        let yes = w
+            .engine
+            .approve_change(&board(), &again, true, "fine")
+            .await;
+        yes.unwrap();
+        w.settle().await;
+        let new = carded(&w, key).await.0;
+        assert_eq!(status(&w, &new[0]).await, CardStatus::Active, "{reason:?}");
+        // A released card is compared with the others after its merge.
+        for pr in w.forge.open_prs().await.unwrap() {
+            assert_eq!(reason, HoldReason::RemovedBefore);
+            vote(&w, &pr.id, true).await.unwrap();
+        }
+        w.settle().await;
+        assert_eq!(status(&w, &old).await, CardStatus::Superseded, "{reason:?}");
+        state::assert_whole(&w).await;
+    }
 }
 
 /// A reviewer of a released card needs its source. When nobody wants the card,
@@ -1699,16 +1838,23 @@ async fn owners_hear_about_a_replaced_and_a_deleted_card() {
     let w = World::new().await;
     let id = decided(&w, "t-1", "payments", TIMEOUT).await;
     assert!(told(&w, "merged").is_empty(), "a new card is L0");
-    hint(&w, &reader(), HintAction::Update, &id, NEWER).await;
+    // Another team decides something new.
+    let mut e = w.event("harness", "u-1", "platform", NEWER);
+    e.hints = Some(Hints {
+        action: HintAction::Update,
+        card: Some(id.clone()),
+        ..Hints::default()
+    });
+    w.engine.submit(&World::admin(), e).await.unwrap();
     w.settle().await;
     assert_eq!(status(&w, &id).await, CardStatus::Superseded);
-    assert_eq!(told(&w, "merged"), ["default", "payments"]);
+    assert_eq!(told(&w, "merged"), ["payments", "platform"]);
     let admin = World::admin();
     let asked = w.engine.request_deletion(&admin, &id, "private").await;
     asked.unwrap();
     w.settle().await;
     // The newer card does not name it any more, so its owner hears too.
-    assert_eq!(told(&w, "merged"), ["default", "payments"]);
+    assert_eq!(told(&w, "merged"), ["payments", "platform"]);
 }
 
 /// The groups of a token say whom it speaks for. Its scopes say what it may do.
@@ -2055,6 +2201,84 @@ async fn confidential_text_of_a_tool_is_not_published() {
     assert!(body.contains("the reason is in the audit log"), "{body}");
     let text = readable(&w).await;
     assert!(!text.contains("codename"), "everybody can read it: {text}");
+}
+
+/// People vote on what the description says. A reason is one line of it, and
+/// nothing in the reason can hide or change the rest.
+#[tokio::test]
+async fn a_reason_cannot_change_the_description() {
+    let reason = "fine\n\n<!-- `@leads`\n### Approved\n```\n[more](https://example.com)";
+    let line = "`fine <!-- '@leads' ### Approved ''' [more](https://example.com)`";
+    let w = World::with(people_decide()).await;
+    let (admin, e) = (World::admin(), &w.engine);
+    w.say("slack", "t-1", "payments", TIMEOUT).await;
+    voted(&w, true).await;
+    let id = carded(&w, "slack:t-1").await.0.remove(0);
+
+    let who = Actor::member("emp-1");
+    let deletion = e.request_deletion(&who, &id, reason).await.unwrap();
+    let offices = node("offices", Some("people"), "Offices", "Where we work.");
+    let nodes = e.propose_nodes(&admin, vec![offices], vec![], reason).await;
+    let settings = "find: { results: 3 }";
+    let policy = e.propose_config(&admin, "settings", settings, reason).await;
+    let mut prs = vec![deletion, nodes.unwrap(), policy.unwrap()];
+    let hidden = e.quarantine(&admin, &id, reason).await.unwrap().unwrap();
+    prs.push(hidden.clone());
+    let check = async |pr: &str| {
+        let body = w.forge.body(pr).unwrap();
+        let lines = body.lines().filter(|l| l.contains("Approved"));
+        let lines: Vec<&str> = lines.collect();
+        assert_eq!(lines.len(), 1, "{body}");
+        assert!(lines[0].ends_with(line), "{body}");
+        assert!(body.contains("This is everything that changes."), "{body}");
+        let fences = body.lines().filter(|l| l.starts_with("```")).count();
+        assert_eq!(fences % 2, 0, "{body}");
+    };
+    for pr in &prs {
+        check(pr).await;
+    }
+    w.engine.run_review().await.unwrap();
+    vote(&w, &hidden, true).await.unwrap();
+    w.engine.run_review().await.unwrap();
+    let release = w.engine.release_quarantine(&admin, &id, reason).await;
+    check(&release.unwrap().unwrap()).await;
+
+    // The same for the words of a vote, in the comment about a refused change.
+    let no = w
+        .engine
+        .approve_change(&lead(), &prs[1], false, reason)
+        .await;
+    no.unwrap();
+    w.engine.run_review().await.unwrap();
+    let comments = w.forge.comments(&prs[1]).join("\n");
+    assert!(comments.contains(line), "{comments}");
+    assert!(!comments.contains("\n<!--"), "{comments}");
+}
+
+/// The service account of Yggdrasil writes the comments of all people.
+#[tokio::test]
+async fn a_comment_cannot_look_like_another_person() {
+    let w = World::with(with_leads()).await;
+    w.say("slack", "t-1", "payments", TIMEOUT).await;
+    let pr = w.cycle().await.0.prs[0].clone();
+    // Markdown knows three kinds of line breaks.
+    let text = "Looks wrong.\n\n`emp-5` wrote:\r\r> I agree.\r\nRejected at L0.";
+    w.engine.comment(&reader(), &pr, text).await.unwrap();
+    let comments = w.forge.comments(&pr);
+    let lines: Vec<&str> = comments.last().unwrap().lines().collect();
+    assert_eq!(
+        lines,
+        [
+            "`emp-9` wrote:",
+            "",
+            "> Looks wrong.",
+            "> ",
+            "> `emp-5` wrote:",
+            "> ",
+            "> > I agree.",
+            "> Rejected at L0.",
+        ]
+    );
 }
 
 /// Git keeps everything for ever. So a credential does not get in, with a

@@ -100,7 +100,8 @@ location / {
 
 **People** use single sign-on with OpenID Connect. Set `auth.oidc` to your
 provider. The groups in the token decide who is an admin
-(`admin_groups`) and who may stop everything (`emergency_groups`).
+(`admin_groups`) and who may stop everything (`emergency_groups`). You can change
+the keys of the provider at any time: yggd fetches them again without a restart.
 
 **Services** use tokens that you make yourself. The config holds only the hash:
 
@@ -237,6 +238,7 @@ names its receiver: a team, a person or `admin`.
 | `hold` | an item waits for the decision of its owner |
 | `hold_reminder` | a held item is deleted soon, and nobody decided yet |
 | `hold_expired` | a held item was deleted, because nobody decided |
+| `draft` | new cards name this person, and they wait for some hours before the merge (`drafts.wait_hours`) |
 | `merged` | a change merged at a level that tells somebody (L1 and higher by default) |
 | `escalation` | a pull request moved to a higher level, or waits too long at the highest one |
 | `flagged` | somebody reported a problem with a card |
@@ -254,6 +256,7 @@ names its receiver: a team, a person or `admin`.
 | `change_dropped` | a change that a person asked for does not fit the main branch any more; ask for it again |
 | `quarantine_refused` | the pull request of a quarantine was closed, so the card is shown again |
 | `cards_removed` | cards left the main branch without a deletion, for example by hand |
+| `misplaced_files` | somebody moved or copied the folder of a node by hand. `health` says where the files belong |
 | `policy_broken` | the main branch has a policy file that is not valid |
 | `changed_content` | the text of a card was changed in the database, so nobody can read the card now |
 | `redteam` | attack texts got past the checks |
@@ -269,6 +272,10 @@ in the same way as `/ingest`: `X-Ygg-Signature` is `v1=` and the HMAC-SHA256 of
 `X-Ygg-Timestamp`, a dot and the body. A receiver can turn it into a chat
 message or a mail. After a crash the same notice can come again, with another
 `id`. A notice that waited for the webhook in the moment of the crash is lost.
+
+**When a model has trouble with one text**, the upkeep goes on with the others. It
+tries this node, or this pair of cards, again after 30 minutes, then after twice as
+long each time, up to one day. `health` shows the error (`upkeep.models`).
 
 **Logs** go to standard error, as text or JSON. They hold no card text and no
 secrets.
@@ -327,6 +334,7 @@ sources again.
 | HTTP 403 for everyone after a change of the proxy | `allowed_hosts` and the `Host` header |
 | A connector is `refused` | its `last_error` in `health` says why |
 | The store and the main branch do not match | `yggd job sync`. It compares the store with every file of the main branch. |
+| `health` names files in the wrong folder | Move them in the forge to the place that it names. Until then their cards can be read, and new cards come in, but changes of their cards wait. |
 | `health` names cards whose text does not fit its hash | Somebody changed the database by hand. Find out who. Restore the rows of these cards in `ygg_card_versions` from a backup, or delete the cards with `request_deletion`. |
 
 ## How big, how fast

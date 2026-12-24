@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use ygg_core::policy::default_file;
 use ygg_engine::Scope;
-use ygg_mcp::{AuthConfig, TokenConfig, YggServer};
+use ygg_mcp::{AuthConfig, TokenConfig, YggServer, token_hash};
 
 const MEMBER: [Scope; 2] = [Scope::Read, Scope::Write];
 
@@ -161,6 +161,8 @@ fn table() -> Vec<(&'static str, Vec<Scope>, Value)> {
             vec![Ingest],
             meeting("m-1", CANARY, &["emp-8"]),
         ),
+        ("clear_flag", vec![Write], card),
+        ("get_policy", vec![Admin], json!({ "name": "settings" })),
         (
             "propose_policy",
             vec![Admin],
@@ -189,7 +191,6 @@ fn table() -> Vec<(&'static str, Vec<Scope>, Value)> {
             vec![Admin],
             json!({ "source": "meet", "external": "u-17", "person": "emp-8" }),
         ),
-        ("clear_flag", vec![Admin], card),
         ("run_job", vec![Admin], json!({ "job": "sync" })),
     ]
 }
@@ -262,7 +263,7 @@ async fn a_card_through_the_tools_of_a_member() {
     let answer = ok(&member, "log_decision", args).await;
     assert_eq!(
         (&answer["key"], &answer["state"]),
-        (&json!("harness:log-1"), &json!("queued"))
+        (&json!("harness:log-fff017607b7a-log-1"), &json!("queued"))
     );
 
     // The pull request: its record, and a comment on it.
@@ -274,20 +275,18 @@ async fn a_card_through_the_tools_of_a_member() {
         (&json!("open"), &json!("L0")),
         "{record}"
     );
-    assert_eq!(record["sources"], json!(["harness:log-1"]));
+    assert_eq!(record["sources"], json!(["harness:log-fff017607b7a-log-1"]));
+    assert_eq!(record["cards"][0]["title"], "Payment API timeout");
     let args = json!({ "change": change, "text": "The bank agreed too." });
     assert_eq!(ok(&member, "comment", args).await["state"], "added");
     let comments = g.forge.comments(&change);
-    assert!(
-        comments
-            .iter()
-            .any(|c| c == "**emp-7**: The bank agreed too."),
-        "{comments:?}"
-    );
+    let comment = "`emp-7` wrote:\n\n> The bank agreed too.";
+    assert!(comments.iter().any(|c| c == comment), "{comments:?}");
     let pass = job(&ops, "review").await;
     assert_eq!(pass["merged"], json!([change]));
     let record = ok(&member, "get_change", json!({ "change": change })).await;
     assert_eq!(record["state"], "merged");
+    assert_eq!(record["cards"], json!([]), "it is no draft now");
     assert_eq!(record["reviews"][0]["approve"], true, "{record}");
     assert!(record["merged_commit"].is_string());
 
@@ -302,7 +301,12 @@ async fn a_card_through_the_tools_of_a_member() {
     assert_eq!(full["why"], "Slow calls blocked the queue in the outage.");
     assert_eq!(full["people"], json!(["emp-7", "emp-8"]));
     assert_eq!(full["decided"], "2026-12-01");
-    let source = ok(&member, "get_source", json!({ "key": "harness:log-1" })).await;
+    let source = ok(
+        &member,
+        "get_source",
+        json!({ "key": "harness:log-fff017607b7a-log-1" }),
+    )
+    .await;
     assert!(
         source["content"]
             .as_str()
@@ -310,6 +314,12 @@ async fn a_card_through_the_tools_of_a_member() {
             .contains("blocked the queue"),
         "{source}"
     );
+    assert_eq!(source.get("next_offset"), None, "{source}");
+    let args = json!({ "key": "harness:log-fff017607b7a-log-1", "offset": 4, "limit": 11 });
+    let part = ok(&member, "get_source", args).await;
+    assert_eq!(part["content"], "payment API", "{part}");
+    assert_eq!(part["next_offset"], 15);
+    assert_eq!(part["chars"], source["chars"]);
     let leaf = full["path"].as_array().unwrap().len();
     assert_eq!(leaf, 1, "{full}");
     let listed = ok(&member, "browse", json!({ "node": "engineering" })).await;
@@ -345,15 +355,119 @@ async fn a_card_through_the_tools_of_a_member() {
     let error = refused(&member, "propose_update", args).await;
     assert!(error.starts_with("not_found:"), "{error}");
 
-    // A problem report waits for the admins until they clear it.
+    // A problem report waits until the owner or an admin clears it.
     let args = json!({ "card": now[0], "reason": "The test system still says 10s." });
     assert_eq!(ok(&lead, "flag", args).await["state"], "flagged");
-    let queue = ok(&ops, "review_queue", json!({})).await;
-    assert_eq!(queue["flagged"][0][0], json!(now[0]), "{queue}");
-    assert_eq!(queue["flagged"][0][1]["by"], "emp-5");
-    ok(&ops, "clear_flag", json!({ "card": now[0] })).await;
+    for who in [&member, &ops] {
+        let queue = ok(who, "review_queue", json!({})).await;
+        assert_eq!(queue["flagged"][0][0], json!(now[0]), "{queue}");
+        assert_eq!(queue["flagged"][0][1]["by"], "emp-5");
+    }
+    let queue = ok(&lead, "review_queue", json!({})).await;
+    assert_eq!(queue["flagged"], json!([]), "not their card");
+    let args = json!({ "card": now[0] });
+    let error = refused(&lead, "clear_flag", args.clone()).await;
+    assert!(error.starts_with("denied:"), "{error}");
+    ok(&member, "clear_flag", args).await;
     let queue = ok(&ops, "review_queue", json!({})).await;
     assert_eq!(queue["flagged"], json!([]));
+}
+
+/// Two people count their entries from 1. The entry of one person must not
+/// take the place of the other one, or of a confirmation.
+#[tokio::test]
+async fn the_id_of_an_entry_belongs_to_its_person() {
+    let g = gateway(everybody(), None).await;
+    let (first, second, ops) = (
+        connect(&g.url, "emp-7").await,
+        connect(&g.url, "emp-8").await,
+        connect(&g.url, "ops").await,
+    );
+    let log = |what: &str, id: &str| json!({ "what": what, "team": "payments", "id": id });
+    let one = ok(&first, "log_decision", log(TIMEOUT, "1")).await["key"].clone();
+    let two = ok(&second, "log_decision", log(CANARY, "1")).await["key"].clone();
+    assert!(one != two && !two.as_str().unwrap().contains("emp-8"));
+    settle(&ops).await;
+    let cards = found(&first, "payment timeout").await;
+    assert_eq!(cards.len(), 1);
+    assert_eq!(found(&first, "canary releases").await.len(), 1);
+
+    // The same person sends the same entry once more.
+    let again = ok(&first, "log_decision", log(TIMEOUT, "1")).await;
+    assert_eq!(again["key"], one);
+    settle(&ops).await;
+    assert_eq!(found(&first, "payment timeout").await, cards);
+
+    // Everybody can work out the id of a confirmation.
+    let id = format!("confirm-{}-{}", cards[0], &token_hash("emp-8")[..12]);
+    ok(
+        &first,
+        "log_decision",
+        log("We decided to rename the wiki.", &id),
+    )
+    .await;
+    settle(&ops).await;
+    ok(&second, "confirm", json!({ "card": cards[0] })).await;
+    settle(&ops).await;
+    let full = ok(&first, "get_card", json!({ "id": cards[0] })).await;
+    assert_eq!(full["people"], json!(["emp-7", "emp-8"]), "{full}");
+
+    // No id, and one that is very long.
+    let long = "x".repeat(5000);
+    let mut keys = BTreeSet::new();
+    for (what, id) in [(NEWER, ""), (CANARY, ""), (NEWER, &long), (CANARY, "x")] {
+        let key = ok(&first, "log_decision", log(what, id)).await["key"].clone();
+        let key = key.as_str().unwrap().to_string();
+        assert!(key.len() < 300, "{key}");
+        keys.insert(key);
+    }
+    assert_eq!(keys.len(), 4);
+}
+
+#[tokio::test]
+async fn a_person_reads_a_draft_and_stops_it() {
+    let g = gateway(everybody(), None).await;
+    let (author, other) = (
+        connect(&g.url, "emp-7").await,
+        connect(&g.url, "emp-8").await,
+    );
+    let (lead, ops) = (connect(&g.url, "emp-5").await, connect(&g.url, "ops").await);
+    let args = json!({ "what": TIMEOUT, "team": "payments", "people": ["emp-8"], "id": "log-1" });
+    ok(&author, "log_decision", args).await;
+    let pass = job(&ops, "pipeline").await;
+    let change = json!({ "change": pass["prs"][0] });
+
+    let queue = ok(&other, "review_queue", json!({})).await;
+    assert_eq!(queue["drafts"][0]["change"], pass["prs"][0], "{queue}");
+    let card = queue["drafts"][0]["cards"][0]["id"].clone();
+    let record = ok(&other, "get_change", change.clone()).await;
+    assert_eq!(record["cards"][0]["id"], card, "{record}");
+    assert!(record["cards"][0]["what"].as_str().unwrap().contains("10s"));
+    let record = ok(&lead, "get_change", change).await;
+    assert_eq!(record["cards"], json!([]), "the card does not name them");
+    let args = json!({ "card": card, "reason": "It was 12s." });
+    let error = refused(&lead, "flag", args.clone()).await;
+    assert!(error.starts_with("not_found:"), "{error}");
+
+    let answer = ok(&other, "flag", args).await;
+    let state = answer["state"].as_str().unwrap();
+    assert!(state.contains("leaves its pull request"), "{state}");
+    settle(&ops).await;
+    assert_eq!(found(&lead, "payment API timeout").await, [""; 0]);
+
+    // The owner reads all of it and decides.
+    let queue = ok(&author, "review_queue", json!({})).await;
+    assert_eq!(queue["holds"][0]["reason"], "disputed", "{queue}");
+    let hold = json!({ "hold": queue["holds"][0]["id"] });
+    let held = ok(&author, "review_queue", hold.clone()).await;
+    assert_eq!(held["cards"][0]["id"], card, "{held}");
+    assert!(held["detail"].as_str().unwrap().contains("It was 12s."));
+    let error = refused(&lead, "review_queue", hold).await;
+    assert!(error.starts_with("denied:"), "{error}");
+    let args = json!({ "hold": held["id"], "action": "discard", "reason": "It was 12s." });
+    ok(&author, "resolve_hold", args).await;
+    let queue = ok(&ops, "review_queue", json!({})).await;
+    assert_eq!(queue["holds"], json!([]));
 }
 
 #[tokio::test]
@@ -490,7 +604,12 @@ async fn policy_and_tree_change_through_pull_requests() {
         let error = refused(&ops, "propose_policy", args).await;
         assert!(error.starts_with("invalid:"), "{yaml}: {error}");
     }
-    let yaml = "limits: { reads_per_minute: 3 }\n";
+    // The new text starts from the old one.
+    let file = json!({ "name": "settings" });
+    let old = ok(&ops, "get_policy", file.clone()).await;
+    let old = old["yaml"].as_str().unwrap();
+    let yaml = old.replace("reads_per_minute: 120", "reads_per_minute: 3");
+    assert_ne!(yaml, old);
     let args = json!({ "name": "settings", "yaml": yaml, "reason": "Fewer reads." });
     let change = ok(&ops, "propose_policy", args).await["change"].clone();
     let args = json!({
@@ -504,12 +623,25 @@ async fn policy_and_tree_change_through_pull_requests() {
     let record = ok(&ops, "get_change", json!({ "change": change })).await;
     let facts = ["kind", "level", "state"].map(|f| record[f].as_str().unwrap());
     assert_eq!(facts, ["admin", "L3", "merged"], "{record}");
+    let new = ok(&ops, "get_policy", file).await;
+    assert_eq!(new["yaml"], json!(yaml));
+    assert_eq!(new["built_in"], false);
     let below = ok(&member, "browse", json!({ "node": "engineering" })).await;
     assert_eq!(below["path"], json!(["Engineering"]));
     assert_eq!(below["nodes"][0]["id"], "platform", "{below}");
 
+    // What `browse` gives is what `propose_nodes` takes.
+    let mut node = ok(&member, "browse", json!({ "node": "platform" })).await["node"].clone();
+    assert_eq!(node["summary"], "Servers and networks.");
+    node["title"] = json!("Platform and tools");
+    let args = json!({ "put": [node], "reason": "The team has a new name." });
+    ok(&ops, "propose_nodes", args).await;
+    settle(&ops).await;
+    let now = ok(&ops, "browse", json!({ "node": "platform" })).await;
+    assert_eq!(now["node"], node);
+
     // The new policy counts: three reads in one minute, and this is the fourth.
-    for _ in 0..2 {
+    for _ in 0..1 {
         ok(&member, "browse", json!({})).await;
     }
     let error = refused(&member, "browse", json!({})).await;
@@ -567,7 +699,10 @@ async fn a_person_approves_where_the_level_says_so() {
         record["state"].as_str().unwrap().to_string()
     };
     assert_eq!(state(&changes[0]).await, "merged");
+    // No model overrules a person, however often they look at it.
+    settle(&ops).await;
     assert_ne!(state(&changes[1]).await, "merged");
+    assert_eq!(ok(&ops, "health", json!({})).await["cards"], 1);
     assert_eq!(found(&member, "payment API timeout").await.len(), 1);
     assert_eq!(
         found(&member, "canary releases").await,

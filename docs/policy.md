@@ -6,12 +6,14 @@ tree repository, under `config/`. The program's own config (`config.yaml`) is
 something else: see [Configuration](configuration.md).
 
 **Every policy change is a pull request.** Ask an agent with the admin
-permission to call `propose_policy` with the new text of a file. Or open a pull
-request in the forge. By default a policy change is reviewed at the highest level.
+permission to change a file. It reads the text with `get_policy` and sends the
+complete new text with `propose_policy`. Or open a pull request in the forge. By
+default a policy change is reviewed at the highest level.
 
 A file that is not valid never takes effect: the merge bot closes such a pull
 request and says why. `settings.yaml` can leave out settings. Then the default
-counts.
+counts. In the other files a list that you leave out is empty. For example, a
+`filters.yaml` without `topics` looks for no topic at all.
 
 A person can still merge a broken file in the forge, or delete one. Then a running
 process keeps the last good policy. A process that starts now has no good policy,
@@ -65,6 +67,10 @@ closed. Then the owners of its cards get them as held items. An owner can releas
 card, with a reason. It starts again at the level where people said no, and one of
 the people there must agree.
 
+The no stays with the events of the change. When the change does not fit the main
+branch any more, its events are read again. They get a pull request of their own.
+It says where people refused them, and models alone cannot merge it.
+
 Silence is not a no. A change that waits too long moves one level up, also when the
 next level has no group. So when a person must decide, add a group to the higher
 levels too.
@@ -114,7 +120,7 @@ rules:
 | `config_changed` | the change touches a policy file |
 | `top_level_changed` | the change touches a top-level node, or one with the mark `fixed` |
 | `injection_suspected` | new text looks like an instruction to an AI: in a card, in one of its new sources or in a node |
-| `unverified` | an owner released a card that a reviewer could not verify |
+| `unverified` | an owner released a card that a reviewer could not verify, or that a person in it reported as wrong |
 | `source_trust` | 0 to 1. Goes down when cards of a source fail an audit. |
 | `branches` | the number of top-level nodes that the change touches |
 | `branch` | id of a top-level node that the change touches. Empty when it touches only policy files. |
@@ -195,11 +201,35 @@ deleted before its reminder, also when the server was off for days.
 > keywords and patterns protect you. Set up a real confidential model before
 > you connect real sources: see [Models](models.md).
 
+## Drafts
+
+A new card waits in an open pull request until its level approves it. The people
+who are named in the card can read it there. `review_queue` lists such drafts,
+and `get_change` shows their text. The owner of the card, the groups that decide
+about the change and admins can read it too. No tool shows it to anybody else
+before the merge.
+
+A person in the card who finds a mistake calls `flag` with the id of the card. The
+card then leaves the pull request and waits for its owner, like a held item. The
+rest of the change goes on. To correct the card, log the right decision
+(`log_decision`), and let the owner discard the wrong one.
+
+By default a change merges as soon as its level approves it. This can take only a
+minute. Give people time with
+
+```yaml
+drafts: { wait_hours: 24 }
+```
+
+Each pull request with new cards then waits this long, and the people in the cards
+get a notice. It counts from the first pull request, also when the change has to
+be made again. All other changes do not wait.
+
 ## Settings
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `dedup.similarity_threshold` | `auto` | How similar two cards must be to be compared, 0 to 1. `auto` fits the embedding model. |
+| `dedup.similarity_threshold` | `auto` | How similar two cards must be to be compared, 0 to 1. `auto` fits the embedding model. From 80% of it, a card gets a link to a card about the same topic in another branch. |
 | `dedup.max_candidates` | 5 | How many similar cards are compared. |
 | `tree.max_children` | 16 | A node with more is split. |
 | `tree.min_children` | 4 | A node at the end of a branch with fewer cards is merged into a neighbor that has room. |
@@ -208,17 +238,19 @@ deleted before its reminder, also when the server was off for days.
 | `batch.max_events` | 200 | Most events in one batch. |
 | `batch.parallel` | 8 | How many events, or checks of cards, go to the models at the same time. |
 | `proposed.review_days` | 30 | Days until a proposed card must be decided. |
+| `drafts.wait_hours` | 0 | Hours that new cards wait before the merge, so that the people in them can read them. 0 = they do not wait. |
 | `audit.sample_rate` | 0.01 | Share of AI-only merges that are checked again. It needs an `auditor` in the program's config. By default there is none. |
 | `audit.penalty_days` | 14 | Days with a stricter level after a failed check. |
-| `limits.reads_per_minute` | 120 | Read calls per person and minute. |
+| `limits.reads_per_minute` | 120 | Read calls per person and minute: searches, cards, sources, tree nodes, pull requests and the review queue. |
 | `limits.cards_per_day` | 5000 | Cards per person and day. More is a bulk read: refused, and the admins get a notice. |
 | `limits.answer_max_tokens` | 2000 | Longest answer of `find` and `search`. A caller can ask for another length (`max_tokens`). |
 | `retention.staged_gc_hours` | 72 | Text without an open pull request is deleted after this time. |
 | `retention.hold_hours` | 168 | A held item is deleted after this time. |
+| `retention.read_log_days` | 180 | The audit log keeps for this many days who read and asked what. 0 = always. All other entries stay for good. |
 | `find.search_k` | 24 | Candidates from each search. |
 | `find.beam` | 2 | Branches that the tree walk follows. |
 | `find.results` | 5 | Cards in an answer. |
-| `find.model_timeout_ms` | 3000 | How long a search waits for a model. |
+| `find.model_timeout_ms` | 800 | How long a search waits for a model, in milliseconds. After that it answers without the part that needs the model. |
 
 ## Connectors
 
@@ -261,5 +293,15 @@ change of the policy, so it gets the review of the highest level.
 The top levels of the tree are fixed. The upkeep never changes them, also not
 their summaries. By default a pull request that changes them is reviewed at the
 highest level. Use the tool `propose_nodes`. Below them the tree keeps itself in
-shape. Do not copy your organization chart into the tree: teams change more
-often than topics.
+shape. A node with `fixed: true` stays as it is too. Do not copy your organization
+chart into the tree: teams change more often than topics.
+
+The upkeep makes its changes with pull requests. When people or reviewers refuse
+one, it does not make the same one again:
+
+- Two cards that are not the same stay apart, as long as they say what they said.
+- A proposal whose day has passed stays, until it gets a new day.
+- A node is not split, grouped or removed, until its size changed by more than a
+  quarter.
+- A summary that must be written again, because a card in it is gone, is tried once
+  a day.

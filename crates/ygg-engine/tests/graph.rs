@@ -7,6 +7,8 @@ mod common;
 use chrono::Duration;
 use common::state::*;
 use common::*;
+use futures::FutureExt as _;
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 use ygg_core::CardId;
@@ -674,6 +676,33 @@ async fn a_released_card_is_compared_with_what_came_in_the_meantime() {
     assert_whole(&w).await;
 }
 
+/// The store goes away right after it got the new pointer of a card.
+#[tokio::test]
+async fn a_card_that_counts_again_is_compared_also_after_a_stop() {
+    let mut w = World::new().await;
+    let faults = w.with_outages().await;
+    let admin = World::admin();
+    let old = decide(&w, "t-1", "payments", &timeout("10s")).await;
+    w.engine.quarantine(&admin, &old, "check it").await.unwrap();
+    w.settle().await;
+    let new = decide(&w, "t-2", "payments", &timeout("15s")).await;
+    let end = w.engine.release_quarantine(&admin, &old, "fine").await;
+    end.unwrap();
+    let (mut applied, id) = (false, old.to_string());
+    faults.set(move |call| {
+        let away = std::mem::take(&mut applied);
+        applied = call.starts_with("apply_pointer") && call.contains(&id);
+        away.then(|| ygg_core::Error::external("connection lost"))
+    });
+    let _ = w.engine.run_review().await;
+    faults.clear();
+    let status = on_main(&w, &old).await.pointer.status;
+    assert_eq!(status, CardStatus::Active, "it counts again");
+    w.settle().await;
+    assert_eq!(on_main(&w, &old).await.pointer.superseded_by, Some(new));
+    assert_whole(&w).await;
+}
+
 #[tokio::test]
 async fn a_held_card_is_compared_when_its_owner_releases_it() {
     let main = SlowWriter::new(0);
@@ -696,6 +725,79 @@ async fn a_held_card_is_compared_when_its_owner_releases_it() {
     w.settle().await;
     assert_eq!(on_main(&w, &old).await.pointer.superseded_by, Some(new));
     assert_eq!(answers(&w).await, ["15s"]);
+    assert_whole(&w).await;
+}
+
+/// The card is shown again, and the merge bot closes the pull request of its
+/// quarantine. In this moment somebody hides the card again.
+#[tokio::test]
+async fn a_quarantine_counts_while_the_one_before_it_ends() {
+    let w = World::new().await;
+    let admin = World::admin();
+    let id = decide(&w, "t-1", "payments", &timeout("10s")).await;
+    w.engine.quarantine(&admin, &id, "check it").await.unwrap();
+    let end = w.engine.release_quarantine(&admin, &id, "fine").await;
+    assert_eq!(end.unwrap(), None);
+    w.clock.advance(Duration::seconds(5));
+    let (engine, card) = (w.engine.clone(), id.clone());
+    let again = async move {
+        let admin = World::admin();
+        let done = engine.quarantine(&admin, &card, "it is wrong after all");
+        done.await.unwrap();
+    };
+    *w.flaky_forge.at_close.lock().unwrap() = Some(Box::pin(again));
+    w.engine.run_review().await.unwrap();
+    assert!(w.flaky_forge.at_close.lock().unwrap().is_none());
+    assert!(answers(&w).await.is_empty(), "it is hidden");
+    let queue = w.engine.review_queue(&admin).await.unwrap();
+    assert_eq!(queue.quarantined, [id.to_string()]);
+
+    w.clock.advance(Duration::minutes(2));
+    w.settle().await;
+    let status = on_main(&w, &id).await.pointer.status;
+    assert_eq!(status, CardStatus::Quarantined);
+    assert!(answers(&w).await.is_empty());
+    assert_whole(&w).await;
+}
+
+/// The same, but another process hides the card right after this one showed it.
+#[tokio::test]
+async fn a_quarantine_counts_right_after_the_one_before_it_ended() {
+    let mut w = World::new().await;
+    let faults = w.with_outages().await;
+    let admin = World::admin();
+    let id = decide(&w, "t-1", "payments", &timeout("10s")).await;
+    w.engine.quarantine(&admin, &id, "check it").await.unwrap();
+    let note = w.store.kv_get("quarantine", id.as_str()).await.unwrap();
+    let mut note = note.unwrap();
+    let end = w.engine.release_quarantine(&admin, &id, "fine").await;
+    assert_eq!(end.unwrap(), None);
+    w.clock.advance(Duration::seconds(5));
+    note["at"] = json!(w.engine.now());
+    note["pr"] = Value::Null;
+    let (store, card) = (w.store.clone(), id.clone());
+    let mut ended = false;
+    faults.set(move |call| {
+        // The other process has not opened its pull request yet.
+        if !std::mem::replace(&mut ended, call.starts_with("set_hidden")) {
+            return None;
+        }
+        let key = card.as_str();
+        let steps = async {
+            store.kv_put("quarantine", key, note.clone()).await.unwrap();
+            store.kv_delete("quarantine.ended", key).await.unwrap();
+            store.set_hidden(&card, true).await.unwrap();
+        };
+        steps.now_or_never().unwrap();
+        None
+    });
+    w.engine.run_review().await.unwrap();
+    faults.clear();
+    assert!(answers(&w).await.is_empty(), "it is hidden");
+    w.clock.advance(Duration::minutes(2));
+    w.settle().await;
+    let status = on_main(&w, &id).await.pointer.status;
+    assert_eq!(status, CardStatus::Quarantined);
     assert_whole(&w).await;
 }
 

@@ -153,6 +153,28 @@ create index ygg_cards_superseded_by on ygg_cards ((pointer ->> 'superseded_by')
     where pointer ->> 'superseded_by' is not null;
 "#,
     },
+    Migration {
+        version: 5,
+        name: "old entries about reads can go",
+        // They say who asked what. The policy says how long that is kept.
+        sql: r#"
+create or replace function ygg_audit_append_only() returns trigger language plpgsql as $$
+begin
+    if tg_level = 'ROW' then
+        if old.action like 'read.%' then
+            return old;
+        end if;
+    end if;
+    raise exception 'the audit log is append-only';
+end $$;
+drop trigger ygg_audit_append_only on ygg_audit;
+create trigger ygg_audit_append_only before update or truncate on ygg_audit
+    for each statement execute function ygg_audit_append_only();
+create trigger ygg_audit_no_delete before delete on ygg_audit
+    for each row execute function ygg_audit_append_only();
+create index ygg_audit_reads on ygg_audit (at) where action like 'read.%';
+"#,
+    },
 ];
 
 /// What the reader role may see: the text of merged cards that are not
@@ -402,21 +424,25 @@ async fn close_pgroonga(conn: &mut PgConnection) -> Result<()> {
     Ok(())
 }
 
-/// Make the search indexes that are missing. A look first keeps a normal
+/// Make the search indexes that are missing. One without the options of today is
+/// from an earlier version: it is made again, once. A look first keeps a normal
 /// start free of table locks.
 async fn indexes(conn: &mut PgConnection, words: WordSearch, dim: usize) -> Result<()> {
-    let have: Vec<String> = sqlx::query_scalar(
-        "select indexname::text from pg_indexes where schemaname = current_schema()",
+    let have: Vec<(String, Vec<String>)> = sqlx::query_as(
+        "select c.relname::text, coalesce(c.reloptions, '{}') from pg_class c \
+         join pg_namespace n on n.oid = c.relnamespace \
+         where c.relkind = 'i' and n.nspname = current_schema()",
     )
     .fetch_all(&mut *conn)
     .await
     .map_err(db_err)?;
-    let mut want = Vec::new();
+    // Name, method with its column, and the options that the search needs.
+    let mut want: Vec<(&str, &str, &[(&str, &str)])> = Vec::new();
     if dim <= MAX_INDEXED_DIM {
         want.push((
             "ygg_card_versions_meaning",
-            "create index ygg_card_versions_meaning on ygg_card_versions \
-             using hnsw (embedding vector_cosine_ops) where state = 'active'",
+            "hnsw (embedding vector_cosine_ops) where state = 'active'",
+            &[],
         ));
     } else {
         tracing::warn!(
@@ -426,30 +452,58 @@ async fn indexes(conn: &mut PgConnection, words: WordSearch, dim: usize) -> Resu
         );
     }
     match words {
-        // PGroonga serves `like` too. This tokenizer also splits words into
-        // character pairs, so that the index finds a word inside a longer one.
+        // PGroonga serves `like` too. This index has each three characters in a
+        // row, like that of pg_trgm, so it finds a word inside a longer one. A
+        // normalizer would take the spaces away. Then ` hr ` would be in every
+        // text with "through". The store folds the text itself.
         WordSearch::Pgroonga => want.push((
             "ygg_card_versions_pgroonga",
-            "create index ygg_card_versions_pgroonga on ygg_card_versions \
-             using pgroonga (search_text) with (tokenizer = 'TokenBigramSplitSymbolAlphaDigit')",
+            "pgroonga (search_text)",
+            &[
+                (
+                    "tokenizer",
+                    r#"TokenNgram("n", 3, "unify_alphabet", false, "unify_symbol", false, "unify_digit", false)"#,
+                ),
+                ("normalizers", ""),
+            ],
         )),
         WordSearch::Trgm => {
             if extension_ready(conn, "pg_trgm").await? {
+                // A search uses the index many times. With `fastupdate` it reads
+                // the list of all new texts each time.
                 want.push((
                     "ygg_card_versions_trgm",
-                    "create index ygg_card_versions_trgm on ygg_card_versions \
-                     using gin (search_text gin_trgm_ops)",
+                    "gin (search_text gin_trgm_ops)",
+                    &[("fastupdate", "off")],
                 ));
             }
         }
         WordSearch::Auto => return Err(Error::internal("the word search was not chosen")),
     }
-    for (name, sql) in want {
-        if !have.iter().any(|h| h == name) {
-            run(conn, sql)
-                .await
-                .map_err(|e| step_err(&format!("make the index {name}"), e))?;
+    for (name, using, options) in want {
+        let made = have.iter().any(|(index, set)| {
+            index == name
+                && options
+                    .iter()
+                    .all(|(key, value)| set.contains(&format!("{key}={value}")))
+        });
+        if made {
+            continue;
         }
+        tracing::info!("make the index {name}: in a large store this takes minutes");
+        let mut sql = format!(
+            "drop index if exists {name}; create index {name} on ygg_card_versions using {using}"
+        );
+        if !options.is_empty() {
+            let options: Vec<String> = options
+                .iter()
+                .map(|(key, value)| format!("{key} = '{value}'"))
+                .collect();
+            sql += &format!(" with ({})", options.join(", "));
+        }
+        run(conn, sql)
+            .await
+            .map_err(|e| step_err(&format!("make the index {name}"), e))?;
     }
     Ok(())
 }

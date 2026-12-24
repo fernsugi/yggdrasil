@@ -55,9 +55,10 @@ tree/<top>/<bucket>/<node>/node.yaml  every other node: title, summary, owner, p
 tree/.../cards.jsonl                  the pointers of a leaf, one card per line
 ```
 
-The folders do not follow the tree. A node keeps its folder when its parent
-changes, so a move is a small change. `<bucket>` is made from the node id and
-keeps folders small. [Policy](policy.md) describes the files under `config/`.
+`<top>` is the top-level node above the node. Below that, the folders do not follow
+the tree: a node keeps its folder when its parent changes, so a move is a small
+change. `<bucket>` is made from the node id and keeps folders small.
+[Policy](policy.md) describes the files under `config/`.
 
 ## The write path
 
@@ -134,8 +135,13 @@ the work already. These rules keep the memory right:
   turn. Before each write it looks if a newer pass took over, and then it stops.
 - **No process writes over something that it did not read.** The record of an event
   is replaced only when it is still the one that was read.
+- **What must follow is noted first.** For example, the store notes which texts can
+  go before it takes over the deletion of their cards. The note goes when the work
+  is done.
 - **One process at a time reads the main branch into the store.** The others wait for
   it. A process that starts does not wait: it begins with what the store has.
+- **Readers always see a whole tree.** New nodes come from the top down, then the
+  cards, and old nodes go from the bottom up.
 - **A late write is repaired.** The next pass compares the store with every file of
   the main branch.
 
@@ -196,8 +202,9 @@ meaning, a search by words, and a walk through the tree. The answer has the
 cards, their place in the tree and their sources. It fits in a token budget.
 Decided cards come before proposed ones. Replaced cards lead to the new card.
 
-If a model does not answer in 3 seconds, `find` answers without it. The answer
-then names the missing part in `unavailable`.
+If a model does not answer in 0.8 seconds, `find` answers without it. The answer
+then names the missing part in `unavailable`. You can give it more time
+(`find.model_timeout_ms` in `config/settings.yaml`).
 
 Reads never touch the queue or the forge.
 
@@ -212,6 +219,10 @@ Jobs that run in the background. Each change they make is a pull request too.
 | proposed | marks proposed cards that nobody decided in time |
 | cleanup | deletes staged text that nobody needs, reminds the owners of held items, deletes the items that ran out |
 | red team | runs known attack texts against the injection checks and counts what gets through |
+
+They run one after another. When one of them fails, the others still run. What
+people or reviewers refused is not proposed again: see
+[Policy](policy.md#the-tree).
 
 ## The slots
 

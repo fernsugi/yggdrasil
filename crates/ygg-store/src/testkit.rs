@@ -12,7 +12,7 @@ use ygg_core::event::{Event, EventKind, Link};
 use ygg_core::ids::{CardId, ContentHash, NodeId};
 use ygg_core::policy::Review;
 use ygg_core::ports::{
-    Applied, AuditEntry, AuditQuery, Hold, HoldReason, PrKind, PrRecord, PrState, SearchScope,
+    Applied, AuditEntry, AuditQuery, Hit, Hold, HoldReason, PrKind, PrRecord, PrState, SearchScope,
     SourceDoc, SourceOutcome, Store,
 };
 use ygg_core::tree::NodeMeta;
@@ -92,6 +92,7 @@ fn node(id: &str) -> NodeMeta {
 pub async fn run_all(store: Arc<dyn Store>, dim: usize) {
     versions_and_cards(&*store, dim).await;
     deletion_and_hiding(&*store, dim).await;
+    several_cards(&*store, dim).await;
     removal(&*store, dim).await;
     replaced_cards_and_old_versions(&*store, dim).await;
     text_search(&*store, dim).await;
@@ -129,7 +130,7 @@ async fn versions_and_cards(s: &dyn Store, dim: usize) {
         staged: true,
         hidden: false,
     };
-    let find = |hits: Vec<ygg_core::ports::Hit>| hits.into_iter().find(|h| h.id == c1.id);
+    let find = |hits: Vec<Hit>| hits.into_iter().find(|h| h.id == c1.id);
     assert!(
         find(
             s.search_vector(&axis(dim, 1), 50, merged_only)
@@ -269,7 +270,7 @@ async fn deletion_and_hiding(s: &dyn Store, dim: usize) {
 
     // Emergency quarantine hides at once.
     s.set_hidden(&c.id, true).await.unwrap();
-    let found = |hits: Vec<ygg_core::ports::Hit>| hits.iter().any(|h| h.id == c.id);
+    let found = |hits: Vec<Hit>| hits.iter().any(|h| h.id == c.id);
     assert!(!found(
         s.search_vector(&axis(dim, 4), 50, SearchScope::default())
             .await
@@ -332,6 +333,80 @@ async fn deletion_and_hiding(s: &dyn Store, dim: usize) {
     ));
     assert_eq!(s.card_count().await.unwrap(), before - 1);
     assert!(s.cards_in_node(&n).await.unwrap().is_empty());
+}
+
+/// Read and compare several cards with one call.
+async fn several_cards(s: &dyn Store, dim: usize) {
+    let t = tag();
+    let node = |name: &str| NodeId::parse(&format!("{name}-{t}")).unwrap();
+    let (left, right, empty) = (node("left"), node("right"), node("empty"));
+    let mut cards = Vec::new();
+    for (i, name) in ["near", "far", "old", "hidden", "deleted", "waits"]
+        .into_iter()
+        .enumerate()
+    {
+        let content = content(&t, name, &format!("{name} {t}"));
+        // The first card points where the query points, the next ones a little
+        // more to the side.
+        let mut vector = axis(dim, 6);
+        vector[7] = i as f32;
+        let version = CardVersion::staged(content.clone(), vector, Utc::now());
+        s.put_version(version.clone()).await.unwrap();
+        cards.push(Pointer::new(content.id, version.hash, CardStatus::Active));
+    }
+    let [near, far, old, hidden, deleted, _] = &mut cards[..] else {
+        unreachable!()
+    };
+    old.status = CardStatus::Superseded;
+    old.superseded_by = Some(near.id.clone());
+    for (node, pointer) in [
+        (&left, &*near),
+        (&right, far),
+        (&left, old),
+        (&left, hidden),
+        (&left, deleted),
+    ] {
+        assert_eq!(s.apply_pointer(node, pointer).await.unwrap(), Applied::Done);
+    }
+    s.set_hidden(&hidden.id, true).await.unwrap();
+    deleted.deleted = true;
+    s.apply_pointer(&left, deleted).await.unwrap();
+
+    let unknown = CardId::parse(&format!("dc-{t}")).unwrap();
+    let [near, far, old, hidden, deleted, waits] = &cards[..] else {
+        unreachable!()
+    };
+    let asked = [near, far, near, hidden, deleted, waits].map(|p| p.id.clone());
+    let asked: Vec<CardId> = asked.into_iter().chain([unknown]).collect();
+    let mut found = s.get_cards(&asked).await.unwrap();
+    found.sort_by(|a, b| a.pointer.id.cmp(&b.pointer.id));
+    let mut right_ones = Vec::new();
+    for id in [&near.id, &far.id, &hidden.id] {
+        right_ones.push(s.get_card(id).await.unwrap().unwrap());
+    }
+    right_ones.sort_by(|a, b| a.pointer.id.cmp(&b.pointer.id));
+    assert_eq!(found, right_ones);
+    assert!(s.get_cards(&[]).await.unwrap().is_empty());
+
+    let query = axis(dim, 6);
+    let near_in = async |nodes: &[NodeId]| s.search_nodes(&query, nodes).await.unwrap();
+    let ids = |hits: &[Hit]| hits.iter().map(|h| h.id.clone()).collect::<Vec<_>>();
+    let hits = near_in(&[left.clone(), empty.clone()]).await;
+    assert_eq!(ids(&hits), [near.id.clone(), old.id.clone()]);
+    assert!((hits[0].score - 1.0).abs() < 1e-3 && hits[1].score < 0.9);
+    assert_eq!(
+        (&hits[0].hash, hits[0].staged, hits[0].status),
+        (&near.hash, false, Some(CardStatus::Active))
+    );
+    assert_eq!(hits[1].status, Some(CardStatus::Superseded));
+    let hits = near_in(&[right, left.clone()]).await;
+    assert_eq!(ids(&hits), [near, far, old].map(|p| p.id.clone()));
+    assert!(near_in(&[empty]).await.is_empty() && near_in(&[]).await.is_empty());
+    // Without a direction every card is equally far away.
+    let nothing = vec![0.0; dim];
+    let hits = s.search_nodes(&nothing, &[left]).await.unwrap();
+    assert_eq!(hits.len(), 2);
+    assert!(hits.iter().all(|h| h.score == 0.0));
 }
 
 /// A person takes a pointer out of the main branch, and later puts it back.
@@ -471,9 +546,7 @@ async fn text_search(s: &dyn Store, dim: usize) {
         ids.push(c.id);
     }
     let scope = SearchScope::default();
-    let first = |hits: Vec<ygg_core::ports::Hit>| {
-        hits.into_iter().find(|h| ids.contains(&h.id)).map(|h| h.id)
-    };
+    let first = |hits: Vec<Hit>| hits.into_iter().find(|h| ids.contains(&h.id)).map(|h| h.id);
     assert_eq!(
         first(
             s.search_text(&format!("payment gateway timeout zq{t}"), 20, scope)
@@ -749,6 +822,34 @@ async fn audit(s: &dyn Store) {
         ..q(None, None)
     };
     assert!(s.audit_query(&future).await.unwrap().is_empty());
+
+    // Only what is about reads goes, and only when it is old.
+    let old = Utc::now() - ChronoDuration::days(400);
+    for (action, at) in [("read.find", old), ("merge", old)] {
+        s.audit(AuditEntry {
+            id: format!("{t}-old-{action}"),
+            at,
+            actor: actor.clone(),
+            action: action.into(),
+            target: String::new(),
+            detail: json!({}),
+        })
+        .await
+        .unwrap();
+    }
+    let year = Utc::now() - ChronoDuration::days(365);
+    assert!(s.drop_reads_before(year).await.unwrap() >= 1);
+    let left = s.audit_query(&q(None, None)).await.unwrap();
+    assert_eq!(
+        left.iter().map(|e| e.action.as_str()).collect::<Vec<_>>(),
+        [
+            "merge",
+            "admin.emergency_stop",
+            "read.get_card",
+            "read.find"
+        ]
+    );
+    assert_eq!(s.drop_reads_before(year).await.unwrap(), 0);
 }
 
 async fn kv_counters_leases(s: &dyn Store) {

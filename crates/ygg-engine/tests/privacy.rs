@@ -3,19 +3,16 @@
 //! request, not in a notice that goes out later. What other events said stays.
 
 mod common;
-#[allow(dead_code)]
-#[path = "../../ygg-connect/tests/common/flaky.rs"]
-mod flaky;
 
 use async_trait::async_trait;
+use common::flaky::{Faults, FlakyStore};
 use common::*;
-use flaky::{Faults, FlakyStore};
 use futures::future::{BoxFuture, join_all};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use ygg_core::card::{CardContent, CardStatus, Draft, DraftStatus, Pointer};
+use ygg_core::card::{CardContent, CardRecord, CardStatus, Draft, DraftStatus, Pointer};
 use ygg_core::event::{Event, HintAction, Hints, Link};
 use ygg_core::ids::NodeId;
 use ygg_core::ports::{
@@ -186,6 +183,46 @@ async fn an_update_that_waits_survives_the_deletion_of_the_old_card() {
     assert_eq!(new.pointer.status, CardStatus::Active);
 }
 
+/// The change that replaces a card shows the old text next to the new one. The
+/// old card goes, and the change still waits for a person.
+#[tokio::test]
+async fn an_open_change_does_not_show_a_card_that_is_deleted_since() {
+    for whole in [true, false] {
+        let w = World::with(people_decide()).await;
+        w.say("google-meet", "rec-1", "payments", TIMEOUT).await;
+        approve_all(&w).await;
+        let old = card_of(&w, KEY).await.content.id;
+        w.say("slack", "t-2", "payments", NEWER).await;
+        w.settle().await;
+        let waits = carded(&w, "slack:t-2").await.1.unwrap();
+        let body = || w.forge.body(&waits).unwrap();
+        assert!(body().contains("slow calls blocked"), "{}", body());
+
+        if whole {
+            let admin = World::admin();
+            let gone = w.engine.request_deletion(&admin, &old, "privacy request");
+            gone.await.unwrap();
+        } else {
+            ask(&w, "emp-1", KEY).await.unwrap();
+        }
+        let waiting = w.engine.run_review().await.unwrap().waiting;
+        let gone = waiting.iter().find(|pr| **pr != waits).unwrap();
+        vote(&w, gone).await;
+        w.engine.run_review().await.unwrap();
+        assert!(card(&w, &old).await.is_none());
+        w.engine.run_review().await.unwrap();
+        assert_nowhere(&w, "slow calls blocked").await;
+        let record = w.store.get_pr(&waits).await.unwrap().unwrap();
+        assert_eq!(record.state, PrState::Open);
+        let told = "A card that was named here before is deleted now.";
+        assert!(body().contains(told), "{}", body());
+        assert!(body().contains("15s"), "{}", body());
+        approve_all(&w).await;
+        let new = card_of(&w, "slack:t-2").await;
+        assert_eq!(new.pointer.status, CardStatus::Active);
+    }
+}
+
 #[tokio::test]
 async fn two_decisions_on_one_topic_can_go_at_the_same_time() {
     let w = World::new().await;
@@ -326,12 +363,7 @@ async fn a_change_that_a_person_merged_does_not_tell_what_was_deleted_since() {
             w.say("slack", "t-9", "payments", CANARY).await;
             w.settle().await;
         }
-        let faults = Faults::default();
-        let store = FlakyStore {
-            inner: w.store.clone(),
-            faults: faults.clone(),
-        };
-        w.restart(Arc::new(store)).await;
+        let faults = w.with_outages().await;
         // The merge bot waits, because the event of this change is not on
         // record. A person does not wait.
         confirm(&w, &id).await;
@@ -651,6 +683,82 @@ async fn a_pull_request_that_is_not_on_record_goes_too() {
     assert_nowhere(&w, "canary").await;
 }
 
+/// The pipeline has the new text of a merged card, and still reads the other
+/// events of its batch. Meanwhile the merge bot sees to an event of the same
+/// card. Its removal waits for a person, or a person refused it.
+#[tokio::test]
+async fn a_removal_that_waits_leaves_the_texts_that_the_pipeline_works_on() {
+    for refused in [false, true] {
+        let main = SlowWriter::gated_for("invoices");
+        let w = World::with(Setup {
+            writer: Some(main.clone()),
+            ..people_decide()
+        })
+        .await;
+        w.say("google-meet", "rec-1", "payments", TIMEOUT).await;
+        approve_all(&w).await;
+        ask(&w, "emp-1", KEY).await.unwrap();
+        let removal = w.engine.run_review().await.unwrap().waiting.remove(0);
+        if refused {
+            let lead = lead();
+            let no = w.engine.approve_change(&lead, &removal, false, "keep it");
+            no.await.unwrap();
+        }
+        w.engine.run_review().await.unwrap();
+
+        w.say("slack", "t-9", "payments", AGAIN).await;
+        w.say("slack", "t-2", "payments", INVOICES).await;
+        let engine = w.engine.clone();
+        let work = tokio::spawn(async move { engine.run_pipeline().await.unwrap() });
+        while w.staged().await.is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        w.engine.run_review().await.unwrap();
+        main.open_gate();
+        let pr = work.await.unwrap().prs.remove(0);
+        w.engine.run_review().await.unwrap();
+        let record = w.store.get_pr(&pr).await.unwrap().unwrap();
+        assert_eq!(record.state, PrState::Merged, "refused: {refused}");
+        assert_eq!(sources(&card_of(&w, KEY).await), [KEY, "slack:t-9"]);
+    }
+}
+
+/// emp-8 confirms two cards, and takes one of the confirmations back while the
+/// pipeline still works on the other one.
+#[tokio::test]
+async fn one_confirmation_goes_while_the_pipeline_works_on_another_one() {
+    let main = SlowWriter::gated_for("canary");
+    let w = World::with(Setup {
+        writer: Some(main.clone()),
+        ..Default::default()
+    })
+    .await;
+    w.say("google-meet", "rec-1", "payments", TIMEOUT).await;
+    w.say("slack", "t-2", "payments", INVOICES).await;
+    w.settle().await;
+    let [first, second] = [KEY, "slack:t-2"].map(|key| card_of(&w, key));
+    let (first, second) = (first.await.content.id, second.await.content.id);
+    confirm_as(&w, "log-1", &first).await;
+    w.settle().await;
+    confirm_as(&w, "log-2", &second).await;
+    w.say("slack", "t-3", "payments", CANARY).await;
+    let engine = w.engine.clone();
+    let work = tokio::spawn(async move { engine.run_pipeline().await.unwrap() });
+    while w.staged().await.is_empty() {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    ask(&w, "emp-8", "harness:log-1").await.unwrap();
+    w.engine.run_review().await.unwrap();
+    main.open_gate();
+    let pr = work.await.unwrap().prs.remove(0);
+    w.settle().await;
+    let record = w.store.get_pr(&pr).await.unwrap().unwrap();
+    assert_eq!(record.state, PrState::Merged);
+    let knows = |card: CardRecord| card.content.people.contains(&"emp-8".to_string());
+    assert!(!knows(card(&w, &first).await.unwrap()));
+    assert!(knows(card(&w, &second).await.unwrap()));
+}
+
 #[tokio::test]
 async fn every_text_of_a_card_leaves_a_pull_request_that_waits() {
     let w = World::new().await;
@@ -813,6 +921,45 @@ async fn a_restored_backup_does_not_bring_a_deleted_text_back() {
     w.edit_store(|all| *all = backup).await;
     w.settle().await;
     assert_nowhere(&w, "canary").await;
+}
+
+/// A person marks two cards as deleted in Git. The store goes away after it
+/// has done the first one.
+#[tokio::test]
+async fn a_sync_that_stops_half_way_forgets_no_text() {
+    let mut w = World::new().await;
+    let faults = w.with_outages().await;
+    w.say("google-meet", "rec-1", "payments", CANARY).await;
+    w.say("slack", "t-2", "payments", INVOICES).await;
+    w.settle().await;
+    let mut changes = Vec::new();
+    for key in [KEY, "slack:t-2"] {
+        let card = card_of(&w, key).await;
+        let delete = |file: &mut CardsFile| {
+            file.put(Pointer {
+                deleted: true,
+                ..card.pointer.clone()
+            });
+        };
+        changes.push(state::edit_cards(&w, &card.node, delete).await);
+    }
+    assert_ne!(changes[0].path, changes[1].path);
+    let pr = state::open_by_hand(&w, "delete", changes).await;
+    state::merge_by_hand(&w, &pr).await;
+    let mut applied = 0;
+    faults.set(move |call| {
+        applied += usize::from(call.starts_with("apply_pointer"));
+        (applied > 1).then(|| Error::external("connection lost"))
+    });
+    w.engine.sync().await.unwrap_err();
+    faults.clear();
+    assert_eq!(w.store.card_count().await.unwrap(), 1, "half way");
+    w.settle().await;
+    assert_eq!(w.store.card_count().await.unwrap(), 0);
+    for key in [KEY, "slack:t-2"] {
+        assert!(doc(&w, key).await.event.is_none(), "the text of {key}");
+    }
+    assert_eq!(w.store.kv_list("freed").await.unwrap(), []);
 }
 
 #[tokio::test]
@@ -1058,12 +1205,7 @@ async fn another_decision_of_an_event_does_not_take_the_place_of_a_removed_one()
 async fn the_owner_decides_about_a_card_before_its_event_is_on_record() {
     for release in [true, false] {
         let mut w = World::new().await;
-        let faults = Faults::default();
-        let store = FlakyStore {
-            inner: w.store.clone(),
-            faults: faults.clone(),
-        };
-        w.restart(Arc::new(store)).await;
+        let faults = w.with_outages().await;
         // The pull request is there. Then the database goes away for longer
         // than the merge bot waits for the event.
         w.say("google-meet", "rec-1", "payments", TIMEOUT).await;
@@ -1309,7 +1451,12 @@ async fn a_released_card_keeps_what_the_main_branch_got_since() {
 
 /// emp-8 confirms this card.
 async fn confirm(w: &World, id: &CardId) {
-    let mut event = of(w, "harness:log-2", &[], "I confirm this, I was there.");
+    confirm_as(w, "log-2", id).await;
+}
+
+async fn confirm_as(w: &World, event: &str, id: &CardId) {
+    let key = format!("harness:{event}");
+    let mut event = of(w, &key, &[], "I confirm this, I was there.");
     event.links.clear();
     event.hints = Some(Hints {
         action: HintAction::Confirm,
@@ -1329,18 +1476,55 @@ async fn a_confirmed_card(held: bool) -> (World, CardId) {
         ..Default::default()
     })
     .await;
+    let id = confirm_and_say_again(&w, &main, held).await;
+    (w, id)
+}
+
+async fn confirm_and_say_again(w: &World, main: &SlowWriter, held: bool) -> CardId {
     w.say("google-meet", "rec-1", "payments", TIMEOUT).await;
     w.settle().await;
-    let id = card_of(&w, KEY).await.content.id;
+    let id = card_of(w, KEY).await.content.id;
     if held {
         main.set("timeout", Trouble::Unsupported);
     }
     w.say("slack", "t-9", "payments", AGAIN).await;
-    confirm(&w, &id).await;
+    confirm(w, &id).await;
     w.cycle().await;
     main.trouble.lock().unwrap().clear();
     assert_eq!(w.store.list_holds().await.unwrap().is_empty(), !held);
-    (w, id)
+    id
+}
+
+/// emp-8 confirmed two cards. One confirmation is merged and goes, the other
+/// one is in a held card and stays.
+#[tokio::test]
+async fn a_confirmation_that_is_held_stays_when_another_one_goes() {
+    let main = SlowWriter::new(0);
+    let w = World::with(Setup {
+        reviewers: Some(reviewers(main.clone())),
+        ..Default::default()
+    })
+    .await;
+    w.say("slack", "t-2", "payments", INVOICES).await;
+    w.settle().await;
+    let other = card_of(&w, "slack:t-2").await.content.id;
+    confirm_as(&w, "log-1", &other).await;
+    w.settle().await;
+    let id = confirm_and_say_again(&w, &main, true).await;
+    let knows = async |id: &CardId| {
+        let people = card(&w, id).await.unwrap().content.people;
+        people.contains(&"emp-8".to_string())
+    };
+    assert_eq!((knows(&other).await, knows(&id).await), (true, false));
+
+    ask(&w, "emp-8", "harness:log-1").await.unwrap();
+    w.settle().await;
+    let hold = w.store.list_holds().await.unwrap().remove(0);
+    let admin = World::admin();
+    let release = w.engine.resolve_hold(&admin, &hold.id, true, "right");
+    release.await.unwrap();
+    w.settle().await;
+    assert_eq!((knows(&other).await, knows(&id).await), (false, true));
 }
 
 #[tokio::test]
@@ -1826,6 +2010,9 @@ async fn a_new_summary_is_not_forgotten_when_its_pull_request_is_closed() {
     w.forge.close(&pr).await.unwrap();
     w.settle().await;
     renew(&w).await;
+    assert!(summaries(&w, &nodes)[0].contains("canary"), "not at once");
+    w.clock.advance(chrono::Duration::hours(24));
+    renew(&w).await;
     assert_no_canary(&w, &nodes);
 }
 
@@ -1870,6 +2057,55 @@ async fn a_new_summary_does_not_bring_the_old_one_back() {
     assert!(merge.detail.to_string().contains(why), "that is on record");
 }
 
+// What a person reported about a card that never merges.
+
+#[tokio::test]
+async fn a_report_about_a_draft_goes_with_its_event() {
+    let w = World::new().await;
+    stop_merges(&w, true).await;
+    w.say("google-meet", "rec-1", "payments", TIMEOUT).await;
+    w.cycle().await;
+    let id = carded(&w, KEY).await.0.remove(0);
+    let who = Actor::member("emp-1");
+    let wrong = "the limit of our customer is another one";
+    w.engine.flag_card(&who, &id, wrong).await.unwrap();
+    ask(&w, "emp-1", KEY).await.unwrap();
+    stop_merges(&w, false).await;
+    w.settle().await;
+    assert!(card(&w, &id).await.is_none());
+    assert_eq!(w.store.kv_list("flagged").await.unwrap(), []);
+}
+
+/// Its pull request is closed before the merge bot saw the report.
+#[tokio::test]
+async fn a_report_about_a_card_that_never_came_does_not_stay() {
+    let w = World::new().await;
+    stop_merges(&w, true).await;
+    w.say("google-meet", "rec-1", "payments", TIMEOUT).await;
+    w.say("slack", "t-2", "finance", INVOICES).await;
+    w.cycle().await;
+    let who = Actor::member("emp-1");
+    let mut cards = Vec::new();
+    for key in [KEY, "slack:t-2"] {
+        let (ids, pr) = carded(&w, key).await;
+        w.engine.flag_card(&who, &ids[0], "wrong").await.unwrap();
+        cards.push((ids[0].clone(), pr.unwrap()));
+    }
+    let [(gone, pr), (waits, other)] = cards.try_into().unwrap();
+    assert_ne!(pr, other);
+    w.forge.close(&pr).await.unwrap();
+    w.engine.run_review().await.unwrap();
+    let flagged = async || {
+        let all = w.store.kv_list("flagged").await.unwrap();
+        all.into_iter().map(|(id, _)| id).collect::<Vec<_>>()
+    };
+    w.engine.run_upkeep().await.unwrap();
+    assert_eq!(flagged().await.len(), 2, "its event can come again");
+    w.clock.advance(chrono::Duration::days(4));
+    w.engine.run_upkeep().await.unwrap();
+    assert_eq!(flagged().await, [waits.to_string()], "{gone} is gone");
+}
+
 // Notices after the request.
 
 #[tokio::test]
@@ -1901,7 +2137,7 @@ async fn an_answer_does_not_tell_a_stranger_that_an_event_is_held() {
     let mut answers = Vec::new();
     for key in [KEY, "google-meet:rec-2"] {
         let asked = ask(&w, "emp-9", key).await;
-        let read = w.engine.get_source(&reader(), key).await;
+        let read = w.engine.get_source(&reader(), key, 0, None).await;
         answers.push(format!("{asked:?} {read:?}").replace(key, "(key)"));
     }
     assert_eq!(answers[0], answers[1]);

@@ -746,6 +746,14 @@ settings_section!(
     }
 );
 settings_section!(
+    /// Cards that wait in an open pull request.
+    Drafts {
+        /// Hours that new cards wait before the merge, so that the people in
+        /// them can read them first. 0 = they do not wait.
+        wait_hours: u32 = 0,
+    }
+);
+settings_section!(
     /// The independent audit of AI-only merges.
     Audit {
         /// Share of merges that the auditor checks again.
@@ -773,6 +781,8 @@ settings_section!(
         /// Hours a held item waits for its owner before it is deleted. The
         /// owner gets a reminder when a quarter of this time is left.
         hold_hours: u32 = 168,
+        /// Days that the audit log keeps who read and asked what. 0 = always.
+        read_log_days: u32 = 180,
     }
 );
 settings_section!(
@@ -786,7 +796,7 @@ settings_section!(
         results: usize = 5,
         /// How long a search waits for a model, in milliseconds. After that it
         /// answers without the part that needs the model.
-        model_timeout_ms: u64 = 3000,
+        model_timeout_ms: u64 = 800,
     }
 );
 
@@ -802,6 +812,8 @@ pub struct Settings {
     pub batch: Batch,
     /// Proposed cards.
     pub proposed: Proposed,
+    /// Drafts.
+    pub drafts: Drafts,
     /// Audit.
     pub audit: Audit,
     /// Read limits.

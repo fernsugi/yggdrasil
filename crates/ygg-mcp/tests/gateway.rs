@@ -7,6 +7,8 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
 use common::{call, connect, gateway, text, token};
 use rmcp::model::CallToolRequestParams;
 use serde_json::{Value, json};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use ygg_engine::Scope;
 use ygg_mcp::{Auth, AuthConfig, OidcConfig, TokenConfig};
@@ -122,7 +124,7 @@ async fn tools_work_over_http_with_token_sign_in() {
     assert_eq!(logged.is_error, Some(false), "{}", text(&logged));
     assert_eq!(
         logged.structured_content.as_ref().unwrap()["key"],
-        "harness:log-1"
+        "harness:log-fff017607b7a-log-1"
     );
     g.engine.run_pipeline().await.unwrap();
     g.engine.run_review().await.unwrap();
@@ -268,10 +270,15 @@ async fn tools_work_over_http_with_token_sign_in() {
 struct Idp {
     url: String,
     key: jsonwebtoken::EncodingKey,
+    /// The keys that it publishes now. `None`: it is away.
+    keys: Arc<Mutex<Option<Vec<Value>>>>,
+    /// How often somebody asked for the keys.
+    asked: Arc<AtomicUsize>,
 }
 
-async fn idp() -> Idp {
-    let seed = [7u8; 32];
+/// A key to sign with, and the same key as the provider publishes it.
+fn key_pair(seed: u8) -> (jsonwebtoken::EncodingKey, Value) {
+    let seed = [seed; 32];
     let public = ed25519_dalek::SigningKey::from_bytes(&seed)
         .verifying_key()
         .to_bytes();
@@ -281,7 +288,27 @@ async fn idp() -> Idp {
         0x20,
     ];
     der.extend_from_slice(&seed);
-    let jwks = json!({ "keys": [{ "kty": "OKP", "crv": "Ed25519", "kid": "k1", "alg": "EdDSA", "use": "sig", "x": B64URL.encode(public) }] });
+    let jwk = json!({ "kty": "OKP", "crv": "Ed25519", "alg": "EdDSA", "use": "sig", "x": B64URL.encode(public) });
+    (jsonwebtoken::EncodingKey::from_ed_der(&der), jwk)
+}
+
+fn named(jwk: &Value, kid: &str) -> Value {
+    let mut jwk = jwk.clone();
+    jwk["kid"] = json!(kid);
+    jwk
+}
+
+async fn idp() -> Idp {
+    let (key, jwk) = key_pair(7);
+    let keys = Arc::new(Mutex::new(Some(vec![named(&jwk, "k1")])));
+    let asked = Arc::new(AtomicUsize::new(0));
+    let published = (keys.clone(), asked.clone());
+    let answer = move || {
+        published.1.fetch_add(1, Ordering::Relaxed);
+        let keys = published.0.lock().unwrap().clone();
+        let away = axum::http::StatusCode::SERVICE_UNAVAILABLE;
+        std::future::ready(keys.map_or(Err(away), |k| Ok(axum::Json(json!({ "keys": k })))))
+    };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let discovery = json!({ "issuer": url, "jwks_uri": format!("{url}/keys") });
@@ -290,23 +317,33 @@ async fn idp() -> Idp {
             "/.well-known/openid-configuration",
             axum::routing::get(move || async move { axum::Json(discovery) }),
         )
-        .route(
-            "/keys",
-            axum::routing::get(move || async move { axum::Json(jwks) }),
-        );
+        .route("/keys", axum::routing::get(answer));
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     Idp {
         url,
-        key: jsonwebtoken::EncodingKey::from_ed_der(&der),
+        key,
+        keys,
+        asked,
     }
+}
+
+fn sign(key: &jsonwebtoken::EncodingKey, kid: Option<&str>, claims: &Value) -> String {
+    let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::EdDSA);
+    header.kid = kid.map(str::to_string);
+    jsonwebtoken::encode(&header, claims, key).unwrap()
 }
 
 impl Idp {
     fn sign(&self, claims: Value) -> String {
-        let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::EdDSA);
-        header.kid = Some("k1".into());
-        jsonwebtoken::encode(&header, &claims, &self.key).unwrap()
+        sign(&self.key, Some("k1"), &claims)
     }
+}
+
+/// Later, without waiting. Only between two calls: a timeout sees it too.
+async fn later(seconds: u64) {
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(seconds)).await;
+    tokio::time::resume();
 }
 
 fn now() -> i64 {
@@ -452,6 +489,67 @@ async fn single_sign_on_checks_the_token_and_maps_groups() {
         json!(["payments"])
     );
     client.cancel().await.unwrap();
+}
+
+/// The provider changes its keys while Yggdrasil runs. A new key counts soon,
+/// and a withdrawn one ends. When the provider is away, the last keys count.
+#[tokio::test]
+async fn the_provider_changes_its_keys() {
+    let idp = idp().await;
+    let config = json!({ "oidc": { "issuer": idp.url, "audience": "yggdrasil" } });
+    let config: AuthConfig = serde_json::from_value(config).unwrap();
+    let auth = || Auth::new(config.clone(), ygg_http::client(Duration::from_secs(5))).unwrap();
+    let claims = json!({ "iss": idp.url, "aud": "yggdrasil", "sub": "emp-1", "exp": now() + 600 });
+    let ((old, old_key), (new, new_key)) = (key_pair(8), key_pair(9));
+    let publish = |keys: Option<Value>| *idp.keys.lock().unwrap() = keys.map(|k| vec![k]);
+    let asked = || idp.asked.load(Ordering::Relaxed);
+
+    // Tokens that name their key. An unknown name is a reason to ask again,
+    // but everybody can send one, so the provider is not asked each time.
+    let of_old = sign(&old, Some("old"), &claims);
+    let of_new = sign(&new, Some("new"), &claims);
+    let one = auth();
+    let good = async |token: &str| one.authenticate(Some(token)).await.is_ok();
+    publish(Some(named(&old_key, "old")));
+    assert!(good(&of_old).await);
+    publish(Some(named(&new_key, "new")));
+    for _ in 0..3 {
+        assert!(!good(&of_new).await);
+    }
+    assert_eq!(asked(), 1);
+    later(31).await;
+    assert!(good(&of_new).await);
+    assert!(!good(&of_old).await, "withdrawn");
+
+    // Nobody uses the new key yet: the withdrawn one ends within the hour.
+    publish(Some(named(&old_key, "old")));
+    later(1800).await;
+    assert!(good(&of_new).await);
+    later(1801).await;
+    assert!(!good(&of_new).await);
+
+    // The provider is away for a long time.
+    publish(None);
+    later(7200).await;
+    let before = asked();
+    for _ in 0..3 {
+        assert!(good(&of_old).await, "the last keys still count");
+    }
+    assert_eq!(asked() - before, 1);
+    publish(Some(named(&new_key, "new")));
+    later(31).await;
+    assert!(good(&of_new).await && !good(&of_old).await);
+
+    // Tokens that do not name their key. Nothing tells that there is a new one.
+    let (of_old, of_new) = (sign(&old, None, &claims), sign(&new, None, &claims));
+    let two = auth();
+    let good = async |token: &str| two.authenticate(Some(token)).await.is_ok();
+    publish(Some(old_key));
+    assert!(good(&of_old).await && !good(&of_new).await);
+    publish(Some(new_key));
+    later(61).await;
+    assert!(good(&of_new).await);
+    assert!(!good(&of_old).await, "withdrawn");
 }
 
 #[tokio::test]

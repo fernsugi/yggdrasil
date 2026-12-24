@@ -192,6 +192,9 @@ faulty!(Store for MemoryStore {
     put apply_pointer(node: &NodeId, pointer: &Pointer) -> Applied;
     get get_card(id: &CardId) -> Option<CardRecord>;
     get replaced_by(id: &CardId) -> Vec<CardRecord>;
+    get get_cards(ids: &[CardId]) -> Vec<CardRecord>;
+    get search_nodes(query: &[f32], nodes: &[NodeId]) -> Vec<Hit>;
+    put drop_reads_before(before: DateTime<Utc>) -> u64;
     put drop_old_versions(id: &CardId) -> ();
     put remove_card(id: &CardId, at: DateTime<Utc>) -> ();
     get cards_in_node(node: &NodeId) -> Vec<CardRecord>;

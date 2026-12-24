@@ -19,9 +19,12 @@ is missing.
   confidential text always runs inside your organization.
 - **Duplicates and conflicts.** Four checks against repeated cards. Cards that
   contradict each other are marked and explained.
-- **29 MCP tools** over HTTP and standard input and output: find, read, log,
+- **30 MCP tools** over HTTP and standard input and output: find, read, log,
   update, review and administration. Sign-in with tokens or OpenID Connect.
-- **"Off the record", deletion, quarantine and an emergency stop.**
+- **Drafts.** The people in a meeting or a thread can read what becomes a card
+  before it merges, and stop what is wrong.
+- **"Off the record", deletion, quarantine and an emergency stop.** They reach
+  every copy of a text. The log of who read what ends after 180 days.
 - **Upkeep:** splits and merges branches of the tree, writes summaries, finds
   stale cards, and tests the filters with a red team.
 - **Stores:** memory with a snapshot file, PostgreSQL with pgvector and PGroonga

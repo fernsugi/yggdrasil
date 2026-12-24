@@ -34,6 +34,22 @@ the audience and the end time of each token. It accepts only signatures with
 public keys (RS, PS, ES and EdDSA). Services use tokens that you make yourself. The config
 holds only their SHA-256.
 
+The gateway fetches the keys of your identity provider again when a token names a
+key that it does not know, and every hour. So a key that you withdraw ends within
+an hour. When the tokens do not name their key, this takes a minute. When the
+provider is away, the last keys still count.
+
+All members can read all cards. A source text is different: a transcript can say
+more than its card. Everyone can read it (`get_source`) when a card from it is on
+the main branch and not hidden. Before that, only these people can: who was part of
+the event, who can read the draft or the held card, and the admins.
+
+Nobody can speak for somebody else. A comment on a pull request starts with the id
+of its author, and each line of it is a quote. Reasons, titles and names from
+outside are shown as plain text in one line, so they cannot look like a part of the
+description. The `id` that a person gives to an entry (`log_decision`) counts only
+for this person.
+
 `auth.dev_actor` lets everyone in with every permission. It is for a test on
 your own computer. The program refuses it on a public address.
 
@@ -98,7 +114,11 @@ When it merges, Yggdrasil deletes:
   with it
 - the text of its sources and of its confirmations, if no other card needs it
 - copies of the card that wait for a decision of the owner
-- the text in the old pull request descriptions, and what the reviewers said
+- the text in pull request descriptions, and what the reviewers said. The
+  description of an open pull request that names the card is written again.
+- the problem report of a card (`flag`)
+- the card in the summary of its node. The next upkeep writes a new summary. A card
+  that is hidden or in quarantine is not in a summary either.
 
 A decision that the card replaced does not come back: it is old.
 
@@ -160,7 +180,8 @@ Some places can keep an old text, and you must clean them yourself:
 - the edit history of pull request descriptions (Gitea and GitHub keep one)
 - comments on pull requests, and the audit log. A reviewer or a person can quote a
   few words there. The audit log also holds the reasons that people typed and the
-  start of each question.
+  start of each question. What says who read and asked what goes after 180 days
+  (`retention.read_log_days`).
 - the notices `flagged` and `emergency_stop`: they hold the reason that a person
   typed
 - the Git history of the tree nodes. A title or a summary can name the topic of a

@@ -16,6 +16,8 @@
 //! * Times in columns (staging time, audit time) are kept to the microsecond.
 //! * All vectors must have the length that the store was made for.
 //! * The HNSW index is approximate: a very close neighbour can be missed.
+//! * Word search in a large store looks only at the texts that can be among the
+//!   best. See `search.rs` for what it can miss.
 //! * Word search ignores the width and the case of letters in every script, and
 //!   finds words inside longer words. It uses the first 64 terms of a query. In
 //!   scripts without spaces a term is a pair of characters: a text that shares
@@ -28,6 +30,7 @@
 //! knows word forms or synonyms: that is the work of the search by meaning.
 
 mod schema;
+mod search;
 mod words;
 
 use async_trait::async_trait;
@@ -722,6 +725,20 @@ impl Store for PgStore {
         row.map(record).transpose()
     }
 
+    async fn get_cards(&self, ids: &[CardId]) -> Result<Vec<CardRecord>> {
+        let ids: Vec<&str> = ids.iter().map(CardId::as_str).collect();
+        let rows: Vec<CardRow> = sqlx::query_as(
+            "select v.content::text, c.pointer::text, c.node, c.hidden \
+             from ygg_cards c left join ygg_card_versions v on v.hash = c.hash \
+             where c.id = any($1) and not c.deleted order by c.id",
+        )
+        .bind(ids)
+        .fetch_all(&self.pool)
+        .answer()
+        .await?;
+        rows.into_iter().map(record).collect()
+    }
+
     async fn cards_in_node(&self, node: &NodeId) -> Result<Vec<CardRecord>> {
         let rows: Vec<CardRow> = sqlx::query_as(
             "select v.content::text, c.pointer::text, c.node, c.hidden \
@@ -810,71 +827,33 @@ impl Store for PgStore {
         Ok(hits)
     }
 
+    async fn search_nodes(&self, query: &[f32], nodes: &[NodeId]) -> Result<Vec<Hit>> {
+        self.check_vector(query)?;
+        let nodes: Vec<&str> = nodes.iter().map(NodeId::as_str).collect();
+        // Few cards are in a node, so no index of vectors is needed.
+        let rows: Vec<(String, String, String, f64)> = sqlx::query_as(
+            "select v.card_id, v.hash, c.status, \
+               coalesce(nullif(v.embedding <=> $1::real[]::vector, 'NaN'), 1) as distance \
+             from ygg_cards c join ygg_card_versions v on v.hash = c.hash and v.card_id = c.id \
+             where c.node = any($2) and not c.deleted and not c.hidden and v.state = 'active' \
+             order by distance, v.card_id",
+        )
+        .bind(query)
+        .bind(nodes)
+        .fetch_all(&self.pool)
+        .answer()
+        .await?;
+        rows.into_iter()
+            .map(|(id, hash, status, distance)| hit(id, hash, similarity(distance), Some(status)))
+            .collect()
+    }
+
     async fn search_text(&self, query: &str, k: usize, scope: SearchScope) -> Result<Vec<Hit>> {
         let terms = words::query_terms(query);
         if terms.is_empty() || k == 0 {
             return Ok(vec![]);
         }
-        // Both backends get the same `like` conditions, and the server checks
-        // each index hit against the text. So they give the same hits and
-        // scores: BM25 with one count per text, where a match inside a longer
-        // word counts half. The rarity of a term is measured on the candidates.
-        let mut q: QueryBuilder<Postgres> = QueryBuilder::new(
-            "with cand as materialized ( \
-               select v.card_id, v.hash, c.status, char_length(v.search_text)::float8 as len",
-        );
-        for (i, t) in terms.iter().enumerate() {
-            q.push(", (case when strpos(v.search_text, ");
-            q.push_bind(&t.needle).push(") = 0 then 0 ");
-            if t.whole != t.needle {
-                q.push("when strpos(v.search_text, ");
-                q.push_bind(&t.whole).push(") = 0 then 0.5 ");
-            }
-            q.push("else 1 end)::float8 as w").push(i);
-        }
-        q.push(
-            " from ygg_card_versions v \
-               left join ygg_cards c on v.state = 'active' and c.id = v.card_id and c.hash = v.hash \
-                 and not c.deleted \
-               where ((v.state = 'active' and c.id is not null and (not c.hidden or ",
-        );
-        q.push_bind(scope.hidden).push("))");
-        if scope.staged {
-            q.push(" or v.state = 'staged'");
-        }
-        q.push(") and (");
-        // One arm per term, so that the index can serve each of them. The
-        // terms hold letters, digits and marks only: nothing to escape.
-        for (i, t) in terms.iter().enumerate() {
-            q.push(if i == 0 { "" } else { " or " });
-            q.push("v.search_text like ");
-            q.push_bind(format!("%{}%", t.needle));
-        }
-        // `materialized`: the planner expects one candidate and would compute
-        // the statistics again for each one.
-        q.push(")), stat as materialized (select greatest(avg(len), 1) as avg_len");
-        for i in 0..terms.len() {
-            q.push(format_args!(
-                ", ln(1 + (count(*) - count(*) filter (where w{i} > 0) + 0.5)::float8 \
-                 / (count(*) filter (where w{i} > 0) + 0.5)::float8) as r{i}"
-            ));
-        }
-        q.push(" from cand) select card_id, hash, status, (0");
-        for i in 0..terms.len() {
-            q.push(format_args!(" + w{i} * r{i}"));
-        }
-        q.push(
-            ") * 2.2 / (1 + 1.2 * (0.25 + 0.75 * len / avg_len)) as score \
-             from cand cross join stat order by score desc, card_id, hash limit ",
-        );
-        q.push_bind(limit(k));
-        let rows: Vec<(String, String, Option<String>, f64)> = q
-            .build_query_as()
-            // The text differs per query, so a cached plan has no use.
-            .persistent(false)
-            .fetch_all(&self.pool)
-            .answer()
-            .await?;
+        let rows = search::by_words(&self.pool, self.words, &terms, limit(k), scope).await?;
         rows.into_iter()
             .map(|(id, hash, status, score)| hit(id, hash, score as f32, status))
             .collect()
@@ -1048,6 +1027,26 @@ impl Store for PgStore {
         .answer()
         .await?;
         Ok(())
+    }
+
+    async fn drop_reads_before(&self, before: DateTime<Utc>) -> Result<u64> {
+        let mut dropped = 0;
+        loop {
+            // In small steps: after a long time there can be millions of them.
+            let done = sqlx::query(
+                "delete from ygg_audit where seq in (\
+                   select seq from ygg_audit where at < $1 and action like 'read.%' \
+                   order by at limit 10000)",
+            )
+            .bind(before)
+            .execute(&self.pool)
+            .answer()
+            .await?;
+            dropped += done.rows_affected();
+            if done.rows_affected() == 0 {
+                return Ok(dropped);
+            }
+        }
     }
 
     async fn audit_query(&self, query: &AuditQuery) -> Result<Vec<AuditEntry>> {

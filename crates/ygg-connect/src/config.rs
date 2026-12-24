@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
+use ygg_core::event::is_slug;
 use ygg_core::ports::Transcriber;
 use ygg_core::{Error, Result};
 use ygg_engine::{CONNECTOR_STATE, Engine};
@@ -104,14 +105,6 @@ impl SecretsConfig {
 
 /// Longest time that files of a drop folder can stay, about 27 years.
 const MAX_KEEP_DAYS: u32 = 10_000;
-
-/// The same form that events need for their source and their team.
-fn is_slug(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 64
-        && s.bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-_.".contains(&b))
-}
 
 impl ConnectConfig {
     /// Check everything that does not need the environment.

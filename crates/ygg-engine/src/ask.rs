@@ -11,6 +11,8 @@ use ygg_core::tree::NodeMeta;
 /// Below this probability of "yes", two cards are about different things and
 /// the writer model is not asked.
 pub(crate) const SAME_TOPIC_MIN: f32 = 0.15;
+/// From this probability of "yes", a card names a card of another branch.
+pub(crate) const ELSEWHERE_MIN: f32 = 0.5;
 /// From this probability of "yes", a text counts as a possible instruction to
 /// an AI system.
 pub(crate) const INJECTION_MIN: f32 = 0.5;
