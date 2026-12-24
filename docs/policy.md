@@ -76,6 +76,10 @@ Then log the decision with a tool: what a person logs is a source too. The text 
 the sources stays until the owner decides or the hold runs out. Then it goes, unless
 another card needs it.
 
+An event can be read again, for example when another event that said the same is
+deleted. When a person deleted or refused a card of this event before, its new cards
+are held too. Only a person can see if one of them is the same card in other words.
+
 The description of the pull request tells everything that changes. What a model
 wrote about a node is only in the file of the node. GitHub cuts a
 description after 65,536 characters, and its last line says so. When your batches

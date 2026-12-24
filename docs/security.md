@@ -106,6 +106,11 @@ A person who only confirmed a card, or who said the same somewhere else, was not
 part of the decision and cannot ask for its deletion. They can take back what they
 said themselves with `off_the_record`.
 
+The card does not come back either. Its event can need new cards later, because
+another card of it goes. Then the event is read again without the deleted card. A
+model can use other words this time, so nobody can tell which card it was. Then
+each new card of the event is held, and the owner decides.
+
 **`off_the_record`** is for one event, for example a meeting or a thread. The
 people of the event and the admins can ask, also before the event arrives. Then
 it is as if the event never came:
@@ -129,9 +134,10 @@ when it comes a second time.
 
 An event names its people by their accounts in the tool that it came from. Admins
 connect the accounts with people (`map_identity`). Without that, Yggdrasil does
-not know that you were part of the event. Then ask an admin. Who is not known as
-part of an event is not told that it is held, or that somebody took it off the
-record.
+not know that you were part of the event. Then ask an admin. Also ask an admin
+when the cards of the event were refused or deleted before: its people are
+forgotten with its text. Who is not known as part of an event is not told that it
+is held, or that somebody took it off the record.
 
 The same text can come from two tools, for example from a meeting tool and from a
 chat. These are two events. Take both off the record.
@@ -140,7 +146,8 @@ chat. These are two events. Take both off the record.
 
 In Git stay the id of the card, the hash of its text and a mark. So the history is
 still complete, without the text. When a person logged the decision or confirmed
-it with a tool, the commit also has the id of this person as its author.
+it with a tool, the commit also has the id of this person as its author. The
+record of the pull request has it too, until the event is off the record.
 
 Some places can keep an old text, and you must clean them yourself:
 

@@ -8,7 +8,7 @@ use crate::checked::is_changed;
 use crate::describe::{parts, source_only};
 use crate::engine::{Engine, Loaded, Reviewer, ns};
 use crate::keep::Lease;
-use crate::off_record::{MERGED_DUPLICATE, brought, mark_of};
+use crate::off_record::{MERGED_DUPLICATE, brought, cards_of, mark_of};
 use crate::pipeline::{COMPARED_WITH, OUR_BRANCHES, Plan};
 use crate::quarantine::{AUDIT_FAILED, QUARANTINED};
 use crate::relate::COMPARES;
@@ -22,7 +22,8 @@ use ygg_core::event::HintAction;
 use ygg_core::ids::{CardId, ContentHash, NodeId, sha256_hex};
 use ygg_core::policy::{ApprovalState, Approver, Levels, Policy, Review, votes};
 use ygg_core::ports::{
-    Hold, HoldReason, Merged, Notice, PrInfo, PrKind, PrRecord, PrState, Relation, SourceOutcome,
+    Hold, HoldReason, Merged, Notice, PrInfo, PrKind, PrRecord, PrState, Relation, SourceDoc,
+    SourceOutcome,
 };
 use ygg_core::repo::{CardsFile, FileChange, Op, PrDiff};
 use ygg_core::tree::{RepoPath, Tree, cards_file, classify};
@@ -1359,7 +1360,7 @@ impl Engine {
             if why == Leave::Held
                 && let Some(v) = self.store.get_version(&p.hash).await?
             {
-                self.hold_card(record, &v.content, issue).await?;
+                self.hold_card(record, v.content, issue).await?;
             }
         }
         // Each event of a batch that changed the card gave it a new text.
@@ -1425,7 +1426,8 @@ impl Engine {
     }
 
     /// Give the text of a card that did not get through to its owner.
-    async fn hold_card(&self, record: &PrRecord, card: &CardContent, detail: &str) -> Result<()> {
+    async fn hold_card(&self, record: &PrRecord, card: CardContent, detail: &str) -> Result<()> {
+        let card = self.without_old_confirmations(record, card).await?;
         // The same id again when an earlier try stopped half way.
         let hash = sha256_hex(format!("{}#{}", record.id, card.id));
         let id = format!("hold-{}", &hash[..32]);
@@ -1435,7 +1437,11 @@ impl Engine {
         for key in &record.sources {
             let doc = self.store.get_source(key).await?;
             let event = doc.and_then(|d| d.event);
-            if event.is_some_and(|e| card.links.contains(&mark_of(&e))) {
+            // A confirmation is not a source of the card. And a source can be
+            // too late to be on record.
+            if card.source_keys().any(|k| k == key)
+                || event.is_some_and(|e| card.links.contains(&mark_of(&e)))
+            {
                 sources.push(key.clone());
             }
         }
@@ -1470,7 +1476,7 @@ impl Engine {
                 detail: json!({ "hold": id, "reason": HoldReason::Unverified, "card": card.id }),
             })
             .await;
-        self.check_held(card).await
+        self.check_held(&card).await
     }
 
     /// Give the card text of a rejected change to the owners as held items.
@@ -1479,7 +1485,7 @@ impl Engine {
             if record.staged.contains(&p.hash)
                 && let Some(v) = self.store.get_version(&p.hash).await?
             {
-                self.hold_card(record, &v.content, detail).await?;
+                self.hold_card(record, v.content, detail).await?;
             }
         }
         Ok(())
@@ -2102,6 +2108,10 @@ impl Engine {
             self.store.discard_version(hash).await?;
         }
         self.after_delete(record).await?;
+        if self.loaded().head != commit && self.tells_deleted(record).await? {
+            self.wipe(record, DELETED).await?;
+            forget_reasons(record);
+        }
         self.forget_unused(&record.sources, &record.id).await?;
         forget_nodes(record);
         self.forget_asked(&record.id).await?;
@@ -2203,6 +2213,19 @@ impl Engine {
         Ok(())
     }
 
+    /// A person can merge a change, and a deletion after it, before the merge
+    /// bot sees that. Then its description tells a text that is gone.
+    async fn tells_deleted(&self, record: &PrRecord) -> Result<bool> {
+        for op in &record.ops {
+            if let Op::PutCard { pointer, .. } = op
+                && self.unchecked.get_version(&pointer.hash).await?.is_none()
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// After a merge that took text away: remove what else has it. That is
     /// the old texts of cards that lost only a link or a person, held cards,
     /// and what pull requests say. The summaries of the tree are written again.
@@ -2231,23 +2254,15 @@ impl Engine {
             return Ok(());
         }
         self.drop_held_cards(&gone, &record.sources).await?;
-        for key in &record.sources {
-            let Some(doc) = self.store.get_source(key).await? else {
-                continue;
+        for key in record.sources.iter().filter(|_| Self::is_removal(record)) {
+            // Its cards went because of another event. What this one says still
+            // counts, so it gives its own card.
+            let gives = |doc: &SourceDoc| {
+                let hints = doc.event.as_ref().and_then(|e| e.hints.as_ref());
+                let confirms = hints.is_some_and(|h| h.action == HintAction::Confirm);
+                !confirms && cards_of(doc).iter().any(|c| gone.contains(c))
             };
-            let (Some(event), SourceOutcome::Carded { cards, .. }) = (&doc.event, &doc.outcome)
-            else {
-                continue;
-            };
-            let confirms = event
-                .hints
-                .as_ref()
-                .is_some_and(|h| h.action == HintAction::Confirm);
-            if Self::is_removal(record) && !confirms && cards.iter().any(|c| gone.contains(c)) {
-                // These cards went because of another event. What this one
-                // says still counts, so it gives its own card.
-                self.again_after(doc, &record.id).await?;
-            }
+            self.again_after(key, &record.id, gives).await?;
         }
         for mut old in self.store.list_prs(false).await? {
             // The description of a card names the cards that it is related to.
@@ -2315,6 +2330,11 @@ impl Engine {
                     if rejected {
                         *outcome = SourceOutcome::Rejected;
                     }
+                    // The mark of a confirmation names only a person.
+                    if mark.kind == "source" {
+                        self.clear_staged(&mark).await?;
+                    }
+                    self.store.kv_delete(ns::GONE, key).await?;
                     doc.forget_text();
                 }
             }
@@ -2365,6 +2385,13 @@ impl Engine {
                 }
             }
         }
+        let mut new = Vec::new();
+        for card in self.contents(record).await? {
+            if self.store.get_card(&card.id).await?.is_none() {
+                new.push(card);
+            }
+        }
+        self.note_refused(&new).await?;
         self.on_closed(record, why, true).await
     }
 

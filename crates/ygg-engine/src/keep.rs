@@ -16,6 +16,13 @@ use ygg_core::ports::{Delivery, Queue, Store};
 /// middle of a pass, another one takes over after this time.
 const LEASE: Duration = Duration::from_secs(300);
 
+/// The same for a look at the main branch. Other servers wait for that, so
+/// they must not wait long for one that is gone.
+const LOOK: Duration = Duration::from_secs(60);
+
+/// The lease of the server that brings the store in line with the main branch.
+pub(crate) const MAIN: &str = "sync";
+
 /// Failed calls after which one round stops. The next round tries again.
 const ROUND_FAILURES: usize = 3;
 
@@ -104,7 +111,8 @@ async fn keep(queue: Arc<dyn Queue>, open: Arc<Mutex<BTreeMap<String, Delivery>>
 }
 
 /// A lease that stays ours while a pass runs. After the pass it is not given
-/// back: it runs out by itself, so the same server normally goes on.
+/// back: it runs out by itself, so the same server normally goes on. The lease
+/// for the main branch is given back, because others wait for it.
 pub(crate) struct Lease {
     turn: Arc<Turn>,
     _beat: Beat,
@@ -118,11 +126,33 @@ impl Lease {
         name: &'static str,
         holder: &str,
     ) -> Result<Option<Self>> {
-        if !store.try_lease(name, holder, LEASE).await? {
+        Self::take_for(store, name, holder, LEASE).await
+    }
+
+    /// The same for a look at the main branch.
+    pub async fn take_main(store: Arc<dyn Store>, holder: &str) -> Result<Option<Self>> {
+        Self::take_for(store, MAIN, holder, LOOK).await
+    }
+
+    async fn take_for(
+        store: Arc<dyn Store>,
+        name: &'static str,
+        holder: &str,
+        time: Duration,
+    ) -> Result<Option<Self>> {
+        if !store.try_lease(name, holder, time).await? {
             return Ok(None);
         }
-        let turn = Turn::start(store.clone(), name).await?;
-        let beat = tokio::spawn(renew(store, name, holder.to_string(), turn.clone()));
+        let turn = match Turn::start(store.clone(), name).await {
+            Ok(turn) => turn,
+            Err(e) => {
+                // Nobody works with it now, so nobody has to wait for it.
+                let _ = store.try_lease(name, holder, Duration::ZERO).await;
+                return Err(e);
+            }
+        };
+        let holder = holder.to_string();
+        let beat = tokio::spawn(renew(store, name, holder, time, turn.clone()));
         Ok(Some(Self {
             turn,
             _beat: Beat(beat),
@@ -139,14 +169,18 @@ impl Lease {
     pub fn lost(&self) -> bool {
         self.turn.is_over()
     }
+
+    pub fn turn(&self) -> &Turn {
+        &self.turn
+    }
 }
 
-async fn renew(store: Arc<dyn Store>, name: &str, holder: String, turn: Arc<Turn>) {
+async fn renew(store: Arc<dyn Store>, name: &str, holder: String, time: Duration, turn: Arc<Turn>) {
     let mut good = Instant::now();
     loop {
-        tokio::time::sleep(LEASE / 5).await;
+        tokio::time::sleep(time / 5).await;
         let asked = Instant::now();
-        match store.try_lease(name, &holder, LEASE).await {
+        match store.try_lease(name, &holder, time).await {
             Ok(true) => good = asked,
             Ok(false) => {
                 tracing::warn!(name, "another server took over; this pass stops");
@@ -154,7 +188,7 @@ async fn renew(store: Arc<dyn Store>, name: &str, holder: String, turn: Arc<Turn
             }
             Err(e) => {
                 tracing::warn!(name, error = %e, "cannot renew the lease");
-                if good.elapsed() >= LEASE {
+                if good.elapsed() >= time {
                     break;
                 }
             }
@@ -250,6 +284,29 @@ mod tests {
         assert!(!a.lost());
         tokio::time::sleep(Duration::from_secs(61)).await;
         assert!(a.lost());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pass_that_stood_still_keeps_no_lease_from_the_others() {
+        let clock = Arc::new(ManualClock::new(chrono::Utc::now()));
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new(clock.clone()));
+        let a = Lease::take(store.clone(), "review", "a").await.unwrap();
+        let a = a.unwrap();
+        clock.advance(chrono::Duration::seconds(301));
+        let b = Lease::take(store.clone(), "review", "b").await.unwrap();
+        assert!(b.is_some());
+        // Now `a` wakes up and wants to look at the main branch.
+        let look = a.run(Lease::take_main(store.clone(), "a")).await;
+        assert!(matches!(look, Err(ygg_core::Error::Conflict(_))));
+        let look = Lease::take_main(store.clone(), "b").await.unwrap();
+        assert!(look.is_some(), "b does not wait for a");
+        // It is there for a minute, and longer only while the work goes on.
+        let other = Lease::take_main(store.clone(), "c").await.unwrap();
+        assert!(other.is_none());
+        drop(look);
+        clock.advance(chrono::Duration::seconds(61));
+        let other = Lease::take_main(store.clone(), "c").await.unwrap();
+        assert!(other.is_some());
     }
 
     /// A queue whose `extend` always fails.

@@ -185,6 +185,9 @@ A common split:
 When a process is killed, its leases end after five minutes. Until then no
 other process merges. After a normal stop there is no wait.
 
+`yggd job sync` reads every file of the main branch. With a big tree that can take
+some minutes, and merges wait until it is done.
+
 A process can also stand still, for example when its machine is paused. After
 five minutes another process does its work. When the first one goes on, it looks
 before each write if that happened, and stops its pass. When the pause comes

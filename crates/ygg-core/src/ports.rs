@@ -413,6 +413,9 @@ pub enum HoldReason {
     Unverified,
     /// The pipeline failed on this item several times.
     Failed,
+    /// A person deleted or refused a card of this event. The event was read
+    /// again, and this can be the same card in other words.
+    RemovedBefore,
 }
 
 /// Something that waits for its owner.

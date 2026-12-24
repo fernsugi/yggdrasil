@@ -1039,17 +1039,25 @@ async fn cleanup_removes_the_notes_about_finished_work() {
     for event in ["slack:t-1", "slack:t-3"] {
         w.store.kv_put("waits", event, json!(["1"])).await.unwrap();
         w.store.kv_put("failures", event, json!({})).await.unwrap();
+        w.store.kv_put("gone", event, json!(["x"])).await.unwrap();
     }
+    // The text of this event is deleted.
+    let mut other = doc(&w, "slack:t-1").await;
+    (other.key, other.event) = ("slack:t-4".into(), None);
+    w.store.kv_put("gone", &other.key, json!([])).await.unwrap();
+    w.store.put_source(other).await.unwrap();
     w.engine.run_upkeep().await.unwrap();
-    for (ns, left) in [
-        ("votes", "2\nlate"),
-        ("asked", "2"),
-        ("waits", "slack:t-3"),
-        ("failures", "slack:t-3"),
-    ] {
+    let left: [(&str, &[&str]); 5] = [
+        ("votes", &["2\nlate"]),
+        ("asked", &["2"]),
+        ("waits", &["slack:t-3"]),
+        ("failures", &["slack:t-3"]),
+        ("gone", &["slack:t-1", "slack:t-3"]),
+    ];
+    for (ns, left) in left {
         let notes = w.store.kv_list(ns).await.unwrap();
         let keys: Vec<&str> = notes.iter().map(|(key, _)| key.as_str()).collect();
-        assert_eq!(keys, [left]);
+        assert_eq!(keys, left);
     }
 }
 

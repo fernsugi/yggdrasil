@@ -173,6 +173,66 @@ async fn a_change_starts_from_the_newest_commit_also_after_a_merge_elsewhere() {
     assert_whole(&w).await;
 }
 
+#[tokio::test]
+async fn one_process_at_a_time_brings_the_store_in_line() {
+    let w = World::new().await;
+    let second = another(&w).await;
+    let old = w.engine.loaded().head.clone();
+    w.engine
+        .propose_config(
+            &World::admin(),
+            "settings",
+            "find: { results: 2 }\n",
+            "shorter",
+        )
+        .await
+        .unwrap();
+    let pr = w.forge.open_prs().await.unwrap().remove(0);
+    merge_by_hand(&w, &pr.id).await;
+    let new = w.forge.head().await.unwrap().unwrap();
+    assert_ne!(old, new);
+
+    // A third process is at it.
+    let minute = Duration::from_secs(60);
+    assert!(w.store.try_lease("sync", "third", minute).await.unwrap());
+    // One that starts does not wait. It has the state of before.
+    let started = another(&w).await;
+    assert_eq!(started.loaded().head, old);
+    // The merge bot and a job wait. Nobody waits for them.
+    let job = tokio::spawn(async move { second.sync_all().await });
+    let engine = w.engine.clone();
+    let bot = tokio::spawn(async move { engine.run_review().await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!job.is_finished() && !bot.is_finished());
+    assert!(!w.engine.refresh().await.unwrap());
+    assert_eq!(w.engine.synced().await.unwrap(), Some(old));
+
+    let none = Duration::ZERO;
+    assert!(w.store.try_lease("sync", "third", none).await.unwrap());
+    assert_eq!(job.await.unwrap().unwrap().missing, []);
+    bot.await.unwrap().unwrap();
+    assert_eq!(w.engine.synced().await.unwrap(), Some(new.clone()));
+    assert_eq!(w.engine.loaded().policy.settings.find.results, 2);
+    assert!(started.refresh().await.unwrap());
+    assert_eq!(started.loaded().head, new);
+    // Both gave it back.
+    assert!(w.store.try_lease("sync", "third", minute).await.unwrap());
+}
+
+#[tokio::test(start_paused = true)]
+async fn nobody_waits_forever_for_another_process() {
+    let w = World::new().await;
+    let day = Duration::from_secs(24 * 3600);
+    assert!(w.store.try_lease("sync", "other", day).await.unwrap());
+    let start = tokio::time::Instant::now();
+    let error = w.engine.sync().await.unwrap_err();
+    assert!(error.to_string().contains("another server"), "{error}");
+    assert_eq!(start.elapsed().as_secs(), 600);
+    // The lease of a process that is gone runs out.
+    w.clock.advance(chrono::Duration::days(2));
+    w.engine.sync().await.unwrap();
+}
+
 // ---- a process that stands still for some time
 
 #[tokio::test]

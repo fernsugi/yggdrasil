@@ -4,7 +4,9 @@
 
 use crate::actor::Actor;
 use crate::checked::Checked;
-use crate::turn::{InTurn, Turn, still_ours};
+use crate::keep::{Lease, MAIN};
+use crate::off_record::REMOVED;
+use crate::turn::{InTurn, still_ours};
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -137,6 +139,9 @@ pub struct Engine {
     /// Held while this process follows the main branch, so that an older
     /// state never comes back over a newer one.
     following: tokio::sync::Mutex<()>,
+    /// Held while this process brings the store in line with the main branch,
+    /// or waits for another process that does.
+    syncing: tokio::sync::Mutex<()>,
     /// When an event last went through the pipeline of this process, in
     /// milliseconds since 1970. 0: not yet.
     pub(crate) last_event_ok: AtomicI64,
@@ -167,6 +172,7 @@ pub(crate) mod ns {
     pub const FAILURES: &str = "failures";
     pub const ASKED: &str = "asked";
     pub const AGAIN: &str = "again";
+    pub const GONE: &str = "gone";
     pub const VOTES: &str = "votes";
     pub const OTR_ASKED: &str = "otr.asked";
     pub const OTR_TODO: &str = "otr.todo";
@@ -186,6 +192,10 @@ pub(crate) mod ns {
 /// A node with at least this count in [`ns::DIRTY`] can tell about a card that
 /// is deleted now. Its summary is written again in any case.
 pub(crate) const MUST_RENEW: u64 = u32::MAX as u64;
+
+/// How long a sync waits for another server that is at it. A big tree can take
+/// some minutes when every file is read again.
+const PATIENCE: Duration = Duration::from_secs(600);
 
 /// Key-value namespace in the store where connector runners keep the state
 /// of each connector, by name. [`Engine::health`] shows it.
@@ -295,6 +305,7 @@ impl Engine {
                 head: String::new(),
             })),
             following: tokio::sync::Mutex::default(),
+            syncing: tokio::sync::Mutex::default(),
             last_event_ok: AtomicI64::new(0),
             unknown: Mutex::default(),
             recording: Mutex::default(),
@@ -386,16 +397,24 @@ impl Engine {
     }
 
     /// Load the policy and the tree. Brings the store in line with the main
-    /// branch when they differ.
+    /// branch when they differ. When another process is at it, this one starts
+    /// with what the store has, and gets the rest later ([`Engine::refresh`]).
     pub async fn start(&self) -> Result<()> {
         let head =
             self.forge.head().await?.ok_or_else(|| {
                 Error::invalid("the tree repository is empty; initialize it first")
             })?;
-        if self.synced().await?.as_deref() == Some(head.as_str()) {
-            self.reload(&head, true).await
-        } else {
-            self.sync().await.map(|_| ())
+        match self.synced().await? {
+            Some(commit) if commit == head => self.reload(&head, true).await,
+            Some(_) => {
+                let _syncing = self.syncing.lock().await;
+                if self.try_sync(false).await?.is_none() {
+                    self.refresh().await?;
+                }
+                Ok(())
+            }
+            // The store is empty.
+            None => self.sync().await.map(|_| ()),
         }
     }
 
@@ -450,11 +469,11 @@ impl Engine {
     }
 
     /// Give back the leases of the passes ([`Engine::run_review`],
-    /// [`Engine::run_upkeep`]), so that the next process does not wait until
-    /// they run out. Call it when no pass runs any more. A lease that another
+    /// [`Engine::run_upkeep`], [`Engine::sync`]), so that the next process does
+    /// not wait until they run out. Call it when no pass runs any more. A lease that another
     /// process holds stays as it is.
     pub async fn release_leases(&self) {
-        for name in ["review", "upkeep"] {
+        for name in ["review", "upkeep", MAIN] {
             self.give_back(name).await;
         }
     }
@@ -470,8 +489,9 @@ impl Engine {
     /// Bring the store in line with the main branch: apply every file whose
     /// blob changed since the last call. Safe to run at any time.
     ///
-    /// Only one server does it at a time. When another one starts, this one ends
-    /// with an error: its look at the main branch is the older one.
+    /// Only one server does it at a time, and the others wait for it. A server
+    /// that stood still, so that another one took over, ends with an error: its
+    /// look at the main branch is the older one.
     pub async fn sync(&self) -> Result<ApplyReport> {
         self.sync_files(false).await
     }
@@ -483,19 +503,46 @@ impl Engine {
     }
 
     async fn sync_files(&self, all: bool) -> Result<ApplyReport> {
-        let _following = self.following.lock().await;
-        let turn = Turn::start(self.unchecked.clone(), "sync").await?;
-        let done = turn.run(self.follow_main(all)).await;
-        if turn.is_lost().await {
+        let _syncing = self.syncing.lock().await;
+        let start = tokio::time::Instant::now();
+        loop {
+            if let Some(report) = self.try_sync(all).await? {
+                return Ok(report);
+            }
+            if start.elapsed() > PATIENCE {
+                return Err(Error::Conflict(
+                    "another server is still busy with the main branch; try again later".into(),
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// `None` when another server is at it. The caller holds `syncing`.
+    async fn try_sync(&self, all: bool) -> Result<Option<ApplyReport>> {
+        let lease = Lease::take_main(self.unchecked.clone(), &self.instance).await?;
+        let Some(lease) = lease else {
+            return Ok(None);
+        };
+        let done = {
+            let _following = self.following.lock().await;
+            lease.run(self.follow_main(all)).await
+        };
+        let mut noted = Ok(());
+        if lease.turn().is_lost().await {
             // The last change of this server can have come too late, and be the
             // older one. Only a look at every file finds that.
             let note = json!(self.now());
-            self.unchecked.kv_put(ns::REDO, turn.mark(), note).await?;
+            let mark = lease.turn().mark();
+            noted = self.unchecked.kv_put(ns::REDO, mark, note).await;
         }
-        done
+        drop(lease);
+        self.give_back(MAIN).await;
+        noted?;
+        done.map(Some)
     }
 
-    /// Did a server make a change after its turn? See [`Engine::sync_files`].
+    /// Did a server make a change after its turn? See [`Engine::try_sync`].
     pub(crate) async fn must_sync_all(&self) -> Result<bool> {
         Ok(!self.store.kv_list(ns::REDO).await?.is_empty())
     }
@@ -596,7 +643,13 @@ impl Engine {
                         if pointer.deleted
                             && let Some(card) = self.unchecked.get_card(&pointer.id).await?
                         {
-                            report.freed.extend(self.events_of(&card).await?);
+                            let events = self.events_of(&card).await?;
+                            if pointer.note.as_deref() != Some(REMOVED) {
+                                for key in &events {
+                                    self.note_gone(key, &pointer.id).await?;
+                                }
+                            }
+                            report.freed.extend(events);
                         }
                         let old = before.get(&pointer.id).copied();
                         new |= !pointer.deleted && old.is_none_or(|c| c.pointer != *pointer);

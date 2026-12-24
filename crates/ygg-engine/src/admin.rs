@@ -4,6 +4,7 @@
 //! which acts at once.
 
 use crate::actor::{Actor, Scope};
+use crate::again::is_carded;
 use crate::checked::is_changed;
 use crate::engine::{CONNECTOR_STATE, Engine, Loaded, ns};
 use crate::off_record::{DELETES, people_in};
@@ -28,6 +29,9 @@ use ygg_core::{Error, Result};
 
 /// The warning when [`ygg_core::ports::Forge::is_public`] says yes.
 pub const PUBLIC_REPOSITORY: &str = "the repository of the tree is public: everyone who reaches the forge can read every card, every draft and all old versions. Make it private";
+
+/// The answer when somebody releases an event for the second time.
+const PROCESSED: &str = "released; the event was processed before";
 
 /// A pull request that waits, as shown in the review queue.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -221,9 +225,9 @@ impl Engine {
             (Some(event), true) => {
                 let key = event.key();
                 let doc = self.store.get_source(&key).await?;
-                if doc.is_some_and(|d| matches!(d.outcome, SourceOutcome::Carded { .. })) {
+                if doc.as_ref().is_some_and(is_carded) {
                     // Released once before, and processed since.
-                    result = "released; the event was processed before".into();
+                    result = PROCESSED.into();
                 } else {
                     // The owner cleared it: skip the confidential filter this one time.
                     self.store
@@ -233,7 +237,10 @@ impl Engine {
                             json!({ "by": actor.id, "at": self.now(), "reason": reason }),
                         )
                         .await?;
-                    self.release_event(event, id).await?;
+                    if !self.release_event(event, id).await? {
+                        self.store.kv_delete(ns::CLEARED, &key).await?;
+                        result = PROCESSED.into();
+                    }
                 }
             }
             (Some(event), false) => {
@@ -291,7 +298,7 @@ impl Engine {
                 };
                 let title = format!("Release {} cards {why}", hold.cards.len());
                 let about = format!(
-                    "Released by `{}`: {reason}\n\nReviewer finding: {}",
+                    "Released by `{}`: {reason}\n\nHeld because: {}",
                     actor.id, hold.detail
                 );
                 if ops.is_empty() {
@@ -316,7 +323,10 @@ impl Engine {
                     result = format!("released as pull request {}", pr.id);
                 }
             }
-            (None, false) => self.forget_unused(&hold.sources, id).await?,
+            (None, false) => {
+                self.note_refused(&hold.cards).await?;
+                self.forget_unused(&hold.sources, id).await?;
+            }
         }
         self.store.remove_hold(id).await?;
         Ok(result)
@@ -324,22 +334,21 @@ impl Engine {
 
     /// Record that a held event is dropped. False when it was processed since.
     pub(crate) async fn drop_held(&self, event: &Event, reason: &str) -> Result<bool> {
-        let doc = self.store.get_source(&event.key()).await?;
-        if doc.is_some_and(|d| !matches!(d.outcome, SourceOutcome::Held { .. })) {
-            return Ok(false);
-        }
-        self.store
-            .put_source(SourceDoc {
-                key: event.key(),
+        let (key, at) = (event.key(), self.now());
+        self.change_record(&key, |before| {
+            let held = |d: &SourceDoc| matches!(d.outcome, SourceOutcome::Held { .. });
+            let held = before.is_none_or(|(doc, _)| held(&doc));
+            held.then(|| SourceDoc {
+                key: key.clone(),
                 content_hash: String::new(),
                 event: None,
                 outcome: SourceOutcome::Dropped {
                     reason: reason.into(),
                 },
-                at: self.now(),
+                at,
             })
-            .await?;
-        Ok(true)
+        })
+        .await
     }
 
     /// Approve or reject a pull request as a member of a group that its

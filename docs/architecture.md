@@ -132,8 +132,10 @@ the work already. These rules keep the memory right:
   the change. After a crash one of them can be there twice. None is missing.
 - **The newest pass counts.** Each pass of the merge bot and of the upkeep takes a
   turn. Before each write it looks if a newer pass took over, and then it stops.
-- **No process writes over something that it did not read.** The record of an event is replaced
-  only when it is still the one that was read.
+- **No process writes over something that it did not read.** The record of an event
+  is replaced only when it is still the one that was read.
+- **One process at a time reads the main branch into the store.** The others wait for
+  it. A process that starts does not wait: it begins with what the store has.
 - **A late write is repaired.** The next pass compares the store with every file of
   the main branch.
 

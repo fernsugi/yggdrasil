@@ -12,6 +12,7 @@
 //! so one of them always sees the other.
 
 use crate::actor::{Actor, Scope};
+use crate::again::{TRIES, changes};
 use crate::checked::is_changed;
 use crate::engine::{Engine, Loaded, ns};
 use crate::review::{Leave, Loaded2, OUTDATED, cut, follow, forget_reasons};
@@ -36,6 +37,8 @@ const REMOVES: &str = "off-the-record:";
 pub(crate) const DELETES: &str = "deletes:";
 /// The note of a card that the sweep merged into an older one.
 pub(crate) const MERGED_DUPLICATE: &str = "merged-duplicate";
+/// The note of a card that went because its event is off the record.
+pub(crate) const REMOVED: &str = "off-the-record";
 
 /// The event that this pull request takes out of merged cards.
 fn removes(record: &PrRecord) -> Option<&str> {
@@ -278,7 +281,7 @@ impl Engine {
     }
 
     /// The card texts that a pull request brings.
-    async fn contents(&self, record: &PrRecord) -> Result<Vec<CardContent>> {
+    pub(crate) async fn contents(&self, record: &PrRecord) -> Result<Vec<CardContent>> {
         let mut out = Vec::new();
         for op in &record.ops {
             if let Op::PutCard { pointer, .. } = op
@@ -342,48 +345,50 @@ impl Engine {
         }
         // The pipeline writes what became of the event and then looks at the
         // flag. So either its record is here already, or it sees the flag.
-        let doc = self.store.get_source(key).await?;
-        let held = self.held_event(key).await?;
-        let kept = doc.as_ref().and_then(|d| d.event.as_ref());
-        for event in kept.into_iter().chain(&held).chain(event) {
-            removal.learn(event);
-        }
-        removal.cards.extend(doc.iter().flat_map(cards_of).cloned());
-        let removal = self.note_removal(key, removal).await?;
-
-        // Everything is noted. Now the text goes.
-        let without_text = match doc {
-            Some(mut doc) => {
-                let held = matches!(doc.outcome, SourceOutcome::Held { .. });
-                (held || doc.event.is_some()).then(|| {
-                    doc.forget_text();
-                    if held {
-                        doc.outcome = dropped();
-                    }
-                    // Its cards stay on record until they are clean.
-                    doc
-                })
+        let mut tries = 0..TRIES;
+        loop {
+            tries.next().ok_or_else(|| changes(key))?;
+            let doc = self.store.get_source(key).await?;
+            let held = self.held_event(key).await?;
+            let kept = doc.as_ref().and_then(|d| d.event.as_ref());
+            for event in kept.into_iter().chain(&held).chain(event) {
+                removal.learn(event);
             }
-            None => event.map(|_| SourceDoc {
-                key: key.to_string(),
-                content_hash: String::new(),
-                event: None,
-                outcome: dropped(),
-                at: self.now(),
-            }),
-        };
-        if let Some(mut doc) = without_text {
-            self.store.put_source(doc.clone()).await?;
-            if self.store.kv_get(ns::OTR_TODO, key).await?.is_none() {
-                // This process stood still, and the merge bot did all of it.
-                doc.outcome = dropped();
-                self.store.put_source(doc).await?;
+            removal.cards.extend(doc.iter().flat_map(cards_of).cloned());
+            removal = self.note_removal(key, removal).await?;
+
+            // Everything is noted. Now the text goes. When another process
+            // wrote a newer record since, that one counts.
+            let without_text = match doc.clone() {
+                Some(mut doc) => {
+                    let held = matches!(doc.outcome, SourceOutcome::Held { .. });
+                    (held || doc.event.is_some()).then(|| {
+                        doc.forget_text();
+                        if held {
+                            doc.outcome = dropped();
+                        }
+                        // Its cards stay on record until they are clean.
+                        doc
+                    })
+                }
+                None => event.map(|_| SourceDoc {
+                    key: key.to_string(),
+                    content_hash: String::new(),
+                    event: None,
+                    outcome: dropped(),
+                    at: self.now(),
+                }),
+            };
+            let Some(new) = without_text else { break };
+            if self.store.replace_source(new, doc.as_ref()).await? {
+                break;
             }
         }
         self.store.kv_delete(ns::AGAIN, key).await?;
         self.store.kv_delete(ns::CLEARED, key).await?;
+        self.store.kv_delete(ns::GONE, key).await?;
         self.clear_holds(key, &removal).await?;
-        self.clear_staged(&removal).await?;
+        self.clear_staged(&removal.mark).await?;
         Ok(removal)
     }
 
@@ -437,7 +442,7 @@ impl Engine {
     /// Delete the staged texts of an event that no open pull request has, for
     /// example because the forge was away. A pull request that opens at this
     /// moment and needs such a text is cleaned when it is on record.
-    async fn clear_staged(&self, removal: &Removal) -> Result<()> {
+    pub(crate) async fn clear_staged(&self, mark: &Link) -> Result<()> {
         let open = self.store.list_prs(true).await?;
         let until = self.now() + Duration::days(1);
         for (hash, pr) in self.store.staged_before(until).await? {
@@ -445,7 +450,7 @@ impl Engine {
                 continue;
             }
             if let Some(version) = self.unchecked.get_version(&hash).await?
-                && removal.is_in(&version.content)
+                && version.content.links.contains(mark)
             {
                 self.store.discard_version(&hash).await?;
             }
@@ -491,6 +496,34 @@ impl Engine {
             }
         }
         Ok(None)
+    }
+
+    /// The text of a card in a pull request can be older than the main branch. A
+    /// confirmation that went off the record since does not come back with it.
+    pub(crate) async fn without_old_confirmations(
+        &self,
+        record: &PrRecord,
+        mut card: CardContent,
+    ) -> Result<CardContent> {
+        let Some(merged) = self.unchecked.get_card(&card.id).await? else {
+            return Ok(card);
+        };
+        let mut links = merged.content.links;
+        let mut people = merged.content.people;
+        for key in &record.sources {
+            if let Some(event) = self.store.get_source(key).await?.and_then(|d| d.event) {
+                links.push(mark_of(&event));
+                people.extend(people_in(&event));
+                links.extend(event.links);
+            }
+        }
+        let old = |l: &Link| l.kind == "confirmed-by" && !links.contains(l);
+        if card.links.iter().any(old) {
+            card.links
+                .retain(|l| l.kind == "source" || links.contains(l));
+            card.people.retain(|p| people.contains(p));
+        }
+        Ok(card)
     }
 
     /// What is left of a card without this event. `None`: nothing, because its
@@ -599,11 +632,13 @@ impl Engine {
         // More can have come in since. Then the next pass looks again.
         let now = self.store.kv_get(ns::OTR_TODO, key).await?;
         if now == Some(json!(removal)) {
-            if let Some(mut doc) = self.store.get_source(key).await? {
+            self.change_record(key, |before| {
+                let (mut doc, _) = before?;
                 doc.forget_text();
                 doc.outcome = dropped();
-                self.store.put_source(doc).await?;
-            }
+                Some(doc)
+            })
+            .await?;
             for (asked, _) in self.store.kv_list(ns::OTR_ASKED).await? {
                 if asked.split('\n').next() == Some(key) {
                     self.store.kv_delete(ns::OTR_ASKED, &asked).await?;
@@ -832,7 +867,7 @@ impl Engine {
             tied.extend(card.pointer.superseded_by.clone());
             tied.extend(card.pointer.conflicts_with.iter().cloned());
         }
-        let mut pointers = self.deletions(&gone, tied, "off-the-record").await?;
+        let mut pointers = self.deletions(&gone, tied, REMOVED).await?;
         let mut staged = Vec::new();
         let mut undecided = Vec::new();
         for (card, content) in stay {

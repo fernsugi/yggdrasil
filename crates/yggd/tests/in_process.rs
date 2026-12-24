@@ -160,7 +160,7 @@ async fn a_stopped_process_holds_no_lease() {
             lease.await.unwrap()
         }
     };
-    for name in ["review", "upkeep"] {
+    for name in ["review", "upkeep", "sync"] {
         let me = &running.engine.instance;
         let lease = store.try_lease(name, me, Duration::from_secs(300));
         assert!(lease.await.unwrap());
@@ -169,6 +169,7 @@ async fn a_stopped_process_holds_no_lease() {
     running.shutdown().await.unwrap();
     assert!(taken("review").await);
     assert!(taken("upkeep").await);
+    assert!(taken("sync").await);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

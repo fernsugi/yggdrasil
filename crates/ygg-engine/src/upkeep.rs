@@ -335,6 +335,13 @@ impl Engine {
                 }
             }
         }
+        for (event, _) in self.store.kv_list(ns::GONE).await? {
+            // Without its text the event cannot come again.
+            let doc = self.store.get_source(&event).await?;
+            if doc.is_some_and(|doc| doc.event.is_none()) {
+                self.store.kv_delete(ns::GONE, &event).await?;
+            }
+        }
         let mut notes = Vec::new();
         for ns in [ns::ASKED, ns::VOTES] {
             let keys = self.store.kv_list(ns).await?.into_iter();

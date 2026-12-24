@@ -142,6 +142,8 @@ pub(crate) struct Plan {
     /// When the events happened, by key.
     pub said: BTreeMap<String, DateTime<Utc>>,
     cards: Vec<CardId>,
+    /// New cards that a person must look at first. `None`: nobody has to.
+    asks: Option<Vec<CardContent>>,
     new: usize,
     updated: usize,
     linked: usize,
@@ -801,8 +803,9 @@ impl Engine {
                 }
                 None => Outcome::Dropped(format!("card {id} was deleted")),
             },
-            Read::Drafts(drafts) if drafts.is_empty() => Outcome::Empty,
             Read::Drafts(drafts) => {
+                let (drafts, unsure) = self.without_gone(event, drafts).await?;
+                plan.asks = unsure.then(Vec::new);
                 let mut target = event
                     .hints
                     .as_ref()
@@ -810,15 +813,24 @@ impl Engine {
                     .and_then(|h| h.card.clone());
                 for draft in drafts {
                     // Only the first draft is the update that a person asked for.
+                    let update = target.take();
+                    let Some(draft) = draft else { continue };
                     let waits = self
-                        .plan_draft(l, batch, &mut plan, event, draft, target.take())
+                        .plan_draft(l, batch, &mut plan, event, draft, update)
                         .await?;
                     if !waits.is_empty() {
                         // Text staged for this event so far is orphaned; the cleanup job removes it.
                         return Ok((Outcome::WaitsFor(waits), Plan::default()));
                     }
                 }
-                Outcome::Carded(plan.cards.clone())
+                for card in plan.asks.take().into_iter().flatten() {
+                    self.hold_new_card(event, card).await?;
+                }
+                if plan.cards.is_empty() {
+                    Outcome::Empty
+                } else {
+                    Outcome::Carded(plan.cards.clone())
+                }
             }
         };
         Ok((outcome, plan))
@@ -826,7 +838,7 @@ impl Engine {
 
     /// The cards that this event gave or changed, and that the pull request
     /// still brings. It does not have the text of a held card any more.
-    async fn cards_from(&self, record: &PrRecord, event: &Event) -> Result<Vec<CardId>> {
+    pub(crate) async fn cards_from(&self, record: &PrRecord, event: &Event) -> Result<Vec<CardId>> {
         let key = event.key();
         let named = event.hints.as_ref().and_then(|h| h.card.as_ref());
         let mut cards = Vec::new();
@@ -1179,7 +1191,13 @@ impl Engine {
                 .await;
         }
         let recorded = async {
-            self.put_on_record(doc).await?;
+            // What another worker found meanwhile counts: people can have seen
+            // it. But the record names each card that has the event.
+            self.change_record(&event.key(), |before| match before {
+                Some((before, false)) => Some(both(before, doc.clone())),
+                _ => Some(doc.clone()),
+            })
+            .await?;
             // The request to take it off the record can have come just now.
             if let Some(by) = self.off_record(event).await? {
                 self.take_off_record(&event.key(), &by, Some(event)).await?;
@@ -1193,26 +1211,6 @@ impl Engine {
             }
             Err(e) => self.not_recorded(item, &e, work, report).await,
         }
-    }
-
-    /// What another worker found meanwhile counts: people can have seen it. But
-    /// the record names each card that has the event.
-    async fn put_on_record(&self, doc: SourceDoc) -> Result<()> {
-        for _ in 0..10 {
-            let before = self.record_of(&doc.key).await?;
-            let new = match &before {
-                Some((before, false)) => both(before.clone(), doc.clone()),
-                _ => doc.clone(),
-            };
-            let known = before.as_ref().map(|(before, _)| before);
-            if self.store.replace_source(new, known).await? {
-                return Ok(());
-            }
-        }
-        let key = &doc.key;
-        Err(Error::Conflict(format!(
-            "others change the record of {key}"
-        )))
     }
 
     /// The store did not take the record of an event. It comes again soon.
@@ -1473,6 +1471,14 @@ impl Engine {
         if let Some(same) = &related.same {
             self.plan_same_decision(batch, plan, event, proposed, same, &related)
                 .await?;
+            return Ok(BTreeSet::new());
+        }
+
+        if let Some(asks) = &mut plan.asks {
+            // It can be a card that a person deleted or refused before.
+            self.set_idea(&content.id, &key, proposed).await?;
+            plan.cards.push(content.id.clone());
+            asks.push(content);
             return Ok(BTreeSet::new());
         }
 
