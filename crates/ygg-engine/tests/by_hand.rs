@@ -4,9 +4,9 @@
 mod common;
 
 use common::state::{assert_whole, main_branch, merge_by_hand, open_by_hand};
-use common::{CANARY, NEWER, Setup, TIMEOUT, World, card_of, carded, node, seed};
+use common::{CANARY, NEWER, Setup, SlowWriter, TIMEOUT, World, card_of, carded, node, seed};
 use ygg_core::NodeId;
-use ygg_core::card::CardStatus;
+use ygg_core::card::{CardRecord, CardStatus, Pointer};
 use ygg_core::ports::{Forge, Store};
 use ygg_core::repo::{CardsFile, FileChange, node_bytes, parse_node};
 use ygg_core::tree::node_dir;
@@ -19,17 +19,28 @@ fn nid(id: &str) -> NodeId {
 
 /// Everything about APIs is in one node below `engineering`.
 async fn with_apis() -> World {
-    let mut nodes = seed();
+    apis(true, Setup::default()).await
+}
+
+/// The same. When the node is not `fixed`, upkeep can split and remove it.
+async fn apis(fixed: bool, setup: Setup) -> World {
+    named("eng-apis", fixed, setup).await
+}
+
+async fn named(id: &str, fixed: bool, setup: Setup) -> World {
+    let mut nodes = setup.nodes.unwrap_or_else(seed);
     let summary = "APIs, services, payment timeouts, gateways and deploys.";
-    nodes.push(node("eng-apis", Some("engineering"), "APIs", summary));
+    let mut apis = node(id, Some("engineering"), "APIs", summary);
+    apis.fixed = fixed;
+    nodes.push(apis);
     let w = World::with(Setup {
         nodes: Some(nodes),
-        ..Default::default()
+        ..setup
     })
     .await;
     w.say("slack", "t-1", "payments", TIMEOUT).await;
     w.settle().await;
-    assert_eq!(card_of(&w, "slack:t-1").await.node, nid("eng-apis"));
+    assert_eq!(card_of(&w, "slack:t-1").await.node, nid(id));
     w
 }
 
@@ -58,6 +69,26 @@ async fn moved(w: &World, from: &str, to: &str) -> Vec<FileChange> {
         });
     }
     changes
+}
+
+/// The files of this node, once more in the folder of another top-level node.
+async fn copied(w: &World, id: &str, to: &str) -> Vec<FileChange> {
+    let mut changes = Vec::new();
+    for file in FILES {
+        let content = read(w, &path("engineering", id, file)).await;
+        changes.push(FileChange {
+            path: path(to, id, file),
+            content: Some(content),
+        });
+    }
+    changes
+}
+
+fn put(path: &str, text: Vec<u8>) -> FileChange {
+    FileChange {
+        path: path.to_string(),
+        content: Some(text),
+    }
 }
 
 async fn merge(w: &World, name: &str, changes: Vec<FileChange>) {
@@ -147,6 +178,56 @@ async fn a_folder_that_somebody_moves_keeps_its_cards() {
     }
 }
 
+/// The cards of a node cannot change while its files are in a wrong folder.
+/// That is a problem of the events about these cards, and of no others.
+#[tokio::test]
+async fn an_event_that_must_wait_does_not_stop_the_others_of_its_team() {
+    let writer = SlowWriter::new(0);
+    let setup = Setup {
+        writer: Some(writer.clone()),
+        ..Setup::default()
+    };
+    let w = apis(true, setup).await;
+    merge(&w, "move", moved(&w, "engineering", "archive").await).await;
+    let others = [
+        CANARY,
+        "We decided to rotate the service certificates every quarter.",
+        "We decided to keep the outage log in the incident channel.",
+        "We decided to run the nightly database backup on two servers.",
+        "We decided to write all infrastructure code in modules.",
+    ];
+    for (i, text) in others.iter().enumerate() {
+        w.say("slack", &format!("o-{i}"), "payments", text).await;
+        if i == 2 {
+            w.clock.advance(chrono::Duration::minutes(5));
+            w.say("slack", "t-3", "payments", NEWER).await;
+        }
+    }
+    let waits = async || w.store.get_source("slack:t-3").await.unwrap().is_none();
+    for _ in 0..12 {
+        w.cycle().await;
+        w.redeliver().await;
+    }
+    for i in 0..others.len() {
+        let card = card_of(&w, &format!("slack:o-{i}")).await;
+        assert_eq!(card.pointer.status, CardStatus::Active, "{i}");
+    }
+    assert!(waits().await);
+    // The models do not read it in every pass.
+    let reads = || {
+        let extracts = writer.extracts.lock().unwrap();
+        extracts.iter().filter(|key| *key == "slack:t-3").count()
+    };
+    let before = reads();
+    for _ in 0..18 {
+        w.cycle().await;
+        w.redeliver().await;
+    }
+    assert!(reads() - before <= 3, "{} more", reads() - before);
+    assert!(waits().await);
+    assert_eq!(w.store.list_holds().await.unwrap(), []);
+}
+
 /// The right way to move a node to another top-level node by hand: the files
 /// and the parent.
 #[tokio::test]
@@ -195,6 +276,123 @@ async fn a_copy_of_a_folder_does_not_bring_old_things_back() {
     }
 }
 
+/// Somebody copies a folder while upkeep splits the node. After that only the
+/// copy names its cards at the old place.
+#[tokio::test]
+async fn a_copy_of_a_folder_takes_no_cards_back() {
+    // New nodes have ids like `n-1a2b`. One comes before them, one after them.
+    for id in ["eng-apis", "web-apis"] {
+        let setup = Setup::default().settings("tree: { max_children: 4, min_children: 1 }");
+        let w = named(id, false, setup).await;
+        let topics = [
+            "We decided to deploy the API gateway service with canary releases.",
+            "We decided to rotate the API service certificates every quarter.",
+            "We decided to run the API backup service on two servers.",
+        ];
+        for (i, text) in topics.iter().enumerate() {
+            w.say("slack", &format!("o-{i}"), "payments", text).await;
+        }
+        w.settle().await;
+        let copy = copied(&w, id, "finance").await;
+        let paths: Vec<String> = copy.iter().map(|c| c.path.clone()).collect();
+        w.clock.advance(chrono::Duration::minutes(5));
+        w.say("slack", "t-2", "payments", NEWER).await;
+        w.settle().await;
+        let cards = async || {
+            let mut cards = common::state::all_cards(&w).await;
+            cards.sort_by(|a, b| a.content.id.cmp(&b.content.id));
+            cards
+        };
+        let before = cards().await;
+        assert_eq!(before.len(), 5);
+        assert!(before.iter().all(|c| c.node == nid(id)), "{id}");
+
+        // The node gets child nodes. Its own cards file goes.
+        let made = w.engine.run_upkeep().await.unwrap().prs;
+        assert_eq!(made.len(), 1, "{id}");
+        merge(&w, "copy", copy).await;
+        w.settle().await;
+        w.engine.sync_all().await.unwrap();
+        let split = cards().await;
+        let pointers = |cards: &[CardRecord]| -> Vec<Pointer> {
+            cards.iter().map(|c| c.pointer.clone()).collect()
+        };
+        assert_eq!(pointers(&split), pointers(&before), "{id}");
+        assert!(split.iter().all(|c| c.node != nid(id)), "{id}");
+
+        // An admin deletes the copy, as `health` asks for.
+        assert_ne!(warned(&w).await, "", "{id}");
+        let delete = paths.into_iter().map(|path| FileChange {
+            path,
+            content: None,
+        });
+        merge(&w, "delete", delete.collect()).await;
+        assert_eq!(warned(&w).await, "", "{id}");
+        assert_eq!(cards().await, split, "{id}");
+        assert_eq!(w.notices.count("cards_removed"), 0, "{id}");
+        assert_whole(&w).await;
+    }
+}
+
+/// The files of one node are in a wrong folder. Upkeep leaves this node alone
+/// and does the rest.
+#[tokio::test]
+async fn upkeep_leaves_a_node_with_misplaced_files_alone() {
+    // The whole folder, or only the cards.
+    for files in [&FILES[..], &FILES[1..]] {
+        let mut nodes = seed();
+        let summary = "The incident channel and the log.";
+        nodes.push(node("eng-ops", Some("engineering"), "Operations", summary));
+        nodes[3].fixed = false;
+        let setup = Setup {
+            nodes: Some(nodes),
+            ..Setup::default()
+        };
+        let setup = setup.settings("tree: { min_children: 2 }");
+        let w = apis(false, setup).await;
+        let topics = [
+            "We decided to deploy the API gateway service twice.",
+            "We decided to deploy the API backup service twice.",
+            "We decided to keep the incident log in the incident channel.",
+            "We decided to read the incident channel every morning.",
+        ];
+        for (i, text) in topics.iter().enumerate() {
+            w.say("slack", &format!("o-{i}"), "payments", text).await;
+        }
+        w.settle().await;
+        assert_eq!(card_of(&w, "slack:o-3").await.node, nid("eng-ops"));
+        let mut move_it = moved(&w, "engineering", "archive").await;
+        move_it.retain(|c| files.iter().any(|f| c.path.ends_with(f)));
+        merge(&w, "move", move_it).await;
+        // A new card is in the right place.
+        let text = "We decided to watch the API payment services at night.";
+        w.say("slack", "t-2", "payments", text).await;
+        w.settle().await;
+        assert_eq!(card_of(&w, "slack:t-2").await.node, nid("eng-apis"));
+        // Many things changed in another node.
+        let count = serde_json::json!(9);
+        for node in ["eng-apis", "eng-ops"] {
+            w.store.kv_put("dirty", node, count.clone()).await.unwrap();
+        }
+        for _ in 0..3 {
+            let made = w.engine.run_upkeep().await.unwrap().prs;
+            for pr in &made {
+                let ops = w.store.get_pr(pr).await.unwrap().unwrap().ops;
+                let about = serde_json::json!(ops).to_string();
+                assert!(!about.contains("eng-apis"), "{about}");
+            }
+            w.settle().await;
+            w.clock.advance(chrono::Duration::hours(1));
+        }
+        let l = w.engine.loaded();
+        assert!(l.tree.get(&nid("eng-apis")).is_some());
+        let other = l.tree.get(&nid("eng-ops")).unwrap();
+        assert_ne!(other.summary, summary, "the rest of the work goes on");
+        assert_eq!(w.notices.count("cards_removed"), 0);
+        assert_whole(&w).await;
+    }
+}
+
 /// Somebody copies a folder to make a new node, and forgets the id in the file.
 #[tokio::test]
 async fn a_copy_with_the_old_id_changes_nothing() {
@@ -218,4 +416,87 @@ async fn a_copy_with_the_old_id_changes_nothing() {
     let line = format!("{place} (there is no such node)");
     let warning = warned(&w).await;
     assert!(warning.contains(&line), "{warning}");
+}
+
+/// The error says which file it is, and the store keeps everything.
+#[tokio::test]
+async fn a_broken_file_on_the_main_branch_changes_nothing() {
+    let w = with_apis().await;
+    let card = card_of(&w, "slack:t-1").await;
+    let cards = path("engineering", "eng-apis", "cards.jsonl");
+    let node = path("engineering", "eng-apis", "node.yaml");
+    let good = String::from_utf8(read(&w, &cards).await).unwrap();
+    let id = card.pointer.id.as_str();
+    let bad_id = good.replace(id, "Our timeout");
+    for (i, (file, text)) in [
+        (&cards, bad_id),
+        (&cards, "<<<<<<< ours\n".to_string() + &good),
+        (&node, "title: [".into()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let before = read(&w, file).await;
+        let change = put(file, text.into_bytes());
+        let pr = open_by_hand(&w, &format!("broken-{i}"), vec![change]).await;
+        merge_by_hand(&w, &pr).await;
+        let failed = w.engine.sync().await.unwrap_err().to_string();
+        assert!(failed.contains(file.as_str()), "{failed}");
+        assert_eq!(card_of(&w, "slack:t-1").await, card);
+        // The person puts the file back.
+        let change = put(file, before);
+        let pr = open_by_hand(&w, &format!("repaired-{i}"), vec![change]).await;
+        merge_by_hand(&w, &pr).await;
+        w.engine.sync().await.unwrap();
+    }
+    w.settle().await;
+    assert_eq!(card_of(&w, "slack:t-1").await.pointer, card.pointer);
+    assert_whole(&w).await;
+}
+
+/// A link has no text of its own. Read as an empty file, it would take all
+/// cards of the node out of the store.
+#[tokio::test]
+async fn a_link_on_the_main_branch_takes_no_card_out() {
+    let w = with_apis().await;
+    let cards = path("engineering", "eng-apis", "cards.jsonl");
+    let before = w.forge.head().await.unwrap().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("--git-dir")
+            .arg(w.forge.git_dir())
+            .args(["-c", "user.name=A Person"])
+            .args(["-c", "user.email=person@example.com"])
+            .args(args)
+            .env("GIT_INDEX_FILE", dir.path().join("index"))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    let files = w.forge.list(&before).await.unwrap();
+    let id = files.into_iter().find(|f| f.0 == cards).unwrap().1;
+    git(&["read-tree", &before]);
+    git(&[
+        "update-index",
+        "--cacheinfo",
+        &format!("120000,{id},{cards}"),
+    ]);
+    let tree = git(&["write-tree"]);
+    let link = git(&["commit-tree", &tree, "-p", &before, "-m", "a link"]);
+    git(&["update-ref", "refs/heads/main", &link]);
+
+    let failed = w.engine.sync().await.unwrap_err().to_string();
+    assert!(failed.contains(&cards), "{failed}");
+    let card = card_of(&w, "slack:t-1").await;
+    assert_eq!(card.node, nid("eng-apis"));
+
+    // The person puts the file back.
+    let tree = git(&["rev-parse", &format!("{before}^{{tree}}")]);
+    let back = git(&["commit-tree", &tree, "-p", &link, "-m", "a file again"]);
+    git(&["update-ref", "refs/heads/main", &back]);
+    w.engine.sync().await.unwrap();
+    assert_eq!(card_of(&w, "slack:t-1").await.pointer, card.pointer);
+    assert_whole(&w).await;
 }

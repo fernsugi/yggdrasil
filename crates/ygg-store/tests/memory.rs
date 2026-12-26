@@ -4,6 +4,7 @@ use std::time::Duration;
 use ygg_core::card::{CardStatus, CardVersion, Pointer};
 use ygg_core::ids::NodeId;
 use ygg_core::ports::{ManualClock, SearchScope, Store};
+use ygg_core::repo::Op;
 use ygg_store::{MemoryStore, testkit};
 
 #[tokio::test]
@@ -137,10 +138,15 @@ async fn changed_texts_keep_their_pointers() {
         s.apply_pointer(&node, &p).await.unwrap();
         cards.push((c, p));
     }
+    let mut record = testkit::record("7");
+    record.ops = vec![Op::RemoveNode { id: node.clone() }];
+    s.put_pr(&record).await.unwrap();
     s.flush().unwrap();
 
     let text = std::fs::read(&file).unwrap();
     let mut snapshot: serde_json::Value = serde_json::from_slice(&text).unwrap();
+    // An older version took this id. The file must open all the same.
+    snapshot["prs"]["7"]["ops"][0]["id"] = "Billing".into();
     let hash = |i: usize| cards[i].1.hash.as_str();
     let versions = &mut snapshot["versions"];
     versions[hash(0)]["content"]["what"] = "Payment timeout is 99s".into();
@@ -149,5 +155,7 @@ async fn changed_texts_keep_their_pointers() {
     std::fs::write(&file, snapshot.to_string()).unwrap();
 
     let s = open();
+    let ops = s.get_pr("7").await.unwrap().unwrap().ops;
+    assert!(serde_json::json!(ops).to_string().contains("Billing"));
     testkit::gives_the_pointers_of_changed_cards(&s, &node, &cards).await;
 }

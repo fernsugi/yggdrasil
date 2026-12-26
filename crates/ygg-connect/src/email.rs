@@ -1,19 +1,15 @@
 //! Turns an e-mail file (RFC 5322, `.eml`) into a raw event.
 
 use chrono::{DateTime, SecondsFormat, Utc};
-use mail_parser::{Address, HeaderName, Message, MessageParser, PartType};
-use ygg_core::event::{EventKind, MAX_EVENT_BYTES};
+use mail_parser::{HeaderName, Message, MessageParser, MessagePart, PartFlags, PartKind};
+use ygg_core::event::{EventKind, MAX_EVENT_BYTES, MAX_ID_BYTES, MAX_PEOPLE};
 use ygg_core::ids::sha256_hex;
 use ygg_core::{Error, Result};
 
-use crate::ingest::MAX_PEOPLE;
 use crate::sandbox::RawEvent;
 
 /// What stands in the text in place of an address of the sender or a receiver.
 const HIDDEN: &str = "[address]";
-
-/// Longest id of an event, in bytes.
-const MAX_ID_BYTES: usize = 256;
 
 /// Read an e-mail. The id is the Message-ID, or the hash of the file when
 /// there is none, so the same e-mail always gives the same id. A Message-ID
@@ -24,10 +20,20 @@ const MAX_ID_BYTES: usize = 256;
 /// caller maps them to person ids. The same addresses are taken out of the
 /// subject and the text (a reply often quotes them).
 pub fn read(bytes: &[u8], fallback: DateTime<Utc>) -> Result<RawEvent> {
+    // The parser has limits for the parts, for the messages inside of messages
+    // and for the headers, so a small file cannot fill the memory or the stack.
     let message = MessageParser::default()
         .parse(bytes)
         .filter(|m| !m.headers().is_empty())
         .ok_or_else(|| Error::invalid("this is not an e-mail"))?;
+    if message
+        .root_part()
+        .flags()
+        .contains(PartFlags::HEADER_LIMIT)
+    {
+        // An address that is not read could not be taken out of the text.
+        return Err(Error::invalid("the e-mail has too many headers"));
+    }
     let people = addresses(&message)?;
     let id = message
         .message_id()
@@ -76,84 +82,34 @@ pub fn read(bytes: &[u8], fallback: DateTime<Utc>) -> Result<RawEvent> {
 }
 
 /// The body as text: the plain parts, or the HTML part when the e-mail has
-/// no plain one. (`text_bodies` gives the HTML part in that case.)
+/// no plain one. (`text_body` gives the HTML part in that case.)
 fn text(message: &Message) -> String {
-    let join = |parts: Vec<String>| parts.join("\n\n");
-    let out = join(
-        message
-            .text_bodies()
-            .filter_map(|p| match &p.body {
-                PartType::Text(text) => Some(text.trim_end().to_string()),
-                PartType::Html(html) => Some(plain(html)),
-                _ => None,
-            })
-            .collect(),
-    );
+    let out = join(message.text_body());
     if !out.trim().is_empty() {
         return out;
     }
     // Some senders add an empty plain part to an HTML e-mail.
-    join(
-        message
-            .html_bodies()
-            .filter_map(|p| match &p.body {
-                PartType::Html(html) => Some(plain(html)),
-                _ => None,
-            })
-            .collect(),
-    )
+    join(message.html_body().filter(is_html))
 }
 
-/// Tags whose end starts a new line in the text.
-const BLOCKS: [&str; 20] = [
-    "div",
-    "li",
-    "tr",
-    "h1",
-    "h2",
-    "h3",
-    "h4",
-    "h5",
-    "h6",
-    "ul",
-    "ol",
-    "dt",
-    "dd",
-    "pre",
-    "table",
-    "blockquote",
-    "section",
-    "article",
-    "header",
-    "footer",
-];
+fn is_html(part: &MessagePart) -> bool {
+    matches!(part.kind(), PartKind::Html)
+}
 
-/// HTML as plain text. The parser breaks lines only at `br` and `p`, so the
-/// end of each other block gets a `br` first. Else the last word of one
-/// block and the first word of the next one become one word.
+fn join<'m>(parts: impl Iterator<Item = MessagePart<'m>>) -> String {
+    let texts = parts.filter_map(|part| {
+        let text = part.text()?;
+        Some(match is_html(&part) {
+            true => plain(&text),
+            false => text.trim_end().to_string(),
+        })
+    });
+    texts.collect::<Vec<_>>().join("\n\n")
+}
+
+/// HTML as plain text.
 fn plain(html: &str) -> String {
-    let mut marked = String::with_capacity(html.len() + 64);
-    let mut from = 0;
-    for (at, _) in html.match_indices("</") {
-        let name: String = html[at + 2..]
-            .chars()
-            .take(12)
-            .take_while(char::is_ascii_alphanumeric)
-            .collect::<String>()
-            .to_ascii_lowercase();
-        let mark = if BLOCKS.contains(&name.as_str()) {
-            "<br>"
-        } else if name == "td" || name == "th" {
-            " "
-        } else {
-            continue;
-        };
-        marked.push_str(&html[from..at]);
-        marked.push_str(mark);
-        from = at;
-    }
-    marked.push_str(&html[from..]);
-    let text = mail_parser::decoders::html::html_to_text(&marked);
+    let text = mail_parser::decoders::html::html_to_text(html);
     // Nested blocks end together: keep one empty line at most.
     let mut out = String::with_capacity(text.len());
     let mut empty = 0;
@@ -170,9 +126,10 @@ fn plain(html: &str) -> String {
 fn addresses(message: &Message) -> Result<Vec<String>> {
     let mut out: Vec<String> = Vec::new();
     for name in [HeaderName::From, HeaderName::To, HeaderName::Cc] {
-        for value in message.header_values(name) {
-            let list = value.as_address().into_iter().flat_map(Address::iter);
-            for address in list.filter_map(|a| a.address.as_deref()) {
+        for header in message.headers().all(name) {
+            let list = header.value().as_address();
+            let mailboxes = list.iter().flat_map(|l| l.mailboxes());
+            for address in mailboxes.filter_map(|m| m.address()) {
                 let address = address.trim().to_lowercase();
                 if !address.is_empty() && !out.contains(&address) {
                     out.push(address);
@@ -397,6 +354,68 @@ Subject: Timeout (was: sam@example.com)
             "{:?}",
             e.content
         );
+    }
+
+    /// Read an e-mail with the stack of a worker of yggd.
+    fn read_there(raw: Vec<u8>) -> Result<RawEvent> {
+        let there = std::thread::Builder::new().stack_size(2 << 20);
+        let handle = there.spawn(move || read(&raw, now())).unwrap();
+        handle.join().unwrap()
+    }
+
+    /// A small file must not use up the stack or the memory: that would stop
+    /// the whole server.
+    #[test]
+    fn messages_inside_of_messages_have_an_end() {
+        let inside = |times: usize| "Content-Type: message/rfc822\r\n\r\n".repeat(times);
+        assert!(read_there(inside(100_000).into_bytes()).is_err());
+        let lists =
+            |i: usize| format!("Content-Type: multipart/mixed; boundary=b{i}\r\n\r\n--b{i}\r\n");
+        let lists: String = (0..50_000).map(lists).collect();
+        let _ = read_there(lists.into_bytes());
+
+        // The same in an attachment of a good e-mail, also when it is encoded.
+        let mut hidden = inside(20_000).into_bytes();
+        for _ in 0..5 {
+            let head = "Content-Type: message/rfc822\r\nContent-Transfer-Encoding: base64\r\n\r\n";
+            hidden = [head.as_bytes(), b64(&hidden).as_bytes()].concat();
+            let body = [
+                b"--x\r\nContent-Type: text/plain\r\n\r\nWe agreed on 10 seconds.\r\n--x\r\n"
+                    .as_slice(),
+                &hidden,
+                b"\r\n--x--\r\n",
+            ];
+            let headers = "From: a@example.com\nContent-Type: multipart/mixed; boundary=x\n";
+            let e = read_there(mail(headers, &body.concat())).unwrap();
+            assert_eq!(e.content, "We agreed on 10 seconds.");
+        }
+    }
+
+    #[test]
+    fn a_forwarded_e_mail_is_an_attachment() {
+        let body = "--x\r\nContent-Type: text/plain\r\n\r\nSee below: b@example.com\r\n--x\r\nContent-Type: message/rfc822\r\n\r\nFrom: b@example.com\r\nSubject: old\r\n\r\nWe agreed on 5 seconds.\r\n--x--\r\n";
+        let headers =
+            "From: a@example.com\nSubject: new\nContent-Type: multipart/mixed; boundary=x\n";
+        let e = read(&mail(headers, body.as_bytes()), now()).unwrap();
+        assert_eq!(e.title.as_deref(), Some("new"));
+        assert_eq!(e.people, ["a@example.com"]);
+        assert_eq!(e.content, "See below: b@example.com");
+    }
+
+    /// Nobody hides an address behind so many headers that it is not read.
+    #[test]
+    fn too_many_headers_are_an_error() {
+        for filler in ["X-A: b\n".repeat(70_000), "X-A: b c\n d\n".repeat(120_000)] {
+            let raw = mail(&format!("{filler}From: a@example.com\n"), b"a@example.com");
+            let e = read_there(raw).unwrap_err().to_string();
+            assert!(e.contains("too many headers"), "{e}");
+        }
+        let people = |n: usize| {
+            let all: Vec<String> = (0..n).map(|i| format!("p{i}@example.com")).collect();
+            mail(&format!("To: {}\n", all.join(",\n ")), b"p7@example.com")
+        };
+        assert_eq!(read_there(people(MAX_PEOPLE)).unwrap().content, "[address]");
+        assert!(read_there(people(40_000)).is_err());
     }
 
     #[test]

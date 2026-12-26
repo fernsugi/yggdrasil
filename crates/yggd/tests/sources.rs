@@ -8,7 +8,7 @@ use axum::extract::{Request, State};
 use axum::http::StatusCode;
 use axum::middleware::{Next, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
-use guest::{GBatch, GEvent, Guest};
+use guest::{GBatch, GEvent, GReply, Guest};
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ClientConfig, ErrorData,
     ServerCapabilities, ServerConfig,
@@ -114,7 +114,8 @@ impl Site {
         let key = self.path("keys").join(name);
         std::fs::write(&key, generate_key().unwrap().secret).unwrap();
         let manifest = json!({
-            "name": name, "version": "1.0.0", "abi": ABI, "data_types": ["chat"], "poll": true,
+            "name": name, "version": "1.0.0", "abi": ABI, "data_types": ["chat"],
+            "poll": true, "webhook": true,
         });
         let manifest: Manifest = serde_json::from_value(manifest).unwrap();
         let package = self.path("packages").join(format!("{name}.wasm"));
@@ -287,6 +288,48 @@ async fn every_kind_of_source_brings_a_card() {
     running.shutdown().await.unwrap();
 }
 
+/// A service waits only some seconds for the answer to its first call, and the
+/// compiler can need longer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_gateway_without_workers_loads_the_webhooks_before_the_first_call() {
+    let site = Site::new();
+    let mut cfg = site.config();
+    cfg.workers.enabled = false;
+    let guest = Guest::Script {
+        entries: vec![],
+        default: Ok(GBatch::default()),
+        reply: Some(GReply {
+            status: 202,
+            content_type: None,
+            echo: true,
+            events: vec![],
+        }),
+    };
+    let entry = site.package("acme-chat", &guest).await;
+    site.init(&cfg, entry).await;
+    let (package, away) = (site.path("packages/acme-chat.wasm"), site.path("away"));
+    let http = ygg_http::client(Duration::from_secs(10));
+    // Without the file, only a connector that is loaded already can answer. A
+    // slow machine gets more time.
+    let mut statuses = Vec::new();
+    for seconds in [1, 5, 20] {
+        let running = site.start(&cfg).await;
+        tokio::time::sleep(Duration::from_secs(seconds)).await;
+        std::fs::rename(&package, &away).unwrap();
+        let call = http.post(format!(
+            "http://{}/connectors/acme-chat/webhook",
+            running.addr
+        ));
+        statuses.push(call.body("x").send().await.unwrap().status().as_u16());
+        std::fs::rename(&away, &package).unwrap();
+        running.shutdown().await.unwrap();
+        if statuses.ends_with(&[202]) {
+            return;
+        }
+    }
+    panic!("{statuses:?}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_job_looks_at_every_source_once() {
     let site = Site::new();
@@ -307,7 +350,7 @@ async fn a_job_looks_at_every_source_once() {
         json!({
             "connectors": [{
                 "connector": "acme-chat", "batches": 1, "events": 1,
-                "refused_events": 0, "error": null,
+                "refused_events": 0, "left_out_events": 0, "error": null,
             }],
             "folders": [{
                 "source": "acme-notes", "files": 1, "events": 1, "failed": 0, "error": null,

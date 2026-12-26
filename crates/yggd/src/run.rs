@@ -2,7 +2,7 @@
 
 use crate::config::{
     Config, Env, ForgeConfig, Kind, LogConfig, LogFormat, Mode, NotifierConfig, QueueConfig,
-    StoreConfig,
+    StoreConfig, check_level,
 };
 use crate::slots::{self, DataLock, Slots};
 use crate::workers;
@@ -16,10 +16,11 @@ use std::time::Duration;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
+use tracing_subscriber::EnvFilter;
 use ygg_connect::Connect;
+use ygg_core::env::variable;
 use ygg_core::policy::POLICY_FILES;
-use ygg_core::ports::Forge;
-use ygg_core::ports::SystemClock;
+use ygg_core::ports::{Forge, NOTICE, SystemClock};
 use ygg_core::tree::{MARKER_FILE, NodeMeta};
 use ygg_core::{Error, Result};
 use ygg_engine::{Actor, Engine, default_seed};
@@ -30,16 +31,18 @@ use ygg_store::WordSearch;
 /// output is the MCP channel of `yggd stdio` and the report of `yggd job`.
 /// `RUST_LOG` wins over the configured level. A second call does nothing.
 pub fn init_logging(cfg: &LogConfig) {
-    use tracing_subscriber::EnvFilter;
     // An empty RUST_LOG counts as not set. Read as a filter it hides almost all lines.
-    let filter = std::env::var(EnvFilter::DEFAULT_ENV)
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .and_then(|v| EnvFilter::try_new(v).ok())
-        .or_else(|| EnvFilter::try_new(&cfg.level).ok())
-        .unwrap_or_else(|| EnvFilter::new("info"));
+    let from_env = std::env::var(EnvFilter::DEFAULT_ENV).ok();
+    let from_env = from_env.filter(|v| !v.trim().is_empty());
+    let wrong = from_env
+        .as_deref()
+        .and_then(|v| check_level(EnvFilter::DEFAULT_ENV, v).err());
+    let level = match (&from_env, &wrong) {
+        (Some(level), None) => level,
+        _ => &cfg.level,
+    };
     let builder = tracing_subscriber::fmt()
-        .with_env_filter(filter)
+        .with_env_filter(log_filter(level))
         // Colour codes only for a person at a terminal, not in log files.
         .with_ansi(std::io::stderr().is_terminal())
         .with_writer(std::io::stderr);
@@ -47,6 +50,22 @@ pub fn init_logging(cfg: &LogConfig) {
         LogFormat::Text => builder.try_init(),
         LogFormat::Json => builder.json().try_init(),
     };
+    if let Some(e) = wrong {
+        tracing::warn!(error = %e, "RUST_LOG is not a log filter, so log.level counts");
+    }
+}
+
+/// The filter for the lines of the log. The notices of `notifier: { kind: log }`
+/// always get through: nobody else tells their readers. A filter that names
+/// them itself (`warn,notice=off`) counts as it is.
+fn log_filter(level: &str) -> EnvFilter {
+    let filter = EnvFilter::try_new(level).unwrap_or_else(|_| EnvFilter::new("info"));
+    let names_them = |part: &str| part.trim().split('=').next() == Some(NOTICE);
+    if level.split(',').any(names_them) {
+        return filter;
+    }
+    let always = format!("{NOTICE}=info").parse();
+    filter.add_directive(always.expect("this is a directive"))
 }
 
 /// What to do when the tree repository is empty.
@@ -94,13 +113,23 @@ async fn check_store(engine: &Engine, head: Option<&str>) -> Result<()> {
         return Ok(());
     }
     Err(Error::Conflict(format!(
-        "store: it belongs to another tree: the commit that it knows, {synced}, is not in the repository. Each deployment needs a store and a repository of its own, so correct the store or the forge section of the config (for a new tree: an empty store). If this repository was restored from an old backup, run yggd job sync --config <file> once"
+        "store: it belongs to another tree: the commit that it knows, {synced}, is not in the repository. Each deployment needs a store and a repository of its own, so correct the store or the forge section of the config (for a new tree: an empty store). If this repository was restored from an old backup, run yggd job sync --take-over --config <file> once"
     )))
 }
+
+/// How long `yggd serve` waits at the start for a server that is away: after
+/// a boot, the database can need longer than yggd.
+const SERVER_WAIT: Duration = Duration::from_secs(5 * 60);
+
+/// The longest pause between two tries.
+const LONGEST_PAUSE: Duration = Duration::from_secs(30);
 
 /// Check the config, lock the data directory, build the slots, and load the
 /// tree. Every process that runs the engine starts here. `any_store` takes a
 /// store that was in line with another tree.
+///
+/// Only `yggd serve` waits for a server that is away. A person looks at the
+/// other commands, and wants the error at once.
 async fn prepare(
     cfg: &Config,
     mode: Mode,
@@ -118,7 +147,50 @@ async fn prepare(
     for warning in cfg.warnings() {
         tracing::warn!("{warning}");
     }
+    let end = Instant::now() + SERVER_WAIT;
+    let mut pause = Duration::from_secs(1);
+    loop {
+        match open(cfg, env, when_empty, any_store).await {
+            Ok(slots) => return Ok((slots, lock)),
+            Err(e @ Error::External(_))
+                if mode == Mode::Serve && cfg.uses_servers() && Instant::now() + pause < end =>
+            {
+                tracing::warn!(
+                    error = %e,
+                    "cannot start yet, trying again in {} seconds",
+                    pause.as_secs()
+                );
+                tokio::time::sleep(pause).await;
+                pause = (pause * 2).min(LONGEST_PAUSE);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Connect to the servers, look at the store and the repository, and load the
+/// tree.
+async fn open(
+    cfg: &Config,
+    env: Env<'_>,
+    when_empty: &WhenEmpty,
+    any_store: bool,
+) -> Result<Slots> {
     let slots = slots::build(cfg, env, Arc::new(SystemClock)).await?;
+    if let Err(e) = load_tree(cfg, &slots, when_empty, any_store).await {
+        // The next try makes its own connections.
+        let _ = tokio::time::timeout(Duration::from_secs(2), slots.close()).await;
+        return Err(e);
+    }
+    Ok(slots)
+}
+
+async fn load_tree(
+    cfg: &Config,
+    slots: &Slots,
+    when_empty: &WhenEmpty,
+    any_store: bool,
+) -> Result<()> {
     if let Ok(Some(true)) = slots.engine.forge.is_public().await {
         tracing::warn!("{}", ygg_engine::PUBLIC_REPOSITORY);
     }
@@ -163,7 +235,7 @@ async fn prepare(
             "the embedding model changed: cards that the old model embedded are found by words only"
         );
     }
-    Ok((slots, lock))
+    Ok(())
 }
 
 /// The embedding model and its vector length.
@@ -224,7 +296,10 @@ pub struct Running {
     /// The engine.
     pub engine: Arc<Engine>,
     mcp_url: String,
+    /// Stops the listener and the workers.
     cancel: CancellationToken,
+    /// Ends the MCP calls that still run, without an answer.
+    calls: CancellationToken,
     server: Option<JoinHandle<std::io::Result<()>>>,
     workers: JoinSet<()>,
     slots: Slots,
@@ -258,7 +333,7 @@ pub async fn start(
         // The config checks allow this only for a loopback address.
         allowed_hosts = local_hosts(&cfg.listen, addr);
     }
-    let cancel = CancellationToken::new();
+    let (cancel, calls) = (CancellationToken::new(), CancellationToken::new());
     let connect = sources(cfg, &slots.engine, env)?;
     let app = ygg_mcp::router(
         slots.engine.clone(),
@@ -267,7 +342,7 @@ pub async fn start(
             allowed_hosts,
             public_url: cfg.public_url.clone(),
         },
-        cancel.child_token(),
+        calls.clone(),
     )
     // Outside the sign-in: the signature of a webhook is its sign-in.
     .merge(connect.router());
@@ -279,6 +354,9 @@ pub async fn start(
     });
     let mut workers = workers::spawn(&slots, &cfg.workers, &cancel);
     run_sources(cfg, &connect, &mut workers, &cancel);
+    if !cfg.workers.enabled {
+        workers.spawn(connect.runner().clone().serve(cancel.child_token()));
+    }
     tracing::info!(%addr, "the gateway is listening");
     let base = match &cfg.public_url {
         Some(url) => url.trim_end_matches('/').to_string(),
@@ -289,6 +367,7 @@ pub async fn start(
         engine: slots.engine.clone(),
         mcp_url: format!("{base}/mcp"),
         cancel,
+        calls,
         server: Some(server),
         workers,
         slots,
@@ -354,9 +433,9 @@ impl Running {
         }
     }
 
-    /// Stop: cancel the MCP service, let each worker finish its current
-    /// pass, drain the notifier, flush the store. `workers.shutdown_seconds`
-    /// limits the wait.
+    /// Stop: refuse new connections, let the running calls and the current
+    /// pass of each worker finish, drain the notifier, flush the store.
+    /// `workers.shutdown_seconds` limits the wait.
     pub async fn shutdown(mut self) -> Result<()> {
         let times = StopTimes::from_now(self.limit);
         self.cancel.cancel();
@@ -371,6 +450,7 @@ impl Running {
                 }
             }
         }
+        self.calls.cancel();
         finish(self.workers, &self.slots, times).await
     }
 }
@@ -582,7 +662,11 @@ pub enum Job {
     /// One red-team run.
     Redteam,
     /// Bring the store in line with the main branch.
-    Sync,
+    Sync {
+        /// Also take a store that belongs to another tree. Cards that are not
+        /// in this one leave it, so only a person can say this.
+        take_over: bool,
+    },
     /// One look at every source: poll the connectors and MCP servers that are
     /// due and read the drop folders.
     Connect,
@@ -590,8 +674,8 @@ pub enum Job {
 
 /// `yggd job`: one pass. Returns the report as JSON.
 pub async fn job(cfg: &Config, which: Job, env: Env<'_>) -> Result<Value> {
-    let (slots, _lock) =
-        prepare(cfg, Mode::Job, env, &WhenEmpty::Refuse, which == Job::Sync).await?;
+    let any_store = which == Job::Sync { take_over: true };
+    let (slots, _lock) = prepare(cfg, Mode::Job, env, &WhenEmpty::Refuse, any_store).await?;
     let e = &slots.engine;
     let out = match which {
         Job::Pipeline => e.run_pipeline().await.and_then(to_json),
@@ -604,7 +688,7 @@ pub async fn job(cfg: &Config, which: Job, env: Env<'_>) -> Result<Value> {
             workers::record_start(e, "redteam").await;
             e.run_redteam().await.and_then(to_json)
         }
-        Job::Sync => e.sync_all().await.map(|r| {
+        Job::Sync { .. } => e.sync_all().await.map(|r| {
             json!({
                 "applied": r.applied,
                 "missing": r.missing.iter().map(|c| c.as_str()).collect::<Vec<_>>(),
@@ -612,7 +696,10 @@ pub async fn job(cfg: &Config, which: Job, env: Env<'_>) -> Result<Value> {
             })
         }),
         Job::Connect => match sources(cfg, e, env) {
-            Ok(connect) => to_json(connect.cycle().await),
+            Ok(connect) => {
+                connect.settle().await;
+                to_json(connect.cycle().await)
+            }
             Err(e) => Err(e),
         },
     };
@@ -835,7 +922,7 @@ pub fn check(cfg: &Config, env: Env<'_>) -> Result<String> {
             if env(name).is_some_and(|v| !v.is_empty()) {
                 secrets.push((field.clone(), name.clone()));
             } else {
-                warnings.push(format!("{field}: {name} is not set"));
+                warnings.push(format!("{} is not set", variable(&field, name)));
             }
         }
     }
@@ -935,6 +1022,52 @@ mod tests {
         assert!(hosts("[::1]:7878", "[::1]:7878").contains(&"::1".to_string()));
     }
 
+    /// What the log shows at a level: a notice, a line of the level info, and
+    /// one of the level warn.
+    fn shown(level: &str) -> [bool; 3] {
+        #[derive(Clone, Default)]
+        struct Lines(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl Write for Lines {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().write(bytes)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let lines = Lines::default();
+        let to = lines.clone();
+        let log = tracing_subscriber::fmt()
+            .with_env_filter(log_filter(level))
+            .with_writer(move || to.clone())
+            .finish();
+        let notice = ygg_core::ports::Notice {
+            kind: "hold".into(),
+            to: "payments".into(),
+            title: "the notice".into(),
+            detail: Value::Null,
+        };
+        tracing::subscriber::with_default(log, || {
+            tracing::info!("some info");
+            tracing::warn!("a warning");
+            let told = ygg_core::ports::Notifier::notify(&ygg_core::ports::LogNotifier, notice);
+            futures::executor::block_on(told);
+        });
+        let text = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
+        ["the notice", "some info", "a warning"].map(|t| text.contains(t))
+    }
+
+    #[test]
+    fn a_higher_log_level_does_not_hide_the_notices() {
+        assert_eq!(shown("info"), [true, true, true]);
+        assert_eq!(shown("warn"), [true, false, true]);
+        assert_eq!(shown("error"), [true, false, false]);
+        assert_eq!(shown("off"), [true, false, false]);
+        assert_eq!(shown("warn,ygg_engine=debug"), [true, false, true]);
+        // Only a filter that names them turns them off.
+        assert_eq!(shown("info,notice=off"), [false, true, true]);
+    }
+
     fn no_env(_: &str) -> Option<String> {
         None
     }
@@ -999,7 +1132,7 @@ mod tests {
             "webhook sources: tickets",
             "drop folders: notes (",
             "ACME_NEW (connect.webhooks, tickets)",
-            "warning: connect.webhooks, tickets: ACME_OLD is not set",
+            "warning: the environment variable ACME_OLD (from connect.webhooks, tickets) is not set",
         ] {
             assert!(summary.contains(part), "{part}: {summary}");
         }

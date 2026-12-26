@@ -141,18 +141,18 @@ fn tool_defs() -> Vec<ToolDef> {
             "get_change",
             Scope::Read,
             true,
-            "Read the record of a pull request: level, reasons, reviews, state. While it is open, `cards` has the new texts of the cards that name you or belong to your team, and all of them when you decide about it.",
+            "Read the record of a pull request: level, reasons, reviews, state, and `head`, its newest commit. While it is open, `cards` has the new texts of the cards that name you or belong to your team, and all of them when you decide about it.",
             object(json!({ "change": string("Pull request id") }), &["change"]),
         ),
         def(
             "review_queue",
             Scope::Read,
             true,
-            "List what waits for a decision that you can make: held items, pull requests that wait for a group you are in, and cards of your teams that are in conflict, in quarantine or reported. `drafts` are new cards that name you and are not merged yet: read them with `get_change`. Admins see everything. A long held text is cut: read all of it with `hold`.",
+            "List what waits for a decision that you can make: held items, pull requests that wait for a group you are in, and cards of your teams that are in conflict, in quarantine or reported. `drafts` are new cards that name you and are not merged yet: read them with `get_change`. Admins see everything. A long held text is cut: read all of it with `hold`. `more_holds` counts the held items that did not fit in: get them with `offset`. `more_flagged` counts reports that did not fit in.",
             object(
                 json!({
                     "hold": string("Give only this held item, with its text"),
-                    "offset": offset()
+                    "offset": { "type": "integer", "minimum": 0, "description": "With `hold`: start of a long text at this character. Without it: how many held items to skip (default 0)" }
                 }),
                 &[],
             ),
@@ -191,7 +191,7 @@ fn tool_defs() -> Vec<ToolDef> {
             "propose_update",
             Scope::Write,
             false,
-            "Replace an existing card with a newer decision. The old card stays in the history as superseded.",
+            "Replace an existing card with a newer decision. The new card has the same owner. The old card stays in the history as superseded.",
             object(
                 json!({
                     "card": card(),
@@ -267,10 +267,11 @@ fn tool_defs() -> Vec<ToolDef> {
             "approve_change",
             Scope::Write,
             false,
-            "Approve or reject a pull request as a member of a group that its level names. Only needed where the organization added human approvers. Only people of a higher level can overrule your no.",
+            "Approve or reject a pull request as a member of a group that its level names. Only needed where the organization added human approvers. Only people of a higher level can overrule your no. Pass the `head` of the change that you showed to the person: when new commits came since, the vote is refused, and you must read the change again and show it. The answer names the commit that the vote counts for.",
             object(
                 json!({
                     "change": string("Pull request id"),
+                    "head": string("`head` from `get_change` or `review_queue`, as it was when the person read the change"),
                     "approve": { "type": "boolean" },
                     "reason": reason()
                 }),
@@ -664,7 +665,7 @@ impl YggServer {
                 let r = e.get_change(actor, &x.change).await?;
                 let cards = e.read_drafts(actor, &r).await?;
                 data(json!({
-                    "id": r.id, "title": r.title, "kind": r.kind, "state": r.state, "level": r.level, "reasons": r.reasons,
+                    "id": r.id, "title": r.title, "kind": r.kind, "state": r.state, "head": r.head, "level": r.level, "reasons": r.reasons,
                     "reviews": r.reviews, "team": r.team, "author": r.author, "created": r.created,
                     "waiting_since": r.waiting_since, "merged_commit": r.merged_commit, "replaced_by": r.replaced_by, "sources": r.sources,
                     "cards": cards,
@@ -681,7 +682,7 @@ impl YggServer {
                 let x: A = args(a)?;
                 data(match x.hold {
                     Some(id) => serde_json::to_value(e.get_hold(actor, &id, x.offset).await?)?,
-                    None => serde_json::to_value(e.review_queue(actor).await?)?,
+                    None => serde_json::to_value(e.review_queue_after(actor, x.offset).await?)?,
                 })
             }
             "whoami" => {
@@ -702,7 +703,8 @@ impl YggServer {
                     title: l.title,
                     what: Some(l.what),
                     why: l.why,
-                    status: l.status,
+                    // The reviewers see what the sender said about it.
+                    status: Some(l.status.unwrap_or_default()),
                     decided: l.decided,
                     owner: l.team.clone(),
                 };
@@ -827,14 +829,17 @@ impl YggServer {
                 #[serde(deny_unknown_fields)]
                 struct A {
                     change: String,
+                    head: Option<String>,
                     approve: bool,
                     reason: String,
                 }
                 let x: A = args(a)?;
-                e.approve_change(actor, &x.change, x.approve, &x.reason)
+                let head = x.head.as_deref();
+                let head = e
+                    .approve_commit(actor, &x.change, head, x.approve, &x.reason)
                     .await?;
                 plain(
-                    json!({ "state": "recorded", "note": "The merge bot acts on it in its next pass." }),
+                    json!({ "state": "recorded", "head": head, "note": "The vote counts for this head. The merge bot acts on it in its next pass." }),
                 )
             }
             "release_quarantine" => {

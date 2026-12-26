@@ -2,9 +2,9 @@
 //! forge, models, notices, clock) sits behind one of these traits, so an
 //! organization can swap each part.
 
-use crate::card::{CardContent, CardRecord, CardStatus, CardVersion, Draft, Pointer};
+use crate::card::{CardContent, CardRecord, CardStatus, CardVersion, Draft, DraftStatus, Pointer};
 use crate::error::Result;
-use crate::event::Event;
+use crate::event::{Event, Link};
 use crate::ids::{CardId, ContentHash, NodeId};
 use crate::policy::Review;
 use crate::repo::{FileChange, Op};
@@ -12,6 +12,7 @@ use crate::tree::NodeMeta;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -217,8 +218,27 @@ pub trait Writer: Send + Sync {
     async fn extract(&self, event: &Event) -> Result<Vec<Draft>>;
     /// Compare a new card with an existing card.
     async fn compare(&self, existing: &CardContent, new: &CardContent) -> Result<Comparison>;
-    /// Check each claim of a card against the text of its sources.
-    async fn verify(&self, card: &CardContent, sources: &[String]) -> Result<Verdict>;
+    /// Check each claim of a card against its sources: the text, the day of
+    /// the decision, and whether it was decided or only proposed (`status`).
+    async fn verify(
+        &self,
+        card: &CardContent,
+        status: DraftStatus,
+        sources: &[Event],
+    ) -> Result<Verdict>;
+    /// Check new sources of a card that other sources support already: each
+    /// one must be about what the card says, and tell nothing else about it.
+    /// The reason, the day and the state of the card come from its other
+    /// sources. The default asks [`Writer::verify`] without these.
+    async fn verify_link(&self, card: &CardContent, sources: &[Event]) -> Result<Verdict> {
+        let said = CardContent {
+            why: String::new(),
+            decided: None,
+            context: None,
+            ..card.clone()
+        };
+        self.verify(&said, DraftStatus::Proposed, sources).await
+    }
     /// Write the title and summary of a node from its children.
     async fn summarize(
         &self,
@@ -452,6 +472,27 @@ pub struct Hold {
     pub expires: DateTime<Utc>,
 }
 
+impl Hold {
+    /// The order of held items: the oldest first.
+    pub fn by_age(a: &Self, b: &Self) -> std::cmp::Ordering {
+        (a.created, &a.id).cmp(&(b.created, &b.id))
+    }
+
+    /// The names that [`Store::holds_about`] finds this item by: its owner, its
+    /// events, its cards, and what gave something to these cards.
+    pub fn names(&self) -> BTreeSet<String> {
+        let mut names: BTreeSet<String> = self.sources.iter().cloned().collect();
+        names.insert(self.owner.clone());
+        names.extend(self.event.as_ref().map(Event::key));
+        for card in &self.cards {
+            names.insert(card.id.to_string());
+            let gave = |l: &&Link| l.kind == "source" || l.kind == "confirmed-by";
+            names.extend(card.links.iter().filter(gave).map(|l| l.target.clone()));
+        }
+        names
+    }
+}
+
 /// What made a pull request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -546,7 +587,29 @@ pub struct PrRecord {
     pub earlier_heads: Vec<String>,
     /// Marks, for example `unverified` for cards that an owner released by hand.
     #[serde(default)]
-    pub flags: std::collections::BTreeSet<String>,
+    pub flags: BTreeSet<String>,
+}
+
+impl PrRecord {
+    /// The order of pull requests: the oldest first. With the same time the
+    /// forge counts, and number 9 comes before number 10.
+    pub fn by_age(a: &Self, b: &Self) -> std::cmp::Ordering {
+        let key = |r: &Self| (r.created, r.id.len());
+        key(a).cmp(&key(b)).then_with(|| a.id.cmp(&b.id))
+    }
+
+    /// The names that [`Store::prs_about`] finds this record by: its events, the
+    /// cards that it writes, and the cards that those name.
+    pub fn names(&self) -> BTreeSet<String> {
+        let mut names: BTreeSet<String> = self.sources.iter().cloned().collect();
+        for op in &self.ops {
+            if let Op::PutCard { pointer, .. } = op {
+                let cards = pointer.relations().chain([&pointer.id]);
+                names.extend(cards.map(ToString::to_string));
+            }
+        }
+        names
+    }
 }
 
 /// One line of the audit log.
@@ -666,8 +729,14 @@ pub trait Store: Send + Sync {
     async fn put_hold(&self, hold: Hold) -> Result<()>;
     /// Read a hold.
     async fn get_hold(&self, id: &str) -> Result<Option<Hold>>;
-    /// All holds, oldest first.
+    /// All holds, oldest first. Together their texts can be too much for the
+    /// memory: read them one by one with [`Store::hold_ids`].
     async fn list_holds(&self) -> Result<Vec<Hold>>;
+    /// The ids of the holds that belong to one of these owners, or of all
+    /// holds, oldest first.
+    async fn hold_ids(&self, owners: Option<&[String]>) -> Result<Vec<String>>;
+    /// The holds that have one of these [names](Hold::names), oldest first.
+    async fn holds_about(&self, names: &[String]) -> Result<Vec<Hold>>;
     /// Delete a hold.
     async fn remove_hold(&self, id: &str) -> Result<()>;
 
@@ -676,8 +745,13 @@ pub trait Store: Send + Sync {
     async fn put_pr(&self, record: &PrRecord) -> Result<()>;
     /// Read a pull request record.
     async fn get_pr(&self, id: &str) -> Result<Option<PrRecord>>;
-    /// Pull request records. `pending` = open, or merged but not yet applied.
+    /// Pull request records in the order [`PrRecord::by_age`]. `pending` =
+    /// open, or merged but not yet applied.
     async fn list_prs(&self, pending: bool) -> Result<Vec<PrRecord>>;
+    /// The records that have one of these [names](PrRecord::names), finished
+    /// ones too, in the same order. Records are kept for ever, so nothing in the
+    /// daily work may read all of them.
+    async fn prs_about(&self, names: &[String]) -> Result<Vec<PrRecord>>;
 
     // -- audit log
     /// Append an entry.
@@ -803,7 +877,9 @@ pub trait Forge: Send + Sync {
     async fn init(&self, files: Vec<FileChange>, message: &str) -> Result<String>;
     /// Read a file at a commit or branch.
     async fn read(&self, rev: &str, path: &str) -> Result<Option<Vec<u8>>>;
-    /// All files at a commit or branch: path and blob id.
+    /// All files at a commit or branch: path and blob id. When it is not a plain
+    /// file, the mode is in front of the id, see
+    /// [`is_file`](crate::repo::is_file).
     async fn list(&self, rev: &str) -> Result<Vec<(String, String)>>;
     /// Open a pull request from a new branch off the main branch.
     async fn open_pr(&self, new: NewPr) -> Result<PrInfo>;
@@ -832,10 +908,12 @@ pub trait Forge: Send + Sync {
     async fn set_body(&self, id: &str, body: &str) -> Result<()>;
     /// Add a comment to a pull request.
     async fn comment(&self, id: &str, text: &str) -> Result<()>;
-    /// Merge a pull request into the main branch. `head` is the commit that was
-    /// reviewed. When the branch has another newest commit, nothing changes and
-    /// the answer is [`Error::Conflict`]: nobody has reviewed that commit.
-    async fn merge(&self, id: &str, head: &str, message: &str) -> Result<Merged>;
+    /// Merge a pull request into the main branch. `seen` is the answer of
+    /// [`Forge::get_pr`] that the caller has looked at: what changed between its
+    /// base and its head commit was reviewed. When the merge would bring in
+    /// anything else, nothing changes and the answer is [`Error::Conflict`]. The
+    /// caller must look again.
+    async fn merge(&self, seen: &PrInfo, message: &str) -> Result<Merged>;
     /// Close a pull request without a merge.
     async fn close(&self, id: &str) -> Result<()>;
     /// True when people who are not members can read the repository. `None`
@@ -866,7 +944,17 @@ pub struct Notice {
 pub trait Notifier: Send + Sync {
     /// Send a notice. A failure here must never stop the work.
     async fn notify(&self, notice: Notice);
+
+    /// What an operator should know: notices that wait, or that are lost.
+    /// `None` when all is well.
+    fn problem(&self) -> Option<String> {
+        None
+    }
 }
+
+/// The target of the log lines that are notices. A filter of the log can name
+/// it, so that a higher level for all other lines does not hide them.
+pub const NOTICE: &str = "notice";
 
 /// A notifier that writes notices to the log.
 #[derive(Clone, Copy, Debug, Default)]
@@ -875,7 +963,7 @@ pub struct LogNotifier;
 #[async_trait]
 impl Notifier for LogNotifier {
     async fn notify(&self, notice: Notice) {
-        tracing::info!(kind = %notice.kind, to = %notice.to, title = %notice.title, "notice");
+        tracing::info!(target: NOTICE, kind = %notice.kind, to = %notice.to, title = %notice.title, "notice");
     }
 }
 

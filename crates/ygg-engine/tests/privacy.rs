@@ -20,7 +20,7 @@ use ygg_core::ports::{
     PrState, Queue, Relation, SourceOutcome, Store, Verdict, Writer,
 };
 use ygg_core::repo::{CardsFile, FileChange};
-use ygg_core::{CardId, Error, Result, policy};
+use ygg_core::{CardId, Error, Result};
 use ygg_engine::Actor;
 
 const KEY: &str = "google-meet:rec-1";
@@ -29,11 +29,7 @@ const INVOICES: &str = "We agreed to pay vendor invoices within 30 days.";
 
 /// A person must approve what changes a merged card.
 fn people_decide() -> Setup {
-    let levels = policy::default_file("levels").unwrap().replace(
-        "L1: { approve: ai, notify: owner }",
-        "L1: { approve: [\"ai:main\", \"human:leads\"] }",
-    );
-    Setup::default().levels(&levels)
+    Setup::default().levels(&levels(&[("L1", "approve: [ai:main, human:leads]")]))
 }
 
 /// A person approves everything that waits, until nothing does.
@@ -223,6 +219,51 @@ async fn an_open_change_does_not_show_a_card_that_is_deleted_since() {
     }
 }
 
+/// The answers of the reviewers are kept for the next look at a change. They
+/// can quote what a merged card said before.
+#[tokio::test]
+async fn what_a_reviewer_quoted_from_a_deleted_card_goes_too() {
+    let levels = levels(&[("L2", "approve: [human:leads]")]);
+    let (strict, script) = ScriptedWriter::new("test/strict");
+    let names = ["main", "judge", "judge-2"];
+    let reviewers = names.map(|n| (n.to_string(), strict.clone() as Arc<dyn Writer>));
+    let w = World::with(Setup {
+        reviewers: Some(reviewers.into()),
+        ..Setup::default().levels(&levels)
+    })
+    .await;
+    w.say("google-meet", "rec-1", "payments", TIMEOUT).await;
+    w.settle().await;
+    let old = card_of(&w, KEY).await.content.id;
+    // It reads what the decision was before, and does not like it.
+    let quote = "slow calls blocked";
+    script.bad_changes.lock().unwrap().push(quote.into());
+    w.say("slack", "t-2", "payments", NEWER).await;
+    w.settle().await;
+    let waits = carded(&w, "slack:t-2").await.1.unwrap();
+    let record = w.store.get_pr(&waits).await.unwrap().unwrap();
+    assert_eq!((record.state, record.level.as_str()), (PrState::Open, "L2"));
+    assert!(
+        traces(&w, quote)
+            .await
+            .iter()
+            .any(|at| at.contains("asked"))
+    );
+
+    script.bad_changes.lock().unwrap().clear();
+    let admin = World::admin();
+    let gone = w.engine.request_deletion(&admin, &old, "privacy request");
+    gone.await.unwrap();
+    w.settle().await;
+    assert!(card(&w, &old).await.is_none());
+    let record = w.store.get_pr(&waits).await.unwrap().unwrap();
+    assert_eq!(record.state, PrState::Open, "it still waits for the leads");
+    assert_nowhere(&w, quote).await;
+    approve_all(&w).await;
+    let new = card_of(&w, "slack:t-2").await;
+    assert_eq!(new.pointer.status, CardStatus::Active);
+}
+
 #[tokio::test]
 async fn two_decisions_on_one_topic_can_go_at_the_same_time() {
     let w = World::new().await;
@@ -341,7 +382,7 @@ async fn the_same_text_counts_right_after_its_first_card_was_deleted() {
     let admin = World::admin();
     let gone = w.engine.request_deletion(&admin, &old, "wrong").await;
     let pr = w.forge.get_pr(&gone.unwrap()).await.unwrap();
-    let done = w.forge.merge(&pr.id, &pr.head_commit, "by hand").await;
+    let done = w.forge.merge(&pr, "by hand").await;
     assert!(matches!(done.unwrap(), Merged::Done(_)));
     // The store follows at the start. The merge bot has not cleaned up yet.
     w.restart(w.store.clone()).await;
@@ -375,7 +416,7 @@ async fn a_change_that_a_person_merged_does_not_tell_what_was_deleted_since() {
         let note = "about canary releases, see https://slack.example/t-9";
         record.reasons.push(note.into());
         w.store.put_pr(&record).await.unwrap();
-        let done = w.forge.merge(&pr.id, &pr.head_commit, "by hand").await;
+        let done = w.forge.merge(&pr, "by hand").await;
         assert!(matches!(done.unwrap(), Merged::Done(_)));
 
         if let Some(key) = goes {
@@ -477,7 +518,7 @@ async fn by_hand(w: &World, change: impl Fn(&mut Pointer)) {
         changes,
     };
     let pr = w.forge.open_pr(new).await.unwrap();
-    w.forge.merge(&pr.id, &pr.head_commit, "").await.unwrap();
+    w.forge.merge(&pr, "").await.unwrap();
     w.settle().await;
 }
 
@@ -787,7 +828,7 @@ async fn open_and_lose_the_answer(w: &World) -> PrInfo {
 
 /// Somebody merges it with the button of the forge.
 async fn merge_by_hand(w: &World, pr: &PrInfo) {
-    let merged = w.forge.merge(&pr.id, &pr.head_commit, "by hand").await;
+    let merged = w.forge.merge(pr, "by hand").await;
     assert!(matches!(merged.unwrap(), Merged::Done(_)));
 }
 
@@ -1067,6 +1108,93 @@ async fn the_same_text_counts_also_for_a_card_that_is_held() {
     let (cards, _) = carded(&w, "zoom:z-9").await;
     assert_eq!(cards.len(), 2);
     assert_eq!(w.store.card_count().await.unwrap(), 2);
+}
+
+/// The files with cards that a pull request changes.
+async fn card_files(w: &World, pr: &PrInfo) -> Vec<String> {
+    let mut paths = w.forge.pr_paths(&pr.id).await.unwrap();
+    paths.retain(|path| path.ends_with("cards.jsonl"));
+    paths
+}
+
+#[tokio::test]
+async fn a_card_that_left_a_change_is_not_merged_with_it() {
+    for by_hand in [false, true] {
+        let main = SlowWriter::new(0);
+        let w = World::with(Setup {
+            reviewers: Some(reviewers(main.clone())),
+            ..Default::default()
+        })
+        .await;
+        w.say("google-meet", "rec-1", "payments", INVOICES).await;
+        let pr = w.engine.run_pipeline().await.unwrap().prs.remove(0);
+        let (cards, _) = carded(&w, KEY).await;
+        if by_hand {
+            // A person takes it out with a push that no pass sees.
+            let info = w.forge.get_pr(&pr).await.unwrap();
+            let gone = |path| FileChange {
+                path,
+                content: None,
+            };
+            let files = card_files(&w, &info).await.into_iter().map(gone);
+            let (head, note) = (&info.head_commit, "Not this one");
+            let pushed = w.forge.commit_to_pr(&pr, head, files.collect(), note);
+            pushed.await.unwrap();
+        } else {
+            // A reviewer refuses it, and so does its owner.
+            main.set("invoices", Trouble::Unsupported);
+            w.engine.run_review().await.unwrap();
+            let hold = w.store.list_holds().await.unwrap().remove(0);
+            let admin = World::admin();
+            let done = w.engine.resolve_hold(&admin, &hold.id, false, "wrong");
+            done.await.unwrap();
+        }
+        // The merge bot has not closed the empty change yet.
+        merge_by_hand(&w, &w.forge.get_pr(&pr).await.unwrap()).await;
+        w.settle().await;
+
+        assert!(card(&w, &cards[0]).await.is_none());
+        let event = doc(&w, KEY).await;
+        assert_eq!(event.outcome, SourceOutcome::Rejected, "by hand: {by_hand}");
+        assert!(event.event.is_none(), "nothing needs its text");
+        let record = w.store.get_pr(&pr).await.unwrap().unwrap();
+        assert_eq!((record.state, record.ops), (PrState::Merged, vec![]));
+    }
+}
+
+#[tokio::test]
+async fn what_a_person_deletes_with_a_push_and_a_merge_is_gone_too() {
+    let w = World::new().await;
+    w.say("google-meet", "rec-1", "payments", TIMEOUT).await;
+    w.settle().await;
+    let old = card_of(&w, KEY).await;
+    // A person adds the deletion of this card to another change, and merges it
+    // before the next pass.
+    w.say("slack", "t-1", "platform", INVOICES).await;
+    let pr = w.engine.run_pipeline().await.unwrap().prs.remove(0);
+    let info = w.forge.get_pr(&pr).await.unwrap();
+    let head = &info.head_commit;
+    let of_node = format!("/{}/cards.jsonl", old.node);
+    let mut files = w.forge.list(head).await.unwrap().into_iter();
+    let (path, _) = files.find(|(path, _)| path.ends_with(&of_node)).unwrap();
+    let bytes = w.forge.read(head, &path).await.unwrap().unwrap();
+    let mut file = CardsFile::parse(&bytes).unwrap();
+    file.put(Pointer {
+        deleted: true,
+        ..old.pointer
+    });
+    let change = FileChange {
+        path,
+        content: Some(file.to_bytes()),
+    };
+    let pushed = w.forge.commit_to_pr(&pr, head, vec![change], "Gone");
+    pushed.await.unwrap();
+    merge_by_hand(&w, &w.forge.get_pr(&pr).await.unwrap()).await;
+    w.settle().await;
+    assert!(card(&w, &old.content.id).await.is_none());
+    assert_nowhere(&w, "slow calls blocked").await;
+    let new = card_of(&w, "slack:t-1").await;
+    assert!(new.content.what.contains("30 days"));
 }
 
 #[tokio::test]
@@ -2103,7 +2231,9 @@ async fn a_report_about_a_card_that_never_came_does_not_stay() {
     assert_eq!(flagged().await.len(), 2, "its event can come again");
     w.clock.advance(chrono::Duration::days(4));
     w.engine.run_upkeep().await.unwrap();
-    assert_eq!(flagged().await, [waits.to_string()], "{gone} is gone");
+    let left = flagged().await;
+    assert_eq!(left.len(), 1, "{gone} is gone");
+    assert!(left[0].starts_with(waits.as_str()), "{left:?}");
 }
 
 // Notices after the request.
@@ -2239,22 +2369,35 @@ impl Writer for Plain {
             rationale: String::new(),
         })
     }
-    async fn verify(&self, card: &CardContent, sources: &[String]) -> Result<Verdict> {
+    async fn verify(
+        &self,
+        card: &CardContent,
+        status: DraftStatus,
+        sources: &[Event],
+    ) -> Result<Verdict> {
         self.work().await;
         let left = self.refuses.load(Ordering::SeqCst);
         if left > 0 {
             self.refuses.store(left - 1, Ordering::SeqCst);
             return Ok(Verdict::fail(format!("nobody says {:?}", card.title)));
         }
-        let says = |line: &str| {
+        let lines = sources.iter().flat_map(|e| e.content.lines());
+        let same = |line: &&str| {
             let same = |name| fact(line, name) == fact(&card.what, name);
             same("topic") && same("value")
         };
-        Ok(if sources.iter().any(|s| s.lines().any(says)) {
-            Verdict::ok()
-        } else {
-            Verdict::fail("no source says this")
-        })
+        let mut lines = lines.filter(same).peekable();
+        if lines.peek().is_none() {
+            return Ok(Verdict::fail("no source says this"));
+        }
+        // Nobody can turn a proposal into a decision but a source.
+        let decided = lines.any(|line| !line.contains("propose"));
+        assert!(
+            decided || status == DraftStatus::Proposed,
+            "{:?} was only proposed",
+            card.title
+        );
+        Ok(Verdict::ok())
     }
     async fn summarize(&self, _: Option<&str>, below: &[Brief], _: usize) -> Result<Brief> {
         self.work().await;
@@ -2685,7 +2828,10 @@ impl History {
         let Some(pr) = self.open_change().await else {
             return;
         };
-        let done = self.w.forge.merge(&pr.id, &pr.head, "by hand").await;
+        let Ok(seen) = self.w.forge.get_pr(&pr.id).await else {
+            return;
+        };
+        let done = self.w.forge.merge(&seen, "by hand").await;
         self.note(format!("a person merges {}: {}: {done:?}", pr.id, pr.title));
     }
 
@@ -3060,10 +3206,7 @@ impl History {
 
     /// What happened, for a person who looks for the reason.
     async fn story(mut self) -> String {
-        let mut audit = self.w.store.audit_query(&Default::default()).await.unwrap();
-        audit.reverse();
-        for e in audit {
-            let line = format!("audit: {} {} {} {}", e.actor, e.action, e.target, e.detail);
+        for line in common::state::done(&self.w).await {
             self.note(line);
         }
         for p in self.cards_in_git().await.values() {
@@ -3074,14 +3217,14 @@ impl History {
 }
 
 /// `YGG_TEST_EXPLORE=300` tries 300 histories. `YGG_TEST_SEED=17` tries only
-/// this one.
+/// this one. Both together try 300 histories from 17 on.
 #[test]
 fn random_histories_leave_no_text_and_lose_no_decision() {
     let var = |name: &str| std::env::var(name).ok().map(|v| v.parse::<u64>().unwrap());
-    let seeds: Vec<u64> = match var("YGG_TEST_SEED") {
-        Some(seed) => vec![seed],
-        None => (0..var("YGG_TEST_EXPLORE").unwrap_or(12)).collect(),
-    };
+    let (first, count) = (var("YGG_TEST_SEED"), var("YGG_TEST_EXPLORE"));
+    let count = count.unwrap_or(if first.is_some() { 1 } else { 12 });
+    let first = first.unwrap_or(0);
+    let seeds: Vec<u64> = (first..first + count).collect();
     let next = AtomicUsize::new(0);
     let wrong = Mutex::new(Vec::new());
     std::thread::scope(|s| {

@@ -129,7 +129,18 @@ fn init_then_a_job_and_the_refusals() {
     let out = job("sync");
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     assert!(out.stdout.is_empty(), "{out:?}");
-    assert!(String::from_utf8_lossy(&out.stderr).contains("yggd init"));
+    // The store knows the tree of the repository that is gone.
+    assert!(String::from_utf8_lossy(&out.stderr).contains("another tree"));
+    let job = |more: &[&str]| {
+        let out = Command::new(BIN)
+            .args(["job", "sync", "--config", config.to_str().unwrap()])
+            .args(more)
+            .output()
+            .unwrap();
+        String::from_utf8(out.stderr).unwrap()
+    };
+    let err = job(&["--take-over"]);
+    assert!(err.contains("yggd init"), "{err}");
     let out = Command::new(BIN)
         .args(["serve", "--config", config.to_str().unwrap()])
         .output()
@@ -426,11 +437,16 @@ async fn a_hard_kill_after_a_merge_loses_no_text() {
     assert_eq!(stop(&mut child, "-TERM").await, Some(0));
 }
 
-/// Run `yggd serve` until it ends: exit code, standard error and the time.
-async fn bad_start(config: &Path, token: &str) -> (Option<i32>, String, Duration) {
+/// Run a command until it ends: exit code, standard error and the time.
+async fn bad_start(
+    command: &[&str],
+    config: &Path,
+    token: &str,
+) -> (Option<i32>, String, Duration) {
     let start = Instant::now();
     let run = tokio::process::Command::new(BIN)
-        .args(["serve", "--config", config.to_str().unwrap()])
+        .args(command)
+        .args(["--config", config.to_str().unwrap()])
         .env("FORGE_TOKEN", token)
         .env_remove("RUST_LOG")
         .kill_on_drop(true)
@@ -441,6 +457,42 @@ async fn bad_start(config: &Path, token: &str) -> (Option<i32>, String, Duration
         .unwrap();
     let text = String::from_utf8(out.stderr).unwrap();
     (out.status.code(), text, start.elapsed())
+}
+
+#[tokio::test]
+async fn the_server_waits_for_a_forge_that_is_away_until_a_stop_signal() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.yaml");
+    let nobody = {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        listener.local_addr().unwrap()
+    };
+    let text = format!(
+        "auth: {{ dev_actor: dev }}
+listen: 127.0.0.1:0
+forge: {{ kind: gitea, url: 'http://{nobody}', owner: acme, repo: memory, token_env: FORGE_TOKEN }}
+"
+    );
+    std::fs::write(&config, text).unwrap();
+    let mut child = tokio::process::Command::new(BIN)
+        .args(["serve", "--config", config.to_str().unwrap()])
+        .env("FORGE_TOKEN", ["forge", "token", "42"].join("-"))
+        .env_remove("RUST_LOG")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut err = BufReader::new(child.stderr.take().unwrap()).lines();
+    // One line for each try. It says why, and the wait grows.
+    for wait in ["1 seconds", "2 seconds", "4 seconds"] {
+        let line = after(&mut err, "trying again in").await;
+        assert!(line.starts_with(wait), "{line}");
+        assert!(line.contains("forge: "), "{line}");
+    }
+    let started = Instant::now();
+    assert_eq!(stop(&mut child, "-TERM").await, Some(0));
+    assert!(started.elapsed() < Duration::from_secs(3), "at once");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -464,9 +516,10 @@ async fn a_forge_that_is_away_or_says_no_gives_one_clear_line() {
     let token = ["forge", "token", "42"].join("-");
     let dir = tempfile::tempdir().unwrap();
     for (kind, field) in [("github", "api_url"), ("gitea", "url")] {
-        for (name, host, says) in [
-            ("refuses", refuses, "FORGE_TOKEN"),
-            ("nobody", nobody, "is up"),
+        // Only the server waits for a forge that is away.
+        for (name, command, host, says) in [
+            ("refuses", &["serve"][..], refuses, "FORGE_TOKEN"),
+            ("nobody", &["job", "review"], nobody, "is up"),
         ] {
             let config = dir.path().join(format!("{kind}-{name}.yaml"));
             let text = format!(
@@ -479,7 +532,7 @@ log: {{ level: 'off' }}
 "
             );
             std::fs::write(&config, text).unwrap();
-            let (code, err, took) = bad_start(&config, &token).await;
+            let (code, err, took) = bad_start(command, &config, &token).await;
             assert_eq!(code, Some(1), "{kind} {name}: {err}");
             assert_eq!(err.trim_end().lines().count(), 1, "{kind} {name}: {err}");
             assert!(err.contains("forge: "), "{kind} {name}: {err}");

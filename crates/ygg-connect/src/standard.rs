@@ -3,13 +3,17 @@
 //!
 //! One document holds one event or a list of events. A list is taken as a
 //! whole or not at all.
+//!
+//! The reasons why an event is bad go to the log, the audit log and the
+//! admins. So they name the field and what belongs there, never what the
+//! sender wrote: it can be an address or a signed link.
 
 use std::collections::BTreeSet;
 use std::fmt;
 
-use serde::de::{self, Deserializer, Visitor};
+use serde::de::{self, DeserializeOwned, Deserializer, Visitor};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use ygg_core::Error;
 use ygg_core::event::{Event, EventKind, Hints, Link};
 
@@ -49,24 +53,6 @@ impl Fault {
     }
 }
 
-/// One event as an in-house system writes it.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Incoming {
-    source: Option<String>,
-    #[serde(rename = "type")]
-    kind: Option<EventKind>,
-    id: Id,
-    time: String,
-    people: Option<Vec<Id>>,
-    lang: Option<String>,
-    team: Option<String>,
-    title: Option<String>,
-    content: String,
-    links: Option<Vec<Link>>,
-    hints: Option<Hints>,
-}
-
 /// An id as text. Many systems have numbers as ids.
 #[derive(Debug)]
 struct Id(String);
@@ -92,6 +78,9 @@ impl<'de> Deserialize<'de> for Id {
         d.deserialize_any(V)
     }
 }
+
+/// What belongs into `type`.
+const KINDS: &str = "one of meeting, chat, code, doc, ticket, voice, email and note";
 
 /// Split a document into its events.
 pub fn items(document: Value) -> Vec<Value> {
@@ -122,11 +111,54 @@ pub async fn prepare(
         };
         if !ids.insert(event.id.clone()) {
             // The queue would drop the second one without a word.
-            return Err(bad(format!("the id {:?} is there twice", event.id)));
+            return Err(bad(
+                "the id is there twice: an event before it has it too".into()
+            ));
         }
         out.push(event);
     }
     Ok(out)
+}
+
+/// Take a field out of an event. `null` counts as missing.
+fn take<T: DeserializeOwned>(
+    fields: &mut Map<String, Value>,
+    name: &str,
+    what: &str,
+) -> Result<Option<T>, String> {
+    match fields.remove(name) {
+        None | Some(Value::Null) => Ok(None),
+        // The error of the parser repeats the value.
+        Some(value) => serde_json::from_value(value)
+            .map(Some)
+            .map_err(|_| format!("the value of `{name}` is not {what}")),
+    }
+}
+
+/// The hints of an event.
+fn take_hints(fields: &mut Map<String, Value>) -> Result<Option<Hints>, String> {
+    let given: Option<Map<String, Value>> = take(fields, "hints", "a map of fields")?;
+    let Some(given) = given else {
+        return Ok(None);
+    };
+    // One after the other, to know which one is bad.
+    for (name, value) in &given {
+        let one = Map::from_iter([(name.clone(), value.clone())]);
+        if serde_json::from_value::<Hints>(Value::Object(one)).is_err() {
+            let what = match name.as_str() {
+                "action" => "`log` or `update`",
+                "kind" => "one of decision, change and info",
+                "status" => "`decided` or `proposed`",
+                "decided" => "a day such as 2026-12-05",
+                "card" => "the id of a card",
+                _ => "a text",
+            };
+            return Err(format!("the value of `hints.{name}` is not {what}"));
+        }
+    }
+    serde_json::from_value(Value::Object(given))
+        .map(Some)
+        .map_err(|_| "the hints are not valid".into())
 }
 
 fn read(
@@ -134,43 +166,53 @@ fn read(
     defaults: &Defaults,
     item: Value,
 ) -> Result<(RawEvent, Option<Hints>), String> {
-    if !item.is_object() {
+    let Value::Object(mut fields) = item else {
         return Err("an event must be a map of fields".into());
-    }
-    let e: Incoming = serde_json::from_value(item).map_err(|e| e.to_string())?;
-    if let Some(named) = &e.source
-        && named != source
-    {
+    };
+    let f = &mut fields;
+    let missing = |name: &str| format!("the event has no `{name}`");
+    if take::<String>(f, "source", "a text")?.is_some_and(|named| named != source) {
         return Err(format!(
-            "the event names the source {named:?}, but this is the source {source:?}"
+            "the event names another source, but this is the source {source:?}"
         ));
     }
-    let kind = e
-        .kind
-        .or(defaults.kind)
-        .ok_or("the event has no type, and this source has no default")?;
+    let id: Id = take(f, "id", "a text or a whole number")?.ok_or_else(|| missing("id"))?;
+    let people: Option<Vec<Id>> = take(f, "people", "a list of texts or whole numbers")?;
+    let links: Option<Vec<Link>> = take(f, "links", "a list of links such as {\"wiki\": \"a/b\"}")?;
+    let team: Option<String> = take(f, "team", "a text")?;
     let raw = RawEvent {
-        kind,
-        id: e.id.0,
-        time: e.time,
-        people: e
-            .people
+        kind: take(f, "type", KINDS)?
+            .or(defaults.kind)
+            .ok_or("the event has no type, and this source has no default")?,
+        id: id.0,
+        time: take(f, "time", "a text")?.ok_or_else(|| missing("time"))?,
+        people: people
             .unwrap_or_default()
             .into_iter()
             .map(|p| p.0)
             .collect(),
-        lang: e.lang,
-        team: e.team.filter(|t| !t.is_empty()).or(defaults.team.clone()),
-        title: e.title,
-        content: e.content,
-        links: e
-            .links
+        lang: take(f, "lang", "a text")?,
+        team: team.filter(|t| !t.is_empty()).or(defaults.team.clone()),
+        title: take(f, "title", "a text")?,
+        content: take(f, "content", "a text")?.ok_or_else(|| missing("content"))?,
+        links: links
             .unwrap_or_default()
             .into_iter()
             .map(|l| (l.kind, l.target))
             .collect(),
     };
-    Ok((raw, e.hints))
+    let hints = take_hints(f)?;
+    match f.keys().next() {
+        None => Ok((raw, hints)),
+        Some(name) if is_name(name) => Err(format!("the field `{name}` is not known")),
+        Some(_) => Err("the event has a field that is not known".into()),
+    }
+}
+
+/// True when a key looks like the name of a field. Another one can be a text
+/// that landed in the wrong place.
+fn is_name(key: &str) -> bool {
+    key.chars().count() <= 40 && key.chars().all(|c| c.is_alphanumeric() || "_-".contains(c))
 }
 
 #[cfg(test)]
@@ -204,22 +246,81 @@ mod tests {
     }
 
     #[test]
-    fn bad_events_say_why() {
-        let base = |extra: Value| {
+    fn bad_events_name_the_field_and_not_the_value() {
+        let base = |field: &str, value: Value| {
             let mut v = json!({"id": "a", "time": "2026-12-05", "content": "x"});
-            for (k, x) in extra.as_object().unwrap() {
-                v[k] = x.clone();
-            }
+            v[field] = value;
             one(v).unwrap_err()
         };
-        assert!(base(json!({"source": "other"})).contains("names the source"));
-        assert!(base(json!({"tema": "x"})).contains("tema"));
-        assert!(base(json!({"type": "gossip"})).contains("gossip"));
-        assert!(base(json!({"id": 1.5})).contains("whole number"));
-        assert!(base(json!({"submitted_by": "emp-1"})).contains("submitted_by"));
+        let hints = |field: &str| base("hints", json!({"title": "x", field: ["MARK"]}));
+        for (error, want) in [
+            (base("source", json!("MARK")), "another source"),
+            (base("source", json!(["MARK"])), "`source` is not a text"),
+            (base("tema", json!("MARK")), "`tema` is not known"),
+            (base("MARK MARK", json!(1)), "a field that is not known"),
+            (
+                base("type", json!("MARK")),
+                "`type` is not one of meeting, ",
+            ),
+            (
+                base("id", json!(1.5)),
+                "`id` is not a text or a whole number",
+            ),
+            (base("id", json!({"MARK": 1})), "`id` is not"),
+            (base("id", Value::Null), "no `id`"),
+            (base("time", json!(["MARK"])), "`time` is not a text"),
+            (
+                base("content", json!({"MARK": 1})),
+                "`content` is not a text",
+            ),
+            (base("title", json!(["MARK"])), "`title` is not a text"),
+            (base("people", json!("MARK")), "`people` is not a list"),
+            (
+                base("people", json!([{"MARK": 1}])),
+                "`people` is not a list",
+            ),
+            (base("links", json!("MARK")), "`links` is not a list"),
+            (
+                base("links", json!([{"MARK": ["MARK"]}])),
+                "`links` is not a list",
+            ),
+            (
+                base("submitted_by", json!("emp-1")),
+                "`submitted_by` is not known",
+            ),
+            (base("hints", json!("MARK")), "`hints` is not a map"),
+            (
+                base("hints", json!({"action": "MARK"})),
+                "`hints.action` is not `log`",
+            ),
+            (hints("card"), "`hints.card` is not the id of a card"),
+            (
+                base("hints", json!({"card": "MARK"})),
+                "`hints.card` is not the id of a card",
+            ),
+            (hints("kind"), "`hints.kind` is not one of"),
+            (hints("status"), "`hints.status` is not `decided`"),
+            (hints("decided"), "`hints.decided` is not a day"),
+            (hints("owner"), "`hints.owner` is not a text"),
+        ] {
+            assert!(error.contains(want), "{want}: {error}");
+            assert!(!error.contains("MARK"), "{error}");
+        }
         assert!(one(json!("text")).unwrap_err().contains("map of fields"));
         let v = json!({"id": "a", "time": "2026-12-05", "content": "x"});
         let e = read("s", &Defaults::default(), v).unwrap_err();
         assert!(e.contains("no type"), "{e}");
+    }
+
+    /// The parser knows all types. The list for people must have them too.
+    #[test]
+    fn the_list_of_types_is_complete() {
+        let e = serde_json::from_value::<EventKind>(json!("?")).unwrap_err();
+        let known = e.to_string();
+        let known: Vec<&str> = known.split('`').skip(3).step_by(2).collect();
+        assert_eq!(known.len(), 8, "{e}");
+        for kind in known {
+            assert!(KINDS.contains(kind), "{kind}");
+        }
     }
 }

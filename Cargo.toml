@@ -5,7 +5,7 @@ members = ["crates/*"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.97"
+rust-version = "1.98"
 license = "Apache-2.0"
 repository = "https://github.com/fernsugi/yggdrasil"
 homepage = "https://github.com/fernsugi/yggdrasil"
@@ -36,7 +36,7 @@ gix = { version = "0.91", default-features = false, features = ["sha1", "paralle
 hex = "0.4"
 hmac = "0.13"
 http = "1"
-mail-parser = { version = "0.11", default-features = false, features = ["full_encoding"] }
+mail-parser = { version = "1.0.6", default-features = false, features = ["full_encoding"] }
 jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto"] }
 libc = "0.2"
 nkeys = "0.4"

@@ -1,9 +1,12 @@
 //! Identifiers and content hashes.
 
 use crate::error::{Error, Result};
+use crate::text::truncate_chars;
 use chrono::NaiveDate;
-use serde::{Deserialize, Serialize};
+use serde::de::{self, DeserializeOwned};
+use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
+use std::cell::Cell;
 use std::fmt;
 
 /// Hex SHA-256 of `bytes`.
@@ -11,12 +14,49 @@ pub fn sha256_hex(bytes: impl AsRef<[u8]>) -> String {
     hex::encode(Sha256::digest(bytes.as_ref()))
 }
 
+thread_local! {
+    /// Does this thread read a document of our own now?
+    static OUR_OWN: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Read a document that this program wrote itself, with its ids as they are.
+///
+/// Ids are checked where they come in. A document of an older version, which
+/// checked less, must stay readable: a list with one that is not would fail as
+/// a whole, and stop the work on all others.
+pub fn from_store<T: DeserializeOwned>(json: &[u8]) -> serde_json::Result<T> {
+    struct Back(bool);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            OUR_OWN.set(self.0);
+        }
+    }
+    let _back = Back(OUR_OWN.replace(true));
+    serde_json::from_slice(json)
+}
+
+fn bad(what: &str, s: &str) -> Error {
+    Error::invalid(format!("bad {what}: {:?}", truncate_chars(s, 100)))
+}
+
 macro_rules! string_id {
     ($(#[$m:meta])* $name:ident) => {
         $(#[$m])*
-        #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+        ///
+        /// It is always a good one: also what is read from a file or from a
+        /// request is checked. Only [`from_store`] takes it as it is.
+        #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
         #[serde(transparent)]
         pub struct $name(String);
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+                let id = String::deserialize(d)?;
+                if OUR_OWN.get() {
+                    return Ok(Self(id));
+                }
+                Self::parse(&id).map_err(de::Error::custom)
+            }
+        }
         impl $name {
             /// The id as text.
             pub fn as_str(&self) -> &str {
@@ -60,7 +100,7 @@ impl CardId {
         if ok {
             Ok(Self(s.to_string()))
         } else {
-            Err(Error::invalid(format!("bad card id: {s:?}")))
+            Err(bad("card id", s))
         }
     }
 
@@ -89,7 +129,7 @@ impl NodeId {
         if ok {
             Ok(Self(s.to_string()))
         } else {
-            Err(Error::invalid(format!("bad node id: {s:?}")))
+            Err(bad("node id", s))
         }
     }
 
@@ -113,7 +153,7 @@ impl ContentHash {
         if ok {
             Ok(Self(s.to_ascii_lowercase()))
         } else {
-            Err(Error::invalid(format!("bad content hash: {s:?}")))
+            Err(bad("content hash", s))
         }
     }
 
@@ -173,6 +213,7 @@ pub fn canonical_json(v: &serde_json::Value) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::collections::BTreeMap;
 
     #[test]
     fn card_id_is_stable_and_valid() {
@@ -196,6 +237,39 @@ mod tests {
         assert!(NodeId::parse("-x").is_err());
         assert!(NodeId::parse("").is_err());
         assert_eq!(NodeId::parse("eng").unwrap().bucket().len(), 2);
+    }
+
+    #[test]
+    fn a_document_of_our_own_keeps_its_ids() {
+        let old = json!(["Billing", "Engineering"]).to_string();
+        let ids: Vec<NodeId> = from_store(old.as_bytes()).unwrap();
+        assert_eq!(json!(ids).to_string(), old);
+        // After that everything is checked again, also after an error.
+        assert!(serde_json::from_str::<Vec<NodeId>>(&old).is_err());
+        assert!(from_store::<Vec<NodeId>>(b"[\"Billing\", 1]").is_err());
+        assert!(serde_json::from_str::<Vec<NodeId>>(&old).is_err());
+    }
+
+    #[test]
+    fn what_is_read_from_json_is_checked() {
+        for bad in ["", "DC-1", "dc-2026\u{0}", "dc-1](https://x)", "dc-a b"] {
+            assert!(serde_json::from_value::<CardId>(json!(bad)).is_err());
+            assert!(serde_json::from_value::<NodeId>(json!(bad)).is_err());
+            assert!(serde_json::from_value::<ContentHash>(json!(bad)).is_err());
+            assert!(crate::yaml::from_str::<NodeId>(&json!(bad).to_string()).is_err());
+        }
+        let id: CardId = serde_json::from_value(json!("dc-by-hand")).unwrap();
+        assert_eq!(json!(id), json!("dc-by-hand"));
+        // An answer does not repeat a long text.
+        let e = CardId::parse(&"x".repeat(5_000)).unwrap_err().to_string();
+        assert!(
+            e.starts_with("invalid: bad card id: ") && e.len() < 200,
+            "{e}"
+        );
+        // The keys of a map are checked too.
+        let map = json!({"dc-by-hand": 1});
+        assert!(serde_json::from_value::<BTreeMap<CardId, u8>>(map).is_ok());
+        assert!(serde_json::from_value::<BTreeMap<CardId, u8>>(json!({"DC-1": 1})).is_err());
     }
 
     #[test]

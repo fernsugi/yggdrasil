@@ -6,11 +6,23 @@
 order: [L0, L1, L2, L3]
 default: L0
 
+# `for` says in plain words which changes belong to a level. The decision model reads
+# it. Write there what is risky in your organization.
 levels:
-  L0: { approve: ai }
-  L1: { approve: ai, notify: owner }
-  L2: { approve: ["ai:main", "ai:judge"] }                           # two different models
-  L3: { approve: ["ai:main", "ai:judge", "ai:judge-2"], require: all } # a panel of models
+  L0:
+    for: "a normal new card, or one more source for a card"
+    approve: ai
+  L1:
+    for: "a card changes or replaces an older one, or the tree changes a little"
+    approve: ai
+    notify: owner
+  L2:
+    for: "cards disagree, or a big part of the tree changes"
+    approve: ["ai:main", "ai:judge"]                 # two different models
+  L3:
+    for: "a rule for the whole organization or for several departments, or a change to the filters, the approvals or the retention of this memory"
+    approve: ["ai:main", "ai:judge", "ai:judge-2"]   # a panel of models
+    require: all
 
 # Rules are code, not AI. The level of a change is the highest level that a
 # rule or the AI gives. The AI can raise a level. It can never lower one.
@@ -27,5 +39,7 @@ rules:
 escalation: { after_hours: 24 }
 
 # The guard: a change to the policy files is always reviewed at the top level,
-# so that one AI cannot lower its own guard. Set `enabled: false` to turn it off.
+# so that one AI cannot lower its own guard. `level: L2` picks another level, and
+# `enabled: false` turns it off. The first rule above says the same: to get a lower
+# level, take `config_changed` out of it too.
 guard: { enabled: true }

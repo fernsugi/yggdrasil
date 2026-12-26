@@ -12,7 +12,7 @@ use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::AtomicI64;
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use ygg_core::card::{CardRecord, CardStatus, Pointer};
@@ -22,7 +22,7 @@ use ygg_core::ports::{
     Applied, AuditEntry, Clock, Decider, Embedder, Forge, Notice, Notifier, PrKind, Queue, Store,
     Usage, Writer,
 };
-use ygg_core::repo::{CardsFile, FileChange, node_bytes, parse_node};
+use ygg_core::repo::{CardsFile, FileChange, is_file, node_bytes, parse_node};
 use ygg_core::scan::Scanner;
 use ygg_core::tree::{MARKER_FILE, NodeMeta, RepoPath, Tree, classify, config_file, node_file};
 use ygg_core::{Error, Result};
@@ -140,20 +140,29 @@ pub struct Engine {
     pub(crate) meter: tokio::sync::Mutex<crate::cost::Meter>,
     loaded: RwLock<Arc<Loaded>>,
     /// Held while this process follows the main branch, so that an older
-    /// state never comes back over a newer one.
-    following: tokio::sync::Mutex<()>,
+    /// state never comes back over a newer one. It has the error of the last
+    /// [`Engine::refresh`] that failed.
+    following: tokio::sync::Mutex<Option<String>>,
+    /// How often [`Engine::refresh`] failed.
+    follow_failures: AtomicU64,
     /// Held while this process brings the store in line with the main branch,
     /// or waits for another process that does.
     syncing: tokio::sync::Mutex<()>,
-    /// When an event last went through the pipeline of this process, in
-    /// milliseconds since 1970. 0: not yet.
+    /// When the models last worked for an event in the pipeline of this
+    /// process, in milliseconds since 1970. 0: not yet.
     pub(crate) last_event_ok: AtomicI64,
+    /// The same for events that the writer had to read.
+    pub(crate) last_read_ok: AtomicI64,
+    /// The same for the last pull request of the pipeline that was opened.
+    pub(crate) last_open_ok: AtomicI64,
     /// Pull requests with a branch name of ours that were not on record in
     /// the last pass of the merge bot.
     pub(crate) unknown: Mutex<BTreeSet<String>>,
     /// Pull requests with events that are not on record yet, and since when
     /// the merge bot of this process waits for them.
     pub(crate) recording: Mutex<BTreeMap<String, DateTime<Utc>>>,
+    /// Pull requests whose review stops with an error, and since when.
+    pub(crate) failing: Mutex<BTreeMap<String, DateTime<Utc>>>,
 }
 
 /// Key-value namespaces in the store.
@@ -228,6 +237,11 @@ fn in_place(nodes: &BTreeMap<NodeId, NodeMeta>, path: &str) -> bool {
     NodeFile::of(path).and_then(right).unwrap_or_default()
 }
 
+/// Somebody must repair this file in the forge.
+fn broken(path: &str, e: &Error) -> Error {
+    Error::invalid(format!("{path} on the main branch cannot be read: {e}"))
+}
+
 /// One line of the audit log.
 pub(crate) fn audit_entry(
     at: DateTime<Utc>,
@@ -252,7 +266,7 @@ pub fn default_seed() -> Vec<NodeMeta> {
         (
             "business",
             "Business",
-            "Strategy, market, each customer and partner, sales, marketing, vendor choice and deals.",
+            "Strategy, market, each customer and partner, sales, marketing, deals, support and refund terms.",
         ),
         (
             "product",
@@ -262,22 +276,22 @@ pub fn default_seed() -> Vec<NodeMeta> {
         (
             "engineering",
             "Engineering",
-            "How we build and run it: code and API design, each service and database, architecture, infrastructure, deploy and test rules, performance and timeout settings, queue use, incident and outage follow-up, tools.",
+            "How we build and run it: code and API design, each service and database, architecture, infrastructure, deploy and test rules, performance and timeout settings, queue use, on-call duty, incident and outage follow-up, technical tools and their vendors.",
         ),
         (
             "people",
             "People",
-            "How we work: hiring, each team and role, organization, working rules, meeting rules, remote work and offices.",
+            "How we work together: hiring, each team and role, organization, working hours, meeting rules, remote work and offices.",
         ),
         (
             "finance",
             "Finance",
-            "Budget, spending, cost, each invoice and contract, purchasing, payroll, tax and reporting.",
+            "Budget, spending, cost, each invoice and payment and who approves it, purchasing, payroll, tax and reporting.",
         ),
         (
             "legal",
             "Legal",
-            "Compliance, each policy and license, privacy, data protection, security rules and audit duties.",
+            "What law and contracts ask of us: compliance, each contract and license, privacy, data protection, security and audit duties.",
         ),
     ]
     .into_iter()
@@ -333,10 +347,14 @@ impl Engine {
                 head: String::new(),
             })),
             following: tokio::sync::Mutex::default(),
+            follow_failures: AtomicU64::new(0),
             syncing: tokio::sync::Mutex::default(),
             last_event_ok: AtomicI64::new(0),
+            last_read_ok: AtomicI64::new(0),
+            last_open_ok: AtomicI64::new(0),
             unknown: Mutex::default(),
             recording: Mutex::default(),
+            failing: Mutex::default(),
         }
     }
 
@@ -461,7 +479,26 @@ impl Engine {
     /// tree nodes and new policy reach them. It is one small read when nothing
     /// changed.
     pub async fn refresh(&self) -> Result<bool> {
-        let _following = self.following.lock().await;
+        let before = self.follow_failures.load(Ordering::SeqCst);
+        let mut failed = self.following.lock().await;
+        if self.follow_failures.load(Ordering::SeqCst) != before
+            && let Some(e) = &*failed
+        {
+            // Another call tried it while this one waited. A forge that does
+            // not answer would hold up all callers, one after the other.
+            return Err(Error::External(e.clone()));
+        }
+        let done = self.load_newest().await;
+        *failed = None;
+        if let Err(Error::External(e)) = &done {
+            *failed = Some(e.clone());
+            self.follow_failures.fetch_add(1, Ordering::SeqCst);
+        }
+        done
+    }
+
+    /// The caller holds `following`.
+    async fn load_newest(&self) -> Result<bool> {
         let Some(commit) = self.synced().await? else {
             return Ok(false);
         };
@@ -553,8 +590,12 @@ impl Engine {
             return Ok(None);
         };
         let done = {
-            let _following = self.following.lock().await;
-            lease.run(self.follow_main(all)).await
+            let mut failed = self.following.lock().await;
+            let done = lease.run(self.follow_main(all)).await;
+            if done.is_ok() {
+                *failed = None;
+            }
+            done
         };
         let mut noted = Ok(());
         if lease.turn().is_lost().await {
@@ -615,6 +656,17 @@ impl Engine {
                 paths.entry(path).or_insert(false);
             }
         }
+        // Read as an empty file, it would take the cards out of the store.
+        let ours = |p: &str| matches!(classify(p), RepoPath::Node { .. } | RepoPath::Cards { .. });
+        let link = paths.keys().find(|p| {
+            let id = files.get(**p);
+            id.is_some_and(|id| !is_file(id)) && ours(p)
+        });
+        if let Some(path) = link {
+            return Err(Error::invalid(format!(
+                "{path} on the main branch is a link or something else without a text: put the file back"
+            )));
+        }
         let report = self.apply_paths(&head, &paths).await?;
         for p in paths
             .iter()
@@ -673,7 +725,8 @@ impl Engine {
         for (path, changed) in &order {
             if let RepoPath::Node { id, .. } = classify(path) {
                 let file = self.forge.read(commit, path).await?;
-                let file = file.map(|bytes| parse_node(&bytes)).transpose()?;
+                let file = file.map(|bytes| parse_node(&bytes)).transpose();
+                let file = file.map_err(|e| broken(path, &e))?;
                 // Somebody can copy a folder and forget the id in it. That must
                 // not change the other node.
                 let file = file.filter(|node| node.id == id);
@@ -705,15 +758,36 @@ impl Engine {
             }
             self.store.put_node(&node).await?;
         }
-        order.sort_by_key(|(path, _)| in_place(&nodes, path));
         let mut files: BTreeMap<NodeId, (bool, CardsFile)> = BTreeMap::new();
+        let mut named: BTreeSet<CardId> = BTreeSet::new();
+        let mut misplaced: Vec<(NodeId, CardsFile)> = Vec::new();
         for (path, changed) in &order {
             if let RepoPath::Cards { id, .. } = classify(path) {
                 let content = self.forge.read(commit, path).await?;
-                let file = CardsFile::parse(&content.unwrap_or_default())?;
-                let (new, all) = files.entry(id).or_default();
+                let file = CardsFile::parse(&content.unwrap_or_default());
+                let file = file.map_err(|e| broken(path, &e))?;
+                let (new, all) = files.entry(id.clone()).or_default();
                 *new |= *changed;
+                if !in_place(&nodes, path) {
+                    misplaced.push((id, file));
+                    continue;
+                }
                 for pointer in file.iter() {
+                    named.insert(pointer.id.clone());
+                    all.put(pointer.clone());
+                }
+            }
+        }
+        // A file in a wrong folder can be an old copy. It counts for a card that
+        // no other file names.
+        for (node, file) in misplaced {
+            for pointer in file.iter().filter(|p| !named.contains(&p.id)) {
+                let there = match self.unchecked.get_card(&pointer.id).await? {
+                    Some(card) => files.contains_key(&card.node),
+                    // Deleted since, or it was never here.
+                    None => self.unchecked.get_version(&pointer.hash).await?.is_some(),
+                };
+                if there && let Some((_, all)) = files.get_mut(&node) {
                     all.put(pointer.clone());
                 }
             }

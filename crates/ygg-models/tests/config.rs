@@ -353,6 +353,32 @@ fn zero_limits_are_refused() {
 }
 
 #[test]
+fn extra_fields_cannot_replace_the_fields_of_the_client() {
+    let env = |_: &str| Some("k".to_string());
+    let build = |extra: &str| {
+        let c = yaml::<DeciderConfig>(&format!("{OPENAI}extra_body: {extra}")).unwrap();
+        build_decider(&c, &env)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    };
+    build("{ chat_template_kwargs: { enable_thinking: false } }").unwrap();
+    for name in [
+        "model",
+        "messages",
+        "response_format",
+        "max_tokens",
+        "stream",
+    ] {
+        let said = build(&format!("{{ {name}: canary }}")).unwrap_err();
+        assert!(
+            said.contains(&format!("extra_body cannot set {name}")),
+            "{said}"
+        );
+        assert!(!said.contains("canary"), "{said}");
+    }
+}
+
+#[test]
 fn more_hosted_apis_are_refused_for_the_confidential_filter() {
     for host in [
         "https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1",

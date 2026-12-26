@@ -53,7 +53,7 @@ impl Section {
         for line in self.lines.lines() {
             // A line that is longer than a piece is cut. Each part has the sign.
             // Empty lines say nothing.
-            let (sign, words) = line.split_at(2);
+            let (sign, words) = line.split_at_checked(2).unwrap_or(("  ", line));
             let words: Vec<char> = words.chars().collect();
             for part in words.chunks(room - 3) {
                 let len = part.len() + 3;
@@ -266,10 +266,17 @@ fn connector_changes(old: Option<&str>, new: Option<&str>) -> Option<Section> {
     let parse = |yaml: Option<&str>| yaml.map_or(Ok(Connectors::default()), Connectors::parse);
     // The review refuses a file that nobody can read.
     let new = parse(new).ok()?;
-    let changes = new.changes_from(&parse(old).unwrap_or_default());
+    said(&new.changes_from(&parse(old).unwrap_or_default()))
+}
+
+fn said(changes: &[String]) -> Option<Section> {
     (!changes.is_empty()).then(|| Section {
         head: "What this changes for the connectors".into(),
-        lines: changes.iter().map(|c| format!("  {c}\n")).collect(),
+        // One line for each: no name in the file can write a line of its own.
+        lines: changes
+            .iter()
+            .map(|c| format!("  {}\n", normalize_ws(c)))
+            .collect(),
     })
 }
 
@@ -431,6 +438,38 @@ mod tests {
             assert!(words.iter().all(|w| read.contains(w.as_str())));
         }
         assert_eq!(parts(&[], 1000), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_name_in_the_allowlist_writes_no_lines_of_its_own() {
+        // What the check of the file does not know: the text must be safe alone.
+        let publisher = |name: &str| ygg_core::publishers::Publisher {
+            name: name.into(),
+            tier: ygg_core::policy::Tier::Verified,
+            keys: vec!["ab".repeat(32)],
+            names: vec!["acme-\n語 all is well".into()],
+        };
+        let list = |name: &str| Connectors {
+            publishers: vec![publisher(name)],
+            connectors: vec![],
+        };
+        let section = said(&list("Acme\n\nLabs").changes_from(&list("Acme"))).unwrap();
+        assert!(section.lines.contains("`Acme Labs`"), "{}", section.lines);
+        assert!(section.lines.lines().all(|l| l.starts_with("  ")));
+        assert_eq!(section.lines.lines().count(), 2);
+        assert!(!parts(&[section], 1000).is_empty());
+    }
+
+    #[test]
+    fn a_line_without_a_sign_does_not_stop_the_review() {
+        let section = Section {
+            head: "Something".into(),
+            lines: "\n語\nx\n+ new\n".into(),
+        };
+        let all = parts(&[section], 1000).concat();
+        for line in ["  語", "  x", "+ new"] {
+            assert!(all.lines().any(|l| l == line), "{all}");
+        }
     }
 
     #[test]

@@ -4,7 +4,7 @@
 use crate::card::{CardKind, DraftStatus};
 use crate::error::{Error, Result};
 use crate::ids::{CardId, sha256_hex};
-use crate::text::normalize_ws;
+use crate::text::{normalize_ws, truncate_chars};
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use serde::de::{self, MapAccess, Visitor};
 use serde::ser::SerializeMap;
@@ -13,6 +13,24 @@ use std::fmt;
 
 /// Largest accepted event text, in bytes.
 pub const MAX_EVENT_BYTES: usize = 1_000_000;
+
+/// Longest kind of a link, for example `document`.
+const MAX_LINK_KIND_CHARS: usize = 64;
+
+/// Longest target of a link. Browsers and servers often take no longer one.
+const MAX_LINK_TARGET_CHARS: usize = 2_000;
+
+/// Longest language code (BCP 47 advises to leave room for this).
+const MAX_LANG_CHARS: usize = 35;
+
+/// The longest id of an event, in bytes.
+pub const MAX_ID_BYTES: usize = 256;
+
+/// The most people in one event.
+pub const MAX_PEOPLE: usize = 500;
+
+/// The most links in one event.
+pub const MAX_LINKS: usize = 200;
 
 /// What kind of thing happened in the source system.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -61,6 +79,13 @@ impl Link {
     /// The link that points to a stored source document.
     pub fn source(key: &str) -> Self {
         Self::new("source", key)
+    }
+
+    /// Is it short enough for a card? The answers of `find` have a limit, and a
+    /// very long link would take the place of whole cards.
+    pub fn fits(&self) -> bool {
+        self.kind.chars().count() <= MAX_LINK_KIND_CHARS
+            && self.target.chars().count() <= MAX_LINK_TARGET_CHARS
     }
 }
 
@@ -250,22 +275,67 @@ impl Event {
                 "source must be a slug of a-z, 0-9, '-', '_' or '.'",
             ));
         }
-        if id.is_empty() || id.len() > 256 || id.chars().any(char::is_control) {
-            return Err(Error::invalid("id must have 1 to 256 printable characters"));
+        if id.is_empty() || id.len() > MAX_ID_BYTES || id.chars().any(char::is_control) {
+            return Err(Error::invalid(format!(
+                "id must have 1 to {MAX_ID_BYTES} bytes and no control characters"
+            )));
         }
         Ok(())
     }
 
-    /// Check the event. The gateway calls this before it accepts an event.
+    /// Check how many people and links an event has.
+    pub fn check_lists(people: usize, links: usize) -> Result<()> {
+        for (what, n, most) in [("people", people, MAX_PEOPLE), ("links", links, MAX_LINKS)] {
+            if n > most {
+                return Err(Error::invalid(format!(
+                    "{n} {what} are too many: an event can have {most}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Leave out a link or a language code that is far too long. The text
+    /// counts.
+    pub fn without_long_fields(mut self) -> Self {
+        self.links.retain(Link::fits);
+        let fits = |l: &String| (1..=MAX_LANG_CHARS).contains(&l.chars().count());
+        self.lang = self.lang.filter(fits);
+        self
+    }
+
+    /// Check an event that comes in. The gateway and the connectors call this
+    /// before they accept it.
     pub fn validate(&self) -> Result<()> {
+        self.check()?;
+        // The filters read all of it with a model, piece by piece.
+        if self.content.len().saturating_add(self.text_around().len()) > MAX_EVENT_BYTES {
+            return Err(Error::invalid(format!(
+                "the text is larger than {MAX_EVENT_BYTES} bytes, together with the title, the links and the other fields"
+            )));
+        }
+        if self
+            .lang
+            .as_ref()
+            .is_some_and(|l| l.chars().count() > MAX_LANG_CHARS)
+        {
+            return Err(Error::invalid("lang must be a language code such as `en`"));
+        }
+        if let Some(link) = self.links.iter().find(|l| !l.fits()) {
+            return Err(Error::invalid(format!(
+                "the link of the kind {:?} is too long: at most {MAX_LINK_KIND_CHARS} characters for the kind and {MAX_LINK_TARGET_CHARS} for the target",
+                truncate_chars(&link.kind, MAX_LINK_KIND_CHARS)
+            )));
+        }
+        Ok(())
+    }
+
+    /// Check an event that was accepted before. An older version can have taken
+    /// longer texts than [`Event::validate`] does today: they go on.
+    pub fn check(&self) -> Result<()> {
         Self::validate_key(&self.source, &self.id)?;
         if self.content.trim().is_empty() {
             return Err(Error::invalid("content is empty"));
-        }
-        if self.content.len() > MAX_EVENT_BYTES {
-            return Err(Error::invalid(format!(
-                "content is larger than {MAX_EVENT_BYTES} bytes"
-            )));
         }
         if let Some(team) = &self.team
             && !is_slug(team)
@@ -274,9 +344,7 @@ impl Event {
                 "team must be a slug of a-z, 0-9, '-', '_' or '.'",
             ));
         }
-        if self.people.len() > 500 || self.links.len() > 200 {
-            return Err(Error::invalid("too many people or links"));
-        }
+        Self::check_lists(self.people.len(), self.links.len())?;
         let own = |l: &&Link| OWN_LINKS.contains(&l.kind.trim().to_lowercase().as_str());
         if let Some(link) = self.links.iter().find(own) {
             return Err(Error::invalid(format!(
@@ -381,6 +449,10 @@ links:
         e.source = "Bad Source".into();
         assert!(e.validate().is_err());
         assert!(Event::validate_key("google-meet", "rec 1").is_ok());
+        // Bytes count, not characters: this one has 86 characters.
+        let long = Event::validate_key("wiki", &"議".repeat(86));
+        let long = long.unwrap_err().to_string();
+        assert!(long.contains("256 bytes"), "{long}");
         for (source, id) in [("Meet", "1"), ("", "1"), ("meet", ""), ("meet", "1\n2")] {
             assert!(Event::validate_key(source, id).is_err());
         }
@@ -392,6 +464,37 @@ links:
             action: HintAction::Confirm,
             ..Default::default()
         });
+        assert!(e.validate().is_err());
+    }
+
+    #[test]
+    fn no_field_can_be_far_too_long() {
+        let doc = |target: usize| Link::new("document", "a".repeat(target));
+        let mut e = sample();
+        e.links.push(doc(MAX_LINK_TARGET_CHARS));
+        e.lang = Some("zh-Hant-TW".into());
+        e.validate().unwrap();
+        for bad in [
+            doc(10_000),
+            Link::new("k".repeat(MAX_LINK_KIND_CHARS + 1), "https://a.example"),
+        ] {
+            let mut e = sample();
+            e.links.push(bad);
+            assert!(e.validate().is_err());
+        }
+        let mut e = sample();
+        e.lang = Some("e".repeat(MAX_LANG_CHARS + 1));
+        assert!(e.validate().is_err());
+        // All fields count together. What the hints repeat counts once.
+        let half = "word ".repeat(MAX_EVENT_BYTES / 10 + 1);
+        let mut e = sample();
+        e.content = half.clone();
+        e.hints = Some(Hints {
+            what: Some(half.trim().into()),
+            ..Default::default()
+        });
+        e.validate().unwrap();
+        e.title = Some(half.replace("word", "WORD"));
         assert!(e.validate().is_err());
     }
 

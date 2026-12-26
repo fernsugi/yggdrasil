@@ -11,6 +11,16 @@ use serde_json::{Value, json};
 use ygg_core::ports::Usage;
 use ygg_core::{Error, Result};
 
+/// The fields of a request that `extra_body` cannot set. With another value in
+/// them, this client could not read the answer.
+const OUR_FIELDS: [&str; 5] = [
+    "model",
+    "messages",
+    "response_format",
+    "max_tokens",
+    "stream",
+];
+
 /// A chat client for `POST {base_url}/chat/completions`.
 #[derive(Debug)]
 pub struct OpenAiChat {
@@ -32,7 +42,15 @@ impl OpenAiChat {
                 "openai-compatible: max_tokens must be above 0",
             ));
         }
-        let http = http_client(config.timeout_secs)?;
+        if let Some(name) = OUR_FIELDS
+            .iter()
+            .find(|f| config.extra_body.contains_key(**f))
+        {
+            return Err(Error::invalid(format!(
+                "openai-compatible: extra_body cannot set {name}"
+            )));
+        }
+        let http = http_client(config.timeout_secs, config.self_hosted)?;
         Ok(Self {
             config,
             key,
@@ -77,6 +95,9 @@ impl OpenAiChat {
         }
         if let Some(n) = self.config.max_tokens {
             body["max_tokens"] = json!(n);
+        }
+        for (name, value) in &self.config.extra_body {
+            body[name] = value.clone();
         }
         body
     }
@@ -171,7 +192,7 @@ impl OpenAiEmbeddings {
     /// Make a client. `key` is sent as a bearer token when set.
     pub fn new(config: OpenAiEmbedConfig, key: Option<Secret>) -> Result<Self> {
         config.check()?;
-        let http = http_client(config.timeout_secs)?;
+        let http = http_client(config.timeout_secs, config.self_hosted)?;
         Ok(Self {
             config,
             key,

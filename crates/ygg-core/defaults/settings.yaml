@@ -29,6 +29,7 @@ audit:
   penalty_days: 14
 limits:
   reads_per_minute: 120
+  writes_per_minute: 60
   cards_per_day: 5000
   answer_max_tokens: 2000
 retention:

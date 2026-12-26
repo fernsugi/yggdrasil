@@ -5,6 +5,8 @@ use crate::local::check_path;
 use async_trait::async_trait;
 use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
+use ygg_core::env::variable;
+use ygg_core::ports::PrInfo;
 use ygg_core::repo::FileChange;
 use ygg_core::{Error, Result};
 use ygg_http::reqwest::header::HeaderValue;
@@ -26,6 +28,10 @@ pub(crate) const SERVICE: &str = "yggdrasil";
 const MAIL_DOMAIN: &str = "yggdrasil.invalid";
 /// After this many single folders, [`diff`] reads both trees at once.
 const DIFF_FOLDERS: usize = 48;
+/// A branch with more commits than this is not merged as it is.
+pub(crate) const MOST_COMMITS: usize = 1_000;
+/// Nor one that took in the main branch, or others, more often than this.
+const MOST_BASES: usize = 20;
 
 /// The repository behind an HTTP API: address, token and client.
 pub(crate) struct Api {
@@ -70,7 +76,8 @@ impl Api {
             .map(|t| t.trim().to_string())
             .filter(|t| !t.is_empty())
             .ok_or_else(|| {
-                Error::invalid(format!("the environment variable {token_env} is not set"))
+                let variable = variable("token_env", token_env);
+                Error::invalid(format!("{variable} is not set or empty"))
             })?;
         // The error must not show the token.
         let mut token = HeaderValue::from_str(&format!("{scheme} {token}")).map_err(|_| {
@@ -229,15 +236,56 @@ pub(crate) fn split_message(message: &str) -> (&str, &str) {
     }
 }
 
+/// Did the forge say no to a new pull request, so that there is none? After a
+/// lost answer, it says that the pull request exists already.
+pub(crate) fn is_refusal(e: &Error) -> bool {
+    match e {
+        Error::Conflict(m) => !m.contains("already exists"),
+        e => !e.is_retryable(),
+    }
+}
+
+/// Nobody knows if the forge made the pull request. Its branch must stay: the
+/// forge closes a pull request that has no branch.
+pub(crate) fn not_known(branch: &str, e: &Error) -> Error {
+    tracing::warn!(branch, error = %e, "a pull request can be there or not: its branch stays");
+    Error::external(format!(
+        "the forge does not say if it made the pull request: {e}"
+    ))
+}
+
+/// The list of files that the caller has seen does not start where a merge
+/// would start. The next look shows the right one.
+pub(crate) fn other_base(id: &str) -> Error {
+    Error::Conflict(format!(
+        "the files that pull request {id} changes are not the ones of the last look at it"
+    ))
+}
+
 /// One entry of a Git tree.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Entry {
     /// Path below the tree that was read.
     pub(crate) path: String,
-    /// Object id.
+    /// The object id of a folder, or the [`file_id`] of a file.
     pub(crate) id: String,
     /// True for a folder.
     pub(crate) folder: bool,
+}
+
+/// What stands for a file in comparisons. The id of an object does not tell
+/// its mode: a file can become a link and keep its id, and then nobody can
+/// read it any more. So what is not a plain file gets its mode in front.
+pub(crate) fn file_id(mode: &str, id: String) -> String {
+    match mode {
+        "" | "100644" => id,
+        mode => format!("{mode}:{id}"),
+    }
+}
+
+/// The object id in a [`file_id`].
+pub(crate) fn object_id(file: &str) -> &str {
+    file.rsplit_once(':').map_or(file, |(_, id)| id)
 }
 
 /// Read access to the Git trees of a repository.
@@ -245,17 +293,25 @@ pub(crate) struct Entry {
 pub(crate) trait Trees: Send + Sync {
     /// The entries directly in a tree. `id` is a tree id or a commit id.
     async fn folder(&self, id: &str) -> Result<Vec<Entry>>;
-    /// All files below a commit: path and blob id.
+    /// All files below a commit: path and [`file_id`].
     async fn files(&self, commit: &str) -> Result<Vec<(String, String)>>;
+    /// The commits in the history of `head` that are not in the history of
+    /// `main`. `None`: there are too many to look at.
+    async fn own_commits(&self, main: &str, head: &str) -> Result<Option<Vec<Own>>>;
+    /// True when `commit` is in the history of `tip`.
+    async fn is_part_of(&self, commit: &str, tip: &str) -> Result<bool>;
 }
 
-/// The blob id of a file before and after. `None`: the file is not there.
+/// A commit: its id and its parents.
+pub(crate) type Own = (String, Vec<String>);
+
+/// The [`file_id`] of a file before and after. `None`: the file is not there.
 pub(crate) type Change = (Option<String>, Option<String>);
 
 /// The files that differ between two commits, in path order.
 ///
 /// It reads only the folders that differ, like `git diff-tree`. This is
-/// exact: object ids never lie. The "changed files" lists of the forges are
+/// exact: the ids never lie. The "changed files" lists of the forges are
 /// limited in length, show renames as one entry, and can be a moment behind
 /// the branch, so the merge bot could miss a file.
 pub(crate) async fn diff(
@@ -321,17 +377,89 @@ fn diff_lists(a: Vec<(String, String)>, b: Vec<(String, String)>) -> BTreeMap<St
     out
 }
 
+/// Where a branch left the main branch.
+pub(crate) struct Base {
+    pub(crate) commit: String,
+    /// There is no second one. When somebody merged something into the branch,
+    /// there can be several.
+    pub(crate) only: bool,
+}
+
+/// Find the commit where `head` left the main branch. `None`: the branch has
+/// too many commits.
+pub(crate) async fn base_of(trees: &dyn Trees, main: &str, head: &str) -> Result<Option<Base>> {
+    let Some(own) = trees.own_commits(main, head).await? else {
+        return Ok(None);
+    };
+    let found = |commit: &str, only| {
+        let commit = commit.to_string();
+        Ok(Some(Base { commit, only }))
+    };
+    if own.is_empty() {
+        // The main branch has all of it.
+        return found(head, true);
+    }
+    let ids: HashSet<&str> = own.iter().map(|(id, _)| id.as_str()).collect();
+    let parents = own.iter().flat_map(|(_, parents)| parents);
+    let left: HashSet<&str> = parents.map(String::as_str).collect();
+    let left: Vec<&str> = left.difference(&ids).copied().collect();
+    // One of them counts when it has all others in its history.
+    let Some(mut last) = left.first().copied().filter(|_| left.len() <= MOST_BASES) else {
+        return Ok(None);
+    };
+    for commit in &left[1..] {
+        if !trees.is_part_of(commit, last).await? {
+            last = commit;
+        }
+    }
+    for commit in left.iter().filter(|c| **c != last) {
+        if !trees.is_part_of(commit, last).await? {
+            return found(last, false);
+        }
+    }
+    found(last, true)
+}
+
+/// What a merge would do.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Check {
+    /// It brings in what the caller has seen, and nothing else.
+    Fine,
+    /// Nobody can know the result before. The caller builds the change again on
+    /// the new main branch instead.
+    Conflict,
+    /// The changes count from this commit, and not from the one that the caller
+    /// has seen. A file that the branch set back to an old text is in the merge,
+    /// but it is not among the files that the caller has seen.
+    OtherBase(String),
+}
+
+/// Would a merge bring in what the caller has seen, and nothing else?
+///
+/// The main branch can have several commits where the branch left it. A forge
+/// shows one of them, and the list of changed files starts there. But `git
+/// merge` uses all of them, so it could bring in a file that no list shows.
+pub(crate) async fn check_merge(trees: &dyn Trees, seen: &PrInfo, main: &str) -> Result<Check> {
+    let head = &seen.head_commit;
+    let base = match base_of(trees, main, head).await? {
+        Some(base) if base.only => base.commit,
+        _ => return Ok(Check::Conflict),
+    };
+    if base != seen.base_commit {
+        return Ok(Check::OtherBase(base));
+    }
+    Ok(match overlaps(trees, &base, head, main).await? {
+        true => Check::Conflict,
+        false => Check::Fine,
+    })
+}
+
 /// True when the main branch changed a file that the pull request changes
 /// too, and in another way. `git merge` could still mix the two texts line by
-/// line, but then nobody has reviewed the result. The caller builds the
-/// change again on the new main branch instead.
-pub(crate) async fn overlaps(
-    trees: &dyn Trees,
-    base: &str,
-    head: &str,
-    main: &str,
-) -> Result<bool> {
+/// line, but then nobody has reviewed the result.
+async fn overlaps(trees: &dyn Trees, base: &str, head: &str, main: &str) -> Result<bool> {
     if base == main {
+        // The result is exactly what the branch has now.
         return Ok(false);
     }
     let (ours, theirs) = tokio::try_join!(diff(trees, base, head), diff(trees, base, main))?;
@@ -523,6 +651,161 @@ mod tests {
             self.full.fetch_add(1, Ordering::SeqCst);
             Ok(if commit == "a" { &self.a } else { &self.b }.clone())
         }
+        async fn own_commits(&self, _: &str, _: &str) -> Result<Option<Vec<Own>>> {
+            unimplemented!("there are only two commits")
+        }
+        async fn is_part_of(&self, _: &str, _: &str) -> Result<bool> {
+            unimplemented!("there are only two commits")
+        }
+    }
+
+    /// Commits with their parents and their files. All files are in one folder.
+    #[derive(Default)]
+    struct History(BTreeMap<String, (Vec<String>, BTreeMap<String, String>)>);
+
+    impl History {
+        /// A commit has the files of its first parent, with these changes.
+        fn commit(mut self, id: &str, parents: &[&str], files: &[(&str, &str)]) -> Self {
+            let first = parents.first().map(|p| self.0[*p].1.clone());
+            let mut all = first.unwrap_or_default();
+            all.extend(files.iter().map(|(p, i)| (p.to_string(), i.to_string())));
+            let parents = parents.iter().map(|p| p.to_string()).collect();
+            self.0.insert(id.into(), (parents, all));
+            self
+        }
+
+        fn past(&self, tip: &str) -> HashSet<String> {
+            let mut out = HashSet::new();
+            let mut todo = vec![tip.to_string()];
+            while let Some(id) = todo.pop() {
+                todo.extend(self.0[&id].0.clone());
+                out.insert(id);
+            }
+            out
+        }
+
+        async fn check(&self, base: &str, head: &str, main: &str) -> Check {
+            let text = String::new;
+            let seen = PrInfo {
+                id: "1".into(),
+                branch: text(),
+                title: text(),
+                state: ygg_core::ports::PrState::Open,
+                base_commit: base.into(),
+                head_commit: head.into(),
+                merged_commit: None,
+                url: None,
+            };
+            check_merge(self, &seen, main).await.unwrap()
+        }
+    }
+
+    #[async_trait]
+    impl Trees for History {
+        async fn folder(&self, id: &str) -> Result<Vec<Entry>> {
+            let files = self.files(id).await?.into_iter();
+            Ok(files
+                .map(|(path, id)| Entry {
+                    path,
+                    id,
+                    folder: false,
+                })
+                .collect())
+        }
+        async fn files(&self, commit: &str) -> Result<Vec<(String, String)>> {
+            Ok(self.0[commit].1.clone().into_iter().collect())
+        }
+        async fn own_commits(&self, main: &str, head: &str) -> Result<Option<Vec<Own>>> {
+            let own = self.past(head).into_iter();
+            let known = self.past(main);
+            let own: Vec<Own> = own
+                .filter(|id| !known.contains(id))
+                .map(|id| (id.clone(), self.0[&id].0.clone()))
+                .collect();
+            Ok(Some(own).filter(|own| own.len() <= 5))
+        }
+        async fn is_part_of(&self, commit: &str, tip: &str) -> Result<bool> {
+            Ok(self.past(tip).contains(commit))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_merge_brings_in_only_what_was_seen() {
+        let h = History::default()
+            .commit("start", &[], &[("f", "old"), ("g", "old")])
+            .commit("one", &["start"], &[("f", "new")])
+            .commit("main", &["start", "one"], &[("f", "new")]);
+        // The usual case: one commit on the main branch of its time.
+        let h = h.commit("two", &["start"], &[("g", "new")]);
+        assert_eq!(h.check("start", "two", "start").await, Check::Fine);
+        assert_eq!(h.check("start", "two", "main").await, Check::Fine);
+        // The same file, in another way.
+        let h = h.commit("three", &["start"], &[("f", "other")]);
+        assert_eq!(h.check("start", "three", "start").await, Check::Fine);
+        assert_eq!(h.check("start", "three", "main").await, Check::Conflict);
+        // It took in the newer main branch, and the caller knows that.
+        let h = h.commit("four", &["two", "main"], &[("f", "new")]);
+        assert_eq!(h.check("main", "four", "main").await, Check::Fine);
+        let moved = |base: &str| Check::OtherBase(base.to_string());
+        assert_eq!(h.check("start", "four", "main").await, moved("main"));
+
+        // It sets back what `one` changed. Compared with the start, that is no
+        // change. But the merge does it.
+        let h = h.commit("back", &["one"], &[("f", "old"), ("g", "new")]);
+        let seen = diff(&h, "start", "back").await.unwrap();
+        assert_eq!(seen.into_keys().collect::<Vec<_>>(), ["g"]);
+        assert_eq!(h.check("start", "back", "start").await, Check::Fine);
+        assert_eq!(h.check("start", "back", "main").await, moved("one"));
+        assert_eq!(h.check("one", "back", "main").await, Check::Fine);
+
+        // Everything is on the main branch already.
+        assert_eq!(h.check("start", "one", "main").await, moved("one"));
+        assert_eq!(h.check("one", "one", "main").await, Check::Fine);
+    }
+
+    #[tokio::test]
+    async fn a_branch_with_a_crossed_history_does_not_merge() {
+        let h = History::default()
+            .commit("start", &[], &[("rules", "good"), ("a", "1")])
+            .commit("bad", &["start"], &[("rules", "bad")])
+            .commit("good", &["bad"], &[("rules", "good")])
+            .commit("text", &["bad"], &[("a", "2")])
+            .commit("first", &["text", "good"], &[("rules", "good")])
+            .commit("main", &["start", "first"], &[("a", "2")]);
+        // This one hides nothing.
+        assert_eq!(h.check("start", "first", "start").await, Check::Fine);
+        // The main branch has both parents. From one of them, only one file
+        // changed. From the other one, the bad rules come back.
+        let h = h.commit("second", &["text", "good"], &[("b", "1")]);
+        let seen = diff(&h, "text", "second").await.unwrap();
+        assert_eq!(seen.into_keys().collect::<Vec<_>>(), ["b"]);
+        for base in ["text", "good", "start"] {
+            assert_eq!(h.check(base, "second", "main").await, Check::Conflict);
+        }
+        // A parent that is in the history of the other one is no problem.
+        let h = h.commit("third", &["bad", "good"], &[("rules", "good")]);
+        assert_eq!(h.check("good", "third", "main").await, Check::Fine);
+    }
+
+    #[tokio::test]
+    async fn a_branch_with_too_many_commits_does_not_merge() {
+        let mut h = History::default().commit("0", &[], &[("f", "old")]);
+        for n in 1..=6 {
+            h = h.commit(&n.to_string(), &[&(n - 1).to_string()], &[("f", "new")]);
+        }
+        assert_eq!(h.check("0", "5", "0").await, Check::Fine);
+        assert_eq!(h.check("0", "6", "0").await, Check::Conflict);
+    }
+
+    #[tokio::test]
+    async fn a_file_that_becomes_a_link_is_a_change() {
+        let plain = file_id("100644", "1".into());
+        let link = file_id("120000", "1".into());
+        assert_eq!((object_id(&plain), object_id(&link)), ("1", "1"));
+        assert!(ygg_core::repo::is_file(&plain) && !ygg_core::repo::is_file(&link));
+        let f = fake(&[("d/f", &plain)], &[("d/f", &link)]);
+        let d = diff(&f, "a", "b").await.unwrap();
+        assert_eq!(d["d/f"], (Some(plain), Some(link)));
     }
 
     fn fake(a: &[(&str, &str)], b: &[(&str, &str)]) -> Fake {

@@ -213,10 +213,13 @@ faulty!(Store for MemoryStore {
     put put_hold(hold: Hold) -> ();
     get get_hold(id: &str) -> Option<Hold>;
     get list_holds() -> Vec<Hold>;
+    get hold_ids(owners: Option<&[String]>) -> Vec<String>;
+    get holds_about(names: &[String]) -> Vec<Hold>;
     put remove_hold(id: &str) -> ();
     put put_pr(record: &PrRecord) -> ();
     get get_pr(id: &str) -> Option<PrRecord>;
     get list_prs(pending: bool) -> Vec<PrRecord>;
+    get prs_about(names: &[String]) -> Vec<PrRecord>;
     get audit_query(query: &AuditQuery) -> Vec<AuditEntry>;
     get kv_get(ns: &str, key: &str) -> Option<serde_json::Value>;
     put kv_put(ns: &str, key: &str, value: serde_json::Value) -> ();
@@ -257,6 +260,6 @@ faulty!(Forge for MemoryForge {
     put commit_to_pr(id: &str, head: &str, changes: Vec<FileChange>, message: &str) -> String;
     put set_body(id: &str, body: &str) -> ();
     put comment(id: &str, text: &str) -> ();
-    put merge(id: &str, head: &str, message: &str) -> Merged;
+    put merge(seen: &PrInfo, message: &str) -> Merged;
     put close(id: &str) -> ();
 });

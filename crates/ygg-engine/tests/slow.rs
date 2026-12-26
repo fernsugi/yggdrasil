@@ -31,6 +31,15 @@ const TOPICS: [&str; 12] = [
     "We decided to use blue-green deploys for web servers because rollbacks hurt.",
 ];
 
+/// What people logged, with the parts of the card.
+const LOGGED: [(&str, &str); 5] = [
+    ("Service owners", "Each service has one owner."),
+    ("Kitchen", "The coffee machine is cleaned on Fridays."),
+    ("Backups", "Database backups go to a second region."),
+    ("Interviews", "Two people join every interview."),
+    ("Release notes", "Release notes are written in English."),
+];
+
 async fn say_topics(w: &World, n: usize) {
     for (i, text) in TOPICS.iter().take(n).enumerate() {
         w.say("slack", &format!("t-{i}"), "payments", text).await;
@@ -172,19 +181,67 @@ async fn an_outage_of_the_models_gives_no_event_away() {
     assert!(w.store.kv_list("failures").await.unwrap().is_empty());
 }
 
+/// The forge can be read, and it takes no new pull request: its disk is full,
+/// or the token lost a right. The events were read well, so only the end of
+/// each pass fails.
+#[tokio::test]
+async fn a_forge_that_takes_nothing_costs_less_and_less() {
+    let writer = SlowWriter::new(0);
+    let w = World::with(Setup {
+        writer: Some(writer.clone()),
+        ..Default::default()
+    })
+    .await;
+    w.flaky_forge.fail_opens.store(usize::MAX, Ordering::SeqCst);
+    say_topics(&w, 4).await;
+    let reads = || writer.extracts.lock().unwrap().len();
+    for _ in 0..5 {
+        assert_eq!(w.engine.run_pipeline().await.unwrap().failed, 4);
+        w.redeliver().await;
+    }
+    assert_eq!(w.notices.count("pipeline_stuck"), 1);
+    // The waits grow to an hour.
+    let before = reads();
+    for _ in 0..36 {
+        w.engine.run_pipeline().await.unwrap();
+        w.redeliver().await;
+    }
+    let more = reads() - before;
+    assert!((4..=5 * 4).contains(&more), "{more} more in four hours");
+    assert_eq!(w.store.list_holds().await.unwrap(), []);
+    assert_eq!(w.staged().await.len(), 4, "the texts of old tries are gone");
+
+    // It takes them again. All of them come in one pull request.
+    w.flaky_forge.fail_opens.store(0, Ordering::SeqCst);
+    let mut prs = Vec::new();
+    for _ in 0..12 {
+        prs.extend(w.engine.run_pipeline().await.unwrap().prs);
+        w.redeliver().await;
+    }
+    assert_eq!(prs.len(), 1);
+    assert_eq!(w.queue.depth().await.unwrap(), 0);
+    assert!(w.store.kv_list("failures").await.unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn a_model_that_gives_nobody_a_usable_answer_gives_no_event_away() {
     let writer = SlowWriter::new(0);
     writer.set("decided", Trouble::Invalid);
     let w = World::with(Setup {
         writer: Some(writer.clone()),
+        semantic: true,
         ..Default::default()
     })
     .await;
     say_topics(&w, 2).await;
     for pass in 1..=5 {
+        // Events that need no writer go through. They say nothing about it.
+        let id = format!("f-{pass}");
+        w.say("slack", &id, "payments", "Any weekend plans?").await;
+        let (title, rule) = LOGGED[pass - 1];
+        w.log("emp-1", "payments", &id, title, rule, "").await;
         let p = w.engine.run_pipeline().await.unwrap();
-        assert_eq!((p.failed, p.held), (2, 0));
+        assert_eq!((p.failed, p.held, p.dropped, p.carded), (2, 0, 1, 1));
         // Two events never fail five times in a row in one pass, but each
         // of them fails again and again.
         let told = usize::from(pass >= 5);
@@ -258,6 +315,46 @@ async fn an_event_that_always_fails_goes_to_its_owner_and_stops_no_other() {
     assert!(!format!("{audit:?}").contains("boomerang"));
 }
 
+/// The oldest pull request comes first, so without this nothing would merge
+/// until a person closes it.
+#[tokio::test]
+async fn a_review_that_crashes_does_not_stop_the_reviews_of_the_others() {
+    let reviewer = SlowWriter::new(0);
+    reviewer.set("boomerang", Trouble::Panic);
+    let w = World::with(Setup {
+        reviewers: Some(reviewers(reviewer.clone())),
+        ..Default::default()
+    })
+    .await;
+    let bad = "We decided to throw the boomerang on Monday because of the wind.";
+    let mut prs = Vec::new();
+    for (i, (team, text)) in [("people", bad), ("payments", TIMEOUT)].iter().enumerate() {
+        w.say("slack", &format!("t-{i}"), team, text).await;
+        prs.extend(w.engine.run_pipeline().await.unwrap().prs);
+        w.clock.advance(chrono::Duration::minutes(1));
+    }
+    let [bad, good] = &prs[..] else {
+        panic!("{prs:?}")
+    };
+    let r = w.engine.run_review().await.unwrap();
+    assert_eq!(
+        (&r.merged, &r.waiting),
+        (&vec![good.clone()], &vec![bad.clone()])
+    );
+    let query = AuditQuery {
+        action: Some("error.review".into()),
+        ..Default::default()
+    };
+    let audit = w.store.audit_query(&query).await.unwrap();
+    assert_eq!((audit.len(), &audit[0].target), (1, bad));
+    assert!(!format!("{audit:?}").contains("boomerang"));
+
+    // It is reviewed again.
+    reviewer.trouble.lock().unwrap().clear();
+    w.engine.run_review().await.unwrap();
+    card_of(&w, "slack:t-0").await;
+}
+
 #[tokio::test]
 async fn the_emergency_stop_counts_in_the_middle_of_a_pipeline_pass() {
     let writer = SlowWriter::gated();
@@ -324,10 +421,7 @@ async fn the_emergency_stop_counts_right_before_a_merge() {
 #[tokio::test]
 async fn a_change_that_waits_for_a_person_is_read_once() {
     let main = SlowWriter::new(0);
-    let levels = ygg_core::policy::default_file("levels").unwrap().replace(
-        "L0: { approve: ai }",
-        "L0: { approve: [\"ai:main\", \"human:leads\"] }",
-    );
+    let levels = levels(&[("L0", "approve: [ai:main, human:leads]")]);
     let setup = Setup {
         semantic: true,
         reviewers: Some(reviewers(main.clone())),
@@ -375,6 +469,7 @@ async fn a_review_that_breaks_goes_on_where_it_stopped() {
     assert!(before.last().unwrap().contains("designers"), "{before:?}");
 
     main.trouble.lock().unwrap().clear();
+    w.clock.advance(chrono::Duration::minutes(1));
     assert_eq!(w.engine.run_review().await.unwrap().merged, p.prs);
     let mut all = main.verifies.lock().unwrap().clone();
     assert_eq!(all.len(), 5 + 1, "only the broken check ran twice");

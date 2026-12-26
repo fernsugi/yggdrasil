@@ -33,6 +33,7 @@ use crate::speech::OpenAiSpeech;
 use crate::writer::LlmWriter;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+use ygg_core::env::variable;
 use ygg_core::ports::{Decider, Embedder, Transcriber, Writer};
 use ygg_core::{Error, Result};
 
@@ -86,6 +87,11 @@ pub struct OpenAiChatConfig {
     /// Most output tokens per call. The server default when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u32>,
+    /// More fields for the body of each request, as this server knows them.
+    /// An open model that thinks before it answers needs one to stop that,
+    /// for example `chat_template_kwargs: { enable_thinking: false }`.
+    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub extra_body: serde_json::Map<String, serde_json::Value>,
     /// Timeout of one request, in seconds.
     #[serde(default = "default_chat_timeout")]
     pub timeout_secs: u64,
@@ -217,9 +223,10 @@ pub struct HttpDecideConfig {
 /// Settings of an OpenAI-compatible embeddings model.
 ///
 /// `duplicate_threshold` and `relevance_floor` depend on the model: each
-/// model spreads cosine similarities differently. The defaults (0.88 and
-/// 0.35) are a sane start for current multilingual embedding models with
-/// normalized vectors. Measure on your own cards and tune them.
+/// model spreads cosine similarities differently. The defaults (0.6 and
+/// 0.35) come from a small test with a current multilingual embedding model.
+/// Two cards that contradict each other are often not very similar, so a high
+/// threshold hides them. Measure on your own cards and tune both.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OpenAiEmbedConfig {
@@ -254,6 +261,9 @@ pub struct OpenAiEmbedConfig {
     /// Timeout of one request, in seconds.
     #[serde(default = "default_embed_timeout")]
     pub timeout_secs: u64,
+    /// The server runs inside the organization. Then no proxy is used.
+    #[serde(default)]
+    pub self_hosted: bool,
 }
 
 impl OpenAiEmbedConfig {
@@ -354,7 +364,7 @@ fn default_batch_size() -> usize {
     64
 }
 fn default_duplicate_threshold() -> f32 {
-    0.88
+    0.6
 }
 fn default_relevance_floor() -> f32 {
     0.35
@@ -458,7 +468,8 @@ fn read_key(name: &str, env: EnvLookup<'_>) -> Result<Secret> {
     let value = value.trim();
     if value.is_empty() {
         return Err(Error::invalid(format!(
-            "the environment variable {name} is not set or empty; it must hold the API key"
+            "{} is not set or empty; it must hold the API key",
+            variable("api_key_env", name)
         )));
     }
     if reqwest::header::HeaderValue::from_str(value).is_err() {

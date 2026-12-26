@@ -3,12 +3,14 @@
 //! the same text goes to a model once, also when a pass stops half way.
 
 use crate::engine::{Engine, Reviewer, ns};
+use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use ygg_core::Result;
-use ygg_core::card::CardContent;
+use ygg_core::card::{CardContent, DraftStatus};
+use ygg_core::event::Event;
 use ygg_core::ids::sha256_hex;
 use ygg_core::ports::{Answer, Question, Verdict};
+use ygg_core::{Error, Result};
 
 /// The answers so far. The key of an answer covers everything that it depends
 /// on: the model, the question and the text. So an old answer is never used
@@ -19,8 +21,49 @@ pub(crate) struct Asked {
     choices: BTreeMap<String, Vec<f32>>,
     #[serde(default)]
     verdicts: BTreeMap<String, Verdict>,
+    /// The reviewers that gave no answer, by name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    silent: BTreeMap<String, Silent>,
     #[serde(skip)]
     changed: bool,
+}
+
+/// A reviewer that gave no usable answer about a change.
+#[derive(Clone, Serialize, Deserialize)]
+struct Silent {
+    /// The commit that it had to read.
+    head: String,
+    /// How often in a row.
+    times: u32,
+    /// How often of these it was there, but could do nothing with the text.
+    #[serde(default)]
+    unreadable: u32,
+    /// It is not asked again before this time.
+    until: DateTime<Utc>,
+}
+
+/// After so many tries, a model that is there and cannot read a text gets no
+/// more time.
+pub(crate) const UNREADABLE: u32 = 3;
+
+/// Why there is no review, or no level for a change.
+pub(crate) enum NoReview {
+    /// The model gave no usable answer.
+    Silent(Error),
+    /// Something else does not work.
+    Broken(Error),
+}
+
+impl From<Error> for NoReview {
+    fn from(e: Error) -> Self {
+        Self::Broken(e)
+    }
+}
+
+/// How long a reviewer that gave no answer is left alone: 30 seconds, then
+/// twice as long each time, up to one hour.
+pub(crate) fn silence(times: u32) -> Duration {
+    Duration::seconds((30i64 << times.saturating_sub(1).min(7)).min(3600))
 }
 
 fn key(parts: &impl Serialize) -> Result<String> {
@@ -57,7 +100,7 @@ impl Engine {
         asked: &mut Asked,
         state: &str,
         question: &Question,
-    ) -> Result<Answer> {
+    ) -> std::result::Result<Answer, NoReview> {
         let decider = &self.models.decider;
         let key = key(&(decider.id(), question, state))?;
         let probs = match asked.choices.get(&key) {
@@ -65,7 +108,8 @@ impl Engine {
             None => {
                 let answer = decider
                     .decide(state, std::slice::from_ref(question))
-                    .await?
+                    .await
+                    .map_err(NoReview::Silent)?
                     .into_iter()
                     .next();
                 let probs = answer.map(|a| a.probs).unwrap_or_default();
@@ -86,13 +130,13 @@ impl Engine {
         asked: &mut Asked,
         reviewer: &Reviewer,
         part: &str,
-    ) -> Result<Verdict> {
+    ) -> std::result::Result<Verdict, NoReview> {
         let w = &reviewer.writer;
         let key = key(&(w.id(), w.prompt_version(), part))?;
         if let Some(verdict) = asked.verdicts.get(&key) {
             return Ok(verdict.clone());
         }
-        let verdict = w.review_change(part).await?;
+        let verdict = w.review_change(part).await.map_err(NoReview::Silent)?;
         asked.add_verdict(key, verdict.clone());
         Ok(verdict)
     }
@@ -100,33 +144,36 @@ impl Engine {
 
 /// One check of a card against its sources.
 pub(crate) struct Check<'a> {
-    reviewer: &'a Reviewer,
-    card: &'a CardContent,
-    sources: &'a [String],
+    pub reviewer: &'a Reviewer,
+    pub card: &'a CardContent,
+    /// Decided, or only proposed. `None` when other sources support the card
+    /// already, and these are more of them.
+    pub status: Option<DraftStatus>,
+    pub sources: &'a [Event],
 }
 
-impl<'a> Check<'a> {
-    pub fn new(reviewer: &'a Reviewer, card: &'a CardContent, sources: &'a [String]) -> Self {
-        Self {
-            reviewer,
-            card,
-            sources,
-        }
-    }
-
+impl Check<'_> {
     fn key(&self) -> Result<String> {
         let w = &self.reviewer.writer;
-        key(&(w.id(), w.prompt_version(), self.card, self.sources))
+        let model = (w.id(), w.prompt_version());
+        key(&(model, self.card, self.status, self.sources))
     }
 
     /// The earlier verdict, or ask the model. Gives the key when it is new.
-    pub async fn run(&self, asked: &Asked) -> Result<(Verdict, Option<String>)> {
+    pub async fn run(
+        &self,
+        asked: &Asked,
+    ) -> std::result::Result<(Verdict, Option<String>), NoReview> {
         let key = self.key()?;
         if let Some(verdict) = asked.verdicts.get(&key) {
             return Ok((verdict.clone(), None));
         }
-        let verdict = self.reviewer.writer.verify(self.card, self.sources).await?;
-        Ok((verdict, Some(key)))
+        let w = &self.reviewer.writer;
+        let verdict = match self.status {
+            Some(status) => w.verify(self.card, status, self.sources).await,
+            None => w.verify_link(self.card, self.sources).await,
+        };
+        Ok((verdict.map_err(NoReview::Silent)?, Some(key)))
     }
 }
 
@@ -134,6 +181,55 @@ impl Asked {
     /// Add a new verdict.
     pub fn add_verdict(&mut self, key: String, verdict: Verdict) {
         self.verdicts.insert(key, verdict);
+        self.changed = true;
+    }
+
+    /// Is it too early to ask this reviewer about this commit again?
+    pub fn is_silent(&self, name: &str, head: &str, now: DateTime<Utc>) -> bool {
+        let silent = self.silent.get(name);
+        silent.is_some_and(|s| s.head == head && now < s.until)
+    }
+
+    /// How often in a row a reviewer gave no usable answer about a commit.
+    pub fn failures(&self, name: &str, head: &str) -> u32 {
+        let silent = self.silent.get(name).filter(|s| s.head == head);
+        silent.map_or(0, |s| s.times)
+    }
+
+    /// Is the model there, but does it say each time that it can do nothing
+    /// with this commit?
+    pub fn cannot_read(&self, name: &str, head: &str) -> bool {
+        let silent = self.silent.get(name).filter(|s| s.head == head);
+        silent.is_some_and(|s| s.unreadable >= UNREADABLE)
+    }
+
+    /// A reviewer gave no usable answer. Gives how often in a row.
+    pub fn no_answer(&mut self, name: &str, head: &str, now: DateTime<Utc>, e: &Error) -> u32 {
+        let before = self.silent.get(name).filter(|s| s.head == head);
+        let (times, unreadable) = before.map_or((0, 0), |s| (s.times, s.unreadable));
+        let times = times.saturating_add(1);
+        let silent = Silent {
+            head: head.to_string(),
+            times,
+            unreadable: unreadable + u32::from(matches!(e, Error::Invalid(_))),
+            until: now + silence(times),
+        };
+        self.silent.insert(name.to_string(), silent);
+        self.changed = true;
+        times
+    }
+
+    /// The change was built again. The models read the same texts there, so
+    /// their answers still count. What they found wrong stays behind with the
+    /// old pull request, because it can quote a text.
+    pub fn take_over(&mut self, old: Asked) {
+        for (key, probs) in old.choices {
+            self.choices.entry(key).or_insert(probs);
+        }
+        let clean = |v: &Verdict| v.ok && v.issues.is_empty();
+        for (key, verdict) in old.verdicts.into_iter().filter(|(_, v)| clean(v)) {
+            self.verdicts.entry(key).or_insert(verdict);
+        }
         self.changed = true;
     }
 

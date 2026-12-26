@@ -18,6 +18,7 @@ use ygg_core::ports::{
     Applied, AuditEntry, AuditQuery, Clock, Hold, HoldReason, ManualClock, SearchScope, SourceDoc,
     SourceOutcome, Store, SystemClock,
 };
+use ygg_core::repo::Op;
 use ygg_store::{MemoryStore, PgConfig, PgStore, WordSearch, testkit};
 
 const DIM: usize = 32;
@@ -276,8 +277,42 @@ async fn pgroonga_or_a_clear_answer_without_it() {
                 .err()
                 .unwrap();
             assert!(err.to_string().contains("PGroonga"), "{err}");
+            assert!(!err.is_retryable(), "it does not come by waiting: {err:?}");
             db.config.word_search = WordSearch::Auto;
             assert_eq!(db.open().await.word_search(), WordSearch::Trgm);
+        }
+    })
+    .await;
+}
+
+/// `yggd serve` waits for a server that is away. A missing right does not come
+/// by waiting.
+#[tokio::test]
+async fn a_user_without_rights_gets_the_answer_at_once() {
+    with_db(|mut db| async move {
+        let mut c = PgConnection::connect(&db.url).await.unwrap();
+        let role = format!("ygg_test_{}", testkit::tag());
+        run(&mut c, &format!("create role {role} nologin"))
+            .await
+            .unwrap();
+        // It sees the schema, and may make nothing in it.
+        let schema = db.schema().to_string();
+        let see =
+            format!("create schema \"{schema}\"; grant usage on schema \"{schema}\" to {role}");
+        run(&mut c, &see).await.unwrap();
+        let mut errors = Vec::new();
+        for schema in [schema.clone(), schema + " other"] {
+            db.config.schema = Some(schema);
+            let as_role = db.with_options(&format!("-c%20role%3D{role}"));
+            let tried =
+                PgStore::connect(&as_role.url, &as_role.config, Arc::new(SystemClock), DIM).await;
+            errors.push(tried.err().unwrap());
+        }
+        run(&mut c, &format!("drop owned by {role}; drop role {role}"))
+            .await
+            .unwrap();
+        for err in errors {
+            assert!(matches!(err, Error::Denied(_)), "{err:?}");
         }
     })
     .await;
@@ -773,6 +808,11 @@ async fn a_large_store_finds_rare_words_and_words_together() {
         let hits = found(&s, &format!("{long} mango papaya zeppelin"), scope).await;
         assert_eq!(sorted(hits[..7].to_vec()), ZEPPELINS);
         assert!(hits.len() == 30 && hits[7..].iter().all(both), "{hits:?}");
+
+        // One word of 300,000 characters: it once took gigabytes of the server.
+        assert!(found(&s, &"the".repeat(100_000), scope).await.is_empty());
+        let hits = found(&s, &format!("{} zeppelin", "the".repeat(100_000)), scope).await;
+        assert_eq!(sorted(hits), ZEPPELINS);
     })
     .await;
 }
@@ -939,6 +979,211 @@ async fn the_word_index_of_an_earlier_version_is_made_again_once() {
                 "a normal start keeps {index}"
             );
         }
+    })
+    .await;
+}
+
+/// PGroonga keeps its index in files of its own. After a crash, a restore or a
+/// failover they can miss texts that the table has, or be broken.
+#[tokio::test]
+async fn a_word_index_that_is_not_whole_is_made_again() {
+    with_db(|mut db| async move {
+        if !has_extension(&db, "pgroonga").await {
+            eprintln!("skipped: this server has no PGroonga");
+            return;
+        }
+        db.config.word_search = WordSearch::Pgroonga;
+        let s = db.open().await;
+        let mut c = db.sql().await;
+        run(&mut c, "set enable_seqscan = off").await.unwrap();
+        let index = "ygg_card_versions_pgroonga";
+        let id = format!("select '{index}'::regclass::oid::bigint");
+        // The index of the vectors is in the write-ahead log, and it is slow
+        // to make.
+        let vectors = "select 'ygg_card_versions_meaning'::regclass::oid::bigint";
+        let whole = count(&mut c, vectors).await;
+        let known = "select count(*) from ygg_card_versions where search_text like '%mango%'";
+        let lost = "select count(*) from ygg_card_versions where search_text like '%papaya%'";
+        let text = testkit::content("known", "Known", "A text about mango");
+        merge(&s, &text, testkit::axis(DIM, 0)).await;
+        let first = count(&mut c, &id).await;
+
+        // The table gets a text that the index does not get.
+        let gets_texts = |yes: bool| {
+            format!("update pg_index set indisready = {yes} where indexrelid = '{index}'::regclass")
+        };
+        run(&mut c, &gets_texts(false)).await.unwrap();
+        let text = testkit::content("lost", "Lost", "A text about papaya");
+        merge(&s, &text, testkit::axis(DIM, 1)).await;
+        run(&mut c, &gets_texts(true)).await.unwrap();
+        assert_eq!(
+            (count(&mut c, known).await, count(&mut c, lost).await),
+            (1, 0)
+        );
+        db.open().await;
+        assert_eq!(
+            (count(&mut c, known).await, count(&mut c, lost).await),
+            (1, 1)
+        );
+        let second = count(&mut c, &id).await;
+        assert_ne!(second, first);
+
+        // Its files are broken: every search is an error.
+        let table = format!("pgroonga_table_name('{index}')");
+        let remove = format!("select pgroonga_command('object_remove', array['name', {table}])");
+        run(&mut c, &remove).await.unwrap();
+        let s = db.open().await;
+        assert_eq!(
+            s.search_text("papaya", 5, SearchScope::default())
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        let third = count(&mut c, &id).await;
+        assert_ne!(third, second);
+        db.open().await;
+        assert_eq!(
+            count(&mut c, &id).await,
+            third,
+            "a normal start keeps the index"
+        );
+        assert_eq!(count(&mut c, vectors).await, whole);
+    })
+    .await;
+}
+
+/// Another process deletes texts while this one starts. The index does not know
+/// them any more, and that is right.
+#[tokio::test]
+async fn a_text_that_goes_during_a_start_is_no_hole_in_the_index() {
+    with_db(|mut db| async move {
+        if !has_extension(&db, "pgroonga").await {
+            eprintln!("skipped: this server has no PGroonga");
+            return;
+        }
+        db.config.word_search = WordSearch::Pgroonga;
+        let s = Arc::new(db.open().await);
+        let mut c = db.sql().await;
+        let id = "select 'ygg_card_versions_pgroonga'::regclass::oid::bigint";
+        let first = count(&mut c, id).await;
+        let staged = |i: usize| {
+            let text = testkit::content("comes", &format!("Comes {i}"), &format!("Text {i}"));
+            CardVersion::staged(text, testkit::axis(DIM, i % DIM), Utc::now())
+        };
+        let texts: Vec<CardVersion> = (0..60).map(staged).collect();
+        for v in &texts {
+            s.put_version(v.clone()).await.unwrap();
+        }
+        let other = tokio::spawn(async move {
+            loop {
+                for v in &texts {
+                    s.discard_version(&v.hash).await.unwrap();
+                    s.put_version(v.clone()).await.unwrap();
+                }
+            }
+        });
+        for _ in 0..5 {
+            db.open().await;
+            assert_eq!(count(&mut c, id).await, first);
+        }
+        other.abort();
+        assert!(other.await.unwrap_err().is_cancelled());
+    })
+    .await;
+}
+
+/// The health report asks for the newest errors. Nearly all entries are reads.
+#[tokio::test]
+async fn a_rare_action_is_found_without_a_look_at_the_whole_audit_log() {
+    with_db(|db| async move {
+        let s = db.open().await;
+        let mut c = db.sql().await;
+        run(
+            &mut c,
+            "insert into ygg_audit (id, at, actor, action, target, detail) \
+               select i::text, now(), 'emp-' || i % 50, \
+                 case when i <= 3 then 'error.pipeline.event' else 'read.find' end, '', '{}' \
+               from generate_series(1, 60000) i; \
+             analyze ygg_audit",
+        )
+        .await
+        .unwrap();
+        let errors = AuditQuery {
+            action: Some("error.".into()),
+            limit: Some(10),
+            ..Default::default()
+        };
+        // After some calls the server could use one plan for all actions.
+        for _ in 0..10 {
+            let found = s.audit_query(&errors).await.unwrap();
+            let ids: Vec<&str> = found.iter().map(|e| e.id.as_str()).collect();
+            assert_eq!(ids, ["3", "2", "1"]);
+        }
+        // Reads are in most of the entries, and the newest ones are quick to find.
+        let reads = AuditQuery {
+            action: Some("read.".into()),
+            limit: Some(2),
+            ..Default::default()
+        };
+        let found = s.audit_query(&reads).await.unwrap();
+        assert_eq!((found[0].id.as_str(), found.len()), ("60000", 2));
+        s.close().await;
+        wait_for_index_use(&db, "ygg_audit_action").await;
+        let entries = "select (select sum(idx_tup_read) from pg_stat_user_indexes i \
+                         where i.schemaname = t.schemaname and i.relname = t.relname)::bigint \
+                       + seq_tup_read from pg_stat_user_tables t \
+                       where t.schemaname = current_schema() and t.relname = 'ygg_audit'";
+        // `analyze` and the new index read all of them, but not one after the other.
+        let entries = count(&mut c, entries).await;
+        assert!(entries < 1_000, "{entries}");
+    })
+    .await;
+}
+
+/// Records are kept for ever, so a deletion must not read all of them.
+#[tokio::test]
+async fn records_are_found_by_name_through_an_index() {
+    with_db(|db| async move {
+        let s = db.with_options("-c%20enable_seqscan%3Doff").open().await;
+        let mut c = db.sql().await;
+        let mut record = testkit::record("7");
+        record.sources = vec!["chat:7".into()];
+        s.put_pr(&record).await.unwrap();
+        record.id = "8".into();
+        s.put_pr(&record).await.unwrap();
+        let about = async |name: &str| {
+            let found = s.prs_about(&[name.to_string()]).await.unwrap();
+            found.into_iter().map(|r| r.id).collect::<Vec<_>>()
+        };
+        assert_eq!(about("chat:7").await, ["7", "8"]);
+        assert!(about("chat:8").await.is_empty());
+        // A row from before the store kept the names.
+        run(&mut c, "update ygg_prs set names = null where id = '7'")
+            .await
+            .unwrap();
+        run(&mut c, "update ygg_holds set names = null")
+            .await
+            .unwrap();
+        assert_eq!(about("chat:7").await, ["7", "8"]);
+        assert!(about("chat:8").await.is_empty());
+        // An older version also took ids that are not allowed any more. Such a
+        // record does not hide the others, and a deletion finds it.
+        record.id = "9".into();
+        record.sources = vec![];
+        record.ops = vec![Op::RemoveNode {
+            id: NodeId::parse("billing").unwrap(),
+        }];
+        s.put_pr(&record).await.unwrap();
+        let older = "update ygg_prs set names = null, \
+                       doc = replace(doc::text, '\"billing\"', '\"Billing\"')::json where id = '9'";
+        run(&mut c, older).await.unwrap();
+        let read = s.get_pr("9").await.unwrap().unwrap();
+        assert!(json!(read.ops).to_string().contains("Billing"));
+        assert_eq!(about("chat:7").await, ["7", "8"]);
+        s.close().await;
+        wait_for_index_use(&db, "ygg_prs_names").await;
+        wait_for_index_use(&db, "ygg_prs_no_names").await;
     })
     .await;
 }

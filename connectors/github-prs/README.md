@@ -76,6 +76,8 @@ and grant that host: `hosts: [github.example.com]`.
 The token needs read access to pull requests and nothing else. The server
 reads it by default from the environment variable `YGG_SECRET_GITHUB_TOKEN`.
 
-One entry reads one repository, because the cursor belongs to the entry.
+One entry reads one repository, because the cursor belongs to the entry. When
+you change `repository` or `api_url`, the connector reads the new repository from
+the beginning, or from `since`.
 For a second repository, pack the component again with another `name` in the
 manifest.

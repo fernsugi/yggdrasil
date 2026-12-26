@@ -178,7 +178,8 @@ mcp:
     since: 2026-01-01T00:00:00Z
     # The rest are the defaults. Time between the starts of two runs:
     poll_seconds: 300
-    # Most pages in one run. The next run goes on after them.
+    # Most pages in one run. The next run goes on after them. After 5 times
+    # this many empty pages in a row the list is over.
     max_pages: 20
     # Longest time and largest answer of one call.
     timeout_seconds: 60

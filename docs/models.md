@@ -13,6 +13,9 @@ can change a slot without a change to the code, and mix vendors.
 | `auditor` | checks a small sample of merged changes again | yes |
 | `transcriber` | writes down what is said in recordings (optional) | **no**, always self-hosted |
 
+Choose the `embedder` before the first real card. A later change has a high price:
+[Change the embedding model](operations.md#change-the-embedding-model).
+
 ## What leaves your organization
 
 1. Text that looks like a key or a password is held. No model sees it.
@@ -52,10 +55,19 @@ The tool `health` shows a warning for each slot that still is a stand-in.
 | `anthropic` | `decider`, `writer`, `reviewers`, `auditor` |
 | `http-decide` | `confidential`, `decider` |
 
+When the environment names a proxy (`HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`,
+`NO_PROXY`), a server with `self_hosted: true` is asked directly, and every other
+server through the proxy. So set it for each server of your own.
+
 Keys are never in the config. `api_key_env` is the name of an environment
 variable that holds the key. In the Docker stack, put your variables into
 `deploy/local/secrets.env`, one `NAME=value` in each line, and run
-`docker compose up -d` again.
+`docker compose up -d` again. Docker does not see a change in
+`deploy/local/config.yaml`. After one, run
+`docker compose up -d --force-recreate yggd`.
+
+Use `https` for a server that needs a key. `yggd check` warns when a key would go
+over the network in clear text.
 
 ### `openai-compatible`
 
@@ -69,8 +81,17 @@ gateway, and most hosted APIs.
 | `api_key_env` | no key | Name of the environment variable with the key. |
 | `json_mode` | `json_schema` | How to ask for JSON. Use `json_object` or `none` when the server does not know `json_schema`. |
 | `max_tokens` | server default | Longest answer. Some hosted models refuse this field: leave it out. |
+| `extra_body` | none | More fields for each request, as your server knows them. |
 | `timeout_secs` | 300 | Longest wait for one answer. |
-| `self_hosted` | `false` | Your statement that this server runs inside your organization. The `confidential` slot needs `true`. |
+| `self_hosted` | `false` | Your statement that this server runs inside your organization. The `confidential` slot needs `true`. `yggd` then never uses a proxy for it. |
+
+Many open models think before they answer. That can take minutes on a small
+machine, and most questions here are short. For such a model turn it off. On
+vLLM, SGLang and llama.cpp this does it for the Qwen3 models:
+
+```yaml
+extra_body: { chat_template_kwargs: { enable_thinking: false } }
+```
 
 An `embedder` has these fields too:
 
@@ -79,13 +100,27 @@ An `embedder` has these fields too:
 | `dim` | | The vector length of the model. |
 | `batch_size` | 64 | Most texts in one call. |
 | `max_input_chars` | no limit | A longer text is cut. Set it when the model has a small input limit. |
-| `duplicate_threshold` | 0.88 | From this similarity on, two cards are compared. |
+| `duplicate_threshold` | 0.6 | From this similarity on, two cards are compared. |
 | `relevance_floor` | 0.35 | Below this similarity, a card is not an answer. |
 | `send_dimensions` | `false` | Ask the model for shorter vectors of length `dim`. |
 | `timeout_secs` | 60 | Longest wait for one answer. |
 
 Each model spreads its similarities in another way. Measure both thresholds on
-your own cards.
+your own cards. These numbers come from a small test with Qwen3-Embedding 0.6B:
+
+| Two cards | Similarity |
+|---|---|
+| the same decision in other words, also in two languages | 0.68 to 0.94 |
+| a new value for the same thing | 0.70 to 0.86 |
+| a general rule and a decision that breaks it | 0.58 to 0.64 |
+| different topics | 0.21 to 0.66, most of them near 0.3 |
+
+So the default compares a few cards too many, and that costs only a short question
+to the decision model. With a higher number you pay less, but some cards that
+contradict each other stay side by side and nobody sees it.
+
+A right answer had a similarity of 0.48 or more to its question, so the default for
+`relevance_floor` lost none.
 
 A `transcriber` uses `/audio/transcriptions` of such a server, for example vLLM,
 LocalAI or whisper.cpp. Start the server of whisper.cpp with
@@ -141,25 +176,28 @@ models:
   decider:
     kind: http-decide
     url: http://decider.internal:9000/decide
+    self_hosted: true
   writer:
     kind: openai-compatible
     base_url: http://models.internal:8000/v1
     model: example-writer
+    self_hosted: true
   embedder:
     kind: openai-compatible
     base_url: http://models.internal:8001/v1
     model: example-embedder
     dim: 1024
+    self_hosted: true
   reviewers:
     main:
       vendor: team-a
-      writer: { kind: openai-compatible, base_url: "http://models.internal:8000/v1", model: example-writer }
+      writer: { kind: openai-compatible, base_url: "http://models.internal:8000/v1", model: example-writer, self_hosted: true }
     judge:
       vendor: team-b
-      writer: { kind: openai-compatible, base_url: "http://judge.internal:8000/v1", model: example-judge }
+      writer: { kind: openai-compatible, base_url: "http://judge.internal:8000/v1", model: example-judge, self_hosted: true }
     judge-2:
       vendor: team-c
-      writer: { kind: openai-compatible, base_url: "http://judge2.internal:8000/v1", model: example-judge-2 }
+      writer: { kind: openai-compatible, base_url: "http://judge2.internal:8000/v1", model: example-judge-2, self_hosted: true }
   # Only when you have recordings.
   transcriber:
     kind: openai-compatible
@@ -249,7 +287,7 @@ model of that slot: do not give real confidential texts to a hosted model.
   search stays under a second. The walk through the tree asks the decision model
   once for each level of the tree. A small model on your own server is fast
   enough. A large hosted model is often not: then the answers say
-  `unavailable: ["tree"]`. Give it more time (`find.model_timeout_ms` in
+  `unavailable: ["tree walk"]`. Give it more time (`find.model_timeout_ms` in
   `config/settings.yaml`), for example 3000.
 - What happens when a model is slow or away:
   [Architecture](architecture.md#when-something-does-not-work).

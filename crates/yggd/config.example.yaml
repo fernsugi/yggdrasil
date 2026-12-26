@@ -160,8 +160,10 @@ models:
 #     url: http://decider.internal:9000/decide
 #     model: decide-small          # a name for logs; default: the host
 #     timeout_secs: 120
+#     self_hosted: true
 #   # `self_hosted: true` is your statement that this server runs inside the
-#   # organization. The confidential filter does not start without it.
+#   # organization. The confidential filter does not start without it. No server
+#   # with it is asked through a proxy.
 #   confidential:
 #     kind: http-decide
 #     url: http://decider.internal:9000/decide
@@ -174,7 +176,10 @@ models:
 #     model: example-writer
 #     json_mode: json_schema       # or json_object, or none
 #     max_tokens: 4000
+#     # More fields for each request. This turns off the thinking of many open models:
+#     extra_body: { chat_template_kwargs: { enable_thinking: false } }
 #     timeout_secs: 300
+#     self_hosted: true
 #   embedder:
 #     kind: openai-compatible
 #     base_url: http://models.internal:8001/v1
@@ -182,22 +187,23 @@ models:
 #     dim: 1024                    # the vector length of this model
 #     batch_size: 64
 #     max_input_chars: 8000
-#     duplicate_threshold: 0.88    # measure both on your own cards
+#     duplicate_threshold: 0.6     # measure both on your own cards
 #     relevance_floor: 0.35
+#     self_hosted: true
 #   # Reviewers of one level should be different models.
 #   reviewers:
 #     main:
 #       vendor: team-a
-#       writer: { kind: openai-compatible, base_url: "http://models.internal:8000/v1", model: example-writer }
+#       writer: { kind: openai-compatible, base_url: "http://models.internal:8000/v1", model: example-writer, self_hosted: true }
 #     judge:
 #       vendor: team-b
-#       writer: { kind: openai-compatible, base_url: "http://judge.internal:8000/v1", model: example-judge, json_mode: json_object }
+#       writer: { kind: openai-compatible, base_url: "http://judge.internal:8000/v1", model: example-judge, json_mode: json_object, self_hosted: true }
 #     judge-2:
 #       vendor: team-c
-#       writer: { kind: openai-compatible, base_url: "http://judge2.internal:8000/v1", model: example-judge-2, json_mode: none }
+#       writer: { kind: openai-compatible, base_url: "http://judge2.internal:8000/v1", model: example-judge-2, json_mode: none, self_hosted: true }
 #   auditor:
 #     vendor: team-b
-#     writer: { kind: openai-compatible, base_url: "http://judge.internal:8000/v1", model: example-judge }
+#     writer: { kind: openai-compatible, base_url: "http://judge.internal:8000/v1", model: example-judge, self_hosted: true }
 #   # A Whisper model behind /audio/transcriptions: vLLM, LocalAI, whisper.cpp.
 #   # It hears raw speech before any filter, so it must be self-hosted too.
 #   transcriber:
@@ -281,7 +287,8 @@ notifier:
 workers:
   # false: a gateway only. It answers MCP calls and leaves the work to another
   # process. It looks for merged changes of the tree and the policy every
-  # review_seconds. It still writes the memory store to its file.
+  # review_seconds. It still writes the memory store to its file, and it keeps
+  # the WASM connectors with a webhook loaded.
   enabled: true
   # Leave pipeline_seconds out to follow the policy value
   # settings.batch.window_minutes (every idle_seconds when it is 0).

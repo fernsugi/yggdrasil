@@ -1000,6 +1000,33 @@ async fn a_forge_can_go_away_for_a_while() {
     .await;
 }
 
+/// After a boot, the servers can be there later than yggd.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_database_that_comes_later_than_yggd() {
+    with_world(|mut w| async move {
+        let config = w.config("all", FAST);
+        w.init(&config).await;
+        let proxy = Proxy::start(host_of(&w.postgres_url)).await;
+        w.postgres_url = through(&w.postgres_url, &proxy.host());
+        proxy.set(Line::Cut);
+        let line = proxy.line.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            line.send_replace(Line::Open);
+        });
+        let start = Instant::now();
+        let server = w.serve(&config).await;
+        assert!(start.elapsed() >= Duration::from_secs(5), "it waited");
+        server.health().await;
+        server.stop().await;
+        let logs = w.logs();
+        let log = &logs[0].1;
+        assert!(log.contains("trying again in 1 seconds"), "{log}");
+        assert!(log.contains("connect to PostgreSQL"), "{log}");
+    })
+    .await;
+}
+
 /// A server that takes a login like PostgreSQL and refuses it. The test server
 /// lets everybody in, so it cannot say no.
 async fn refuses_logins() -> u16 {
@@ -1048,9 +1075,14 @@ async fn a_bad_setting_gives_one_clear_line() {
             gitea
         };
         let other = || w.clone();
-        let cases: Vec<(&str, World, &[&str])> = vec![
+        // The server waits for a part that is away, and a job does not. A
+        // part that says no stops both.
+        const JOB: &[&str] = &["job", "review"];
+        const SERVE: &[&str] = &["serve"];
+        let cases: Vec<(&str, &[&str], World, &[&str])> = vec![
             (
                 "no database server",
+                JOB,
                 World {
                     postgres_url: format!("postgres://ygg:{hush}@127.0.0.1:{nobody}/ygg"),
                     ..other()
@@ -1059,6 +1091,7 @@ async fn a_bad_setting_gives_one_clear_line() {
             ),
             (
                 "a database server that does not answer",
+                JOB,
                 World {
                     postgres_url: format!("postgres://ygg:{hush}@{}/ygg", silent.host()),
                     ..other()
@@ -1067,6 +1100,7 @@ async fn a_bad_setting_gives_one_clear_line() {
             ),
             (
                 "a wrong database password",
+                SERVE,
                 World {
                     postgres_url: format!("postgres://ygg:{hush}@127.0.0.1:{door}/ygg"),
                     ..other()
@@ -1075,6 +1109,7 @@ async fn a_bad_setting_gives_one_clear_line() {
             ),
             (
                 "no such database",
+                SERVE,
                 World {
                     postgres_url: {
                         let mut url = url::Url::parse(&w.postgres_url).unwrap();
@@ -1087,6 +1122,7 @@ async fn a_bad_setting_gives_one_clear_line() {
             ),
             (
                 "no queue server",
+                JOB,
                 World {
                     nats_url: format!("nats://127.0.0.1:{nobody}"),
                     ..other()
@@ -1095,6 +1131,7 @@ async fn a_bad_setting_gives_one_clear_line() {
             ),
             (
                 "a queue server that does not answer",
+                JOB,
                 World {
                     nats_url: format!("nats://{}", silent.host()),
                     ..other()
@@ -1103,6 +1140,7 @@ async fn a_bad_setting_gives_one_clear_line() {
             ),
             (
                 "a wrong queue token",
+                SERVE,
                 World {
                     nats_token: hush.clone(),
                     ..other()
@@ -1111,6 +1149,7 @@ async fn a_bad_setting_gives_one_clear_line() {
             ),
             (
                 "a queue server without JetStream",
+                JOB,
                 World {
                     nats_url: plain.url(),
                     ..other()
@@ -1119,6 +1158,7 @@ async fn a_bad_setting_gives_one_clear_line() {
             ),
             (
                 "no forge",
+                JOB,
                 World {
                     gitea_url: gone,
                     ..other()
@@ -1127,6 +1167,7 @@ async fn a_bad_setting_gives_one_clear_line() {
             ),
             (
                 "a forge that does not answer",
+                JOB,
                 World {
                     gitea_url: format!("http://{}", silent.host()),
                     ..other()
@@ -1135,6 +1176,7 @@ async fn a_bad_setting_gives_one_clear_line() {
             ),
             (
                 "a wrong forge token",
+                SERVE,
                 World {
                     gitea: gitea(&|g| g.token = hush.clone()),
                     ..other()
@@ -1143,6 +1185,7 @@ async fn a_bad_setting_gives_one_clear_line() {
             ),
             (
                 "no such repository",
+                SERVE,
                 World {
                     gitea: gitea(&|g| g.repo = "no-such-repository".into()),
                     ..other()
@@ -1151,30 +1194,34 @@ async fn a_bad_setting_gives_one_clear_line() {
             ),
             (
                 "an empty repository",
+                SERVE,
                 other(),
                 &["the tree repository is empty", "yggd init"],
             ),
         ];
-        let runs = cases.iter().enumerate().map(|(n, (what, w, expected))| {
-            let hush = &hush;
-            async move {
-                let config = w.config(&format!("bad-{n}"), FAST);
-                let start = Instant::now();
-                let (code, out, err) = w.run(&["serve"], &config).await;
-                let took = start.elapsed();
-                println!("{what}, after {took:?}: {err}");
-                assert_eq!(code, Some(1), "{what}: {err}");
-                assert!(took < Duration::from_secs(30), "{what}: {took:?}");
-                assert_eq!(err.trim_end().lines().count(), 1, "{what}: {err}");
-                for part in *expected {
-                    assert!(err.contains(part), "{what}: {part}: {err}");
+        let runs = cases
+            .iter()
+            .enumerate()
+            .map(|(n, (what, command, w, expected))| {
+                let hush = &hush;
+                async move {
+                    let config = w.config(&format!("bad-{n}"), FAST);
+                    let start = Instant::now();
+                    let (code, out, err) = w.run(command, &config).await;
+                    let took = start.elapsed();
+                    println!("{what}, after {took:?}: {err}");
+                    assert_eq!(code, Some(1), "{what}: {err}");
+                    assert!(took < Duration::from_secs(30), "{what}: {took:?}");
+                    assert_eq!(err.trim_end().lines().count(), 1, "{what}: {err}");
+                    for part in *expected {
+                        assert!(err.contains(part), "{what}: {part}: {err}");
+                    }
+                    assert!(!format!("{out}{err}").contains(hush.as_str()), "{what}");
+                    for secret in w.secrets() {
+                        assert!(!format!("{out}{err}").contains(secret), "{what}");
+                    }
                 }
-                assert!(!format!("{out}{err}").contains(hush.as_str()), "{what}");
-                for secret in w.secrets() {
-                    assert!(!format!("{out}{err}").contains(secret), "{what}");
-                }
-            }
-        });
+            });
         futures::future::join_all(runs).await;
     })
     .await;

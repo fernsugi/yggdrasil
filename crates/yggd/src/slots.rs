@@ -217,9 +217,9 @@ impl Forge for SaveBeforeMerge {
     async fn comment(&self, id: &str, text: &str) -> Result<()> {
         self.forge.comment(id, text).await
     }
-    async fn merge(&self, id: &str, head: &str, message: &str) -> Result<Merged> {
+    async fn merge(&self, seen: &PrInfo, message: &str) -> Result<Merged> {
         flush(&self.memory).await?;
-        self.forge.merge(id, head, message).await
+        self.forge.merge(seen, message).await
     }
     async fn close(&self, id: &str) -> Result<()> {
         flush(&self.memory).await?;
@@ -331,7 +331,7 @@ async fn postgres(
     let url = resolve_secret(env, "store.url_env", &pg.url_env)?;
     let store = PgStore::connect(&url, pg, clock, dim).await.map_err(|e| {
         at_start("store", e, |e| match e {
-            Error::External(_) => format!(
+            Error::External(_) | Error::Denied(_) | Error::NotFound(_) => format!(
                 "Check that the server is up, the host, the user, the password and the database in the variable {}, and that the user can make tables in the schema",
                 pg.url_env
             ),
@@ -586,7 +586,7 @@ mod tests {
         // A file is in the place of the folder: the store cannot be written.
         std::fs::remove_dir_all(&folder).ok();
         std::fs::write(&folder, b"").unwrap();
-        assert!(forge.merge(&one.id, &one.head_commit, "m").await.is_err());
+        assert!(forge.merge(&one, "m").await.is_err());
         assert!(forge.close(&two).await.is_err());
         assert!(forge.open_pr(new("three")).await.is_err());
         for id in [&one.id, &two] {
@@ -597,7 +597,7 @@ mod tests {
             let store = MemoryStore::open(folder.join("store.json"), clock.clone()).unwrap();
             store.kv_get("test", "pr").await.unwrap()
         };
-        forge.merge(&one.id, &one.head_commit, "m").await.unwrap();
+        forge.merge(&one, "m").await.unwrap();
         assert_eq!(saved().await, Some("known".into()));
         put("newer").await.unwrap();
         forge.close(&two).await.unwrap();

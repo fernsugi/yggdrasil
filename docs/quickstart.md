@@ -2,8 +2,8 @@
 
 ## 1. Try it on your computer (no setup)
 
-You need [Rust](https://rustup.rs) 1.97 or newer. Nothing else: no database, no
-Docker, no model.
+You need [Rust](https://rustup.rs) 1.98 or newer and a C compiler. Nothing else: no
+database, no Docker, no model.
 
 ```bash
 git clone https://github.com/fernsugi/yggdrasil

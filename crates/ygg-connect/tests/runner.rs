@@ -7,17 +7,18 @@ mod common;
 use common::MapSecrets;
 use common::flaky::Faults;
 use common::guest::{GBatch, GEvent, GReply, Guest, component};
-use common::world::{Notices, Slots, engine, take};
+use common::world::{Notices, Slots, engine, engine_with, take};
+use futures::FutureExt;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 use ygg_connect::package::{self, ABI, KeyPair, generate_key, pack, sign};
-use ygg_connect::runner::CURSOR;
+use ygg_connect::runner::{CURSOR, WebhookError};
 use ygg_connect::{
-    Connect, ConnectConfig, ConnectorState, Limits, Manifest, PollReport, RunState, Runner,
-    RunnerConfig, Sandbox, SandboxConfig, SecretSource, webhook,
+    Connect, ConnectConfig, ConnectorState, Ingest, Limits, Manifest, PollReport, RawEvent,
+    RunState, Runner, RunnerConfig, Sandbox, SandboxConfig, SecretSource, WebhookCall, webhook,
 };
 use ygg_core::Error;
 use ygg_core::event::{Event, EventKind};
@@ -110,6 +111,31 @@ impl World {
         limits: Limits,
         secrets: Arc<dyn SecretSource>,
     ) -> Arc<Runner> {
+        Runner::new(self.engine.clone(), self.sandbox(limits, secrets), config)
+    }
+
+    /// A runner in another process with its own engine.
+    fn runner_on(&self, engine: Arc<Engine>) -> Arc<Runner> {
+        let sandbox = self.sandbox(Limits::default(), Arc::new(MapSecrets::default()));
+        Runner::new(engine, sandbox, self.config())
+    }
+
+    fn runner_and_sandbox(&self) -> (Arc<Runner>, Arc<Sandbox>) {
+        let sandbox = self.sandbox(Limits::default(), Arc::new(MapSecrets::default()));
+        let runner = Runner::new(self.engine.clone(), sandbox.clone(), self.config());
+        (runner, sandbox)
+    }
+
+    /// The engine of another process that starts now. It has the same store,
+    /// queue and forge.
+    async fn second_engine(&self) -> Arc<Engine> {
+        let (store, queue) = (self.store.clone(), self.queue.clone());
+        let engine = engine_with(self.dir.path(), store, queue, self.clock.clone());
+        engine.start().await.unwrap();
+        engine
+    }
+
+    fn sandbox(&self, limits: Limits, secrets: Arc<dyn SecretSource>) -> Arc<Sandbox> {
         let sandbox = Sandbox::new(
             SandboxConfig {
                 limits,
@@ -118,11 +144,16 @@ impl World {
             secrets,
         )
         .unwrap();
-        Runner::new(self.engine.clone(), Arc::new(sandbox), config)
+        Arc::new(sandbox)
     }
 
     /// Merge a new allowlist into the main branch and load it.
     async fn merge_allowlist(&self, entries: &[ConnectorEntry]) {
+        self.merge_text(yaml(entries)).await;
+    }
+
+    /// The same with any text in the file.
+    async fn merge_text(&self, text: String) {
         let forge = &self.engine.forge;
         let pr = forge
             .open_pr(NewPr {
@@ -134,15 +165,12 @@ impl World {
                 author: None,
                 changes: vec![FileChange {
                     path: config_file("connectors"),
-                    content: Some(yaml(entries).into_bytes()),
+                    content: Some(text.into_bytes()),
                 }],
             })
             .await
             .unwrap();
-        forge
-            .merge(&pr.id, &pr.head_commit, "Change the allowlist")
-            .await
-            .unwrap();
+        forge.merge(&pr, "Change the allowlist").await.unwrap();
         self.engine.sync().await.unwrap();
     }
 
@@ -228,6 +256,8 @@ impl Packages {
             publisher_key: self.key.public.clone(),
             hosts: vec![],
             secrets: vec![],
+            data_types: None,
+            languages: vec![],
             poll_seconds: 60,
             config: Value::Null,
         }
@@ -454,9 +484,77 @@ async fn one_bad_event_does_not_block_the_others() {
     assert_eq!((s.state, s.refused_events), (RunState::Ok, 4));
     let error = s.last_error.unwrap();
     assert!(error.starts_with("4 events are too large or"), "{error}");
-    assert!(error.contains("not RFC 3339"), "{error}");
+    assert!(error.contains("not in RFC 3339"), "{error}");
     // One line in the audit log, not one for each event.
     assert_eq!(w.audits("error.connector").await.len(), 1);
+}
+
+/// The allowlist says which kinds of items a connector can bring.
+#[tokio::test]
+async fn an_event_of_a_kind_that_is_not_allowed_is_left_out() {
+    let events = || {
+        let mail = GEvent {
+            kind: 6,
+            ..GEvent::chat("mail", "We agreed by mail.")
+        };
+        vec![mail, GEvent::chat("chat", "We agreed in the chat.")]
+    };
+    let w = World::new(|p| {
+        let guest = Guest::Script {
+            entries: vec![],
+            default: Ok(GBatch {
+                events: events(),
+                cursor: Some("c1".into()),
+                more: false,
+            }),
+            reply: Some(GReply {
+                status: 200,
+                content_type: None,
+                echo: false,
+                events: events(),
+            }),
+        };
+        let mut entry = p.add_with("acme-chat", &guest, |m| {
+            m.data_types = vec![EventKind::Chat, EventKind::Email];
+            m.languages = vec!["en".into()];
+            m.webhook = true;
+        });
+        entry.data_types = Some(vec![EventKind::Chat, EventKind::Doc]);
+        entry.languages = vec!["en".into(), "ja".into()];
+        vec![entry]
+    })
+    .await;
+    let r = w.runner();
+    let report = &r.cycle().await[0];
+    assert_eq!((report.events, report.left_out_events), (1, 1));
+    assert_eq!((report.refused_events, report.error.as_ref()), (0, None));
+    assert_eq!(ids(&w.take().await), ["chat"]);
+    // It is a decision of the organization, so it is not an error.
+    let s = state(&r, "acme-chat").await;
+    assert_eq!((s.state, s.left_out_events), (RunState::Ok, 1));
+    assert_eq!((s.refused_events, s.last_error), (0, None));
+    let hints = s.warnings.join("\n");
+    for hint in [
+        "names the kind email, the allowlist does not grant it",
+        "grants the kind doc, the manifest does not name it",
+        "wants the language ja, the manifest names only en",
+    ] {
+        assert!(hints.contains(hint), "{hint}: {hints}");
+    }
+    assert_eq!(s.warnings.len(), 3, "{hints}");
+    let loaded = w.audits("connector.loaded").await;
+    assert_eq!(loaded[0].detail["data_types"], json!(["chat", "doc"]));
+
+    let call = WebhookCall {
+        method: "POST".into(),
+        query: String::new(),
+        headers: vec![],
+        body: vec![],
+    };
+    r.webhook("acme-chat", call).await.unwrap();
+    let s = state(&r, "acme-chat").await;
+    assert_eq!((s.events, s.left_out_events), (2, 2));
+    assert_eq!(s.last_webhook_error, None);
 }
 
 #[tokio::test]
@@ -584,6 +682,172 @@ async fn a_package_file_that_arrives_later_is_loaded() {
         w.notices.take(),
         ["source_works_again: The connector acme-chat works again"]
     );
+}
+
+// ------------------------------------------------------- more than one process
+
+/// The names in the state of the connectors.
+async fn rows(w: &World) -> Vec<String> {
+    let rows = w.store.kv_list(CONNECTOR_STATE).await.unwrap();
+    rows.into_iter().map(|(name, _)| name).collect()
+}
+
+/// A process that starts while the policy on the main branch is broken knows no
+/// connector. The other processes go on with the last good policy.
+#[tokio::test]
+async fn a_process_without_a_policy_leaves_the_connectors_alone() {
+    let w = World::new(|p| vec![p.add_with("acme-chat", &two_steps(false), |m| m.webhook = true)])
+        .await;
+    let a = w.runner();
+    assert_eq!(a.cycle().await[0].events, 1);
+    w.merge_text("connectors: [{ name: }]".into()).await;
+    let b = w.runner_on(w.second_engine().await);
+    assert!(b.cycle().await.is_empty());
+    assert_eq!(rows(&w).await, ["acme-chat"]);
+    assert!(w.audits("connector.removed").await.is_empty());
+    // Nobody knows there what is allowed, so the service sends it again.
+    assert_eq!(
+        b.admit_webhook("acme-chat").await,
+        Err(WebhookError::Unavailable)
+    );
+
+    assert!(a.cycle().await.is_empty(), "it is not due");
+    w.pass(60);
+    assert_eq!(a.cycle().await[0].events, 1);
+    assert_eq!(a.admit_webhook("nobody").await, Err(WebhookError::NotFound));
+}
+
+/// Only one process merges. The others have the older list until they look.
+#[tokio::test]
+async fn a_process_with_an_old_policy_neither_deletes_nor_polls() {
+    let w = World::new(|p| vec![p.add("old", &two_steps(false))]).await;
+    let a = w.runner();
+    let b = w.runner_on(w.second_engine().await);
+    b.cycle().await;
+    assert_eq!(rows(&w).await, ["old"]);
+
+    w.merge_allowlist(&[w.packages().add("new", &two_steps(false))])
+        .await;
+    assert_eq!(a.cycle().await[0].connector, "new");
+    assert_eq!(rows(&w).await, ["new"]);
+    // `old` would be due, and the row of `new` must stay.
+    w.pass(30);
+    assert!(b.cycle().await.is_empty());
+    assert_eq!(rows(&w).await, ["new"]);
+    let removed = w.audits("connector.removed").await;
+    assert_eq!(removed.len(), 1);
+    assert_eq!(removed[0].target, "old");
+}
+
+/// A policy that cannot be read can have taken a connector away.
+#[tokio::test]
+async fn a_process_that_cannot_read_the_newest_policy_waits() {
+    let w = World::new(|p| vec![p.add("acme-chat", &two_steps(false))]).await;
+    let r = w.runner();
+    r.cycle().await;
+    let gone = json!({ "type": "wasm", "state": "ok" });
+    w.store.kv_put(CONNECTOR_STATE, "gone", gone).await.unwrap();
+    let commit = w.engine.loaded().head.clone();
+    let main = |commit: String| w.store.kv_put("sync", "main", json!(commit));
+    main("0".repeat(40)).await.unwrap();
+    w.pass(60);
+    assert!(r.cycle().await.is_empty());
+    assert_eq!(rows(&w).await, ["acme-chat", "gone"]);
+    main(commit).await.unwrap();
+    assert_eq!(r.cycle().await[0].events, 1);
+    assert_eq!(rows(&w).await, ["acme-chat"]);
+}
+
+/// The same for a webhook. The service sends the call again after a 503.
+#[tokio::test]
+async fn a_process_that_cannot_read_the_newest_policy_takes_no_webhook() {
+    let guest = hook_guest(vec![GEvent::chat("h", "text")]);
+    let w = World::new(|p| vec![p.add_with("hook", &guest, |m| m.webhook = true)]).await;
+    let r = w.runner();
+    let hooks = Hooks::new(&r).await;
+    assert_eq!(hooks.post("hook", "x").await.status(), 202);
+    assert_eq!(ids(&w.take().await), ["h"]);
+    let commit = w.engine.loaded().head.clone();
+    let main = |commit: String| w.store.kv_put("sync", "main", json!(commit));
+    main("0".repeat(40)).await.unwrap();
+    assert_eq!(
+        r.admit_webhook("hook").await,
+        Err(WebhookError::Unavailable)
+    );
+    assert_eq!(hooks.post("hook", "x").await.status(), 503);
+    main(commit).await.unwrap();
+    assert_eq!(r.admit_webhook("hook").await, Ok(()));
+}
+
+/// Another process took the connector away. The first call finds it out.
+#[tokio::test]
+async fn a_webhook_call_counts_against_the_newest_policy() {
+    let guest = hook_guest(vec![GEvent::chat("h", "text")]);
+    let w = World::new(|p| vec![p.add_with("hook", &guest, |m| m.webhook = true)]).await;
+    let gateway = w.runner_on(w.second_engine().await);
+    assert_eq!(gateway.admit_webhook("hook").await, Ok(()));
+    w.merge_allowlist(&[]).await;
+    assert_eq!(
+        gateway.admit_webhook("hook").await,
+        Err(WebhookError::NotFound)
+    );
+}
+
+/// The last good policy can be older than a good one that this process missed.
+#[tokio::test]
+async fn a_process_with_a_broken_policy_on_main_deletes_nothing() {
+    let w = World::new(|p| vec![p.add("acme-chat", &two_steps(false))]).await;
+    let r = w.runner();
+    r.cycle().await;
+    w.merge_text("connectors: 5".into()).await;
+    let other = json!({ "type": "wasm", "state": "ok" });
+    w.store
+        .kv_put(CONNECTOR_STATE, "other", other)
+        .await
+        .unwrap();
+    w.pass(60);
+    assert_eq!(r.cycle().await[0].events, 1, "the last good policy counts");
+    assert_eq!(rows(&w).await, ["acme-chat", "other"]);
+}
+
+// ------------------------------------------------------- the size of the texts
+
+/// A guest can point many events at one large text. What the server writes
+/// about them must stay small.
+#[tokio::test]
+async fn refused_events_keep_little_text() {
+    let w = World::new(|_| vec![]).await;
+    let raw = |id: &str, time: &str| RawEvent {
+        kind: EventKind::Chat,
+        id: id.into(),
+        time: time.into(),
+        people: vec![],
+        lang: None,
+        team: None,
+        title: None,
+        content: "text".into(),
+        links: vec![],
+    };
+    let long = "\u{7f}".repeat(900_000);
+    let mut events = vec![raw("a", &long), raw(&long, "yesterday")];
+    let mut link = raw("b", "2026-12-05T10:00:00Z");
+    link.links = vec![(format!("source{}", " ".repeat(900_000)), "x".into())];
+    events.push(link);
+    events.extend((0..300).map(|i| raw(&format!("e-{i}"), "yesterday")));
+    events.push(raw("good", "2026-12-05T10:00:00Z"));
+    let ingest = Ingest::new(w.engine.clone(), "acme-chat").unwrap();
+    let got = ingest.submit(events).await.unwrap();
+    assert_eq!((got.accepted, got.refused_count), (1, 303));
+    assert_eq!(got.refused[0].0, "a");
+    assert!(got.refused.len() <= 10, "{}", got.refused.len());
+    for (id, reason) in &got.refused {
+        assert!(
+            id.len() <= 300 && reason.len() <= 600,
+            "{} {}",
+            id.len(),
+            reason.len()
+        );
+    }
 }
 
 // ------------------------------------------------------- stop and failures
@@ -756,7 +1020,7 @@ async fn a_secret_in_a_bad_event_is_not_on_record() {
     // The error shows the line break and the quote as escapes.
     let value = ["very", "private\"", "\nvalue"].join("-");
     let w = World::new(|p| {
-        let mut e = p.add("acme-chat", &Guest::SecretTime("TOKEN".into()));
+        let mut e = p.add("acme-chat", &Guest::SecretId("TOKEN".into()));
         e.secrets = vec!["TOKEN".into()];
         vec![e]
     })
@@ -1293,4 +1557,236 @@ async fn state_rows_of_other_connector_kinds_are_left_alone() {
         .unwrap();
     w.runner().cycle().await;
     assert_eq!(w.health().await["connectors"]["drop-box"], row);
+}
+
+/// A guest that answers every call with this status and these events.
+fn answers(status: u16, events: Vec<GEvent>) -> Guest {
+    Guest::Script {
+        entries: vec![],
+        default: Ok(GBatch::default()),
+        reply: Some(GReply {
+            status,
+            content_type: None,
+            echo: true,
+            events,
+        }),
+    }
+}
+
+/// When the secret of the service changes, the connector refuses every call.
+/// The caller sees that, and the admins must hear of it too.
+#[tokio::test]
+async fn a_refused_webhook_call_is_not_a_call_that_worked() {
+    let hook =
+        |p: &Packages, status| p.add_with("hook", &answers(status, vec![]), |m| m.webhook = true);
+    let w = World::new(|p| vec![hook(p, 401)]).await;
+    let r = w.runner();
+    let hooks = Hooks::new(&r).await;
+    for _ in 0..3 {
+        assert_eq!(hooks.post("hook", "x").await.status(), 401);
+    }
+    let s = state(&r, "hook").await;
+    assert_eq!(s.last_webhook, None);
+    let error = s.last_webhook_error.unwrap();
+    assert!(error.contains("answered 401"), "{error}");
+    assert_eq!(s.last_webhook_error_in.as_deref(), Some("webhook-answer"));
+    assert!(s.webhook_failing.is_some_and(|f| !f.told));
+    assert_eq!(w.audits("error.connector").await.len(), 1, "one a minute");
+    assert!(w.notices.take().is_empty());
+
+    // An hour later. The limit of one a minute is in memory only.
+    w.pass(3600);
+    let hooks = Hooks::new(&w.runner()).await;
+    assert_eq!(hooks.post("hook", "x").await.status(), 401);
+    let told = w.notices.take();
+    assert_eq!(told.len(), 1, "{told:?}");
+    let start = "source_failing: The webhook of the connector hook has failed for 60 minutes";
+    assert!(told[0].starts_with(start), "{told:?}");
+    assert!(told[0].contains("answered 401"), "{told:?}");
+
+    // The calls work again.
+    w.merge_allowlist(&[hook(&w.packages(), 202)]).await;
+    assert_eq!(hooks.post("hook", "x").await.status(), 202);
+    let s = state(&r, "hook").await;
+    assert_eq!(
+        (s.last_webhook_error, s.last_webhook_error_in),
+        (None, None)
+    );
+    assert_eq!(s.last_webhook, Some(w.engine.now()));
+    assert_eq!(
+        w.notices.take(),
+        ["source_works_again: The webhook of the connector hook works again"]
+    );
+}
+
+/// Anyone can send a call that the connector refuses.
+#[tokio::test]
+async fn a_refused_webhook_call_does_not_hide_an_outage() {
+    let w = World::new(|p| {
+        let guest = answers(401, vec![GEvent::chat("a", "text")]);
+        let broken = Guest::Trap;
+        vec![
+            p.add_with("hook", &guest, |m| m.webhook = true),
+            p.add_with("broken", &broken, |m| m.webhook = true),
+        ]
+    })
+    .await;
+    let r = w.runner();
+    let hooks = Hooks::new(&r).await;
+    w.faults.lose("publish");
+    assert_eq!(hooks.post("hook", "x").await.status(), 503);
+    w.faults.clear();
+    let outage = state(&r, "hook").await;
+    assert_eq!(
+        outage.last_webhook_error_in.as_deref(),
+        Some("webhook-submit")
+    );
+
+    w.pass(3600);
+    assert_eq!(hooks.post("hook", "x").await.status(), 401);
+    let s = state(&r, "hook").await;
+    let error = s.last_webhook_error.unwrap();
+    assert!(error.contains("connection lost"), "{error}");
+    assert_eq!(
+        s.webhook_failing.unwrap().since,
+        outage.webhook_failing.unwrap().since
+    );
+    assert_eq!((s.last_webhook, s.events), (None, 1));
+    // The notice tells the error of the server too.
+    let told = w.notices.take();
+    assert!(
+        told.len() == 1 && told[0].contains("connection lost"),
+        "{told:?}"
+    );
+}
+
+/// A service gives up after some seconds. The compiler can need longer.
+#[tokio::test]
+async fn a_caller_that_hangs_up_does_not_stop_the_load() {
+    let w =
+        World::new(|p| vec![p.add_with("hook", &hook_guest(vec![]), |m| m.webhook = true)]).await;
+    let (r, sandbox) = w.runner_and_sandbox();
+    for _ in 0..3 {
+        // The call begins, and then its future is dropped.
+        assert_eq!(r.admit_webhook("hook").now_or_never(), None);
+        tokio::task::yield_now().await;
+    }
+    until("the package is compiled", async || sandbox.cached() == 1).await;
+    assert_eq!(r.admit_webhook("hook").await, Ok(()));
+    assert_eq!((r.file_reads(), sandbox.cached()), (1, 1));
+}
+
+/// A gateway without workers has everything ready before the first call.
+#[tokio::test]
+async fn a_process_that_does_not_poll_loads_the_webhooks() {
+    let hook = |p: &Packages, name: &str| {
+        p.add_with(name, &hook_guest(vec![GEvent::chat("h", name)]), |m| {
+            m.webhook = true
+        })
+    };
+    let w = World::new(|p| vec![p.add("poll-only", &two_steps(false)), hook(p, "first")]).await;
+    let engine = w.second_engine().await;
+    let sandbox = w.sandbox(Limits::default(), Arc::new(MapSecrets::default()));
+    let gateway = Runner::new(engine.clone(), sandbox.clone(), w.config());
+    let cancel = CancellationToken::new();
+    let task = tokio::spawn(gateway.clone().serve(cancel.clone()));
+    // They are loaded in the order of the list. The first one is not compiled.
+    until("the webhook is ready", async || sandbox.cached() > 0).await;
+    assert_eq!(sandbox.cached(), 1);
+
+    // A merge in another process changes what is ready.
+    let packages = w.packages();
+    let (second, third) = (hook(&packages, "second"), hook(&packages, "third"));
+    w.merge_allowlist(&[second, third]).await;
+    until("the new ones are ready", async || sandbox.cached() == 2).await;
+    assert_eq!(
+        gateway.admit_webhook("first").await,
+        Err(WebhookError::NotFound)
+    );
+    let reads = gateway.file_reads();
+    let hooks = Hooks::new(&gateway).await;
+    assert_eq!(hooks.post("second", "x").await.status(), 202);
+    assert_eq!(gateway.file_reads(), reads);
+
+    // It did not poll, and the state belongs to the process that does.
+    assert_eq!(ids(&w.take().await), ["h"]);
+    assert_eq!(state(&gateway, "second").await.entry, "");
+    assert_eq!(gateway.state("poll-only").await.unwrap(), None);
+    assert!(w.audits("connector.loaded").await.is_empty());
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("the loop ends")
+        .unwrap();
+}
+
+/// The first turn after a webhook call puts the load on record.
+#[tokio::test]
+async fn a_webhook_call_before_the_first_poll_does_not_hide_the_load() {
+    let w = World::new(|p| {
+        vec![
+            p.add_with("hook", &two_steps(false), |m| m.webhook = true),
+            p.add("poll-only", &two_steps(false)),
+        ]
+    })
+    .await;
+    let r = w.runner();
+    assert_eq!(r.admit_webhook("hook").await, Ok(()));
+    assert_eq!(
+        r.admit_webhook("poll-only").await,
+        Err(WebhookError::NotFound)
+    );
+    let reports = r.cycle().await;
+    assert_eq!(reports.iter().map(|r| r.events).collect::<Vec<_>>(), [1, 1]);
+    assert_eq!(w.audits("connector.loaded").await.len(), 2);
+    assert_eq!(state(&r, "hook").await.version, "1.0.0");
+}
+
+/// Services drop an event after a 404 and send it again after a 503.
+#[tokio::test]
+async fn a_webhook_whose_package_is_not_there_yet_asks_for_the_call_again() {
+    let w = World::new(|p| {
+        vec![
+            p.add_with("hook", &hook_guest(vec![GEvent::chat("h", "text")]), |m| {
+                m.webhook = true
+            }),
+        ]
+    })
+    .await;
+    let worker = w.runner();
+    worker.cycle().await;
+    // Another process, whose packages folder is still empty.
+    let empty = w.dir.path().join("empty");
+    std::fs::create_dir(&empty).unwrap();
+    let config = RunnerConfig {
+        packages: empty.clone(),
+        ..w.config()
+    };
+    let hooks = Hooks::new(&w.runner_with(config, Limits::default())).await;
+    let answer = hooks.post("hook", "x").await;
+    assert_eq!(answer.status(), 503);
+    assert!(answer.headers().contains_key("retry-after"));
+    // It is on record, but the connector itself runs well elsewhere.
+    let s = state(&worker, "hook").await;
+    assert_eq!((s.state, s.last_error), (RunState::Ok, None));
+    assert_eq!(s.last_webhook_error_in.as_deref(), Some("webhook-load"));
+    assert!(s.last_webhook_error.unwrap().contains("pinned sha256"));
+    assert!(w.audits("connector.refused").await.is_empty());
+    assert!(w.notices.take().is_empty());
+
+    let file = std::fs::read_dir(w.packages().dir)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    std::fs::copy(&file, empty.join("hook.wasm")).unwrap();
+    assert_eq!(hooks.post("hook", "x").await.status(), 202);
+    assert_eq!(ids(&w.take().await), ["h"]);
+    assert_eq!(state(&worker, "hook").await.last_webhook_error, None);
+    // A package that can never run stays a 404.
+    let mut bad = w.engine.loaded().policy.connectors.connectors[0].clone();
+    bad.signature = "0".repeat(128);
+    w.merge_allowlist(&[bad]).await;
+    assert_eq!(hooks.post("hook", "x").await.status(), 404);
 }

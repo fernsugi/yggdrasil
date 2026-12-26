@@ -39,14 +39,18 @@ A level says who must approve a change. Levels go from low risk to high risk.
 order: [L0, L1, L2, L3]
 default: L0
 levels:
-  L0: { approve: ai }
-  L1: { approve: ai, notify: owner }
-  L2: { approve: ["ai:main", "ai:judge"] }
-  L3: { approve: ["ai:main", "ai:judge", "ai:judge-2"], require: all }
+  L0: { for: "a normal new card", approve: ai }
+  L1: { for: "a card changes or replaces an older one", approve: ai, notify: owner }
+  L2: { for: "cards disagree", approve: ["ai:main", "ai:judge"] }
+  L3:
+    for: "a rule for the whole organization, or a change to this policy"
+    approve: ["ai:main", "ai:judge", "ai:judge-2"]
+    require: all
 ```
 
 | Field | Meaning |
 |---|---|
+| `for` | Which changes belong here, in plain words. The decision model reads it to find the level of a change. Write what is risky in your organization, for example `prices and contracts`. Without it the model only knows that the level is the second of four. |
 | `approve` | One name or a list. `ai` means `ai:main`. `ai:<name>` is an AI reviewer from the program's config. `human:<group>` is any person in that group. |
 | `require` | `all` (the default), `any`, or a number of approvals. |
 | `notify` | Who gets a notice after a merge at this level or a higher one: `owner`, or another name. `owner` is the team of the change and the owner of each card that it touches, also of a card that it replaces or deletes. |
@@ -59,6 +63,14 @@ levels:
 
 A member of `architects` then sees the change in the tool `review_queue` and
 answers with `approve_change`. You can name, add and remove levels as you like.
+When a level names two groups, one person who is in both counts for both. So name
+groups that share nobody when you want two people.
+
+**A vote is for the commit that the person read.** `get_change` and `review_queue`
+give it as `head`, and the AI tool passes it on with the vote. When somebody pushed
+new commits since, the vote is refused, and the person reads the change again. A
+vote without `head` counts for the newest commit, and the answer names it. When the
+merge bot itself only took a card out, a yes still counts.
 
 **The no of a person** is final for everybody except people of a higher level.
 Models never overrule it, waiting never does, and new commits do not take it away.
@@ -74,6 +86,13 @@ It says where people refused them, and models alone cannot merge it.
 Silence is not a no. A change that waits too long moves one level up, also when the
 next level has no group. So when a person must decide, add a group to the higher
 levels too.
+
+**What a reviewer checks.** It gets each card with its sources: who said it and when,
+the team, the title, the text, the links, and what the sender filled in. It says no
+when the sources do not support the text, the day, the owner or the state of the
+card. A suggestion is no decision.
+When a card only gets one more source, the question is smaller: is this source about
+the same decision? It does not have to tell the reason or the day once more.
 
 **A held card** is one that its sources do not support, or that was refused at the
 end. Its owner decides. A released card gets a new review: at a higher level, or by
@@ -95,7 +114,7 @@ get that long, set a lower `batch.max_events`.
 
 Rules give a change its level. They are code, not AI, so they always give the
 same answer. The level is the highest one that a rule or the AI gives. The AI
-can raise a level. It can never lower one.
+reads what each level is `for`. It can raise a level. It can never lower one.
 
 ```yaml
 rules:
@@ -148,7 +167,9 @@ The team and the groups of the new level get a notice. At the highest level they
 get it again after the same time.
 The guard puts every change of a policy file at the top level, so one AI cannot
 lower its own guard. `guard: { enabled: true, level: L2 }` picks another level.
-`enabled: false` turns it off.
+`enabled: false` turns it off. But the first rule of the default file also gives L3 to
+such a change, and the highest level counts. So take `config_changed` out of that
+rule too.
 
 ## Filters
 
@@ -188,6 +209,10 @@ The confidential filter and the `secret_patterns` read all of an item: the title
 the text, the hints, the links and the people. The audit log names each dropped
 item (`event.drop`) with the reason, without its text.
 
+Private talk is dropped also when it is about health or a family: nobody in the team
+gets it as a held item. The self-hosted model of the confidential filter decides that,
+so no other model sees such a text. It needs a model that reads meaning.
+
 A held item waits for its team. A member of the team decides with
 `resolve_hold`: release or discard. After `retention.hold_hours` (7 days) the
 item is deleted. The text of its source goes too, unless another card needs it.
@@ -211,8 +236,9 @@ before the merge.
 
 A person in the card who finds a mistake calls `flag` with the id of the card. The
 card then leaves the pull request and waits for its owner, like a held item. The
-rest of the change goes on. To correct the card, log the right decision
-(`log_decision`), and let the owner discard the wrong one.
+rest of the change goes on. The owner sees what each person said. To correct the
+card, log the right decision (`log_decision`), and let the owner discard the wrong
+one.
 
 By default a change merges as soon as its level approves it. This can take only a
 minute. Give people time with
@@ -229,7 +255,7 @@ be made again. All other changes do not wait.
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `dedup.similarity_threshold` | `auto` | How similar two cards must be to be compared, 0 to 1. `auto` fits the embedding model. From 80% of it, a card gets a link to a card about the same topic in another branch. |
+| `dedup.similarity_threshold` | `auto` | How similar two cards must be to be compared, 0 to 1. `auto` takes the `duplicate_threshold` of the [embedding model](models.md). From 80% of it, a card gets a link to a card about the same topic in another branch. A card that only shares words with the new one is compared too, when a decision model can say first that both are about the same matter. |
 | `dedup.max_candidates` | 5 | How many similar cards are compared. |
 | `tree.max_children` | 16 | A node with more is split. |
 | `tree.min_children` | 4 | A node at the end of a branch with fewer cards is merged into a neighbor that has room. |
@@ -242,8 +268,9 @@ be made again. All other changes do not wait.
 | `audit.sample_rate` | 0.01 | Share of AI-only merges that are checked again. It needs an `auditor` in the program's config. By default there is none. |
 | `audit.penalty_days` | 14 | Days with a stricter level after a failed check. |
 | `limits.reads_per_minute` | 120 | Read calls per person and minute: searches, cards, sources, tree nodes, pull requests and the review queue. |
+| `limits.writes_per_minute` | 60 | Write calls per person and minute: decisions, comments, votes, flags, deletion requests and the like. More is refused, and the admins get a notice: it can be a program in a loop. Connectors and admin tools have no such limit. |
 | `limits.cards_per_day` | 5000 | Cards per person and day. More is a bulk read: refused, and the admins get a notice. |
-| `limits.answer_max_tokens` | 2000 | Longest answer of `find` and `search`. A caller can ask for another length (`max_tokens`). |
+| `limits.answer_max_tokens` | 2000 | Longest answer of `find` and `search`. A caller can ask for another length (`max_tokens`). When it is too long, very long links go first, then the texts are cut. `get_card` gives all of a card. |
 | `retention.staged_gc_hours` | 72 | Text without an open pull request is deleted after this time. |
 | `retention.hold_hours` | 168 | A held item is deleted after this time. |
 | `retention.read_log_days` | 180 | The audit log keeps for this many days who read and asked what. 0 = always. All other entries stay for good. |
@@ -257,6 +284,20 @@ be made again. All other changes do not wait.
 `config/connectors.yaml` lists the connectors that can run, each one pinned to an
 exact package. [Connector SDK](connector-sdk.md) says how to make a package and its
 entry. No connector runs by default.
+
+A package asks for things in its manifest. The entry says what it gets:
+
+| Field | Meaning |
+|---|---|
+| `hosts` | The only hosts that the connector can reach. |
+| `secrets` | The only secrets that it can read. |
+| `data_types` | The only kinds of items that it can bring: `meeting`, `chat`, `code`, `doc`, `ticket`, `voice`, `email`, `note`. Other items are left out, and `health` counts them. Without this line: all kinds that the manifest names. |
+| `languages` | Languages that you need from it, for example `["en", "ja"]`. You get a warning when the manifest does not name one of them. |
+| `poll_seconds` | How often it is asked for new items. 0 = only its webhook. |
+| `config` | Settings for the connector itself. It can read them, so no secrets here. |
+
+What the connector asks for and does not get is a warning, in
+`yggd connector verify`, in `health` and in the audit log.
 
 Each entry has a `tier`:
 
@@ -277,6 +318,9 @@ publishers:
     names: ["acme-"]       # only Acme can use names that start like this
 connectors: []
 ```
+
+The names here, the versions and the names of secrets cannot have line breaks or
+control characters. People read them in the description of a change.
 
 The list also protects against names that only look familiar:
 

@@ -95,6 +95,9 @@ pub struct Grant {
     pub config: Value,
     /// The event kinds that the manifest declares. Other kinds are refused.
     pub data_types: Vec<EventKind>,
+    /// The event kinds that the organization allows. Other ones are left out.
+    /// `None` allows all that the manifest declares.
+    pub allowed: Option<Vec<EventKind>>,
 }
 
 /// One event as the connector gave it, before the host maps people and
@@ -218,6 +221,8 @@ pub struct Batch {
     pub events: Vec<RawEvent>,
     /// Items that are too large: their id and the reason.
     pub refused: Vec<(String, String)>,
+    /// Number of items of a kind that the organization does not allow.
+    pub left_out: usize,
     /// The next cursor. `None` keeps the old one.
     pub cursor: Option<String>,
     /// True when more items wait.
@@ -253,6 +258,8 @@ pub struct WebhookReply {
     pub events: Vec<RawEvent>,
     /// Items that are too large, like in [`Batch`].
     pub refused: Vec<(String, String)>,
+    /// Number of items that are not allowed, like in [`Batch`].
+    pub left_out: usize,
     /// The secrets that the call read, like in [`Batch`].
     pub secrets: Redactor,
 }
@@ -443,10 +450,11 @@ impl Sandbox {
                 grant.name
             )));
         }
-        let (events, refused) = check_events(grant, &limits, batch.events, &secrets)?;
+        let good = check_events(grant, &limits, batch.events, &secrets)?;
         Ok(Batch {
-            events,
-            refused,
+            events: good.events,
+            refused: good.refused,
+            left_out: good.left_out,
             cursor: batch.cursor,
             more: batch.more,
             secrets,
@@ -494,13 +502,14 @@ impl Sandbox {
                 grant.name, limits.max_request_bytes
             )));
         }
-        let (events, refused) = check_events(grant, &limits, reply.events, &secrets)?;
+        let good = check_events(grant, &limits, reply.events, &secrets)?;
         Ok(WebhookReply {
             status: reply.status,
             content_type: reply.content_type,
             body: reply.body,
-            events,
-            refused,
+            events: good.events,
+            refused: good.refused,
+            left_out: good.left_out,
             secrets,
         })
     }
@@ -593,16 +602,23 @@ fn kind_of(k: wit::EventKind) -> EventKind {
     }
 }
 
-/// Apply the event caps and the declared data types. An event that is too
-/// large is only left out: the next poll would give it again, and it would
-/// block the source for ever.
-#[allow(clippy::type_complexity)]
+/// What is left of the items of one answer after the checks.
+#[derive(Default)]
+struct Good {
+    events: Vec<RawEvent>,
+    refused: Vec<(String, String)>,
+    left_out: usize,
+}
+
+/// Apply the event caps and the data types. An event that is too large is only
+/// left out: the next poll would give it again, and it would block the source
+/// for ever.
 fn check_events(
     grant: &Grant,
     limits: &Limits,
     events: Vec<wit::Event>,
     secrets: &Redactor,
-) -> Result<(Vec<RawEvent>, Vec<(String, String)>)> {
+) -> Result<Good> {
     if events.len() > limits.max_events {
         return Err(Error::invalid(format!(
             "{}: {} events in one answer; the limit is {}",
@@ -611,8 +627,7 @@ fn check_events(
             limits.max_events
         )));
     }
-    let mut out = Vec::with_capacity(events.len());
-    let mut refused = Vec::new();
+    let mut good = Good::default();
     for e in events {
         let raw = RawEvent {
             kind: kind_of(e.kind),
@@ -634,14 +649,23 @@ fn check_events(
                 raw.kind
             )));
         }
-        if raw.bytes() > limits.max_event_bytes {
-            let (bytes, limit) = (raw.bytes(), limits.max_event_bytes);
-            refused.push((id(), format!("it has {bytes} bytes; the limit is {limit}")));
+        if grant
+            .allowed
+            .as_ref()
+            .is_some_and(|k| !k.contains(&raw.kind))
+        {
+            good.left_out += 1;
             continue;
         }
-        out.push(raw);
+        if raw.bytes() > limits.max_event_bytes {
+            let (bytes, limit) = (raw.bytes(), limits.max_event_bytes);
+            let reason = format!("it has {bytes} bytes; the limit is {limit}");
+            good.refused.push((id(), reason));
+            continue;
+        }
+        good.events.push(raw);
     }
-    Ok((out, refused))
+    Ok(good)
 }
 
 // ---------------------------------------------------------------- host side

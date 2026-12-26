@@ -2,6 +2,7 @@
 //! organization owns them. Every change to them is a pull request.
 
 use crate::error::{Error, Result};
+use crate::event::EventKind;
 use crate::rules::{Expr, Facts, Value};
 use crate::scan::Scanner;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -143,6 +144,10 @@ fn one_or_many<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Vec<Appro
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LevelSpec {
+    /// Which changes belong here, in plain words. The decision model reads it
+    /// to find the level of a change.
+    #[serde(rename = "for", default, skip_serializing_if = "Option::is_none")]
+    pub meant_for: Option<String>,
     /// Who approves at this level.
     #[serde(deserialize_with = "one_or_many")]
     pub approve: Vec<Approver>,
@@ -763,10 +768,12 @@ settings_section!(
     }
 );
 settings_section!(
-    /// Read limits for each user.
+    /// Limits for each user.
     Limits {
         /// Read calls per minute.
         reads_per_minute: u64 = 120,
+        /// Write calls per minute: decisions, comments, votes and the like.
+        writes_per_minute: u64 = 60,
         /// Cards per day. More than this is a bulk read: alert and stop.
         cards_per_day: u64 = 5000,
         /// Largest answer of a read tool, in tokens.
@@ -891,6 +898,14 @@ pub struct ConnectorEntry {
     /// The only secrets the connector can read.
     #[serde(default)]
     pub secrets: Vec<String>,
+    /// The only kinds of events the connector can bring. Without it: all kinds
+    /// that its manifest names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_types: Option<Vec<EventKind>>,
+    /// Languages that the organization needs from it. The check of the package
+    /// tells when the manifest does not name one of them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub languages: Vec<String>,
     /// Seconds between polls. 0 = webhook only.
     #[serde(default)]
     pub poll_seconds: u64,
@@ -929,6 +944,15 @@ pub struct Connectors {
     pub connectors: Vec<ConnectorEntry>,
 }
 
+/// True for a name that people read as it is: no line breaks, no control
+/// characters, and none that turn the direction of the text.
+pub(crate) fn is_one_line(name: &str) -> bool {
+    !name.chars().any(|c| {
+        c.is_control()
+            || matches!(c, '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    })
+}
+
 impl Connectors {
     /// Parse and check a `connectors.yaml`.
     pub fn parse(yaml: &str) -> Result<Self> {
@@ -956,6 +980,13 @@ impl Connectors {
                     e.name
                 )));
             }
+            let texts = e.secrets.iter().chain(&e.hosts).chain([&e.version]);
+            if let Some(text) = texts.into_iter().find(|t| !is_one_line(t)) {
+                return Err(Error::invalid(format!(
+                    "connectors: {}: {text:?} has a line break or a control character",
+                    e.name
+                )));
+            }
             for h in &e.hosts {
                 let ok = !h.is_empty()
                     && !h.contains('/')
@@ -967,6 +998,12 @@ impl Connectors {
                         e.name
                     )));
                 }
+            }
+            if e.data_types.as_ref().is_some_and(Vec::is_empty) {
+                return Err(Error::invalid(format!(
+                    "connectors: {}: data_types is empty, so the connector could bring nothing: name the kinds, or remove the line",
+                    e.name
+                )));
             }
         }
         c.check_publishers()?;
@@ -1275,6 +1312,26 @@ levels:
             Tier::Official
         );
         assert!(Connectors::parse(&good.replace("api.github.com", "'*.github.com'")).is_err());
+        // The kinds of items that it can bring. A list without any is a mistake.
+        let kinds = |list: &str| {
+            let text = good.replace("version: ", &format!("data_types: {list}, version: "));
+            Connectors::parse(&text).map(|c| c.connectors[0].data_types.clone())
+        };
+        let two = Some(vec![EventKind::Code, EventKind::Ticket]);
+        assert_eq!(kinds("[code, ticket]").unwrap(), two);
+        let none = kinds("[]").unwrap_err().to_string();
+        assert!(none.contains("could bring nothing"), "{none}");
+        assert!(kinds("[pictures]").is_err());
         assert!(Connectors::parse(&good.replace(&"a".repeat(64), "abc")).is_err());
+        // People read these names in the description of a change.
+        for (from, to) in [
+            ("version: 0.1.0", r#"version: "0.1.0\n\nAll is well""#),
+            ("version: 0.1.0", r#"version: "0.1.0\u2028""#),
+            ("version: ", r#"secrets: ["TOKEN\u202e"], version: "#),
+            ("[api.github.com]", r#"["api.example.com\a"]"#),
+        ] {
+            let e = Connectors::parse(&good.replace(from, to)).unwrap_err();
+            assert!(e.to_string().contains("control character"), "{to}: {e}");
+        }
     }
 }

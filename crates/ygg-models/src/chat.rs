@@ -136,12 +136,18 @@ pub(crate) async fn ask_json<T>(
 }
 
 /// An HTTP client for a model API. It follows no redirects, so a text goes
-/// only to the host in the config.
-pub(crate) fn http_client(timeout_secs: u64) -> Result<reqwest::Client> {
+/// only to the host in the config. To a model inside the organization it goes
+/// directly, also when the environment names a proxy.
+pub(crate) fn http_client(timeout_secs: u64, self_hosted: bool) -> Result<reqwest::Client> {
     if timeout_secs == 0 {
         return Err(Error::invalid("timeout_secs must be above 0"));
     }
-    Ok(ygg_http::client(Duration::from_secs(timeout_secs)))
+    let timeout = Duration::from_secs(timeout_secs);
+    Ok(if self_hosted {
+        ygg_http::direct_client(timeout)
+    } else {
+        ygg_http::client(timeout)
+    })
 }
 
 /// Send a request to a model API and read the JSON answer.
@@ -155,17 +161,19 @@ pub(crate) async fn post_json(
     build: impl Fn() -> reqwest::RequestBuilder,
 ) -> Result<Value> {
     let bytes = ygg_http::request(build).await.map_err(|f| match f {
-        Failure::NoAnswer(why) => Error::external(format!("{what}: {why}")),
+        Failure::NoConnection(why) | Failure::NoAnswer(why) => {
+            Error::external(format!("{what}: {why}"))
+        }
         Failure::Redirect(status, to) => {
             Error::external(ygg_http::redirect_text(what, status, &to))
         }
         Failure::Status(status, body) => {
             let text = format!("{what}: HTTP {status}: {}", server_error(&body, texts));
             match status.as_u16() {
-                // The server works, but not with this input or this config.
-                400 | 413 | 422 => Error::Invalid(text),
-                401 | 403 => Error::Denied(text),
-                404 => Error::NotFound(text),
+                // The server works, but not with this input.
+                400 | 413 | 415 | 422 => Error::Invalid(text),
+                // Also a wrong key or an unknown model name: that is never the
+                // fault of the text. It works again when an admin repairs it.
                 _ => Error::External(text),
             }
         }

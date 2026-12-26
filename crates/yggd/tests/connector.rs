@@ -117,6 +117,7 @@ async fn a_package_goes_from_the_publisher_to_the_allowlist() {
     );
 
     // Less than the connector asks for is fine, and shown.
+    assert!(signed.contains("data_types:\n  - chat"), "{signed}");
     let less = signed.replace("secrets:\n  - TICKETS_TOKEN", "secrets: []");
     assert_ne!(less, signed);
     let less = desk.verify(&less).await;

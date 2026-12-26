@@ -175,8 +175,11 @@ store! {
         nodes() -> Vec<NodeMeta>;
         get_hold(id: &str) -> Option<Hold>;
         list_holds() -> Vec<Hold>;
+    hold_ids(owners: Option<&[String]>) -> Vec<String>;
+    holds_about(names: &[String]) -> Vec<Hold>;
         get_pr(id: &str) -> Option<PrRecord>;
         list_prs(pending: bool) -> Vec<PrRecord>;
+    prs_about(names: &[String]) -> Vec<PrRecord>;
         audit(entry: AuditEntry) -> ();
         audit_query(query: &AuditQuery) -> Vec<AuditEntry>;
         drop_reads_before(before: DateTime<Utc>) -> u64;

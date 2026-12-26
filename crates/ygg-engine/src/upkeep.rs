@@ -2,7 +2,9 @@
 //! proposals, clean up, audit a sample of AI merges, and run the red team.
 //! Every change these jobs make is a pull request, like any other change.
 
+use crate::admin::reported_card;
 use crate::ask;
+use crate::asked::silence;
 use crate::describe::node_name;
 use crate::engine::{Engine, MUST_RENEW, ns};
 use crate::fit::{Change, is_told};
@@ -20,7 +22,7 @@ use ygg_core::Result;
 use ygg_core::card::{CardRecord, CardStatus, EXPIRED};
 use ygg_core::ids::{CardId, ContentHash, NodeId, sha256_hex};
 use ygg_core::math::{cosine, split_groups};
-use ygg_core::policy::{Approver, AutoF32};
+use ygg_core::policy::{Approver, AutoF32, TreeSettings};
 use ygg_core::ports::{
     Brief, Hold, Notice, PrKind, PrRecord, PrState, Relation, SearchScope, SourceOutcome,
 };
@@ -34,6 +36,18 @@ const MAX_STRUCTURE_STEPS: usize = 6;
 const MAX_SUMMARY_STEPS: usize = 16;
 /// Most duplicate merges in one sweep pull request.
 const MAX_DUPLICATE_MERGES: usize = 20;
+/// The tries, over about six hours, after which the audit of a merge leaves
+/// out the cards that the auditor cannot read.
+const AUDIT_TRIES: u32 = 12;
+
+/// A merge of the sample that the auditor has not checked yet.
+#[derive(Default, Serialize, Deserialize)]
+struct Sample {
+    /// How often the check failed.
+    tries: u32,
+    /// The next try comes at this time.
+    until: DateTime<Utc>,
+}
 
 /// What one upkeep pass did.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -101,6 +115,26 @@ fn unnamed(node: &NodeMeta) -> bool {
     node.title == node.id.as_str()
 }
 
+/// A new node below this one. It has no text yet.
+fn below(node: &NodeMeta, id: NodeId) -> NodeMeta {
+    NodeMeta {
+        id,
+        parent: Some(node.id.clone()),
+        title: String::new(),
+        summary: String::new(),
+        owner: node.owner.clone(),
+        fixed: false,
+    }
+}
+
+/// How many groups a node with this many cards or child nodes becomes. The
+/// groups have room for more, and there are never too many of them: the next
+/// passes split them further.
+fn groups_of(tree: &TreeSettings, children: usize) -> usize {
+    let size = (tree.max_children * 3 / 4).max(2);
+    children.div_ceil(size).clamp(2, tree.max_children.max(2))
+}
+
 /// Take what names a person out of the text of a node: it stays in Git for
 /// good. A title that names somebody becomes the id of the node.
 fn without_people(text: Brief, id: &NodeId, people: &BTreeSet<String>) -> Brief {
@@ -165,26 +199,35 @@ impl Engine {
             .unwrap_or(0) as f64
             / (1u64 << 48) as f64;
         if draw < f64::from(self.loaded().policy.settings.audit.sample_rate) {
-            self.store
-                .kv_put(ns::SAMPLE, &record.id, json!(commit))
-                .await?;
+            let sample = json!(Sample::default());
+            self.store.kv_put(ns::SAMPLE, &record.id, sample).await?;
         }
         Ok(())
     }
 
     /// Check the merges of the sample.
     pub(crate) async fn check_samples(&self) -> Result<()> {
-        for (pr, _) in self.store.kv_list(ns::SAMPLE).await? {
+        for (pr, note) in self.store.kv_list(ns::SAMPLE).await? {
+            let mut sample: Sample = serde_json::from_value(note).unwrap_or_default();
+            if self.now() < sample.until {
+                continue;
+            }
             if let Some(record) = self.store.get_pr(&pr).await? {
                 if !record.applied {
                     // The next pass finishes this merge first.
                     continue;
                 }
-                if let Err(e) = Box::pin(self.audit_sample(&record)).await {
-                    self.note_error("review.sample", &pr, &e).await;
+                sample.tries += 1;
+                let last = sample.tries >= AUDIT_TRIES;
+                if let Err(e) = Box::pin(self.audit_sample(&record, last)).await {
+                    self.tell_silent("auditor", &pr, sample.tries, &e).await;
+                    sample.until = self.now() + silence(sample.tries);
+                    self.store.kv_put(ns::SAMPLE, &pr, json!(sample)).await?;
                     if e.is_retryable() {
+                        // The next pass goes on with the others.
                         return Ok(());
                     }
+                    continue;
                 }
             }
             self.store.kv_delete(ns::SAMPLE, &pr).await?;
@@ -195,13 +238,14 @@ impl Engine {
     /// The independent check of one merge. When it fails, the cards are hidden
     /// at once and go into quarantine, the branch gets stricter for some time,
     /// and the trust in the source sinks. Safe to run again when it stopped
-    /// half way.
-    async fn audit_sample(&self, record: &PrRecord) -> Result<()> {
+    /// half way. The `last` try leaves out what the auditor cannot read.
+    async fn audit_sample(&self, record: &PrRecord, last: bool) -> Result<()> {
         let Some(auditor) = &self.models.auditor else {
             return Ok(());
         };
         let l = self.loaded();
         let audit = &l.policy.settings.audit;
+        let mut unreadable: Vec<&CardId> = Vec::new();
         let mut checked = 0usize;
         let mut failed: Vec<(CardRecord, String)> = Vec::new();
         for op in &record.ops {
@@ -217,13 +261,21 @@ impl Engine {
             if card.pointer.hash != pointer.hash || card.pointer.status == CardStatus::Quarantined {
                 continue;
             }
-            let texts = self.source_texts(card.content.source_keys()).await?;
-            if texts.is_empty() {
+            let sources = self.sources_of(card.content.source_keys()).await?;
+            if sources.is_empty() {
                 // Taken off the record since. There is nothing to check it with.
                 continue;
             }
+            let status = pointer.draft_status();
+            let verdict = auditor.writer.verify(&card.content, status, &sources);
+            let verdict = match verdict.await {
+                Err(e) if last && !e.is_retryable() => {
+                    unreadable.push(&pointer.id);
+                    continue;
+                }
+                verdict => verdict?,
+            };
             checked += 1;
-            let verdict = auditor.writer.verify(&card.content, &texts).await?;
             if !verdict.ok {
                 failed.push((card, verdict.issues.join("; ")));
             }
@@ -233,14 +285,15 @@ impl Engine {
             .iter()
             .filter_map(|k| k.split(':').next())
             .collect();
-        for s in systems {
+        // An auditor that read nothing knows nothing about the source.
+        for s in systems.into_iter().filter(|_| checked > 0) {
             self.record_trust(s, failed.is_empty()).await;
         }
         self.audit(
             &format!("auditor:{}", auditor.writer.id()),
             "audit.sample",
             &record.id,
-            json!({ "checked": checked, "failed": failed.iter().map(|(c, why)| json!({ "card": c.content.id, "why": why })).collect::<Vec<_>>() }),
+            json!({ "checked": checked, "unreadable": unreadable, "failed": failed.iter().map(|(c, why)| json!({ "card": c.content.id, "why": why })).collect::<Vec<_>>() }),
         )
         .await;
         if failed.is_empty() {
@@ -410,7 +463,7 @@ impl Engine {
             if at.is_ok_and(|at| at >= before) {
                 continue;
             }
-            let gone = match CardId::parse(&key) {
+            let gone = match CardId::parse(reported_card(&key)) {
                 Ok(id) => self.unchecked.get_card(&id).await?.is_none() && !self.waits(&id).await?,
                 Err(_) => true,
             };
@@ -426,7 +479,7 @@ impl Engine {
         let open = self.store.list_prs(true).await?;
         let mut ops = open.iter().flat_map(|r| &r.ops);
         let brings = ops.any(|op| matches!(op, Op::PutCard { pointer, .. } if pointer.id == *card));
-        let holds = self.store.list_holds().await?;
+        let holds = self.store.holds_about(&[card.to_string()]).await?;
         Ok(brings || holds.iter().any(|h| h.cards.iter().any(|c| c.id == *card)))
     }
 
@@ -438,7 +491,11 @@ impl Engine {
         let hour = ChronoDuration::hours(1);
         let marks = self.store.kv_list(ns::REMINDED).await?;
         let mut marks: BTreeMap<String, Value> = marks.into_iter().collect();
-        for hold in self.store.list_holds().await? {
+        for id in self.store.hold_ids(None).await? {
+            // One after the other: together their texts can be too much.
+            let Some(hold) = self.store.get_hold(&id).await? else {
+                continue;
+            };
             let end: Option<DateTime<Utc>> = marks
                 .remove(&hold.id)
                 .and_then(|end| serde_json::from_value(end).ok());
@@ -519,6 +576,7 @@ impl Engine {
         }
         let l = self.loaded();
         let left = self.left().await?;
+        let astray = self.nodes_astray().await?;
         // People chose the top level of the tree, also when nobody marked it.
         let fixed = |n: &NodeMeta| n.fixed || n.parent.is_none();
         let t = &l.policy.settings.tree;
@@ -537,6 +595,7 @@ impl Engine {
             }
             let cards = self.store.cards_in_node(&node.id).await?;
             if cards.len() <= t.max_children
+                || astray.contains(&node.id)
                 || left.node(&node.id, cards.len())
                 || left.failed(node.id.as_str(), self.now())
             {
@@ -552,8 +611,7 @@ impl Engine {
                         .unwrap_or_default(),
                 );
             }
-            let want = cards.len().div_ceil((t.max_children * 3 / 4).max(2)).max(2);
-            let groups = split_groups(&vectors, want, t.min_children);
+            let groups = split_groups(&vectors, groups_of(t, cards.len()), t.min_children);
             if groups.len() < 2 {
                 continue;
             }
@@ -567,24 +625,14 @@ impl Engine {
                 ids.sort_unstable();
                 let id = NodeId::derive(&format!("{}:{gi}:{}", node.id, ids.join(",")));
                 let briefs = briefs_of(group.iter().map(|&i| &cards[i]));
-                let brief = match self.summary(&id, None, &briefs, t.summary_max_tokens).await {
-                    Ok(brief) => brief,
+                let people = people_of(group.iter().map(|&i| &cards[i]));
+                let child = match self.written(below(node, id), None, &briefs, &people).await {
+                    Ok(child) => child,
                     Err(e) => {
                         self.models_failed(node.id.as_str(), e).await?;
                         continue 'leaves;
                     }
                 };
-                let people = people_of(group.iter().map(|&i| &cards[i]));
-                let brief = without_people(brief, &id, &people);
-                let child = NodeMeta {
-                    id,
-                    parent: Some(node.id.clone()),
-                    title: brief.title,
-                    summary: brief.summary,
-                    owner: node.owner.clone(),
-                    fixed: false,
-                }
-                .normalized(t.summary_max_tokens)?;
                 split.push(Op::PutNode {
                     node: child.clone(),
                 });
@@ -643,7 +691,7 @@ impl Engine {
             // A fixed node stays where it is. The others must be enough for two
             // groups. A tree with more fixed nodes than that stays as wide as
             // people made it.
-            children.retain(|c| !c.fixed);
+            children.retain(|c| !c.fixed && !astray.contains(&c.id));
             if children.len() < 2 * t.min_children.max(2) {
                 continue;
             }
@@ -658,11 +706,7 @@ impl Engine {
                     continue;
                 }
             };
-            let want = children
-                .len()
-                .div_ceil((t.max_children * 3 / 4).max(2))
-                .max(2);
-            let groups = split_groups(&vectors, want, t.min_children);
+            let groups = split_groups(&vectors, groups_of(t, children.len()), t.min_children);
             if groups.len() < 2 {
                 continue;
             }
@@ -678,23 +722,14 @@ impl Engine {
                 let mut ids: Vec<&str> = group.iter().map(|&i| children[i].id.as_str()).collect();
                 ids.sort_unstable();
                 let id = NodeId::derive(&format!("{}:{gi}:{}", node.id, ids.join(",")));
-                let brief = match self.summary(&id, None, &briefs, t.summary_max_tokens).await {
-                    Ok(brief) => brief,
+                let nobody = BTreeSet::new();
+                let mid = match self.written(below(node, id), None, &briefs, &nobody).await {
+                    Ok(mid) => mid,
                     Err(e) => {
                         self.models_failed(node.id.as_str(), e).await?;
                         continue 'inner;
                     }
                 };
-                let brief = without_people(brief, &id, &BTreeSet::new());
-                let mid = NodeMeta {
-                    id,
-                    parent: Some(node.id.clone()),
-                    title: brief.title,
-                    summary: brief.summary,
-                    owner: node.owner.clone(),
-                    fixed: false,
-                }
-                .normalized(t.summary_max_tokens)?;
                 grouped.push(Op::PutNode { node: mid.clone() });
                 for &i in group {
                     let mut moved = children[i].clone();
@@ -717,6 +752,7 @@ impl Engine {
 
         // Small leaves that are not fixed: move their cards to the most
         // similar sibling leaf and remove them.
+        touched.extend(astray);
         for node in nodes.iter().filter(|n| !fixed(n) && l.tree.is_leaf(&n.id)) {
             if steps >= MAX_STRUCTURE_STEPS {
                 break;
@@ -856,11 +892,8 @@ impl Engine {
             }
             // A deleted card can be in the old title too.
             let title = (!must && !unnamed(node)).then_some(node.title.as_str());
-            let brief = match self
-                .summary(&id, title, &briefs, t.summary_max_tokens)
-                .await
-            {
-                Ok(brief) => without_people(brief, &id, &people),
+            let next = match self.written(node.clone(), title, &briefs, &people).await {
+                Ok(next) => next,
                 Err(e) => {
                     self.models_failed(&what, e).await?;
                     continue;
@@ -869,11 +902,7 @@ impl Engine {
             self.models_answered(&left, &what).await?;
             told.extend(cards.iter().filter(|c| is_told(c)).map(card_id));
             done.push((key, count));
-            if brief.summary != node.summary || brief.title != node.title {
-                let mut next = node.clone();
-                next.title = brief.title;
-                next.summary = brief.summary;
-                let next = next.normalized(t.summary_max_tokens)?;
+            if next != *node {
                 renewed.insert(id.clone(), next.clone());
                 ops.push(Op::PutNode { node: next });
                 notes.push(format!("Refreshed the summary of {}.", node_name(node)));
@@ -921,22 +950,31 @@ impl Engine {
         Ok(Some(pr.id))
     }
 
-    /// The writer model gives a node its text. A node with nothing to tell gets
-    /// its id as title.
-    async fn summary(
+    /// The writer model gives a node its text, in the form that the tree holds.
+    /// A node with nothing to tell gets its id as title.
+    async fn written(
         &self,
-        id: &NodeId,
+        node: NodeMeta,
         title: Option<&str>,
         briefs: &[Brief],
-        max: usize,
-    ) -> Result<Brief> {
-        if briefs.is_empty() {
-            return Ok(Brief {
-                title: id.to_string(),
+        people: &BTreeSet<String>,
+    ) -> Result<NodeMeta> {
+        let max = self.loaded().policy.settings.tree.summary_max_tokens;
+        let brief = if briefs.is_empty() {
+            Brief {
+                title: node.id.to_string(),
                 summary: String::new(),
-            });
+            }
+        } else {
+            self.models.writer.summarize(title, briefs, max).await?
+        };
+        let brief = without_people(brief, &node.id, people);
+        NodeMeta {
+            title: brief.title,
+            summary: brief.summary,
+            ..node
         }
-        self.models.writer.summarize(title, briefs, max).await
+        .normalized(max)
     }
 
     /// These changes are in the summaries now. Something can have come since:
@@ -985,6 +1023,7 @@ impl Engine {
         }
         let l = self.newest_main().await?;
         let left = self.left().await?;
+        let astray = self.nodes_astray().await?;
         let today = self.now().date_naive();
         let mut ops = Vec::new();
         let mut lines = Vec::new();
@@ -1012,6 +1051,9 @@ impl Engine {
             };
             if card.pointer.status != CardStatus::Proposed {
                 self.store.kv_delete(ns::PROPOSED, &key).await?;
+                continue;
+            }
+            if astray.contains(&card.node) {
                 continue;
             }
             let mut p = card.pointer.clone();
@@ -1086,6 +1128,7 @@ impl Engine {
             .unwrap_or(0) as usize;
         let nothing = Plan::default();
         let left = self.left().await?;
+        let astray = self.nodes_astray().await?;
         let mut plan = Plan::default();
         let mut lines = Vec::new();
         let mut visited = 0usize;
@@ -1116,7 +1159,9 @@ impl Engine {
                     // As this sweep leaves them: there can be more than two copies.
                     let one = self.current(&nothing, &plan, &id).await?;
                     let other = self.current(&nothing, &plan, &hit.id).await?;
-                    let active = |c: &Planned| c.pointer.status == CardStatus::Active;
+                    let active = |c: &Planned| {
+                        c.pointer.status == CardStatus::Active && !astray.contains(&c.node)
+                    };
                     let (Some(one), Some(other)) = (one.filter(active), other.filter(active))
                     else {
                         continue;

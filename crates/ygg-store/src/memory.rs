@@ -4,6 +4,7 @@
 //! RAM and searches by scanning, so it does not scale. Use PostgreSQL for
 //! real work.
 
+use crate::has_one;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -14,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use ygg_core::card::{CardContent, CardRecord, CardVersion, Pointer, VersionState};
-use ygg_core::ids::{CardId, ContentHash, NodeId};
+use ygg_core::ids::{CardId, ContentHash, NodeId, from_store};
 use ygg_core::math::cosine;
 use ygg_core::ports::{
     Applied, AuditEntry, AuditQuery, Clock, Hit, Hold, PrRecord, PrState, SearchScope, SourceDoc,
@@ -149,7 +150,7 @@ impl MemoryStore {
         let mut state = State::default();
         if file.exists() {
             let bytes = std::fs::read(&file)?;
-            state = serde_json::from_slice(&bytes)
+            state = from_store(&bytes)
                 .map_err(|e| Error::external(format!("snapshot {}: {e}", file.display())))?;
             let versions: Vec<CardVersion> = state.versions.values().cloned().collect();
             for v in &versions {
@@ -549,7 +550,23 @@ impl Store for MemoryStore {
 
     async fn list_holds(&self) -> Result<Vec<Hold>> {
         let mut holds: Vec<Hold> = self.lock().holds.values().cloned().collect();
-        holds.sort_by(|a, b| a.created.cmp(&b.created).then_with(|| a.id.cmp(&b.id)));
+        holds.sort_by(Hold::by_age);
+        Ok(holds)
+    }
+
+    async fn hold_ids(&self, owners: Option<&[String]>) -> Result<Vec<String>> {
+        let s = self.lock();
+        let mine = |h: &&Hold| owners.is_none_or(|o| o.contains(&h.owner));
+        let mut holds: Vec<&Hold> = s.holds.values().filter(mine).collect();
+        holds.sort_by(|a, b| Hold::by_age(a, b));
+        Ok(holds.into_iter().map(|h| h.id.clone()).collect())
+    }
+
+    async fn holds_about(&self, names: &[String]) -> Result<Vec<Hold>> {
+        let s = self.lock();
+        let about = s.holds.values().filter(|h| has_one(&h.names(), names));
+        let mut holds: Vec<Hold> = about.cloned().collect();
+        holds.sort_by(Hold::by_age);
         Ok(holds)
     }
 
@@ -577,7 +594,15 @@ impl Store for MemoryStore {
             })
             .cloned()
             .collect();
-        prs.sort_by(|a, b| a.created.cmp(&b.created).then_with(|| a.id.cmp(&b.id)));
+        prs.sort_by(PrRecord::by_age);
+        Ok(prs)
+    }
+
+    async fn prs_about(&self, names: &[String]) -> Result<Vec<PrRecord>> {
+        let s = self.lock();
+        let about = s.prs.values().filter(|r| has_one(&r.names(), names));
+        let mut prs: Vec<PrRecord> = about.cloned().collect();
+        prs.sort_by(PrRecord::by_age);
         Ok(prs)
     }
 

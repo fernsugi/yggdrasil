@@ -44,6 +44,7 @@ fn grant(name: &str, hosts: &[&str]) -> Grant {
         secrets: vec!["API_TOKEN".into()],
         config: json!({ "room": "ops" }),
         data_types: vec![EventKind::Chat],
+        allowed: None,
     }
 }
 

@@ -2,6 +2,7 @@
 //! traits. This crate has no I/O. Every other crate builds on it.
 
 pub mod card;
+pub mod env;
 pub mod error;
 pub mod event;
 pub mod ids;

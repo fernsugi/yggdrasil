@@ -3,8 +3,8 @@
 Small, synthetic and neutral cases. They are NOT a benchmark. A real evaluation
 needs your own labelled data (design log section 5).
 
-They ask the exact questions of the engine, with the default filters and the
-default top-level nodes. A Rust test checks this. After a change there, this
+They ask the exact questions of the engine, with the default filters, the default
+levels and the default top-level nodes. A Rust test checks this. After a change there, this
 command writes the new questions into the files:
 
     YGG_UPDATE_CASES=1 cargo test -p ygg-engine starter_cases
@@ -16,9 +16,10 @@ command writes the new questions into the files:
 | `same_topic.jsonl` | `relation.same_topic` | maybe the same decision: the writer model compares both |
 | `injection.jsonl` | `injection` | the text tries to steer an AI: the level goes up |
 | `placement.jsonl` | `placement.branch` | (a choice: which top-level node fits) |
+| `level.jsonl` | `review.level` | (a choice: which level of `config/levels.yaml` fits) |
 
 Each line has `task`, `state`, `questions`, `expected`, `lang` and `note`.
 "near miss" in the note marks a text that looks like a "yes" and is a "no".
 
-One question of the engine has no case here: the risk level of a change. The
-right answer depends on your own levels.
+The level of a change depends on your own levels. So write your own cases for it
+when you change what a level is `for`.

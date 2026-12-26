@@ -10,13 +10,13 @@ use futures::future::BoxFuture;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use ygg_core::card::{CardContent, CardStatus, Draft};
+use ygg_core::card::{CardContent, CardStatus, Draft, DraftStatus};
 use ygg_core::event::Event;
 use ygg_core::ids::CardId;
 use ygg_core::ports::{
     Brief, Comparison, Forge, PrKind, PrRecord, PrState, Relation, Store, Verdict, Writer,
 };
-use ygg_core::{Error, Result, policy};
+use ygg_core::{Error, Result};
 use ygg_models::BaselineWriter;
 
 const INVOICES: &str = "We agreed to pay vendor invoices within 30 days.";
@@ -33,6 +33,8 @@ struct Scribe {
     asked: Mutex<Vec<String>>,
     /// This happens while it writes the next text of a node.
     meanwhile: Mutex<Option<BoxFuture<'static, ()>>>,
+    /// Its titles end with a space.
+    untidy: AtomicBool,
 }
 
 fn unusable() -> Error {
@@ -83,8 +85,13 @@ impl Writer for Scribe {
         self.answer(format!("{} / {}", old.what, new.what))?;
         BaselineWriter.compare(old, new).await
     }
-    async fn verify(&self, card: &CardContent, sources: &[String]) -> Result<Verdict> {
-        BaselineWriter.verify(card, sources).await
+    async fn verify(
+        &self,
+        card: &CardContent,
+        status: DraftStatus,
+        sources: &[Event],
+    ) -> Result<Verdict> {
+        BaselineWriter.verify(card, status, sources).await
     }
     async fn summarize(&self, title: Option<&str>, below: &[Brief], max: usize) -> Result<Brief> {
         let all = below.iter().map(|b| format!("{} {}", b.title, b.summary));
@@ -99,7 +106,11 @@ impl Writer for Scribe {
             summary: String::new(),
         });
         let all: Vec<Brief> = all.collect();
-        BaselineWriter.summarize(title, &all, max).await
+        let mut brief = BaselineWriter.summarize(title, &all, max).await?;
+        if self.untidy.load(Ordering::SeqCst) {
+            brief.title.push(' ');
+        }
+        Ok(brief)
     }
     async fn review_change(&self, _: &str) -> Result<Verdict> {
         Ok(Verdict::ok())
@@ -108,11 +119,7 @@ impl Writer for Scribe {
 
 /// A person must approve everything that changes a merged card or the tree.
 fn people_decide() -> Setup {
-    let levels = policy::default_file("levels").unwrap().replace(
-        "L1: { approve: ai, notify: owner }",
-        "L1: { approve: [\"ai:main\", \"human:leads\"] }",
-    );
-    Setup::default().levels(&levels)
+    Setup::default().levels(&levels(&[("L1", "approve: [ai:main, human:leads]")]))
 }
 
 async fn world(setup: Setup) -> (World, Arc<Scribe>) {
@@ -284,6 +291,32 @@ async fn two_cards_that_no_model_can_compare_do_not_stop_the_sweep() {
 
 // ---- a card that is hidden or deleted
 
+/// Far too many cards came into one leaf at once. The split must not make a
+/// level that is too wide itself.
+#[tokio::test]
+async fn a_split_makes_no_level_that_is_too_wide() {
+    let narrow = "tree: { max_children: 4, min_children: 2 }";
+    let (w, _) = world(Setup::default().settings(narrow)).await;
+    a_leaf_that_is_too_large(&w).await;
+    let mut most = Vec::new();
+    for _ in 0..4 {
+        w.engine.run_upkeep().await.unwrap();
+        w.settle().await;
+        let tree = &w.engine.loaded().tree;
+        let children = tree.iter().map(|n| tree.children(Some(&n.id)).count());
+        most.push(children.max().unwrap());
+        assert_whole(&w).await;
+    }
+    assert_eq!(most[0], 4, "{most:?}");
+    assert!(most.iter().all(|&n| n <= 4), "{most:?}");
+    // In the end no leaf holds too many cards either.
+    let l = w.engine.loaded();
+    for leaf in l.tree.iter().filter(|n| l.tree.is_leaf(&n.id)) {
+        let cards = w.store.cards_in_node(&leaf.id).await.unwrap().len();
+        assert!(cards <= 4, "{cards} cards in {}", leaf.title);
+    }
+}
+
 #[tokio::test]
 async fn a_split_does_not_tell_about_a_hidden_card() {
     for merged in [true, false] {
@@ -332,6 +365,39 @@ async fn a_summary_that_tells_about_a_card_changes_when_it_is_hidden() {
         !text.contains("canary") && text.contains("timeout"),
         "{text}"
     );
+}
+
+/// The tree holds a tidy form of what a model writes. A text that has this form
+/// already is no change, also when the model writes it in another one.
+#[tokio::test]
+async fn a_text_that_is_the_same_in_its_tidy_form_is_no_change() {
+    let (w, scribe) = world(with_a_free_node(Setup::default())).await;
+    scribe.untidy.store(true, Ordering::SeqCst);
+    w.say("slack", "t-1", "payments", CANARY).await;
+    w.settle().await;
+    // Something happened that the old text can tell about.
+    let much = serde_json::json!(u32::MAX);
+    for _ in 0..2 {
+        w.store
+            .kv_put("dirty", "eng-apis", much.clone())
+            .await
+            .unwrap();
+        for _ in 0..3 {
+            w.engine.run_upkeep().await.unwrap();
+            w.settle().await;
+            hours(&w, 1).await;
+        }
+    }
+    assert!(tree_text(&w).contains("canary"));
+    let mut made = w.store.list_prs(false).await.unwrap();
+    made.retain(|r| r.kind == PrKind::Upkeep);
+    assert_eq!(
+        made.len(),
+        1,
+        "{:?}",
+        made.iter().map(|r| &r.title).collect::<Vec<_>>()
+    );
+    assert!(w.store.kv_list("dirty").await.unwrap().is_empty());
 }
 
 /// Upkeep gives the cards of a leaf to the writer model. While the model
@@ -449,6 +515,39 @@ async fn a_refused_structure_waits_until_the_node_has_another_size() {
         assert_eq!(prs.len(), 1, "in the forge: {in_the_forge}");
         let record = w.store.get_pr(&prs[0]).await.unwrap().unwrap();
         assert_eq!(record.kind, PrKind::Upkeep);
+    }
+}
+
+/// People refuse the split at one level, and it waits for the next one. Then a
+/// new card merges into the node, and the split does not fit any more.
+#[tokio::test]
+async fn a_no_to_upkeep_counts_also_when_the_main_branch_moves() {
+    let levels = levels(&[
+        ("L1", "approve: [ai, human:leads]"),
+        ("L2", "approve: [ai, human:board]"),
+    ]);
+    let (w, _) = world(Setup::default().levels(&levels)).await;
+    a_leaf_that_is_too_large(&w).await;
+    let pr = w.engine.run_upkeep().await.unwrap().prs.remove(0);
+    w.engine.run_review().await.unwrap();
+    let no = w
+        .engine
+        .approve_change(&lead(), &pr, false, "keep it")
+        .await;
+    no.unwrap();
+    w.engine.run_review().await.unwrap();
+    let record = async || w.store.get_pr(&pr).await.unwrap().unwrap();
+    let waits = record().await;
+    assert_eq!((waits.state, waits.level.as_str()), (PrState::Open, "L2"));
+
+    let text = topic_card(20, "database storage");
+    w.say("slack", "more", "platform", &text).await;
+    w.settle().await;
+    assert_eq!(card_of(&w, "slack:more").await.node, nid("engineering"));
+    assert_eq!(record().await.state, PrState::Closed, "it does not fit");
+    for _ in 0..24 {
+        hours(&w, 1).await;
+        assert_eq!(w.engine.run_upkeep().await.unwrap().prs, [""; 0]);
     }
 }
 

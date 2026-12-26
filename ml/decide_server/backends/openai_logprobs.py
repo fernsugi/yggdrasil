@@ -4,7 +4,11 @@ Asks an OpenAI-compatible chat server (vLLM, llama.cpp server, Ollama) for ONE
 token with top log probabilities. The options are shown with letter labels. The
 probability of each letter becomes the probability of its option.
 
-Tested against a mock server (ml/tests). Not tested against a real model server.
+A model that thinks before it answers begins with its thoughts, not with a
+letter. `extra_body` can stop that: these fields go into each request as they are.
+
+Tested against a mock server (ml/tests), and by hand against the llama.cpp
+server with an open model that thinks (Qwen3).
 """
 
 from __future__ import annotations
@@ -20,6 +24,11 @@ from ..contract import Question
 from . import BackendError, Scored, Scorer
 
 _FLOOR = 1e-9  # a label that is not in the top list gets a tiny share
+
+# `extra_body` cannot set these: the backend could not read the answer.
+OUR_FIELDS = frozenset(
+    ["model", "messages", "max_tokens", "temperature", "logprobs", "top_logprobs", "stream"]
+)
 
 
 def _count(usage, key: str) -> int:
@@ -41,12 +50,17 @@ class OpenAILogprobsScorer(Scorer):
         api_key: str | None = None,
         top_logprobs: int = 20,
         timeout: float = 60.0,
+        extra_body: dict | None = None,
     ) -> None:
+        extra_body = extra_body or {}
+        if ours := sorted(OUR_FIELDS & extra_body.keys()):
+            raise ValueError(f"the extra body cannot set {', '.join(ours)}")
         self.url = base_url.rstrip("/") + "/chat/completions"
         self.model = model
         self.api_key = api_key
         self.top_logprobs = top_logprobs
         self.timeout = timeout
+        self.extra_body = extra_body
 
     def _post(self, payload: dict) -> dict:
         headers = {"Content-Type": "application/json"}
@@ -65,6 +79,7 @@ class OpenAILogprobsScorer(Scorer):
 
     def score(self, state: str, question: Question) -> Scored:
         payload = {
+            **self.extra_body,
             "model": self.model,
             "messages": [
                 {"role": "system", "content": P.SYSTEM},
@@ -95,5 +110,8 @@ class OpenAILogprobsScorer(Scorer):
             if tok in mass:
                 mass[tok] += math.exp(float(entry["logprob"]))
         if not any(mass.values()):
-            raise BackendError("none of the option labels is in the top logprobs")
+            raise BackendError(
+                "none of the option labels is in the top logprobs "
+                "(a model that thinks first needs --openai-extra-body, see ml/README.md)"
+            )
         return [max(mass[lab], _FLOOR) for lab in labels]

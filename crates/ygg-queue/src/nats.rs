@@ -48,6 +48,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
 use tokio::time::Instant;
+use ygg_core::env::variable;
 use ygg_core::ports::{Delivery, Queue};
 use ygg_core::{Error, Result};
 
@@ -248,12 +249,12 @@ impl NatsConfig {
 
     fn login(&self, env: EnvLookup<'_>) -> Result<Login> {
         if let Some(name) = &self.token_env {
-            return Ok(Login::Token(read_secret(name, env)?));
+            return Ok(Login::Token(read_secret("token_env", name, env)?));
         }
         if let (Some(user), Some(password)) = (&self.user_env, &self.password_env) {
             return Ok(Login::Password(
-                read_secret(user, env)?,
-                read_secret(password, env)?,
+                read_secret("user_env", user, env)?,
+                read_secret("password_env", password, env)?,
             ));
         }
         Ok(match &self.creds_file {
@@ -325,12 +326,13 @@ fn check_range(field: &str, value: u64, min: u64, max: u64) -> Result<()> {
 }
 
 /// Read a secret. The error names the variable, never a value.
-fn read_secret(name: &str, env: EnvLookup<'_>) -> Result<String> {
+fn read_secret(field: &str, name: &str, env: EnvLookup<'_>) -> Result<String> {
     let value = env(name).unwrap_or_default();
     let value = value.trim_end_matches(['\r', '\n']);
     if value.is_empty() {
         return Err(Error::invalid(format!(
-            "nats: the environment variable {name} is not set or empty"
+            "nats: {} is not set or empty",
+            variable(field, name)
         )));
     }
     Ok(value.to_string())

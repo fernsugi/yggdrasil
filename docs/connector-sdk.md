@@ -38,15 +38,18 @@ same as a card becomes one more source of this card. See
 
 | Field | Meaning |
 |---|---|
-| `id` | The id of the item in your system, 1 to 256 characters. The same item must keep the same id: repeats are dropped by `source` and `id`. A changed item that must be read again needs a new id. |
+| `id` | The id of the item in your system, 1 to 256 bytes. A plain letter or digit is one byte, a Chinese or Japanese character is three. The same item must keep the same id: repeats are dropped by `source` and `id`. A changed item that must be read again needs a new id. |
 | `type` | `meeting`, `chat`, `code`, `doc`, `ticket`, `voice`, `email` or `note`. |
-| `time` | When it happened, in RFC 3339. A time without a zone is UTC. |
-| `people` | Who took part, as account names of your system. An admin maps them to person ids (tool `map_identity`). An unknown name becomes an opaque id, and the name is not stored on cards. |
+| `time` | When it happened, in RFC 3339. A time without a zone is UTC. A time in the future becomes the time when the event came in: nothing is said later than it arrives. |
+| `people` | Who took part, as account names of your system. An admin maps them to person ids (tool `map_identity`). An unknown name becomes an opaque id, and the name is not stored on cards. At most 500: an event with more is refused. |
 | `team` | The team that owns the item: a slug of `a-z`, `0-9`, `-`, `_`, `.`. Leave it out when you do not know it. |
-| `lang` | The language code of the text. Leave it out when you do not know it. |
+| `lang` | The language code of the text, for example `en` or `zh-Hant-TW`. Leave it out when you do not know it. |
 | `title` | A title. |
-| `content` | The text, up to 1,000,000 bytes. Send the words as they were said or written, not a summary, when you have them. |
-| `links` | Where it comes from and what belongs to it. The kinds `source` and `confirmed-by` belong to Yggdrasil. |
+| `content` | The text, up to 1,000,000 bytes together with all the other fields. Send the words as they were said or written, not a summary, when you have them. |
+| `links` | Where it comes from and what belongs to it. The kinds `source` and `confirmed-by` belong to Yggdrasil. A link with a kind over 64 characters or a target over 2,000 characters is left out. At most 200: an event with more is refused. |
+
+When an event is bad, the error names the field and what belongs there. It does
+not repeat the value: errors also go to the log and to the admins.
 
 You do not set the `source`. The server sets it: it is the name in the config
 or in the allowlist.
@@ -100,21 +103,24 @@ The operator names a folder. Then each file that lands in it becomes events:
 |---|---|
 | `.json`, `.yaml`, `.yml` | One event or a list of events, in the shape above. |
 | `.jsonl` | One event for each line. |
-| `.eml` | One event of the type `email`. The people are the addresses in lower case. |
+| `.eml` | One event of the type `email`. The people are the addresses in lower case. Attachments are not read, and an e-mail inside of another one is an attachment. |
 | `.txt`, `.md` | One event. The title is the file name, the time is the time of the file. |
 | `.mp3`, `.m4a`, `.wav`, `.flac`, `.ogg`, `.oga`, `.opus`, `.webm`, `.mp4`, `.mpeg`, `.mpga` | One event of the type `voice` with the words of the recording. |
 
 A good file goes to `done/`. A bad file goes to `failed/`, with a text file
 next to it that says why. Write a file under a name that starts with a dot
 or ends with `.tmp`, and rename it when it is complete. Files that change are
-left alone until they rest for 5 seconds.
+left alone until they rest for 5 seconds. You can use the same name again at any
+time: a new file is never moved away unread.
 
 Recordings need a speech-to-text model on your own machines: the slot
 [`transcriber`](models.md#openai-compatible). Without one, a recording goes to
 `failed/`. When the model does not answer, the file stays, `health` shows the
-error, and the file is tried again after 1 minute, then 2, up to an hour. A file
-can have 25 MiB. For long meetings, set a larger `max_file_bytes`: the whole file
-is in the memory of `yggd` while the model works on it.
+error, and the file is tried again after 1 minute, then 2, up to an hour. When the
+model fails with one recording for a day but reads others, this one goes to
+`failed/` with the last error. While the model reads nothing, all recordings
+wait. A file can have 25 MiB. For long meetings, set a larger `max_file_bytes`: the
+whole file is in the memory of `yggd` while the model works on it.
 
 ## Use an MCP server that exists
 
@@ -175,6 +181,11 @@ This fits a tool with a result like this:
 - When a call fails, it is made again after 30 seconds, then after 1 minute, up
   to an hour. The run goes on at the page that failed. Only after 6 failures with
   the same page does it go back to the first page: a server can forget a page.
+  When a page never works, the items after it do not arrive, and the admins hear
+  of it after an hour.
+- A list ends when there is no text for the next page. Some tools always give one.
+  So a list also ends after many empty pages in a row (5 times `max_pages`), and
+  `health` shows a warning.
 - When you change the address, the tool, its arguments, a pointer or `since`,
   the source starts again from the beginning.
 
@@ -222,7 +233,13 @@ of the two examples:
 `webhook(request)` handles a call of your service to
 `POST /connectors/<name>/webhook`. **You must check its signature**: the route
 has no sign-in. Return the status and body that the service expects, and the
-events that the call carried.
+events that the call carried. A status of 400 or more means that you refused the
+call. When no call works for an hour, the admins get a notice: maybe the secret
+changed.
+
+The service gets 503 when the server cannot take the call now, for example during
+the emergency stop or while the package file is not there yet. It should send the
+call again later.
 
 Every connector exports both. Return an error from the one that you do not
 serve, and set `poll` or `webhook` to `false` in the manifest.
@@ -275,8 +292,15 @@ name fails the whole batch.
 }
 ```
 
-`hosts` and `secrets` are a request, not a right. The organization decides
-what it grants. A host without a port means port 443 only.
+`hosts`, `secrets` and `data_types` are a request, not a right. The organization
+decides what it grants.
+
+- A host without a port means port 443 only.
+- An event of a kind that is not in `data_types` fails the whole batch. An event of
+  a kind that the organization does not grant is left out, and counted.
+- `languages` are the languages that the connector can read. `*` is all of them.
+- `description`, `publisher` and `license` are only for people. The publisher that
+  counts is the one who signed the package.
 
 ### Pack, sign, allow
 
@@ -317,6 +341,21 @@ number of events. For an MCP server it also counts the skipped items, and
 | `ok` | The last run worked. |
 | `error` | The last run failed. It is tried again. |
 | `refused` | The package did not pass the checks. `last_error` says why. |
+| `waiting` | The connector is allowed, but no process has looked at it yet. When it stays so, no process with workers runs. |
+
+The webhook of a connector has its own fields. `last_webhook` is the last call that
+worked. `last_webhook_error` is the last error since then, and
+`last_webhook_error_in` says where it comes from:
+
+| Value | Meaning |
+|---|---|
+| `webhook` | The connector failed. |
+| `webhook-answer` | It answered 400 or more. |
+| `webhook-submit` | The database or the queue did not take the events. |
+| `webhook-load` | The package cannot be loaded now. |
+| `events` | The call worked, but some of its events have bad fields. |
+
+Anyone can send a bad call. So the first two do not replace an error of the server.
 
 Nobody has to look all day. The admins get a notice when a source has failed for
 an hour, when a connector is refused, and when it works again.

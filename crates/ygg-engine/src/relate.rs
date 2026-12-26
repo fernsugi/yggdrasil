@@ -8,12 +8,14 @@
 
 use crate::ask;
 use crate::engine::{Engine, Loaded, ns};
+use crate::left::longer;
 use crate::pipeline::{Plan, Planned};
-use crate::review::relations;
 use chrono::{DateTime, Duration as ChronoDuration, NaiveDate, Utc};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use ygg_core::card::{CardContent, CardStatus, Pointer, VersionState};
+use ygg_core::event::Event;
 use ygg_core::ids::{CardId, ContentHash, NodeId};
 use ygg_core::math::cosine;
 use ygg_core::policy::AutoF32;
@@ -23,8 +25,23 @@ use ygg_core::{Error, Result};
 /// A card names at most this many cards of other branches.
 const ELSEWHERE: usize = 3;
 
-/// The mark of the pull request that relates cards that count again.
-pub(crate) const COMPARES: &str = "compares";
+/// The mark of the pull request that relates cards that count again. The id of
+/// such a card follows.
+pub(crate) const COMPARES: &str = "compares:";
+
+/// The note about a card that counts again.
+#[derive(Serialize, Deserialize)]
+struct Returned {
+    at: DateTime<Utc>,
+    /// The store does not have its new pointer yet.
+    soon: bool,
+    /// How often the comparison failed.
+    #[serde(default)]
+    failed: u32,
+    /// The next try is not before this.
+    #[serde(default)]
+    until: Option<DateTime<Utc>>,
+}
 
 /// What a card says, for the comparison with other cards.
 pub(crate) struct Said<'a> {
@@ -37,6 +54,13 @@ pub(crate) struct Said<'a> {
     /// It was here before and counts again. These are the cards that it has to
     /// do with already. Others with the same time came after it.
     pub returned: Option<BTreeSet<CardId>>,
+}
+
+/// When the text of an event was said. `came` is when it came in: nothing is
+/// said later than that. A source can have a wrong clock, and with its time
+/// the text would win against every later decision.
+pub(crate) fn said_when(event: &Event, came: DateTime<Utc>) -> DateTime<Utc> {
+    event.time.min(came)
 }
 
 /// The cards that a card has to do with.
@@ -87,8 +111,32 @@ impl Engine {
     }
 
     /// Cards that are similar by meaning, widened by a word search. The most
-    /// similar one comes first.
+    /// similar one comes first. With `staged`, also the ones that other pull
+    /// requests bring.
+    ///
+    /// A general rule and the case that breaks it can have little in common but
+    /// a few words. So a decision model that reads meaning gets all merged cards
+    /// that the word search finds. A card of another pull request must be
+    /// similar: the event waits for it.
     pub(crate) async fn similar(
+        &self,
+        l: &Loaded,
+        content: &CardContent,
+        embedding: &[f32],
+        staged: bool,
+    ) -> Result<Vec<Hit>> {
+        let search = |staged| self.similar_in(l, content, embedding, staged);
+        let mut hits = search(false).await?;
+        if staged {
+            // A search of its own. Texts of changes that never got their pull
+            // request stay for a while, and they must not hide merged cards.
+            hits.extend(search(true).await?.into_iter().filter(|h| h.staged));
+        }
+        hits.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
+        Ok(hits)
+    }
+
+    async fn similar_in(
         &self,
         l: &Loaded,
         content: &CardContent,
@@ -97,6 +145,7 @@ impl Engine {
     ) -> Result<Vec<Hit>> {
         let dedup = &l.policy.settings.dedup;
         let threshold = self.duplicate_threshold(l);
+        let all_words = !staged && self.models.decider.semantic();
         let scope = SearchScope {
             staged,
             hidden: false,
@@ -116,12 +165,11 @@ impl Engine {
             }
             if let Some(v) = self.store.get_version(&h.hash).await? {
                 let score = cosine(embedding, &v.embedding);
-                if score >= 0.8 * threshold {
+                if all_words || score >= 0.8 * threshold {
                     hits.push(Hit { score, ..h });
                 }
             }
         }
-        hits.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
         Ok(hits)
     }
 
@@ -148,7 +196,7 @@ impl Engine {
             if out.len() == ELSEWHERE || asked == max {
                 break;
             }
-            if hit.id == card.content.id || relations(&card.pointer).any(|id| *id == hit.id) {
+            if hit.id == card.content.id || card.pointer.relations().any(|id| *id == hit.id) {
                 continue;
             }
             let Some(other) = self.current(batch, plan, &hit.id).await? else {
@@ -304,8 +352,22 @@ impl Engine {
     /// merge bot compares them in its next pass. `soon`: the store does not
     /// have its new pointer yet.
     pub(crate) async fn compare_later(&self, card: &CardId, soon: bool) -> Result<()> {
-        let note = json!({ "at": self.now(), "soon": soon });
+        let note = Returned {
+            at: self.now(),
+            soon,
+            failed: 0,
+            until: None,
+        };
+        let note = json!(note);
         self.store.kv_put(ns::RETURNED, card.as_str(), note).await
+    }
+
+    /// A card could not be compared. The next pass tries it once more. After
+    /// that it waits, longer each time.
+    async fn compare_failed(&self, card: &str, mut note: Returned) -> Result<()> {
+        note.until = (note.failed > 0).then(|| self.now() + longer(note.failed));
+        note.failed = note.failed.saturating_add(1);
+        self.store.kv_put(ns::RETURNED, card, json!(note)).await
     }
 
     /// Compare the cards that count again. What has to change comes with one
@@ -316,17 +378,21 @@ impl Engine {
             return Ok(());
         }
         let mut open = self.store.list_prs(true).await?.into_iter();
-        if open.any(|r| r.flags.contains(COMPARES)) {
+        if open.any(|r| r.flags.iter().any(|f| f.starts_with(COMPARES))) {
             return Ok(());
         }
         let l = self.loaded();
         let nothing = Plan::default();
         let mut plan = Plan::default();
+        let mut compared = Vec::new();
         for (key, note) in returned {
             let id = CardId::parse(&key)?;
-            if note["soon"] == json!(true) {
-                let at = serde_json::from_value::<DateTime<Utc>>(note["at"].clone());
-                let new = at.is_ok_and(|at| self.now() - at < ChronoDuration::hours(1));
+            let note: Returned = serde_json::from_value(note)?;
+            if note.until.is_some_and(|until| self.now() < until) {
+                continue;
+            }
+            if note.soon {
+                let new = self.now() - note.at < ChronoDuration::hours(1);
                 let card = self.unchecked.get_card(&id).await?;
                 if card.is_some_and(|c| c.pointer.counts()) {
                     self.compare_later(&id, false).await?;
@@ -336,17 +402,29 @@ impl Engine {
                     continue;
                 }
             }
-            if self.compare_card(&l, &nothing, &mut plan, &id).await? {
-                continue;
+            let before = plan.planned.clone();
+            match self.compare_card(&l, &nothing, &mut plan, &id).await {
+                Ok(true) => compared.push((key, note)),
+                Ok(false) => self.store.kv_delete(ns::RETURNED, &key).await?,
+                // The models can fail for one card only. The others go on.
+                Err(e) => {
+                    plan.planned = before;
+                    self.note_error("review.compare", &key, &e).await;
+                    self.compare_failed(&key, note).await?;
+                    if e.is_retryable() {
+                        // They can be away. The next pass begins with others.
+                        break;
+                    }
+                }
             }
-            self.store.kv_delete(ns::RETURNED, &key).await?;
         }
         let change = plan.into_change();
         if change.ops.is_empty() {
             return Ok(());
         }
         let seed = format!("returned:{}:{}", l.head, change.ops.len());
-        self.open_planned(
+        let marks = compared.iter().map(|(card, _)| format!("{COMPARES}{card}"));
+        let opened = self.open_planned(
             PrKind::Sweep,
             None,
             None,
@@ -355,9 +433,14 @@ impl Engine {
             change,
             vec![],
             &seed,
-            BTreeSet::from([COMPARES.to_string()]),
-        )
-        .await?;
+            marks.collect(),
+        );
+        if let Err(e) = opened.await {
+            for (card, note) in compared {
+                self.compare_failed(&card, note).await?;
+            }
+            return Err(e);
+        }
         Ok(())
     }
 
@@ -382,7 +465,7 @@ impl Engine {
             embedding: &version.embedding,
             at: self.said_at(nothing, plan, &card.content).await?,
             proposed,
-            returned: Some(relations(&card.pointer).cloned().collect()),
+            returned: Some(card.pointer.relations().cloned().collect()),
         };
         let mut related = self.relate(l, nothing, plan, &said, None, false).await?;
         // The sweep merges two decisions that say the same. A proposal that is
@@ -417,10 +500,27 @@ impl Engine {
         first: &CardContent,
         second: &CardContent,
     ) -> Result<Relation> {
-        if self.same_topic(first, second).await? < ask::SAME_TOPIC_MIN {
+        if self.same_topic(first, second).await? < ask::SAME_TOPIC_MIN
+            && !self.nearly_equal(first, second).await?
+        {
             return Ok(Relation::Different);
         }
         Ok(self.models.writer.compare(first, second).await?.relation)
+    }
+
+    /// Are the vectors of two cards much closer than they must be for a
+    /// comparison? Then it is no obvious case. A small decision model can be
+    /// very sure and wrong: it takes "after 10 seconds" and "after 30 seconds"
+    /// for two topics, and a conflict would stay unseen.
+    async fn nearly_equal(&self, first: &CardContent, second: &CardContent) -> Result<bool> {
+        let texts = [first.search_text(), second.search_text()];
+        let vectors = self.models.embedder.embed(&texts).await?;
+        let similar = match vectors.as_slice() {
+            [a, b] => cosine(a, b),
+            _ => 0.0,
+        };
+        let threshold = self.duplicate_threshold(&self.loaded());
+        Ok(similar >= threshold + (1.0 - threshold) / 2.0)
     }
 
     /// How sure is the decision model that two cards are about the same topic?
@@ -452,7 +552,7 @@ impl Engine {
                 Some(time) => Some(*time),
                 None => {
                     let doc = self.store.get_source(key).await?;
-                    doc.and_then(|d| d.event).map(|e| e.time)
+                    doc.and_then(|d| Some(said_when(d.event.as_ref()?, d.at)))
                 }
             };
             times.extend(time.map(|t| (t, key)));

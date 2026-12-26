@@ -412,6 +412,13 @@ fn strip_code(e: &Error) -> String {
     }
 }
 
+/// The name of an event kind, as in the manifest.
+fn kind_name(kind: EventKind) -> String {
+    let name = serde_json::to_value(kind).ok();
+    let name = name.as_ref().and_then(|v| v.as_str());
+    name.unwrap_or_default().to_string()
+}
+
 /// What the manifest asks and the entry does not grant, and the other way
 /// round. The grant is what counts at run time.
 pub fn grant_differences(entry: &ConnectorEntry, manifest: &Manifest) -> Vec<String> {
@@ -436,6 +443,28 @@ pub fn grant_differences(entry: &ConnectorEntry, manifest: &Manifest) -> Vec<Str
     for s in granted.difference(&asked) {
         out.push(format!(
             "the allowlist grants secret {s}, the manifest does not ask for it"
+        ));
+    }
+    if let Some(granted) = &entry.data_types {
+        for k in manifest.data_types.iter().filter(|k| !granted.contains(k)) {
+            let kind = kind_name(*k);
+            out.push(format!("the manifest names the kind {kind}, the allowlist does not grant it: such events are left out"));
+        }
+        for k in granted.iter().filter(|k| !manifest.data_types.contains(k)) {
+            let kind = kind_name(*k);
+            out.push(format!(
+                "the allowlist grants the kind {kind}, the manifest does not name it"
+            ));
+        }
+    }
+    for lang in entry
+        .languages
+        .iter()
+        .filter(|l| !manifest.handles_language(l))
+    {
+        out.push(format!(
+            "the allowlist wants the language {lang}, the manifest names only {}",
+            manifest.languages.join(", ")
         ));
     }
     if entry.poll_seconds > 0 && !manifest.poll {
@@ -484,6 +513,8 @@ mod tests {
             publisher_key: key.public.clone(),
             hosts: vec!["tickets.example.com".into()],
             secrets: vec!["TICKETS_TOKEN".into()],
+            data_types: None,
+            languages: vec![],
             poll_seconds: 60,
             config: serde_json::Value::Null,
         }

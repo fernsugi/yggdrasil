@@ -2,7 +2,7 @@
 //! `POST {base_url}/audio/transcriptions`. Such a server runs a Whisper model
 //! inside the organization, for example vLLM, whisper.cpp or LocalAI.
 
-use crate::chat::{Secret, http_client, post_json};
+use crate::chat::{Secret, http_client, post_json, server_error};
 use crate::config::OpenAiSpeechConfig;
 use async_trait::async_trait;
 use serde_json::Value;
@@ -22,7 +22,7 @@ impl OpenAiSpeech {
     /// Make a client. `key` is sent as a bearer token when set.
     pub fn new(config: OpenAiSpeechConfig, key: Option<Secret>) -> Result<Self> {
         config.check()?;
-        let http = http_client(config.timeout_secs)?;
+        let http = http_client(config.timeout_secs, config.self_hosted)?;
         Ok(Self { config, key, http })
     }
 
@@ -88,6 +88,11 @@ impl Transcriber for OpenAiSpeech {
             request.try_clone().expect("the body is in memory")
         })
         .await?;
+        if !answer["error"].is_null() {
+            // Some servers refuse a file with the status 200.
+            let why = server_error(answer.to_string().as_bytes(), &[]);
+            return Err(Error::invalid(format!("{}: {why}", self.id())));
+        }
         let Some(text) = answer["text"].as_str() else {
             return Err(Error::external(format!(
                 "{}: the answer of the server has no text",

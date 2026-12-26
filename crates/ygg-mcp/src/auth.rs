@@ -123,6 +123,16 @@ const ALGORITHMS: &[Algorithm] = &[
     Algorithm::EdDSA,
 ];
 
+/// The keys decide who gets in, so nobody on the way may change them.
+fn check_address(what: &str, url: &str) -> Result<()> {
+    if ygg_http::clear_text(url) {
+        return Err(Error::invalid(format!(
+            "{what} is {url}: the signing keys must come over https (http works only for this machine and for a host name without a dot)"
+        )));
+    }
+    Ok(())
+}
+
 impl Oidc {
     async fn fetch_keys(&self) -> Result<JwkSet> {
         let uri = match &self.cfg.jwks_uri {
@@ -143,10 +153,12 @@ impl Oidc {
                     .json()
                     .await
                     .map_err(Error::external)?;
-                doc.get("jwks_uri")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-                    .ok_or_else(|| Error::external("the identity provider publishes no jwks_uri"))?
+                let uri = doc.get("jwks_uri").and_then(Value::as_str);
+                let uri = uri.ok_or_else(|| {
+                    Error::external("the identity provider publishes no jwks_uri")
+                })?;
+                check_address(&format!("jwks_uri in {url}"), uri)?;
+                uri.to_string()
             }
         };
         self.http
@@ -209,6 +221,7 @@ impl Oidc {
         let key = DecodingKey::from_jwk(jwk)
             .map_err(|_| denied("the identity provider's key cannot be used"))?;
         let mut validation = Validation::new(header.alg);
+        validation.validate_nbf = true;
         validation.set_audience(&[&self.cfg.audience]);
         validation.set_issuer(&[&self.cfg.issuer]);
         validation.set_required_spec_claims(&["exp", "iss", "aud"]);
@@ -227,11 +240,9 @@ impl Oidc {
                 .filter_map(Value::as_str)
                 .map(str::to_string)
                 .collect(),
-            Some(Value::String(s)) => s
-                .split([' ', ','])
-                .filter(|g| !g.is_empty())
-                .map(str::to_string)
-                .collect(),
+            // Some providers send one group as a plain string. A group name
+            // can have spaces and commas, so this is one name.
+            Some(Value::String(s)) if !s.is_empty() => [s.clone()].into(),
             _ => BTreeSet::new(),
         };
         let mut scopes: BTreeSet<Scope> = [Scope::Read, Scope::Write].into();
@@ -276,6 +287,12 @@ impl Auth {
                 scopes: t.scopes.into_iter().collect(),
             };
             tokens.insert(t.sha256.to_ascii_lowercase(), actor);
+        }
+        if let Some(oidc) = &cfg.oidc {
+            match &oidc.jwks_uri {
+                Some(uri) => check_address("auth.oidc.jwks_uri", uri)?,
+                None => check_address("auth.oidc.issuer", &oidc.issuer)?,
+            }
         }
         Ok(Self {
             tokens,

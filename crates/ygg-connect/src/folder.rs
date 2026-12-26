@@ -25,6 +25,9 @@
 //! where they are. A file that was handled but cannot be moved stays too.
 //! The store remembers it, so its events are not submitted again.
 //!
+//! A recording also stays while the model does not work. When the model reads
+//! others but fails with this one for a day, it is a bad file.
+//!
 //! The files in `done/` and `failed/` hold the raw text. They are deleted
 //! after `keep_days`.
 
@@ -33,6 +36,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs::{File, Metadata};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
@@ -50,7 +54,7 @@ use ygg_engine::Engine;
 
 use crate::ingest::{Ingest, People, Stopped};
 use crate::record::Recorder;
-use crate::runner::no_panic;
+use crate::runner::{no_panic, short};
 use crate::sandbox::RawEvent;
 use crate::standard::{self, Defaults, Fault};
 
@@ -63,9 +67,12 @@ const DONE: &str = "done";
 /// The subfolder for files that were refused.
 const FAILED: &str = "failed";
 
-/// Files that were handled but could not be moved: `<source>/<hash of the
-/// name>` and a [`Handled`].
-const HANDLED: &str = "connector.folder";
+/// Files that stay in the folder although they were tried: `<source>/<hash of
+/// the name>` and a [`Known`].
+const KNOWN: &str = "connector.folder";
+
+/// When the speech-to-text model read a recording last, by the source.
+const HEARD: &str = "connector.heard";
 
 /// Largest YAML file, in bytes. The YAML parser needs up to 100 times the
 /// memory of the file.
@@ -85,10 +92,26 @@ const CLEAN_EVERY: TimeDelta = TimeDelta::hours(1);
 
 /// Wait before the speech-to-text model gets the same recording again. The
 /// time doubles after each failure.
-const FIRST_WAIT: Duration = Duration::from_secs(60);
+const FIRST_WAIT: TimeDelta = TimeDelta::minutes(1);
 
 /// The longest wait before the model gets the same recording again.
-const LONGEST_WAIT: Duration = Duration::from_secs(3600);
+const LONGEST_WAIT: TimeDelta = TimeDelta::hours(1);
+
+/// A recording that the model could not read for this time is a bad file,
+/// when the model reads others.
+const LONGEST_TRY: TimeDelta = TimeDelta::days(1);
+
+/// The most of [`LONGEST_TRY`] that one failure stands for. A longer time can
+/// be an outage of the model. So a bad file has failed three times at least.
+const LONGEST_GAP: TimeDelta = TimeDelta::hours(8);
+
+/// The largest difference between the clock of this machine and the clock of
+/// the file system that is allowed for.
+const MAX_CLOCK_ERROR: Duration = Duration::from_secs(3600);
+
+/// The name of a file while it is deleted. It is hidden, so nobody reads it.
+/// After a crash one can be left. The next deletion takes its place.
+const DELETING: &str = ".yggd-deleting";
 
 /// What happens to a file after its events are submitted.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -227,21 +250,120 @@ fn mark(stamp: &Stamp) -> String {
     format!("{}:{modified}:{changed}:{}", stamp.len, stamp.file.1)
 }
 
+/// Why a file is bad.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "String", into = "String")]
+struct Reason {
+    /// For the log, the audit log and the admins. Nothing in it comes from
+    /// inside the file.
+    text: String,
+    /// More, for the text next to the file only. It can repeat what is in
+    /// the file.
+    detail: Option<String>,
+}
+
+impl From<String> for Reason {
+    fn from(text: String) -> Self {
+        Self { text, detail: None }
+    }
+}
+
+impl From<&str> for Reason {
+    fn from(text: &str) -> Self {
+        text.to_string().into()
+    }
+}
+
+impl From<Reason> for String {
+    fn from(reason: Reason) -> Self {
+        reason.text
+    }
+}
+
 /// Where a file goes after it was read.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Target {
     Done,
-    Failed(String),
+    Failed(Reason),
 }
 
-/// A file that was handled but could not be moved, in the store. With it, a
-/// new process does not submit the events again.
+/// What the store knows about a file that is still in the folder. A new
+/// process goes on with it.
 #[derive(Debug, Serialize, Deserialize)]
-struct Handled {
+struct Known {
     /// See [`mark`]. With another one it is a new file.
     mark: String,
-    target: Target,
+    /// Set when the file was handled but could not be moved. Its events are
+    /// not submitted again.
+    #[serde(default)]
+    target: Option<Target>,
+    /// The sha256 of what was read. `None` when nobody read the file, for
+    /// example because its name or its length was bad.
+    #[serde(default)]
+    read: Option<String>,
+    /// Set when the speech-to-text model did not work for this recording.
+    #[serde(default)]
+    unheard: Option<Unheard>,
+}
+
+/// A recording that the speech-to-text model could not read. Only a failure
+/// counts when the model read another recording since the one before it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Unheard {
+    /// The last failure.
+    failed_at: DateTime<Utc>,
+    /// The error of it.
+    error: String,
+    /// Seconds from then until the model gets the recording again.
+    wait: i64,
+    /// What [`HEARD`] said at that time.
+    heard: Option<DateTime<Utc>>,
+    /// The last failure that counts, or the first one of all.
+    counted_at: DateTime<Utc>,
+    /// The time between the failures that count, in seconds.
+    counted: i64,
+}
+
+impl Unheard {
+    /// One more failure. `heard` is what [`HEARD`] says now.
+    fn again(
+        last: Option<Self>,
+        now: DateTime<Utc>,
+        heard: Option<DateTime<Utc>>,
+        error: String,
+    ) -> Self {
+        let Some(last) = last else {
+            return Self {
+                failed_at: now,
+                error,
+                wait: FIRST_WAIT.num_seconds(),
+                heard,
+                counted_at: now,
+                counted: 0,
+            };
+        };
+        let mut next = Self {
+            failed_at: now,
+            error,
+            wait: last.wait.saturating_mul(2).min(LONGEST_WAIT.num_seconds()),
+            heard,
+            ..last
+        };
+        if last.heard != heard {
+            // The clock can move back.
+            let gap = (now - last.counted_at).clamp(TimeDelta::zero(), LONGEST_GAP);
+            next.counted += gap.num_seconds();
+            next.counted_at = now;
+        }
+        next
+    }
+
+    /// How long the recording still waits.
+    fn rest(&self, now: DateTime<Utc>) -> Duration {
+        let rest = self.wait - (now - self.failed_at).num_seconds();
+        Duration::from_secs(u64::try_from(rest.min(self.wait)).unwrap_or(0))
+    }
 }
 
 /// What the folder remembers about a file between two passes.
@@ -252,16 +374,28 @@ struct Look {
     /// Set when the file was handled but could not be moved: only the move
     /// is tried again.
     handled: Option<Target>,
-    /// Set when the speech-to-text model did not work for this file.
-    wait: Option<Wait>,
+    /// See [`Known::read`].
+    read: Option<String>,
+    /// Set when the speech-to-text model did not work for this file: it does
+    /// not get it again before that time.
+    wait: Option<Instant>,
+    /// Why this file stands in the folder although it was tried.
+    error: Option<String>,
 }
 
-/// A recording waits before its model gets it again.
-struct Wait {
-    time: Duration,
-    until: Instant,
-    /// What went wrong the last time.
-    error: String,
+/// True when nobody writes a file any more. `since` is when this process saw
+/// its last change first.
+fn is_settled(
+    changed: Option<SystemTime>,
+    clock: SystemTime,
+    since: Instant,
+    now: Instant,
+    settle: Duration,
+) -> bool {
+    // The time of the file says it at the first look. But the file system can
+    // be on another machine with another clock.
+    let age = changed.and_then(|c| clock.duration_since(c).ok());
+    now - since >= settle || age.is_some_and(|a| a >= settle.max(MAX_CLOCK_ERROR))
 }
 
 /// Why a file gave no events.
@@ -269,7 +403,7 @@ enum NotTaken {
     /// It is gone or it changed: look again in the next pass.
     Changed,
     /// It is bad.
-    Bad(String),
+    Bad(Reason),
     /// It cannot be read now. Other files can still work.
     Unreadable(Error),
     /// The speech-to-text model does not work now.
@@ -311,6 +445,9 @@ pub struct Folder {
     recorder: Recorder,
     transcriber: Option<Arc<dyn Transcriber>>,
     looks: Mutex<BTreeMap<OsString, Look>>,
+    /// This process has tried every file that was there at some moment. Before
+    /// that it does not know whether a file gives trouble.
+    knows_all: AtomicBool,
     /// The last look for old files.
     cleaned: Mutex<Option<DateTime<Utc>>>,
 }
@@ -324,6 +461,7 @@ impl Folder {
             recorder: Recorder::new(engine.clone(), FOLDER, &config.source),
             transcriber: None,
             looks: Mutex::default(),
+            knows_all: AtomicBool::new(false),
             cleaned: Mutex::default(),
             engine,
             config,
@@ -427,8 +565,19 @@ impl Folder {
         Ok(())
     }
 
-    /// False when this process did not work on the folder: ingestion is
-    /// stopped or another process has it.
+    /// Wait until files that came in just now can be settled. The next pass
+    /// takes them. A process that makes only one pass would leave them there.
+    pub async fn settle(&self) {
+        // An error comes again in the pass.
+        if self.ready().await.is_ok_and(|r| r.unsettled) {
+            let settle = Duration::from_secs(self.config.settle_seconds.into());
+            tokio::time::sleep(settle).await;
+        }
+    }
+
+    /// True when the folder works: no file of it gives trouble. False when
+    /// this pass cannot say it, for example because another process has the
+    /// folder or ingestion is stopped.
     async fn new_files(
         &self,
         cancel: &CancellationToken,
@@ -437,12 +586,13 @@ impl Folder {
     ) -> Result<bool> {
         let Ready {
             mut files,
-            waiting,
+            unsettled,
             gone,
         } = self.ready().await?;
         for name in gone {
-            let _ = self.engine.store.kv_delete(HANDLED, &self.row(&name)).await;
+            let _ = self.engine.store.kv_delete(KNOWN, &self.row(&name)).await;
         }
+        let found = files.len();
         // The recordings are at the end.
         let mut left = recordings;
         files.retain(|(name, _)| {
@@ -450,6 +600,7 @@ impl Folder {
             left -= usize::from(take && is_recording(name));
             take
         });
+        let all = files.len() == found && !unsettled;
         if !files.is_empty() {
             if self.stopped().await? || !self.lease(LEASE).await? {
                 return Ok(false);
@@ -457,25 +608,36 @@ impl Folder {
             let result = self.files(files, cancel, report).await;
             // Give the lease back: it ends now.
             let _ = self.lease(Duration::ZERO).await;
-            result?;
+            if !result? {
+                return Ok(false);
+            }
         }
-        // The folder is not well as long as a recording cannot be read.
-        waiting.map_or(Ok(true), |error| Err(Error::External(error)))
+        // The folder is not well as long as a file gives trouble, also when
+        // it was not its turn in this pass.
+        let error = self.looks().values().find_map(|l| l.error.clone());
+        if let Some(error) = error {
+            return Err(Error::External(error));
+        }
+        if all {
+            self.knows_all.store(true, Ordering::Relaxed);
+        }
+        Ok(self.knows_all.load(Ordering::Relaxed))
     }
 
-    /// Take the files that are ready, one after the other.
+    /// Take the files that are ready, one after the other. False when
+    /// something came in between.
     async fn files(
         &self,
         ready: Vec<(OsString, Stamp)>,
         cancel: &CancellationToken,
         report: &mut FolderReport,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         self.subfolders().await?;
-        let mut result = Ok(());
+        let mut result = Ok(true);
         for (name, stamp) in ready {
             // Another process can take over only when this one is slow.
             if cancel.is_cancelled() || self.stopped().await? || !self.lease(LEASE).await? {
-                break;
+                return result.and(Ok(false));
             }
             // One file that cannot be read or moved must not stop the files
             // behind it.
@@ -486,18 +648,23 @@ impl Folder {
                     for_all: false,
                 })
             });
-            if let Err(trouble) = handled {
+            let Err(Trouble { error, for_all }) = handled else {
+                continue;
+            };
+            if for_all {
                 // The emergency stop in the middle of a file is no trouble.
-                if trouble.for_all && self.stopped().await? {
-                    break;
+                if self.stopped().await? {
+                    return result.and(Ok(false));
                 }
-                result = Err(trouble.error);
-                if trouble.for_all {
-                    break;
-                }
+                return Err(error);
             }
+            if let Some(look) = self.looks().get_mut(&name) {
+                look.error = Some(plain(&error));
+            }
+            result = Err(error);
         }
-        result
+        // A shutdown ends a recording in the middle.
+        result.map(|all| all && !cancel.is_cancelled())
     }
 
     async fn stopped(&self) -> Result<bool> {
@@ -521,7 +688,7 @@ impl Folder {
         let (now, clock) = (Instant::now(), SystemTime::now());
         let mut looks = self.looks();
         let mut old = std::mem::take(&mut *looks);
-        let (mut files, mut waiting) = (Vec::new(), None);
+        let (mut files, mut unsettled) = (Vec::new(), false);
         for (name, stamp) in found {
             let look = match old.remove(&name) {
                 Some(look) if look.stamp == stamp => look,
@@ -529,25 +696,26 @@ impl Folder {
                     stamp,
                     since: now,
                     handled: None,
+                    read: None,
                     wait: None,
+                    error: None,
                 },
             };
-            // The file system knows it at the first look. The own clock
-            // helps when the file system has another time.
-            let age = stamp.changed.and_then(|c| clock.duration_since(c).ok());
-            if let Some(wait) = look.wait.as_ref().filter(|w| now < w.until) {
-                waiting = Some(wait.error.clone());
-            } else if now - look.since >= settle || age.is_some_and(|a| a >= settle) {
+            if !is_settled(stamp.changed, clock, look.since, now, settle) {
+                unsettled = true;
+            } else if look.wait.is_none_or(|until| now >= until) {
                 files.push((name.clone(), stamp));
             }
             looks.insert(name, look);
         }
         files
             .sort_by_cached_key(|(name, stamp)| (is_recording(name), stamp.modified, name.clone()));
-        let gone = old.into_iter().filter(|(_, look)| look.handled.is_some());
+        let gone = old
+            .into_iter()
+            .filter(|(_, look)| look.handled.is_some() || look.wait.is_some());
         Ok(Ready {
             files,
-            waiting,
+            unsettled,
             gone: gone.map(|(name, _)| name).collect(),
         })
     }
@@ -580,58 +748,68 @@ impl Folder {
         let (row, mark) = (self.row(name), mark(&stamp));
         let saved = match &known {
             Some(_) => None,
-            None => match self.handled(&row).await {
+            None => match self.known(&row).await {
                 Ok(saved) => saved,
                 Err(e) => return trouble(e, true),
             },
         };
         // Without this process knowing it, the store can still know it.
         let is_saved = known.is_some() || saved.is_some();
-        let known = known.or(saved.filter(|h| h.mark == mark).map(|h| h.target));
-        let target = match known {
+        let saved = saved.filter(|k| k.mark == mark);
+        let (target, unheard, read) =
+            saved.map_or((None, None, None), |k| (k.target, k.unheard, k.read));
+        let target = match known.or(target) {
             Some(target) => target,
-            None => match self.take(name, stamp, cancel).await {
-                Ok(events) => {
-                    report.files += 1;
-                    report.events += events;
-                    self.recorder.success(events).await;
-                    Target::Done
-                }
-                Err(NotTaken::Changed) => return Ok(()),
-                Err(NotTaken::Unreadable(e)) => return trouble(e, false),
-                Err(NotTaken::NotHeard(e)) => {
-                    let error = format!("{}: {e}", name.to_string_lossy());
-                    if let Some(look) = self.looks().get_mut(name) {
-                        let last = look.wait.as_ref();
-                        let time = last.map_or(FIRST_WAIT, |w| (w.time * 2).min(LONGEST_WAIT));
-                        look.wait = Some(Wait {
-                            time,
-                            until: Instant::now() + time,
-                            error: error.clone(),
-                        });
+            None => {
+                let is_new = self.looks().get(name).is_some_and(|l| l.wait.is_none());
+                if let Some(last) = unheard.as_ref().filter(|_| is_new) {
+                    // Another process tried it before.
+                    let rest = last.rest(self.engine.now());
+                    if !rest.is_zero() {
+                        self.wait(name, rest);
+                        return trouble(Error::External(last.error.clone()), false);
                     }
-                    return trouble(Error::External(error), false);
                 }
-                Err(NotTaken::Later(e)) => return trouble(e, true),
-                Err(NotTaken::Bad(reason)) => {
-                    report.failed += 1;
-                    let e = Error::invalid(format!("{}: {reason}", name.to_string_lossy()));
-                    self.recorder.bad_file(&e).await;
-                    Target::Failed(reason)
+                let taken = match self.take(name, stamp, cancel).await {
+                    Err(NotTaken::NotHeard(e)) => {
+                        Err(self.not_heard(name, &row, &mark, unheard, e).await)
+                    }
+                    taken => taken,
+                };
+                match taken {
+                    Ok(events) => {
+                        report.files += 1;
+                        report.events += events;
+                        self.recorder.took_file(events).await;
+                        Target::Done
+                    }
+                    Err(NotTaken::Changed) => return Ok(()),
+                    Err(NotTaken::Unreadable(e)) => return trouble(e, false),
+                    Err(NotTaken::NotHeard(e)) => return trouble(e, false),
+                    Err(NotTaken::Later(e)) => return trouble(e, true),
+                    Err(NotTaken::Bad(reason)) => {
+                        report.failed += 1;
+                        let text = format!("{}: {}", name.to_string_lossy(), reason.text);
+                        self.recorder.bad_file(&Error::invalid(text)).await;
+                        Target::Failed(reason)
+                    }
                 }
-            },
+            }
         };
-        if let Some(look) = self.looks().get_mut(name) {
+        let read = self.looks().get_mut(name).and_then(|look| {
             look.handled = Some(target.clone());
-        }
+            look.read = look.read.take().or(read);
+            look.read.clone()
+        });
         let (dir, n, t) = (self.config.path.clone(), name.to_owned(), target.clone());
+        let hash = read.clone();
         let delete = self.config.on_success == OnSuccess::Delete;
-        let moved = blocking(move || put_away(&dir, &n, stamp, &t, delete)).await;
-        let store = &self.engine.store;
+        let moved = blocking(move || put_away(&dir, &n, stamp, hash.as_deref(), &t, delete)).await;
         match moved {
             Ok(()) => {
                 self.looks().remove(name);
-                if is_saved && let Err(e) = store.kv_delete(HANDLED, &row).await {
+                let store = &self.engine.store;
+                if is_saved && let Err(e) = store.kv_delete(KNOWN, &row).await {
                     // It does no harm: the next file has another mark.
                     tracing::debug!(source = %self.config.source, error = %e, "cannot delete the mark of a file");
                 }
@@ -643,12 +821,13 @@ impl Folder {
                     Target::Failed(_) => "refused",
                 };
                 if first {
-                    let handled = serde_json::to_value(Handled { mark, target });
-                    let saved = match handled.map_err(Error::from) {
-                        Ok(v) => store.kv_put(HANDLED, &row, v).await,
-                        Err(e) => Err(e),
+                    let known = Known {
+                        mark,
+                        target: Some(target),
+                        read,
+                        unheard: None,
                     };
-                    if let Err(e) = saved {
+                    if let Err(e) = self.save(&row, known).await {
                         tracing::warn!(source = %self.config.source, error = %e, "cannot save that a file was handled; a new process submits it again");
                     }
                 }
@@ -659,15 +838,66 @@ impl Folder {
         }
     }
 
-    /// The key of a file in [`HANDLED`]. A name can be any bytes and longer
+    /// The speech-to-text model did not work for a recording. Nobody knows
+    /// whether the model or the recording is the cause. So the recording
+    /// waits. It is a bad file only when it fails for a long time and the
+    /// model reads others meanwhile.
+    async fn not_heard(
+        &self,
+        name: &OsStr,
+        row: &str,
+        mark: &str,
+        last: Option<Unheard>,
+        error: Error,
+    ) -> NotTaken {
+        let heard = match self.engine.store.kv_get(HEARD, &self.config.source).await {
+            Ok(row) => row.and_then(|v| serde_json::from_value(v).ok()),
+            Err(e) => return NotTaken::Later(e),
+        };
+        let why = plain(&error);
+        let text = format!("{}: {error}", name.to_string_lossy());
+        let text = short(&text);
+        let unheard = Unheard::again(last, self.engine.now(), heard, text.clone());
+        if unheard.counted >= LONGEST_TRY.num_seconds() {
+            return NotTaken::Bad(
+                format!("the speech-to-text model could not read it for a day, but it reads other recordings: {why}").into(),
+            );
+        }
+        self.wait(name, unheard.rest(unheard.failed_at));
+        let known = Known {
+            mark: mark.to_string(),
+            target: None,
+            read: None,
+            unheard: Some(unheard),
+        };
+        if let Err(e) = self.save(row, known).await {
+            // The next failure counts as this one.
+            tracing::debug!(source = %self.config.source, error = %e, "cannot save that a recording waits");
+        }
+        NotTaken::NotHeard(Error::External(text))
+    }
+
+    /// The model does not get this file again before this time is over.
+    fn wait(&self, name: &OsStr, rest: Duration) {
+        if let Some(look) = self.looks().get_mut(name) {
+            look.wait = Some(Instant::now() + rest);
+        }
+    }
+
+    /// The key of a file in [`KNOWN`]. A name can be any bytes and longer
     /// than a key should be.
     fn row(&self, name: &OsStr) -> String {
         let hash = sha256_hex(name.as_encoded_bytes());
         format!("{}/{hash}", self.config.source)
     }
 
-    async fn handled(&self, row: &str) -> Result<Option<Handled>> {
-        let row = self.engine.store.kv_get(HANDLED, row).await?;
+    async fn save(&self, row: &str, known: Known) -> Result<()> {
+        let known = serde_json::to_value(known)?;
+        self.engine.store.kv_put(KNOWN, row, known).await
+    }
+
+    async fn known(&self, row: &str) -> Result<Option<Known>> {
+        let row = self.engine.store.kv_get(KNOWN, row).await?;
         Ok(row.and_then(|v| serde_json::from_value(v).ok()))
     }
 
@@ -692,7 +922,7 @@ impl Folder {
                         0 => String::new(),
                         n => format!("; the {n} events before it were taken"),
                     };
-                    NotTaken::Bad(format!("{place}{reason}{before}"))
+                    NotTaken::Bad(format!("{place}{reason}{before}").into())
                 }
                 error => NotTaken::Later(error),
             }),
@@ -723,9 +953,13 @@ impl Folder {
             _ => self.config.max_file_bytes,
         };
         let path = self.config.path.join(name);
-        let bytes = tokio::task::spawn_blocking(move || read(&path, stamp, max))
+        let work = move || read(&path, stamp, max).map(|b| (sha256_hex(&b), b));
+        let (id, bytes) = tokio::task::spawn_blocking(work)
             .await
             .map_err(|e| NotTaken::Later(Error::internal(e)))??;
+        if let Some(look) = self.looks().get_mut(name) {
+            look.read = Some(id.clone());
+        }
         let time = stamp
             .modified
             .and_then(file_time)
@@ -733,11 +967,11 @@ impl Folder {
         let charset = self.charset;
         let default_kind = self.config.kind.unwrap_or(EventKind::Doc);
         let parsed = if kind == FileKind::Recording {
-            let raw = self.hear(name, bytes, time, title, cancel).await?;
+            let raw = self.hear(name, bytes, id, time, title, cancel).await?;
             Ok(Parsed::One(raw))
         } else {
             tokio::task::spawn_blocking(move || {
-                parse(kind, &bytes, charset, time, default_kind, title)
+                parse(kind, &bytes, id, charset, time, default_kind, title)
             })
             .await
             // The parser stopped with a panic: it would do so every time.
@@ -757,16 +991,15 @@ impl Folder {
                         events: vec![event],
                         lines: None,
                     }),
-                    Err(Error::Invalid(reason)) => Err(NotTaken::Bad(reason)),
+                    Err(Error::Invalid(reason)) => Err(NotTaken::Bad(reason.into())),
                     Err(e) => Err(NotTaken::Later(e)),
                 }
             }
             Parsed::Standard { items, lines } => {
                 if items.len() > self.config.max_events {
-                    return Err(NotTaken::Bad(format!(
-                        "more than {} events in one file",
-                        self.config.max_events
-                    )));
+                    let max = self.config.max_events;
+                    let reason = format!("more than {max} events in one file");
+                    return Err(NotTaken::Bad(reason.into()));
                 }
                 match standard::prepare(&self.ingest, &defaults, items).await {
                     Ok(events) => Ok(Content {
@@ -776,7 +1009,7 @@ impl Folder {
                     Err(Fault::Later(e)) => Err(NotTaken::Later(e)),
                     Err(Fault::Bad { index, reason }) => {
                         let place = index.map_or_else(String::new, |i| place(Some(&lines), i));
-                        Err(NotTaken::Bad(format!("{place}{reason}")))
+                        Err(NotTaken::Bad(format!("{place}{reason}").into()))
                     }
                 }
             }
@@ -791,6 +1024,7 @@ impl Folder {
         &self,
         name: &OsStr,
         bytes: Vec<u8>,
+        id: String,
         time: DateTime<Utc>,
         title: String,
         cancel: &CancellationToken,
@@ -799,7 +1033,7 @@ impl Folder {
             return Err(NotTaken::Bad("there is no speech-to-text model".into()));
         };
         let kind = self.config.kind.unwrap_or(EventKind::Voice);
-        let mut raw = one_text(kind, &bytes, time, title, String::new());
+        let mut raw = one_text(kind, id, time, title, String::new());
         let mut work = transcriber.transcribe(Recording {
             format: ending(name),
             bytes,
@@ -819,9 +1053,14 @@ impl Folder {
             }
         };
         let said = heard.map_err(|e| match e {
-            Error::Invalid(reason) => NotTaken::Bad(reason),
+            Error::Invalid(reason) => NotTaken::Bad(reason.into()),
             e => NotTaken::NotHeard(e),
         })?;
+        let now = serde_json::json!(self.engine.now());
+        let saved = self.engine.store.kv_put(HEARD, &self.config.source, now);
+        if let Err(e) = saved.await {
+            tracing::debug!(source = %self.config.source, error = %e, "cannot save that the model works");
+        }
         if said.text.trim().is_empty() {
             return Err(NotTaken::Bad("nobody speaks in this recording".into()));
         }
@@ -834,9 +1073,9 @@ impl Folder {
 struct Ready {
     /// Files to take: the oldest first, and recordings after all others.
     files: Vec<(OsString, Stamp)>,
-    /// The error of a recording that waits because its model did not work.
-    waiting: Option<String>,
-    /// Files that could not be moved and that somebody else took away.
+    /// There are files that somebody can still write.
+    unsettled: bool,
+    /// Files that the store can know and that somebody else took away.
     gone: Vec<OsString>,
 }
 
@@ -981,9 +1220,8 @@ fn became_a_link(_: &std::io::Error) -> bool {
 /// Read a file when it is still the one with this stamp.
 fn read(path: &Path, stamp: Stamp, max: u64) -> std::result::Result<Vec<u8>, NotTaken> {
     if stamp.len > max {
-        return Err(NotTaken::Bad(format!(
-            "the file is larger than {max} bytes"
-        )));
+        let reason = format!("the file is larger than {max} bytes");
+        return Err(NotTaken::Bad(reason.into()));
     }
     let failed = |e: std::io::Error| match e.kind() {
         ErrorKind::NotFound => NotTaken::Changed,
@@ -1011,37 +1249,117 @@ fn read(path: &Path, stamp: Stamp, max: u64) -> std::result::Result<Vec<u8>, Not
 }
 
 /// Move a file that was handled to its place, or delete it.
-fn put_away(dir: &Path, name: &OsStr, stamp: Stamp, target: &Target, delete: bool) -> Result<()> {
-    let from = dir.join(name);
-    match std::fs::symlink_metadata(&from) {
-        Ok(m) if Stamp::of(&m) == stamp => {}
-        // A new file has the name now. It is taken in a later pass.
-        Ok(_) => return Ok(()),
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(io("cannot look at a file")(e)),
-    }
-    let to = match target {
-        Target::Done if delete => {
-            return std::fs::remove_file(&from).map_err(io("cannot delete a file"));
+fn put_away(
+    dir: &Path,
+    name: &OsStr,
+    stamp: Stamp,
+    read: Option<&str>,
+    target: &Target,
+    delete: bool,
+) -> Result<()> {
+    let (to, note) = match target {
+        Target::Done if delete => (dir.join(DELETING), None),
+        Target::Done => {
+            subfolder(&dir.join(DONE))?;
+            (free_name(&dir.join(DONE), name, false).0, None)
         }
-        Target::Done => dir.join(DONE),
-        Target::Failed(_) => dir.join(FAILED),
+        Target::Failed(reason) => {
+            subfolder(&dir.join(FAILED))?;
+            let (to, note) = free_name(&dir.join(FAILED), name, true);
+            (to, Some((note, reason)))
+        }
     };
-    subfolder(&to)?;
-    let (free, note) = free_name(&to, name, matches!(target, Target::Failed(_)));
-    std::fs::rename(&from, &free).map_err(io("cannot move a file"))?;
-    if let Target::Failed(reason) = target {
+    if !move_mine(dir, name, stamp, read, &to)? {
+        return Ok(());
+    }
+    if let Some((note, reason)) = note {
         let written = File::options()
             .write(true)
             .create_new(true)
             .open(&note)
-            .and_then(|mut f| writeln!(f, "{reason}"));
+            .and_then(|mut f| match &reason.detail {
+                None => writeln!(f, "{}", reason.text),
+                Some(detail) => writeln!(f, "{}: {detail}", reason.text),
+            });
         if let Err(e) = written {
             // The reason is also in the audit log.
             tracing::warn!(file = ?note, error = %e, "cannot write the reason next to a failed file");
         }
     }
+    if delete && *target == Target::Done {
+        std::fs::remove_file(&to).map_err(io("cannot delete a file"))?;
+    }
     Ok(())
+}
+
+/// Move the file with this stamp to `to`. False when it is not there any
+/// more. Programs replace a file at any moment, and nobody has read the new
+/// one: it stays in the folder, and a later pass takes it.
+fn move_mine(
+    dir: &Path,
+    name: &OsStr,
+    stamp: Stamp,
+    read: Option<&str>,
+    to: &Path,
+) -> Result<bool> {
+    let from = dir.join(name);
+    match std::fs::symlink_metadata(&from) {
+        Ok(m) if Stamp::of(&m) == stamp => {}
+        Ok(_) => return Ok(false),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(io("cannot look at a file")(e)),
+    }
+    move_if_same(dir, name, stamp, read, to)
+}
+
+/// Move what has the name now to `to`. When it is another file, it goes back
+/// into the folder. `read` is [`Known::read`].
+fn move_if_same(
+    dir: &Path,
+    name: &OsStr,
+    stamp: Stamp,
+    read: Option<&str>,
+    to: &Path,
+) -> Result<bool> {
+    match std::fs::rename(dir.join(name), to) {
+        Ok(()) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound && to.parent().is_some_and(Path::exists) => {
+            return Ok(false);
+        }
+        Err(e) => return Err(io("cannot move a file")(e)),
+    }
+    let found = std::fs::symlink_metadata(to).map_err(io("cannot look at a file"))?;
+    // The move itself is a change of the file.
+    let moved = Stamp {
+        changed: stamp.changed,
+        ..Stamp::of(&found)
+    };
+    // On some file systems a rename is a copy: the same file has another
+    // number then, and maybe another time.
+    if moved == stamp || (found.is_file() && moved.len == stamp.len && has_content(to, read)) {
+        return Ok(true);
+    }
+    // The name can have one more file by now. A link never takes the place of
+    // a file, but some file systems have none.
+    loop {
+        let (back, _) = free_name(dir, name, false);
+        match std::fs::hard_link(to, &back) {
+            Ok(()) => std::fs::remove_file(to).map_err(io("cannot move a file"))?,
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(_) => std::fs::rename(to, &back).map_err(io("cannot move a file"))?,
+        }
+        return Ok(false);
+    }
+}
+
+/// True when a file has the content with this sha256. Without one, nobody read
+/// the file: its name or its length was bad, and that is still the same.
+fn has_content(path: &Path, hash: Option<&str>) -> bool {
+    hash.is_none_or(|hash| {
+        let mut bytes = Vec::new();
+        let read = open(path).and_then(|mut f| f.read_to_end(&mut bytes));
+        read.is_ok() && sha256_hex(bytes) == hash
+    })
 }
 
 /// A name in `dir` that is free, and the name for the error text next to
@@ -1126,16 +1444,14 @@ enum Parsed {
 fn parse(
     file: FileKind,
     bytes: &[u8],
+    id: String,
     charset: &'static Encoding,
     time: DateTime<Utc>,
     kind: EventKind,
     title: String,
-) -> std::result::Result<Parsed, String> {
+) -> std::result::Result<Parsed, Reason> {
     if file == FileKind::Email {
-        let raw = crate::email::read(bytes, time).map_err(|e| match e {
-            Error::Invalid(reason) => reason,
-            other => other.to_string(),
-        })?;
+        let raw = crate::email::read(bytes, time).map_err(|e| plain(&e))?;
         return Ok(Parsed::One(raw));
     }
     let text = decode(bytes, charset)?;
@@ -1146,12 +1462,13 @@ fn parse(
     match file {
         FileKind::Json => serde_json::from_str(&text)
             .map(document)
-            .map_err(|e| format!("the file is not JSON: {e}")),
+            .map_err(|e| format!("the file is not JSON: {e}").into()),
         FileKind::Yaml => ygg_core::yaml::from_str(&text)
             .map(document)
-            .map_err(|e| match e {
-                Error::Invalid(reason) => format!("the file is not YAML: {reason}"),
-                other => other.to_string(),
+            // The parser can name a key of the file.
+            .map_err(|e| Reason {
+                text: "the file is not YAML that can be read".into(),
+                detail: Some(plain(&e)),
             }),
         FileKind::Jsonl => {
             let (mut items, mut lines) = (Vec::new(), Vec::new());
@@ -1170,22 +1487,23 @@ fn parse(
             Ok(Parsed::Standard { items, lines })
         }
         FileKind::Text | FileKind::Email | FileKind::Recording => {
-            Ok(Parsed::One(one_text(kind, bytes, time, title, text)))
+            Ok(Parsed::One(one_text(kind, id, time, title, text)))
         }
     }
 }
 
 /// The event of a file that is one text: a note, or the words of a recording.
+/// `id` is the sha256 of the file.
 fn one_text(
     kind: EventKind,
-    file: &[u8],
+    id: String,
     time: DateTime<Utc>,
     title: String,
     text: String,
 ) -> RawEvent {
     RawEvent {
         kind,
-        id: sha256_hex(file),
+        id,
         time: time.to_rfc3339_opts(SecondsFormat::Secs, true),
         people: Vec::new(),
         lang: None,
@@ -1193,6 +1511,14 @@ fn one_text(
         title: Some(title),
         content: text,
         links: Vec::new(),
+    }
+}
+
+/// An error without the words that say what kind of error it is.
+fn plain(e: &Error) -> String {
+    match e {
+        Error::Invalid(text) | Error::External(text) => text.clone(),
+        other => other.to_string(),
     }
 }
 
@@ -1259,6 +1585,134 @@ mod tests {
         assert_eq!(next("a.txt"), "a-2.txt");
         std::fs::write(dir.path().join("a-2.txt.error.txt"), "x").unwrap();
         assert_eq!(next("a.txt"), "a-3.txt");
+    }
+
+    #[test]
+    fn a_file_is_settled_after_two_looks_or_when_it_is_old() {
+        let (now, clock) = (Instant::now(), SystemTime::now());
+        let secs = Duration::from_secs;
+        let settled = |age: Option<u64>, seen: u64, settle: u64| {
+            let changed = age.map(|a| clock - secs(a));
+            is_settled(changed, clock, now, now + secs(seen), secs(settle))
+        };
+        // The clock of the file server can be behind.
+        assert!(!settled(Some(10), 0, 5));
+        assert!(!settled(Some(10), 4, 5));
+        assert!(settled(Some(10), 5, 5));
+        assert!(settled(None, 5, 5));
+        // It waited there while no process looked.
+        assert!(settled(Some(24 * 3600), 0, 5));
+        assert!(!settled(Some(24 * 3600), 0, 48 * 3600));
+        // The clock of the file server is ahead.
+        let ahead = Some(clock + secs(60));
+        assert!(!is_settled(ahead, clock, now, now + secs(4), secs(5)));
+        assert!(is_settled(ahead, clock, now, now + secs(5), secs(5)));
+    }
+
+    #[test]
+    fn a_file_that_took_the_name_goes_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, name) = (dir.path().join("a.txt"), OsStr::new("a.txt"));
+        std::fs::write(&path, "read").unwrap();
+        let stamp = Stamp::of(&std::fs::symlink_metadata(&path).unwrap());
+        let read = sha256_hex("read");
+        // As a program does it, after the last look at the name.
+        std::fs::write(dir.path().join(".a.tmp"), "new").unwrap();
+        std::fs::rename(dir.path().join(".a.tmp"), &path).unwrap();
+        let to = dir.path().join("moved");
+        assert!(!move_if_same(dir.path(), name, stamp, Some(&read), &to).unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        assert!(!to.exists());
+        // Nothing happens to it when the old one is deleted.
+        put_away(dir.path(), name, stamp, None, &Target::Done, true).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        let stamp = Stamp::of(&std::fs::symlink_metadata(&path).unwrap());
+        put_away(dir.path(), name, stamp, None, &Target::Done, true).unwrap();
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    /// On some file systems a rename is a copy: the file gets another number,
+    /// and maybe another time.
+    #[test]
+    fn a_file_that_gets_a_new_number_by_the_move_is_the_same() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, name) = (dir.path().join("a.txt"), OsStr::new("a.txt"));
+        let to = dir.path().join("moved");
+        let moved = |content: &str, read: Option<&str>| {
+            std::fs::write(&path, content).unwrap();
+            let before = Stamp::of(&std::fs::symlink_metadata(&path).unwrap());
+            let before = Stamp {
+                modified: None,
+                file: (before.file.0, before.file.1 + 1),
+                ..before
+            };
+            let read = read.map(sha256_hex);
+            let moved = move_if_same(dir.path(), name, before, read.as_deref(), &to).unwrap();
+            assert_eq!((to.exists(), path.exists()), (moved, !moved));
+            let _ = std::fs::remove_file(&to);
+            moved
+        };
+        assert!(moved("read", Some("read")));
+        // Another file with the same length.
+        assert!(!moved("anew", Some("read")));
+        // Nobody read the file: its name or its length was bad.
+        assert!(moved("read", None));
+    }
+
+    /// Only the time in which the model reads others counts.
+    #[test]
+    fn an_outage_does_not_count_for_a_recording() {
+        let start = DateTime::UNIX_EPOCH;
+        let at = |hours: i64| start + TimeDelta::hours(hours);
+        let fail = |last: Option<Unheard>, hours: i64, heard: i64| {
+            let heard = (heard >= 0).then(|| at(heard));
+            Unheard::again(last, at(hours), heard, "no connection".into())
+        };
+        let first = fail(None, 0, -1);
+        assert_eq!((first.wait, first.counted), (60, 0));
+        let mut away = first.clone();
+        for hours in 1..100 {
+            away = fail(Some(away), hours, -1);
+        }
+        assert_eq!((away.wait, away.counted), (3600, 0));
+        // The outage counts as 8 hours at most, so it needs two more.
+        let mut last = away;
+        for (hours, heard, counted) in [
+            (100, 99, 8),
+            (101, 99, 8),
+            (102, 101, 10),
+            (130, 129, 18),
+            (138, 137, 26),
+        ] {
+            last = fail(Some(last), hours, heard);
+            assert_eq!(last.counted, counted * 3600, "{hours}");
+        }
+        // The clock moved back.
+        let back = fail(Some(last.clone()), 0, 139);
+        assert_eq!(back.counted, last.counted);
+        assert_eq!(last.rest(at(0)), Duration::from_secs(3600));
+        assert_eq!(last.rest(at(139)), Duration::ZERO);
+        assert_eq!(last.rest(at(138)), Duration::from_secs(3600));
+    }
+
+    /// Rows of an older version, and what a new one saves.
+    #[test]
+    fn a_file_on_record_can_be_read() {
+        let read = |v| serde_json::from_value::<Known>(v).unwrap();
+        let old = read(serde_json::json!({ "mark": "1", "target": { "failed": "no text" } }));
+        let reason = Reason::from("no text");
+        assert_eq!(old.target, Some(Target::Failed(reason.clone())));
+        assert_eq!(old.unheard, None);
+        let done = read(serde_json::json!({ "mark": "1", "target": "done" }));
+        assert_eq!(done.target, Some(Target::Done));
+        let since = "2026-12-01T08:00:00Z";
+        let waits = read(serde_json::json!({ "mark": "1", "unheard_since": since }));
+        assert_eq!((waits.target, waits.unheard), (None, None));
+        // The detail stays out of the store.
+        let detail = Some("MARK".to_string());
+        let target = Target::Failed(Reason { detail, ..reason });
+        let row = serde_json::to_string(&target).unwrap();
+        assert_eq!(row, r#"{"failed":"no text"}"#);
     }
 
     #[test]
@@ -1329,7 +1783,15 @@ mod tests {
         std::os::unix::fs::symlink(&other, &path).unwrap();
         assert!(matches!(read(&path, stamp, 100), Err(NotTaken::Changed)));
         // It is not moved either.
-        put_away(dir.path(), OsStr::new("a.txt"), stamp, &Target::Done, false).unwrap();
+        put_away(
+            dir.path(),
+            OsStr::new("a.txt"),
+            stamp,
+            None,
+            &Target::Done,
+            false,
+        )
+        .unwrap();
         assert!(path.exists());
     }
 }

@@ -13,7 +13,7 @@ use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use ygg_core::Result;
 use ygg_core::event::Event;
-use ygg_core::ids::sha256_hex;
+use ygg_core::ids::{ContentHash, from_store, sha256_hex};
 use ygg_core::ports::{Delivery, PrInfo, PrKind, PrRecord, PrState};
 use ygg_core::repo::FileChange;
 
@@ -51,7 +51,27 @@ impl Engine {
             files: files.collect(),
         };
         let note = serde_json::to_value(opening)?;
-        self.store.kv_put(ns::OPENING, name, note).await
+        let before = self.store.kv_get(ns::OPENING, name).await?;
+        self.store.kv_put(ns::OPENING, name, note).await?;
+        // The forge did not have the earlier try. From now on nobody would take
+        // it for ours.
+        match before.and_then(Opening::read) {
+            Some(before) => self.discard_unasked(&before.record.staged).await,
+            None => Ok(()),
+        }
+    }
+
+    /// Delete these texts, without the ones that the forge can have in a pull
+    /// request that is not on record.
+    pub(crate) async fn discard_unasked(&self, staged: &[ContentHash]) -> Result<()> {
+        if staged.is_empty() {
+            return Ok(());
+        }
+        let notes = self.store.kv_list(ns::OPENING).await?.into_iter();
+        let asked = notes.filter_map(|(_, note)| Opening::read(note));
+        let asked: BTreeSet<ContentHash> = asked.flat_map(|o| o.record.staged).collect();
+        let old = staged.iter().filter(|h| !asked.contains(h)).cloned();
+        self.discard(&old.collect::<Vec<_>>(), None).await
     }
 
     /// The forge has the pull request: put it on record.
@@ -100,6 +120,11 @@ impl Engine {
             return Ok(None);
         };
         let known = self.store.get_pr(&info.id).await?;
+        if known.is_none() && info.state == PrState::Closed {
+            // It was never on record, so nobody decided about it. That is no
+            // refusal: the change gets another one.
+            return Ok(None);
+        }
         if known.is_none() && self.has_files(&info, &files).await? {
             return self.put_opened(name, record, &info).await.map(Some);
         }
@@ -154,10 +179,8 @@ impl Engine {
         if notes.is_empty() {
             return Ok(found);
         }
-        let events = deliveries
-            .iter()
-            .map(|d| serde_json::from_slice(&d.payload));
-        let events = events.filter_map(|e: serde_json::Result<Event>| e.ok());
+        let events = deliveries.iter().map(|d| from_store::<Event>(&d.payload));
+        let events = events.filter_map(|e| e.ok());
         let keys: BTreeSet<String> = events.map(|e| e.key()).collect();
         for (name, note) in notes {
             let sources = Opening::read(note).map(|o| o.record.sources);

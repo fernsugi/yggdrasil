@@ -46,6 +46,22 @@ impl Decider for RemoteDecider {
     }
 }
 
+/// A decision model that answers with one letter.
+struct Letters;
+
+#[async_trait]
+impl Decider for Letters {
+    fn id(&self) -> String {
+        "test/letters".into()
+    }
+    async fn decide(&self, state: &str, questions: &[Question]) -> Result<Vec<Answer>> {
+        if questions.iter().any(|q| q.options.len() > 26) {
+            return Err(Error::invalid("too many options (max 26)"));
+        }
+        BaselineDecider.decide(state, questions).await
+    }
+}
+
 struct RemoteEmbedder(Arc<Line>);
 
 #[async_trait]
@@ -194,4 +210,54 @@ async fn a_hanging_model_does_not_hold_the_reader() {
         took <= Duration::from_millis(3100),
         "the default waiting time is 3 seconds, took {took:?}"
     );
+}
+
+/// People can make a level as wide as they like. The model gets it in parts.
+#[tokio::test]
+async fn a_level_with_more_nodes_than_letters_is_asked_in_rounds() {
+    const WORDS: [&str; 10] = [
+        "bicycles",
+        "printers",
+        "translations",
+        "greenhouses",
+        "elevators",
+        "uniforms",
+        "museums",
+        "tractors",
+        "podcasts",
+        "pharmacies",
+    ];
+    const PLACES: [&str; 8] = [
+        "Osaka", "Lyon", "Nairobi", "Lima", "Oslo", "Pune", "Quito", "Turin",
+    ];
+    for wide in [27, 40, 80] {
+        let names = |i: usize| (WORDS[i % 10], PLACES[i / 10]);
+        let nodes = (0..wide).map(|i| {
+            let (what, place) = names(i);
+            node(
+                &format!("n-{i}"),
+                None,
+                what,
+                &format!("The {what} of {place}."),
+            )
+        });
+        let w = World::with(Setup {
+            decider: Some(Arc::new(Letters)),
+            nodes: Some(nodes.collect()),
+            ..Setup::default()
+        })
+        .await;
+        let l = w.engine.loaded();
+        for i in 0..wide {
+            let (what, place) = names(i);
+            let text = format!("We repair the {what} of {place} in May.");
+            let found = w.engine.place(&l.tree, &text).await.unwrap();
+            assert_eq!(found.as_str(), format!("n-{i}"), "{text}");
+        }
+        // More than one path is open. Each of them has its probability.
+        let walked = w.engine.walk(&l.tree, "The bicycles of Osaka", 3).await;
+        let probs: Vec<f32> = walked.unwrap().iter().map(|r| r.prob).collect();
+        assert_eq!(probs.len(), 3);
+        assert!(probs[0] > probs[1] && probs[2] > 0.0, "{probs:?}");
+    }
 }

@@ -10,8 +10,9 @@
 
 use crate::local::{check_head, check_path};
 use crate::remote::{
-    self, Api, Entry, MERGE_LIMIT, MERGE_PATIENCE, Trees, author_of, by_path, check_branch,
-    check_names, identity, is_commit_id, is_status, number, split_message,
+    self, Api, Check, Entry, MERGE_LIMIT, MERGE_PATIENCE, MOST_COMMITS, Own, Trees, author_of,
+    by_path, check_branch, check_names, file_id, identity, is_commit_id, is_status, number,
+    split_message,
 };
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -19,7 +20,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -46,8 +47,8 @@ const TITLE_LIMIT: usize = 256;
 const MEMORY: usize = 2_000;
 /// How many bytes of files to remember.
 const FILE_MEMORY: usize = 32 << 20;
-/// Right after a commit is made, GitHub can say that a file is not there.
-/// After this time, the answer is taken as final.
+/// Right after a commit is made, GitHub can say that a file is not there, or
+/// that there is no such commit. After this time, the answer is taken as final.
 const SETTLED: Duration = Duration::from_secs(60);
 /// The Git data API refuses to work in an empty repository. So the first
 /// commit is made in two steps: a commit with this message and file, then the
@@ -92,6 +93,8 @@ pub struct GitHubForge {
     compared: Mutex<HashMap<String, Arc<Comparison>>>,
     /// Files by commit and path. See [`FileMemory`].
     files: Mutex<FileMemory>,
+    /// See [`Named`].
+    named: Mutex<Named>,
 }
 
 /// Files that were read, by commit id and path. A commit never changes, so
@@ -143,6 +146,35 @@ impl FileMemory {
         }
         self.bytes += size;
         self.files.insert(key, known);
+    }
+}
+
+/// The commits that GitHub named, and when it named them first. The parts of
+/// GitHub do not learn of a new commit at the same moment.
+#[derive(Default)]
+struct Named {
+    first: HashMap<String, Instant>,
+    order: VecDeque<String>,
+}
+
+impl Named {
+    fn put(&mut self, commit: &str, now: Instant) {
+        if self.first.contains_key(commit) {
+            return;
+        }
+        if self.order.len() >= MEMORY
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.first.remove(&oldest);
+        }
+        self.first.insert(commit.to_string(), now);
+        self.order.push_back(commit.to_string());
+    }
+
+    /// True when a part of GitHub can still not know this commit.
+    fn is_new(&self, commit: &str, now: Instant) -> bool {
+        let first = self.first.get(commit);
+        first.is_some_and(|first| now.duration_since(*first) < SETTLED)
     }
 }
 
@@ -225,6 +257,8 @@ struct TreeAnswer {
 #[derive(Deserialize)]
 struct TreeEntry {
     path: String,
+    #[serde(default)]
+    mode: String,
     #[serde(rename = "type")]
     kind: String,
     sha: String,
@@ -235,6 +269,19 @@ struct Compared {
     merge_base_commit: Sha,
     #[serde(default)]
     files: Vec<ComparedFile>,
+}
+
+/// The commits in the answer of a comparison.
+#[derive(Deserialize)]
+struct ComparedCommits {
+    total_commits: usize,
+    commits: Vec<ComparedCommit>,
+}
+
+#[derive(Deserialize)]
+struct ComparedCommit {
+    sha: String,
+    parents: Vec<Sha>,
 }
 
 #[derive(Deserialize)]
@@ -319,6 +366,7 @@ impl GitHubForge {
             started: AtomicBool::new(false),
             compared: Mutex::new(HashMap::new()),
             files: Mutex::default(),
+            named: Mutex::default(),
         })
     }
 
@@ -364,11 +412,36 @@ impl GitHubForge {
         .map_err(rate_limit)
     }
 
+    fn named(&self) -> std::sync::MutexGuard<'_, Named> {
+        self.named.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// GitHub named this commit.
+    fn note(&self, commit: &str) {
+        self.named().put(commit, Instant::now());
+    }
+
+    /// GitHub says that it does not know one of these commits. When it named
+    /// one of them itself only now, the next try can work.
+    fn no_commit(&self, commits: &[&str], e: Error) -> Error {
+        let now = Instant::now();
+        let new = commits.iter().find(|c| self.named().is_new(c, now));
+        match new {
+            Some(new) if !e.to_string().contains("No common ancestor") => Error::external(format!(
+                "a part of GitHub does not know the new commit {new} yet: {e}"
+            )),
+            _ => e,
+        }
+    }
+
     /// The newest commit of a branch.
     async fn tip(&self, branch: &str) -> Result<Option<String>> {
         let url = self.url(&["git", "ref", "heads", branch], &[]);
         match self.get::<Ref>("read a branch", url).await {
-            Ok(r) => Ok(Some(r.object.sha)),
+            Ok(r) => {
+                self.note(&r.object.sha);
+                Ok(Some(r.object.sha))
+            }
             Err(Error::NotFound(_)) => Ok(None),
             // "Git Repository is empty."
             Err(e) if is_status(&e, 409) => Ok(None),
@@ -392,7 +465,7 @@ impl GitHubForge {
         match self.get("read a commit", url).await {
             Err(e @ Error::NotFound(_)) => {
                 tracing::debug!(error = %e, "no such commit");
-                Err(Error::not_found(format!("revision {sha}")))
+                Err(self.no_commit(&[sha], Error::not_found(format!("revision {sha}"))))
             }
             other => other,
         }
@@ -416,7 +489,8 @@ impl GitHubForge {
             // A part of GitHub can be a moment behind and not know a new
             // commit. That must not look like a deleted file.
             Err(Error::NotFound(m)) if m.contains("No commit found") => {
-                Err(Error::not_found(format!("revision {commit}")))
+                let e = Error::not_found(format!("revision {commit}"));
+                Err(self.no_commit(&[commit], e))
             }
             Err(Error::NotFound(_)) => {
                 self.commit(commit).await?;
@@ -559,6 +633,7 @@ impl GitHubForge {
         let made: Sha = self
             .write("make a commit", Method::POST, url, &body)
             .await?;
+        self.note(&made.sha);
         Ok(made.sha)
     }
 
@@ -670,7 +745,10 @@ impl GitHubForge {
         // The files are all in the first page. We do not need the commits.
         let query = [("per_page", "1"), ("page", "1")];
         let url = self.url(&["compare", &format!("{main}...{head}")], &query);
-        let got: Compared = self.get("compare two commits", url).await?;
+        let got: Compared = match self.get("compare two commits", url).await {
+            Err(e @ Error::NotFound(_)) => return Err(self.no_commit(&[main, head], e)),
+            other => other?,
+        };
         let paths = (got.files.len() < COMPARE_FILES).then(|| {
             let mut paths: Vec<String> = got
                 .files
@@ -703,8 +781,10 @@ impl GitHubForge {
     /// The comparison of a pull request with the main branch. After the
     /// merge: with the main branch just before the merge.
     async fn compare_pull(&self, pull: &Pull) -> Result<Arc<Comparison>> {
+        self.note(&pull.head.sha);
         let main = match (&pull.merge_commit_sha, pull.state()) {
             (Some(merge), PrState::Merged) => {
+                self.note(merge);
                 let parents = self.commit(merge).await?.parents;
                 let first = parents.into_iter().next();
                 first
@@ -847,11 +927,11 @@ impl Trees for GitHubForge {
         Ok(answer
             .tree
             .into_iter()
-            .map(|e| Entry {
-                folder: e.kind == "tree",
-                path: e.path,
-                id: e.sha,
+            .map(|e| match e.kind == "tree" {
+                true => (e.path, e.sha, true),
+                false => (e.path, file_id(&e.mode, e.sha), false),
             })
+            .map(|(path, id, folder)| Entry { path, id, folder })
             .collect())
     }
 
@@ -866,7 +946,10 @@ impl Trees for GitHubForge {
                         .tree
                         .into_iter()
                         .filter(|e| e.kind != "tree")
-                        .map(|e| (format!("{prefix}{}", e.path), e.sha)),
+                        .map(|e| {
+                            let id = file_id(&e.mode, e.sha);
+                            (format!("{prefix}{}", e.path), id)
+                        }),
                 );
                 continue;
             }
@@ -883,6 +966,44 @@ impl Trees for GitHubForge {
         }
         out.sort();
         Ok(out)
+    }
+
+    async fn own_commits(&self, main: &str, head: &str) -> Result<Option<Vec<Own>>> {
+        let mut own = Vec::new();
+        for page in 1u64.. {
+            let page = page.to_string();
+            let query = [("per_page", PAGE), ("page", page.as_str())];
+            let url = self.url(&["compare", &format!("{main}...{head}")], &query);
+            let got: ComparedCommits = match self.get("list commits", url).await {
+                Err(e @ Error::NotFound(_)) => return Err(self.no_commit(&[main, head], e)),
+                other => other?,
+            };
+            let end = got.commits.is_empty();
+            own.extend(got.commits.into_iter().map(|c| {
+                let parents = c.parents.into_iter().map(|p| p.sha);
+                (c.sha, parents.collect())
+            }));
+            if got.total_commits > MOST_COMMITS || own.len() > MOST_COMMITS {
+                return Ok(None);
+            }
+            if own.len() >= got.total_commits {
+                break;
+            }
+            if end {
+                return Err(Error::external("list commits: some of them are missing"));
+            }
+        }
+        Ok(Some(own))
+    }
+
+    async fn is_part_of(&self, commit: &str, tip: &str) -> Result<bool> {
+        let query = [("per_page", "1"), ("page", "1")];
+        let url = self.url(&["compare", &format!("{tip}...{commit}")], &query);
+        let got: Compared = match self.get("compare two commits", url).await {
+            Err(e @ Error::NotFound(_)) => return Err(self.no_commit(&[tip, commit], e)),
+            other => other?,
+        };
+        Ok(got.merge_base_commit.sha == commit)
     }
 }
 
@@ -978,7 +1099,10 @@ impl Forge for GitHubForge {
     async fn list(&self, rev: &str) -> Result<Vec<(String, String)>> {
         let commit = self.resolve(rev).await?;
         match self.files(&commit).await {
-            Err(Error::NotFound(_)) => Err(Error::not_found(format!("revision {rev}"))),
+            Err(Error::NotFound(_)) => {
+                let e = Error::not_found(format!("revision {rev}"));
+                Err(self.no_commit(&[&commit], e))
+            }
             other => other,
         }
     }
@@ -1011,6 +1135,8 @@ impl Forge for GitHubForge {
                 // The answer to an earlier try got lost.
                 Some(tip) if tip == head => {}
                 Some(_) => return Err(taken()),
+                // A part of GitHub does not know the new commit yet.
+                None if m.contains("Object does not exist") => return Err(Error::external(m)),
                 None => return Err(Error::Invalid(m)),
             },
             Err(e) => return Err(e),
@@ -1030,7 +1156,7 @@ impl Forge for GitHubForge {
             Ok(pull) => pull,
             Err(e) => match self.pull_of(&new.branch).await {
                 Ok(Some(p)) if p.state() == PrState::Open => p,
-                _ => {
+                _ if remote::is_refusal(&e) => {
                     self.drop_branch(&new.branch).await;
                     // The branch is new, so this is not about a parallel change.
                     return Err(match e {
@@ -1038,6 +1164,7 @@ impl Forge for GitHubForge {
                         e => e,
                     });
                 }
+                _ => return Err(remote::not_known(&new.branch, &e)),
             },
         };
         Ok(self.info(pull, &base))
@@ -1153,9 +1280,10 @@ impl Forge for GitHubForge {
         Ok(())
     }
 
-    async fn merge(&self, id: &str, head: &str, message: &str) -> Result<Merged> {
+    async fn merge(&self, seen: &PrInfo, message: &str) -> Result<Merged> {
+        let id = &seen.id;
         let pull = self.open_pull(id).await?;
-        check_head(id, head, &pull.head.sha)?;
+        check_head(id, &seen.head_commit, &pull.head.sha)?;
         let (title, text) = split_message(message);
         let body = json!({
             "merge_method": "merge",
@@ -1175,13 +1303,11 @@ impl Forge for GitHubForge {
                 .await?
                 .ok_or_else(|| Error::internal("main branch vanished"))?;
             if main != checked {
-                let base = self
-                    .compare(&main, &pull.head.sha)
-                    .await?
-                    .merge_base
-                    .clone();
-                if remote::overlaps(self, &base, &pull.head.sha, &main).await? {
-                    return Ok(Merged::Conflict);
+                match remote::check_merge(self, seen, &main).await? {
+                    Check::Fine => {}
+                    Check::Conflict => return Ok(Merged::Conflict),
+                    // The next look compares with the new main branch.
+                    Check::OtherBase(_) => return Err(remote::other_base(id)),
                 }
                 checked = main;
                 deadline = limit.min(Instant::now() + MERGE_PATIENCE);
@@ -1239,6 +1365,7 @@ impl Forge for GitHubForge {
         if pull.own_branch() {
             self.drop_branch(&pull.head.branch).await;
         }
+        self.note(&commit);
         Ok(Merged::Done(commit))
     }
 
@@ -1272,6 +1399,23 @@ mod tests {
             fit_text(&"決".repeat(TEXT_LIMIT)).chars().count(),
             TEXT_LIMIT
         );
+    }
+
+    #[test]
+    fn a_commit_is_new_for_a_minute() {
+        let mut named = Named::default();
+        let start = Instant::now();
+        let later = |s| start + Duration::from_secs(s);
+        assert!(!named.is_new("c", start), "never named");
+        named.put("c", start);
+        named.put("c", later(50));
+        assert!(named.is_new("c", later(59)));
+        assert!(!named.is_new("c", later(61)), "the first time counts");
+        for n in 0..MEMORY {
+            named.put(&n.to_string(), start);
+        }
+        assert_eq!((named.first.len(), named.order.len()), (MEMORY, MEMORY));
+        assert!(!named.is_new("c", start), "the oldest one is forgotten");
     }
 
     #[test]

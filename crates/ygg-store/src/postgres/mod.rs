@@ -33,6 +33,7 @@ mod schema;
 mod search;
 mod words;
 
+use crate::has_one;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use schema::Prepared;
@@ -44,7 +45,7 @@ use sqlx::{Connection, Postgres, QueryBuilder};
 use std::sync::Arc;
 use std::time::Duration;
 use ygg_core::card::{CardContent, CardRecord, CardStatus, CardVersion, Pointer, VersionState};
-use ygg_core::ids::{CardId, ContentHash, NodeId};
+use ygg_core::ids::{CardId, ContentHash, NodeId, from_store};
 use ygg_core::ports::{
     Applied, AuditEntry, AuditQuery, Clock, Hit, Hold, PrRecord, PrState, SearchScope, SourceDoc,
     Store,
@@ -223,7 +224,7 @@ impl PgStore {
         let mut conn = tokio::time::timeout(ACQUIRE_TIMEOUT, PgConnection::connect_with(&options))
             .await
             .map_err(|_| Error::external("PostgreSQL does not answer"))?
-            .map_err(|e| Error::external(format!("connect to PostgreSQL: {e}")))?;
+            .map_err(connect_err)?;
         let prepared =
             schema::prepare(&mut conn, config.schema.as_deref(), config.word_search, dim).await;
         // The work is committed or rolled back by now.
@@ -354,6 +355,21 @@ impl PgStore {
         docs.iter().map(|d| from_json(d)).collect()
     }
 
+    /// The documents that have one of these names. The statement also gives the
+    /// ones from before the column `names`: the caller looks at them itself.
+    async fn docs_about<T: DeserializeOwned>(
+        &self,
+        sql: &'static str,
+        names: &[String],
+    ) -> Result<Vec<T>> {
+        let docs: Vec<String> = sqlx::query_scalar(sql)
+            .bind(plain(names.iter().cloned()))
+            .fetch_all(&self.pool)
+            .answer()
+            .await?;
+        docs.iter().map(|d| from_json(d)).collect()
+    }
+
     /// Run a statement that has one text value and gives no rows.
     async fn run(&self, sql: &'static str, id: &str) -> Result<()> {
         sqlx::query(sql)
@@ -407,6 +423,20 @@ async fn ready(conn: &mut PgConnection) -> Result<bool, sqlx::Error> {
     }
 }
 
+/// Map an error of the first connection. A server that says no is not away:
+/// waiting does not help.
+fn connect_err(e: sqlx::Error) -> Error {
+    let text = format!("connect to PostgreSQL: {e}");
+    let code = e.as_database_error().and_then(|d| d.code());
+    match code.as_deref() {
+        // The login, or the rules of the server for it.
+        Some(c) if c.starts_with("28") => Error::Denied(text),
+        // No such database.
+        Some("3D000") => Error::NotFound(text),
+        _ => Error::External(text),
+    }
+}
+
 /// Map a database error. Bad input is the fault of the caller; a deadlock or
 /// a serialization failure can be tried again; the rest is an outside failure.
 fn db_err(e: sqlx::Error) -> Error {
@@ -434,7 +464,7 @@ fn to_json<T: Serialize>(value: &T) -> Result<String> {
 }
 
 fn from_json<T: DeserializeOwned>(text: &str) -> Result<T> {
-    serde_json::from_str(text)
+    from_store(text.as_bytes())
         .map_err(|e| Error::internal(format!("a stored document cannot be read: {e}")))
 }
 
@@ -510,6 +540,11 @@ fn card_text(json: Option<&str>, id: &CardId) -> CardContent {
 /// lose an entry because of it.
 fn no_nul(s: &str) -> String {
     s.replace('\0', "\u{fffd}")
+}
+
+/// The names of a row, or the names to look for.
+fn plain(names: impl IntoIterator<Item = String>) -> Vec<String> {
+    names.into_iter().map(|name| no_nul(&name)).collect()
 }
 
 #[async_trait]
@@ -950,10 +985,15 @@ impl Store for PgStore {
 
     async fn put_hold(&self, hold: Hold) -> Result<()> {
         sqlx::query(
-            "insert into ygg_holds (id, doc) values ($1, $2::json) \
-             on conflict (id) do update set doc = excluded.doc",
+            "insert into ygg_holds (id, names, owner, created, doc) \
+             values ($1, $2, $3, $4, $5::json) \
+             on conflict (id) do update set names = excluded.names, owner = excluded.owner, \
+             created = excluded.created, doc = excluded.doc",
         )
         .bind(&hold.id)
+        .bind(plain(hold.names()))
+        .bind(no_nul(&hold.owner))
+        .bind(hold.created)
         .bind(to_json(&hold)?)
         .execute(&self.pool)
         .answer()
@@ -968,7 +1008,41 @@ impl Store for PgStore {
 
     async fn list_holds(&self) -> Result<Vec<Hold>> {
         let mut holds: Vec<Hold> = self.docs("select doc::text from ygg_holds").await?;
-        holds.sort_by(|a, b| a.created.cmp(&b.created).then_with(|| a.id.cmp(&b.id)));
+        holds.sort_by(Hold::by_age);
+        Ok(holds)
+    }
+
+    async fn hold_ids(&self, owners: Option<&[String]>) -> Result<Vec<String>> {
+        let rows: Vec<(String, Option<DateTime<Utc>>)> = sqlx::query_as(
+            "select id, created from ygg_holds \
+             where $1::text[] is null or owner is null or owner = any($1)",
+        )
+        .bind(owners.map(|o| plain(o.iter().cloned())))
+        .fetch_all(&self.pool)
+        .answer()
+        .await?;
+        let mut ids = Vec::new();
+        for (id, created) in rows {
+            let created = match created {
+                Some(created) => Some(created),
+                // From before the column: the item itself tells it.
+                None => {
+                    let hold = self.get_hold(&id).await?;
+                    let mine = |h: &Hold| owners.is_none_or(|o| o.contains(&h.owner));
+                    hold.filter(mine).map(|h| h.created)
+                }
+            };
+            ids.extend(created.map(|created| (created, id)));
+        }
+        ids.sort();
+        Ok(ids.into_iter().map(|(_, id)| id).collect())
+    }
+
+    async fn holds_about(&self, names: &[String]) -> Result<Vec<Hold>> {
+        let sql = "select doc::text from ygg_holds where names && $1 or names is null";
+        let mut holds: Vec<Hold> = self.docs_about(sql, names).await?;
+        holds.retain(|h| has_one(&h.names(), names));
+        holds.sort_by(Hold::by_age);
         Ok(holds)
     }
 
@@ -983,11 +1057,13 @@ impl Store for PgStore {
             PrState::Closed => false,
         };
         sqlx::query(
-            "insert into ygg_prs (id, pending, doc) values ($1, $2, $3::json) \
-             on conflict (id) do update set pending = excluded.pending, doc = excluded.doc",
+            "insert into ygg_prs (id, pending, names, doc) values ($1, $2, $3, $4::json) \
+             on conflict (id) do update set \
+             pending = excluded.pending, names = excluded.names, doc = excluded.doc",
         )
         .bind(&record.id)
         .bind(pending)
+        .bind(plain(record.names()))
         .bind(to_json(record)?)
         .execute(&self.pool)
         .answer()
@@ -1008,7 +1084,15 @@ impl Store for PgStore {
                 "select doc::text from ygg_prs"
             })
             .await?;
-        prs.sort_by(|a, b| a.created.cmp(&b.created).then_with(|| a.id.cmp(&b.id)));
+        prs.sort_by(PrRecord::by_age);
+        Ok(prs)
+    }
+
+    async fn prs_about(&self, names: &[String]) -> Result<Vec<PrRecord>> {
+        let sql = "select doc::text from ygg_prs where names && $1 or names is null";
+        let mut prs: Vec<PrRecord> = self.docs_about(sql, names).await?;
+        prs.retain(|r| has_one(&r.names(), names));
+        prs.sort_by(PrRecord::by_age);
         Ok(prs)
     }
 
@@ -1069,8 +1153,13 @@ impl Store for PgStore {
         }
         q.push(" order by seq desc limit ")
             .push_bind(limit(query.limit.unwrap_or(100)));
-        let rows: Vec<(String, DateTime<Utc>, String, String, String, String)> =
-            q.build_query_as().fetch_all(&self.pool).answer().await?;
+        // A plan for each question: a rare action needs another way than a common one.
+        let rows: Vec<(String, DateTime<Utc>, String, String, String, String)> = q
+            .build_query_as()
+            .persistent(false)
+            .fetch_all(&self.pool)
+            .answer()
+            .await?;
         rows.into_iter()
             .map(|(id, at, actor, action, target, detail)| {
                 Ok(AuditEntry {

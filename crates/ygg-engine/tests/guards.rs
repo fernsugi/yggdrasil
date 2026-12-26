@@ -146,6 +146,10 @@ async fn a_model_that_reads_meaning_drives_the_filters() {
         "Any weekend plans? I will go hiking.",
     )
     .await;
+    // Private talk is not kept for an owner either, also when the filter for
+    // confidential text finds something in it.
+    let private = "Any weekend plans? Not with my back. The diagnosis: codename falcon.";
+    w.say("slack", "t-4", "payments", private).await;
     // Confidential by meaning, with no keyword in it: held.
     w.say(
         "slack",
@@ -157,7 +161,7 @@ async fn a_model_that_reads_meaning_drives_the_filters() {
     // Normal work text: kept.
     w.say("slack", "t-3", "payments", TIMEOUT).await;
     let (p, _) = w.cycle().await;
-    assert_eq!((p.dropped, p.held, p.carded), (1, 1, 1));
+    assert_eq!((p.dropped, p.held, p.carded), (2, 1, 1));
     assert!(
         w.store
             .get_source("slack:t-1")
@@ -347,10 +351,8 @@ async fn a_policy_change_is_a_pull_request_at_the_top_level() {
 
 #[tokio::test]
 async fn a_human_approver_is_optional_and_works_when_configured() {
-    let levels = policy::default_file("levels").unwrap().replace(
-        "L1: { approve: ai, notify: owner }",
-        "L1: { approve: [ai, \"human:payments-leads\"], notify: owner }",
-    );
+    let l1 = "{ approve: [ai, human:payments-leads], notify: owner }";
+    let levels = levels(&[("L1", l1)]);
     let w = World::with(Setup::default().levels(&levels)).await;
     w.say("slack", "t-1", "payments", TIMEOUT).await;
     w.settle().await;
@@ -403,10 +405,8 @@ async fn a_human_approver_is_optional_and_works_when_configured() {
 
 #[tokio::test]
 async fn a_change_that_waits_too_long_moves_one_level_up() {
-    let levels = policy::default_file("levels").unwrap().replace(
-        "L1: { approve: ai, notify: owner }",
-        "L1: { approve: [ai, \"human:payments-leads\"], notify: owner }",
-    );
+    let l1 = "{ approve: [ai, human:payments-leads], notify: owner }";
+    let levels = levels(&[("L1", l1)]);
     let w = World::with(Setup::default().levels(&levels)).await;
     w.say("slack", "t-1", "payments", TIMEOUT).await;
     w.settle().await;

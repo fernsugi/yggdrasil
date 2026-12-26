@@ -165,7 +165,10 @@ async fn http_decider_works_with_the_python_reference_server() {
     let q = [Question::yes_no("a", "Is it about pay?")];
     for key in [None, Some("wrong".to_string())] {
         let e = client(&server.url, key).decide("x", &q).await.unwrap_err();
-        assert!(matches!(e, Error::Denied(_)), "{e}");
+        assert!(
+            e.is_retryable() && e.to_string().contains("HTTP 401"),
+            "{e}"
+        );
     }
     let d = client(&server.url, Some(test_key()));
     let twice = [q[0].clone(), q[0].clone()];

@@ -30,6 +30,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 use url::Url;
+use ygg_core::env::variable;
 use ygg_core::event::{EventKind, parse_time};
 use ygg_core::ids::sha256_hex;
 use ygg_core::{Error, Result};
@@ -71,6 +72,11 @@ const MAX_BACKOFF: Duration = Duration::from_secs(3600);
 /// failures are short, and a long list would never end if each one of them
 /// went back to its start.
 const MAX_CURSOR_TRIES: u32 = 6;
+
+/// After this many empty pages in a row, times `max_pages`, the list is over.
+/// Some lists have empty pages in the middle, but some tools name a next page
+/// for ever.
+const MAX_EMPTY_RUNS: u32 = 5;
 
 /// Longest time between two looks at the due time.
 const MAX_TICK: Duration = Duration::from_secs(5);
@@ -152,7 +158,7 @@ fn default_response_bytes() -> usize {
 
 fn time<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Option<DateTime<Utc>>, D::Error> {
     let text = Option::<String>::deserialize(d)?;
-    text.map(|t| parse_time(&t).ok_or_else(|| D::Error::custom(format!("{t:?} is not a time"))))
+    text.map(|t| parse_time(&t).ok_or_else(|| D::Error::custom("since is not a time")))
         .transpose()
 }
 
@@ -201,7 +207,8 @@ impl McpSource {
         let token = env(name).unwrap_or_default().trim().to_string();
         if token.len() < MIN_TOKEN_BYTES {
             return Err(format!(
-                "the token in {name} is missing or shorter than {MIN_TOKEN_BYTES} bytes"
+                "the token in {} is missing or shorter than {MIN_TOKEN_BYTES} bytes",
+                variable("token_env", name)
             ));
         }
         if !token.bytes().all(|b| b.is_ascii_graphic()) {
@@ -268,8 +275,10 @@ impl McpSource {
     }
 }
 
-/// Where a source goes on, in the store.
+/// Where a source goes on, in the store. A row of an older version can have
+/// fewer fields.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 struct Progress {
     /// See [`McpSource::query`]. With another one the source starts again: a
     /// time and a cursor say nothing about other settings.
@@ -280,6 +289,15 @@ struct Progress {
     cursor: Option<Value>,
     /// Newest time of the items of that run so far.
     newest: Option<DateTime<Utc>>,
+    /// Pages of the list that are read, up to the cursor.
+    pages: u32,
+    /// The cursor was given up at a page that always failed: this many pages
+    /// came before it. The source works again when a later run gets past it.
+    stuck_after: Option<u32>,
+    /// Empty pages in a row.
+    empty: u32,
+    /// The last list did not end by itself.
+    endless: bool,
     /// Failed runs in a row that read no page.
     tries: u32,
     /// The wait for the next run begins here: at the start of the last run,
@@ -287,6 +305,14 @@ struct Progress {
     waits_from: Option<DateTime<Utc>>,
     /// Failed runs in a row.
     failures: u32,
+}
+
+impl Progress {
+    /// Go to the first page of the list.
+    fn start_again(&mut self) {
+        self.cursor = None;
+        (self.pages, self.empty, self.tries) = (0, 0, 0);
+    }
 }
 
 /// What one pass over an MCP source did.
@@ -482,8 +508,9 @@ impl McpReader {
                     progress.tries += 1;
                 }
                 if progress.tries >= MAX_CURSOR_TRIES {
-                    (progress.cursor, progress.newest) = (None, None);
-                    progress.tries = 0;
+                    progress.stuck_after = Some(progress.pages);
+                    progress.newest = None;
+                    progress.start_again();
                 }
             }
         }
@@ -492,8 +519,15 @@ impl McpReader {
             _ => self.save(&progress).await,
         };
         match &ended {
-            Ok(Ended::Done) => self.recorder.success(report.events).await,
+            // The pages before the bad one say nothing about it.
+            Ok(Ended::Done) if progress.stuck_after.is_none() => {
+                self.recorder.success(report.events).await;
+            }
             _ => self.recorder.count(report.events).await,
+        }
+        if progress.endless && report.warning.is_none() {
+            report.warning =
+                Some("the tool always names a next page, also after the last item".into());
         }
         if let Some(warning) = &report.warning {
             let text = match report.skipped {
@@ -538,9 +572,22 @@ impl McpReader {
             if !self.lease().await? {
                 return Ok(Ended::TakenOver);
             }
-            progress.cursor = page.next;
+            // Only a page that is taken counts. Another one is read again.
+            progress.pages = progress.pages.saturating_add(1);
+            if progress.stuck_after.is_some_and(|n| progress.pages > n) {
+                progress.stuck_after = None;
+            }
+            progress.empty = match items.is_empty() {
+                true => progress.empty.saturating_add(1),
+                false => 0,
+            };
+            let most = self.config.max_pages.saturating_mul(MAX_EMPTY_RUNS);
+            let endless = page.next.is_some() && progress.empty >= most;
+            progress.cursor = page.next.filter(|_| !endless);
             if progress.cursor.is_none() {
                 progress.since = progress.since.max(progress.newest.take());
+                (progress.endless, progress.stuck_after) = (endless, None);
+                progress.start_again();
                 break;
             }
         }

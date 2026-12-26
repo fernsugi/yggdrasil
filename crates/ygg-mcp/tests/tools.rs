@@ -6,7 +6,7 @@ mod common;
 use common::{Client, call, connect, gateway, gateway_with, text, token};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
-use ygg_core::policy::default_file;
+use ygg_core::policy::{LevelsFile, default_file};
 use ygg_engine::Scope;
 use ygg_mcp::{AuthConfig, TokenConfig, YggServer, token_hash};
 
@@ -650,10 +650,10 @@ async fn policy_and_tree_change_through_pull_requests() {
 
 #[tokio::test]
 async fn a_person_approves_where_the_level_says_so() {
-    let levels = default_file("levels").unwrap().replace(
-        "L0: { approve: ai }",
-        "L0: { approve: [\"ai:main\", \"human:leads\"] }",
-    );
+    let mut levels: LevelsFile = ygg_core::yaml::from_str(default_file("levels").unwrap()).unwrap();
+    let both = ["ai:main", "human:leads"].map(|who| who.parse().unwrap());
+    levels.levels.get_mut("L0").unwrap().approve = both.into();
+    let levels = serde_json::to_string(&levels).unwrap();
     let g = gateway_with(everybody(), None, &[("levels", levels)]).await;
     let (member, lead) = (
         connect(&g.url, "emp-7").await,
@@ -690,9 +690,20 @@ async fn a_person_approves_where_the_level_says_so() {
     let vote = |change: &str, approve: bool| json!({ "change": change, "approve": approve, "reason": "I was there." });
     let error = refused(&member, "approve_change", vote(&changes[0], true)).await;
     assert!(error.starts_with("denied:"), "{error}");
-    let answer = ok(&lead, "approve_change", vote(&changes[0], true)).await;
+    // The vote names the commit that the person read.
+    let record = ok(&lead, "get_change", json!({ "change": changes[0] })).await;
+    let head = &record["head"];
+    assert_eq!(&waiting[0]["head"], head);
+    let mut args = vote(&changes[0], true);
+    args["head"] = json!("0000000");
+    let error = refused(&lead, "approve_change", args.clone()).await;
+    assert!(error.starts_with("conflict:"), "{error}");
+    args["head"] = head.clone();
+    let answer = ok(&lead, "approve_change", args).await;
     assert_eq!(answer["state"], "recorded");
-    ok(&lead, "approve_change", vote(&changes[1], false)).await;
+    assert_eq!(&answer["head"], head);
+    let answer = ok(&lead, "approve_change", vote(&changes[1], false)).await;
+    assert_eq!(answer["head"], waiting[1]["head"]);
     job(&ops, "review").await;
     let state = async |change: &str| {
         let record = ok(&member, "get_change", json!({ "change": change })).await;

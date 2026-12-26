@@ -6,6 +6,7 @@
 
 use super::{WordSearch, db_err};
 use sqlx::{AssertSqlSafe, Connection, PgConnection};
+use std::time::{Duration, Instant};
 use ygg_core::{Error, Result};
 
 /// Lock for schema work. One for the whole database, because extensions are shared.
@@ -13,6 +14,10 @@ const SCHEMA_LOCK: i64 = 0x7967_6764_7261_7369;
 
 /// Group role for direct readers of the database, for example a reporting tool.
 pub(super) const READER_ROLE: &str = "ygg_reader";
+
+/// How long a start may look for texts in the word index of PGroonga. It has
+/// looked for the newest ones by then.
+const LONGEST_LOOK: Duration = Duration::from_secs(3);
 
 /// Longest vector that pgvector can store.
 const MAX_DIM: usize = 16_000;
@@ -173,6 +178,38 @@ create trigger ygg_audit_append_only before update or truncate on ygg_audit
 create trigger ygg_audit_no_delete before delete on ygg_audit
     for each row execute function ygg_audit_append_only();
 create index ygg_audit_reads on ygg_audit (at) where action like 'read.%';
+"#,
+    },
+    Migration {
+        version: 6,
+        name: "find what has to do with a card or an event",
+        // Held items have long texts, but there are not many. Records are kept
+        // for ever, so they need an index. A row from before this step has no
+        // names until it is written again.
+        sql: r#"
+alter table ygg_holds add column names text[] collate "C";
+alter table ygg_prs add column names text[] collate "C";
+create index ygg_prs_names on ygg_prs using gin (names) with (fastupdate = off);
+create index ygg_prs_no_names on ygg_prs (id) where names is null;
+"#,
+    },
+    Migration {
+        version: 7,
+        name: "find the newest entries about an action",
+        // Without it, a rare action means a look at the whole audit log.
+        sql: r#"
+create index ygg_audit_action on ygg_audit (action, seq);
+"#,
+    },
+    Migration {
+        version: 8,
+        name: "list held items without their texts",
+        // A row from before this step has none of the two until it is written
+        // again.
+        sql: r#"
+alter table ygg_holds
+    add column owner text collate "C",
+    add column created timestamptz;
 "#,
     },
 ];
@@ -424,6 +461,8 @@ async fn close_pgroonga(conn: &mut PgConnection) -> Result<()> {
     Ok(())
 }
 
+const PGROONGA_INDEX: &str = "ygg_card_versions_pgroonga";
+
 /// Make the search indexes that are missing. One without the options of today is
 /// from an earlier version: it is made again, once. A look first keeps a normal
 /// start free of table locks.
@@ -457,7 +496,7 @@ async fn indexes(conn: &mut PgConnection, words: WordSearch, dim: usize) -> Resu
         // normalizer would take the spaces away. Then ` hr ` would be in every
         // text with "through". The store folds the text itself.
         WordSearch::Pgroonga => want.push((
-            "ygg_card_versions_pgroonga",
+            PGROONGA_INDEX,
             "pgroonga (search_text)",
             &[
                 (
@@ -487,7 +526,8 @@ async fn indexes(conn: &mut PgConnection, words: WordSearch, dim: usize) -> Resu
                     .iter()
                     .all(|(key, value)| set.contains(&format!("{key}={value}")))
         });
-        if made {
+        // The other indexes are in the write-ahead log.
+        if made && (name != PGROONGA_INDEX || knows_the_texts(conn).await?) {
             continue;
         }
         tracing::info!("make the index {name}: in a large store this takes minutes");
@@ -506,6 +546,60 @@ async fn indexes(conn: &mut PgConnection, words: WordSearch, dim: usize) -> Resu
             .map_err(|e| step_err(&format!("make the index {name}"), e))?;
     }
     Ok(())
+}
+
+/// Does the word index of PGroonga know the texts of the cards? PGroonga keeps it
+/// in files of its own, which are not in the write-ahead log. So after a crash, a
+/// restore or a failover it can be broken, or have none of the newer texts. A
+/// search would miss these cards without a word. This looks for the texts of the
+/// newest cards, whose ids start with the day, and for some others through the
+/// index.
+async fn knows_the_texts(conn: &mut PgConnection) -> Result<bool> {
+    let some = "(select hash, left(search_text, 64) from ygg_card_versions \
+                  where state = 'active' order by card_id desc limit 30) \
+                union all \
+                (select hash, left(search_text, 64) from ygg_card_versions \
+                  where hash > (select 'sha256:' || md5(random()::text)) order by hash limit 70)";
+    let texts: Vec<(String, String)> = sqlx::query_as(some)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(db_err)?;
+    let started = Instant::now();
+    // A broken index gives an error. It must not end the work on the schema.
+    let mut save = conn.begin().await.map_err(db_err)?;
+    run(&mut save, "set local enable_seqscan = off")
+        .await
+        .map_err(db_err)?;
+    let mut problem = None;
+    for (hash, start) in texts {
+        // The text has no wildcards of `like`: they are not letters. Another
+        // process can delete it at any time. Then the index is right.
+        let found: std::result::Result<bool, sqlx::Error> = sqlx::query_scalar(
+            "select exists (select 1 from (select hash from ygg_card_versions \
+             where search_text like '%' || $1 || '%' offset 0) found where hash = $2) \
+             or not exists (select 1 from ygg_card_versions where hash = $2)",
+        )
+        .bind(start)
+        .bind(&hash)
+        .fetch_one(&mut *save)
+        .await;
+        problem = match found {
+            Ok(true) => None,
+            Ok(false) => Some(format!("it does not know the text {hash}")),
+            Err(e) => Some(e.to_string()),
+        };
+        if problem.is_some() || started.elapsed() > LONGEST_LOOK {
+            break;
+        }
+    }
+    save.rollback().await.map_err(db_err)?;
+    if let Some(problem) = &problem {
+        tracing::warn!(
+            "the index {PGROONGA_INDEX} is not whole, so it is made again: {problem}. A crash of \
+             the database, a restore or a failover can do that"
+        );
+    }
+    Ok(problem.is_none())
 }
 
 /// Choose the word search and install its extension.
@@ -624,8 +718,20 @@ where
         .map_err(db_err)
 }
 
+/// Map an error of the setup. A right or an extension that is missing does not
+/// come by waiting, so this is not the error of a server that is away.
 fn step_err(what: &str, e: sqlx::Error) -> Error {
-    Error::external(format!("{what}: {e}"))
+    let text = format!("{what}: {e}");
+    let code = e.as_database_error().and_then(|d| d.code());
+    match code.as_deref() {
+        Some("42501") => Error::Denied(text),
+        // The server does not have the extension: before version 16 it says
+        // that a file is missing. 42 is all that is wrong with a statement.
+        Some(c) if c.starts_with("42") || c.starts_with("0A") || c == "58P01" => {
+            Error::Invalid(text)
+        }
+        _ => Error::External(text),
+    }
 }
 
 #[cfg(test)]

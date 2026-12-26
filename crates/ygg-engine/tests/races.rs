@@ -4,6 +4,7 @@
 mod common;
 
 use chrono::Duration as ChronoDuration;
+use common::state::{assert_whole, open_by_hand};
 use common::*;
 use std::sync::atomic::Ordering;
 use ygg_core::Error;
@@ -55,7 +56,7 @@ async fn change_by_hand(w: &World, status: CardStatus) {
             }],
         };
         let pr = w.forge.open_pr(new).await.unwrap();
-        let merged = w.forge.merge(&pr.id, &pr.head_commit, "Status").await;
+        let merged = w.forge.merge(&pr, "Status").await;
         assert!(matches!(merged.unwrap(), Merged::Done(_)));
         return;
     }
@@ -363,9 +364,12 @@ async fn two_decisions_with_the_same_title_are_two_cards() {
         async fn verify(
             &self,
             card: &ygg_core::card::CardContent,
-            sources: &[String],
+            status: ygg_core::card::DraftStatus,
+            sources: &[Event],
         ) -> ygg_core::Result<ygg_core::ports::Verdict> {
-            ygg_models::BaselineWriter.verify(card, sources).await
+            ygg_models::BaselineWriter
+                .verify(card, status, sources)
+                .await
         }
         async fn summarize(
             &self,
@@ -432,6 +436,44 @@ async fn events_follow_to_a_rebuilt_pull_request() {
     let doc = doc(&w, key).await;
     assert_eq!(doc.outcome, SourceOutcome::Rejected);
     assert!(doc.event.is_none());
+}
+
+/// The merge bot stopped before it closed the old pull request of a rebuild,
+/// and a person refuses the new one. Its events are refused with it, whichever
+/// of the two the merge bot looks at first.
+#[tokio::test]
+async fn a_person_refuses_the_new_pull_request_of_a_rebuild_that_stopped() {
+    for stops in [1, 2] {
+        let w = World::new().await;
+        // The new one gets the number 10, the old one is number 9.
+        for n in 0..7 {
+            let note = FileChange {
+                path: format!("notes/{n}.md"),
+                content: Some(b"A note".to_vec()),
+            };
+            let pr = open_by_hand(&w, &format!("note-{n}"), vec![note]).await;
+            w.forge.close(&pr).await.unwrap();
+        }
+        w.say("slack", "t-1", "payments", TIMEOUT).await;
+        w.say("slack", "t-2", "platform", CANARY).await;
+        assert_eq!(w.engine.run_pipeline().await.unwrap().prs, ["8", "9"]);
+        w.flaky_forge.fail_closes.store(stops, Ordering::SeqCst);
+        w.engine.run_review().await.unwrap();
+        let old = w.store.get_pr("9").await.unwrap().unwrap();
+        assert_eq!(
+            (old.state, old.replaced_by),
+            (PrState::Open, Some("10".into()))
+        );
+        w.forge.close("10").await.unwrap();
+        w.settle().await;
+        assert!(w.store.list_prs(true).await.unwrap().is_empty());
+        for key in ["slack:t-1", "slack:t-2"] {
+            let doc = doc(&w, key).await;
+            let refused = doc.outcome == SourceOutcome::Rejected && doc.event.is_none();
+            assert_eq!(refused, key == "slack:t-2", "{stops}: {doc:?}");
+        }
+        assert_whole(&w).await;
+    }
 }
 
 #[tokio::test]
@@ -519,10 +561,12 @@ async fn a_vote_during_a_long_review_counts() {
     assert!(w.store.kv_list("votes").await.unwrap().is_empty());
 }
 
+/// The leads and a model approve everything, also what a person pushed.
+const ONE_LEVEL: &str = "levels: { L0: { approve: [\"ai:main\", \"human:leads\"] } }\norder: [L0]\nrules: []\nguard: { enabled: false }\n";
+
 #[tokio::test]
 async fn a_vote_is_for_the_commits_that_the_person_saw() {
-    let levels = "levels: { L0: { approve: [\"ai:main\", \"human:leads\"] } }\norder: [L0]\nrules: []\nguard: { enabled: false }\n";
-    let w = World::with(Setup::default().levels(levels)).await;
+    let w = World::with(Setup::default().levels(ONE_LEVEL)).await;
     w.say("slack", "t-1", "payments", TIMEOUT).await;
     let pr = w.engine.run_pipeline().await.unwrap().prs.remove(0);
     let r = w.engine.run_review().await.unwrap();
@@ -553,6 +597,47 @@ async fn a_vote_is_for_the_commits_that_the_person_saw() {
     assert_eq!(w.engine.run_review().await.unwrap().merged, [pr]);
 }
 
+/// The description can tell about new commits already when the person who read
+/// the old ones says yes.
+#[tokio::test]
+async fn a_vote_names_the_commit_that_the_person_read() {
+    let w = World::with(Setup::default().levels(ONE_LEVEL)).await;
+    w.say("slack", "t-1", "payments", TIMEOUT).await;
+    let pr = w.engine.run_pipeline().await.unwrap().prs.remove(0);
+    w.engine.run_review().await.unwrap();
+    let read = w.engine.get_change(&lead(), &pr).await.unwrap().head;
+    let queue = w.engine.review_queue(&lead()).await.unwrap();
+    assert_eq!(queue.waiting[0].head, read);
+    let sneaky = FileChange {
+        path: "tree/finance/node.yaml".into(),
+        content: Some("id: finance\ntitle: Finance\nsummary: Everything.\nfixed: true\n".into()),
+    };
+    w.forge
+        .commit_to_pr(&pr, &read, vec![sneaky], "quick")
+        .await
+        .unwrap();
+    // The merge bot looks at the new commit and describes it.
+    let r = w.engine.run_review().await.unwrap();
+    assert_eq!(r.waiting, [pr.clone()]);
+    let who = lead();
+    let vote = async |head: &str, yes| {
+        let vote = w.engine.approve_commit(&who, &pr, Some(head), yes, "yes");
+        vote.await
+    };
+    for yes in [true, false] {
+        let old = vote(&read, yes).await;
+        assert!(
+            matches!(&old, Err(Error::Conflict(e)) if e.contains("Read the change again")),
+            "{old:?}"
+        );
+    }
+    assert!(w.engine.run_review().await.unwrap().merged.is_empty());
+    let now = w.engine.get_change(&lead(), &pr).await.unwrap().head;
+    assert_ne!(now, read);
+    assert_eq!(vote(&now, true).await.unwrap(), now);
+    assert_eq!(w.engine.run_review().await.unwrap().merged, [pr]);
+}
+
 #[tokio::test]
 async fn a_vote_counts_after_the_merge_bot_took_a_card_out() {
     let main = SlowWriter::gated();
@@ -569,12 +654,17 @@ async fn a_vote_counts_after_the_merge_bot_took_a_card_out() {
     let pass = tokio::spawn(async move { engine.run_review().await.unwrap() });
     main.busy(1).await;
     // This vote is for both cards. One of them leaves right after it.
+    let read = w.engine.get_change(&lead(), &pr).await.unwrap().head;
     w.engine
         .approve_change(&lead(), &pr, true, "both are right")
         .await
         .unwrap();
     main.open_gate();
     assert_eq!(pass.await.unwrap().waiting, [pr.clone()]);
+    // So is a vote that comes later from somebody who read both.
+    let who = lead();
+    let later = w.engine.approve_commit(&who, &pr, Some(&read), true, "yes");
+    assert_ne!(later.await.unwrap(), read);
     assert_eq!(w.store.list_holds().await.unwrap().len(), 1);
     assert_eq!(w.engine.run_review().await.unwrap().merged, [pr]);
     assert_eq!(w.store.card_count().await.unwrap(), 1);
@@ -607,6 +697,34 @@ async fn a_vote_follows_to_the_rebuilt_pull_request() {
     assert_eq!(w.store.card_count().await.unwrap(), 2);
     let record = w.store.get_pr(&new).await.unwrap().unwrap();
     assert!(record.reviews.iter().any(|r| r.by == "emp-5" && r.approve));
+}
+
+/// The rebuilt pull request says the same as the old one. Nobody pays for the
+/// same answers twice.
+#[tokio::test]
+async fn a_rebuilt_pull_request_keeps_the_answers_of_the_models() {
+    let w = World::with(Setup {
+        semantic: true,
+        ..with_leads()
+    })
+    .await;
+    w.say("slack", "t-1", "payments", TIMEOUT).await;
+    w.say("slack", "t-2", "platform", CANARY).await;
+    let prs = w.engine.run_pipeline().await.unwrap().prs;
+    w.engine.run_review().await.unwrap();
+    for pr in &prs {
+        let voted = w.engine.approve_change(&lead(), pr, true, "yes").await;
+        voted.unwrap();
+    }
+    let asked = || w.decider.as_ref().unwrap().calls.lock().unwrap().clone();
+    let before = asked();
+    assert_eq!(before["level"], 2);
+    let r = w.engine.run_review().await.unwrap();
+    assert_eq!((r.merged.len(), r.rebuilt.len()), (2, 1));
+    assert_eq!(w.store.card_count().await.unwrap(), 2);
+    for question in ["level", "injection"] {
+        assert_eq!(asked()[question], before[question], "{question}");
+    }
 }
 
 #[tokio::test]

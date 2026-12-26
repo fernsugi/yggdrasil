@@ -43,7 +43,7 @@ impl AnthropicChat {
     /// Make a client with its API key.
     pub fn new(config: AnthropicConfig, key: Secret) -> Result<Self> {
         config.check()?;
-        let http = http_client(config.timeout_secs)?;
+        let http = http_client(config.timeout_secs, false)?;
         Ok(Self {
             config,
             key,

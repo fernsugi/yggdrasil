@@ -157,7 +157,7 @@ async fn metrics(
     if !actor.scopes.contains(&Scope::Admin) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let health = match state.engine.health(&actor).await {
+    let health = match state.engine.numbers(&actor).await {
         Ok(h) => h,
         Err(e) => return (StatusCode::SERVICE_UNAVAILABLE, e.to_string()).into_response(),
     };

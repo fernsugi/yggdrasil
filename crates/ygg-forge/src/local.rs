@@ -4,6 +4,7 @@
 //! The repository is a normal Git repository. `git clone <dir>/tree.git`
 //! works, and `git log` shows every merge.
 
+use crate::remote::{file_id, other_base};
 use async_trait::async_trait;
 use gix::ObjectId;
 use gix::objs::tree::EntryKind;
@@ -17,6 +18,9 @@ use ygg_core::repo::FileChange;
 use ygg_core::{Error, Result};
 
 const MAIN: &str = "refs/heads/main";
+
+/// What a path is, and the id of its content.
+type File = (EntryKind, ObjectId);
 
 #[derive(Clone, Serialize, Deserialize)]
 struct LocalPr {
@@ -98,6 +102,31 @@ impl LocalForge {
         std::fs::write(&tmp, serde_json::to_vec_pretty(meta)?)?;
         std::fs::rename(&tmp, &self.meta_path)?;
         Ok(())
+    }
+}
+
+/// What a pull request is now. A person can push to its branch with Git, or
+/// delete the branch. That closes the pull request, as in every other forge.
+fn now(repo: &gix::Repository, pr: &LocalPr) -> Result<PrInfo> {
+    let mut info = pr.info.clone();
+    if info.state == PrState::Open {
+        match branch_id(repo, &format!("refs/heads/{}", info.branch))? {
+            Some(tip) => info.head_commit = tip.to_string(),
+            None => info.state = PrState::Closed,
+        }
+    }
+    Ok(info)
+}
+
+/// Like [`now`], for a change. Only an open one can change.
+fn open_now(repo: &gix::Repository, pr: &LocalPr) -> Result<PrInfo> {
+    let info = now(repo, pr)?;
+    match info.state {
+        PrState::Open => Ok(info),
+        _ => Err(Error::Conflict(format!(
+            "pull request {} is not open",
+            info.id
+        ))),
     }
 }
 
@@ -216,8 +245,9 @@ fn commit(
     Ok(id.detach())
 }
 
-/// All files below a tree: path -> blob id.
-fn list_tree(repo: &gix::Repository, tree: ObjectId) -> Result<BTreeMap<String, ObjectId>> {
+/// All files below a tree: the path, the kind of file and its id. A file can
+/// become a link and keep its id.
+fn list_tree(repo: &gix::Repository, tree: ObjectId) -> Result<BTreeMap<String, File>> {
     let mut out = BTreeMap::new();
     let mut stack = vec![(String::new(), tree)];
     while let Some((prefix, id)) = stack.pop() {
@@ -228,7 +258,7 @@ fn list_tree(repo: &gix::Repository, tree: ObjectId) -> Result<BTreeMap<String, 
             if entry.mode().is_tree() {
                 stack.push((format!("{path}/"), entry.oid().to_owned()));
             } else {
-                out.insert(path, entry.oid().to_owned());
+                out.insert(path, (entry.mode().kind(), entry.oid().to_owned()));
             }
         }
     }
@@ -281,7 +311,10 @@ impl Forge for LocalForge {
         let commit = resolve(&repo, rev)?;
         Ok(list_tree(&repo, tree_id_of(&repo, commit)?)?
             .into_iter()
-            .map(|(p, id)| (p, id.to_string()))
+            .map(|(path, (kind, id))| {
+                let mode = kind.as_octal_str().to_string();
+                (path, file_id(&mode, id.to_string()))
+            })
             .collect())
     }
 
@@ -348,26 +381,25 @@ impl Forge for LocalForge {
             .values()
             .filter(|p| p.info.branch == branch)
             .max_by_key(|p| p.info.id.parse::<u64>().unwrap_or(0));
-        Ok(newest.map(|p| p.info.clone()))
+        let repo = self.repo.to_thread_local();
+        newest.map(|p| now(&repo, p)).transpose()
     }
 
     async fn get_pr(&self, id: &str) -> Result<PrInfo> {
-        self.lock()
-            .prs
-            .get(id)
-            .map(|p| p.info.clone())
-            .ok_or_else(|| Error::not_found(format!("pull request {id}")))
+        let meta = self.lock();
+        let pr = meta.prs.get(id);
+        let pr = pr.ok_or_else(|| Error::not_found(format!("pull request {id}")))?;
+        now(&self.repo.to_thread_local(), pr)
     }
 
     async fn open_prs(&self) -> Result<Vec<PrInfo>> {
         let meta = self.lock();
-        let mut prs: Vec<&LocalPr> = meta
-            .prs
-            .values()
-            .filter(|p| p.info.state == PrState::Open)
-            .collect();
-        prs.sort_by_key(|p| p.info.id.parse::<u64>().unwrap_or(0));
-        Ok(prs.into_iter().map(|p| p.info.clone()).collect())
+        let repo = self.repo.to_thread_local();
+        let open = meta.prs.values().filter(|p| p.info.state == PrState::Open);
+        let mut prs = open.map(|p| now(&repo, p)).collect::<Result<Vec<_>>>()?;
+        prs.retain(|p| p.state == PrState::Open);
+        prs.sort_by_key(|p| p.id.parse::<u64>().unwrap_or(0));
+        Ok(prs)
     }
 
     async fn pr_paths(&self, id: &str) -> Result<Vec<String>> {
@@ -393,13 +425,10 @@ impl Forge for LocalForge {
             .prs
             .get_mut(id)
             .ok_or_else(|| Error::not_found(format!("pull request {id}")))?;
-        if pr.info.state != PrState::Open {
-            return Err(Error::Conflict(format!("pull request {id} is not open")));
-        }
-        let ref_name = format!("refs/heads/{}", pr.info.branch);
-        let tip = branch_id(&repo, &ref_name)?
-            .ok_or_else(|| Error::not_found(format!("branch {}", pr.info.branch)))?;
-        check_head(id, head, &tip.to_string())?;
+        let info = open_now(&repo, pr)?;
+        check_head(id, head, &info.head_commit)?;
+        let ref_name = format!("refs/heads/{}", info.branch);
+        let tip = resolve(&repo, head)?;
         let tree = write_tree(&repo, Some(tree_id_of(&repo, tip)?), &changes)?;
         let head = commit(
             &repo,
@@ -433,22 +462,22 @@ impl Forge for LocalForge {
         self.save(&meta)
     }
 
-    async fn merge(&self, id: &str, head: &str, message: &str) -> Result<Merged> {
+    async fn merge(&self, seen: &PrInfo, message: &str) -> Result<Merged> {
+        let id = &seen.id;
         let mut meta = self.lock();
         let repo = self.repo.to_thread_local();
         let pr = meta
             .prs
             .get_mut(id)
             .ok_or_else(|| Error::not_found(format!("pull request {id}")))?;
-        if pr.info.state != PrState::Open {
-            return Err(Error::Conflict(format!("pull request {id} is not open")));
+        let mut info = open_now(&repo, pr)?;
+        check_head(id, &seen.head_commit, &info.head_commit)?;
+        if seen.base_commit != info.base_commit {
+            return Err(other_base(id));
         }
-        let ref_name = format!("refs/heads/{}", pr.info.branch);
-        let tip = branch_id(&repo, &ref_name)?
-            .ok_or_else(|| Error::not_found(format!("branch {}", pr.info.branch)))?;
-        check_head(id, head, &tip.to_string())?;
-        let head = tip;
-        let base = resolve(&repo, &pr.info.base_commit)?;
+        let ref_name = format!("refs/heads/{}", info.branch);
+        let head = resolve(&repo, &info.head_commit)?;
+        let base = resolve(&repo, &info.base_commit)?;
         let main = main_id(&repo)?.ok_or_else(|| Error::internal("main branch vanished"))?;
 
         let tree = if main == base {
@@ -474,21 +503,22 @@ impl Forge for LocalForge {
                     return Ok(Merged::Conflict);
                 }
                 match h {
-                    Some(blob) => editor
-                        .upsert(path.as_str(), EntryKind::Blob, *blob)
-                        .map_err(ext)?,
+                    Some((kind, id)) => editor.upsert(path.as_str(), *kind, *id).map_err(ext)?,
                     None => editor.remove(path.as_str()).map_err(ext)?,
                 };
             }
             editor.write().map_err(ext)?.detach()
         };
         let merged = commit(&repo, MAIN, message, tree, &[main, head], None)?;
+        info.state = PrState::Merged;
+        info.merged_commit = Some(merged.to_string());
+        pr.info = info;
+        // The branch goes last. An open pull request without a branch counts as
+        // closed, so after a stop in between this one would count as refused.
+        self.save(&meta)?;
         if let Some(r) = repo.try_find_reference(ref_name.as_str()).map_err(ext)? {
             r.delete().map_err(ext)?;
         }
-        pr.info.state = PrState::Merged;
-        pr.info.merged_commit = Some(merged.to_string());
-        self.save(&meta)?;
         Ok(Merged::Done(merged.to_string()))
     }
 
@@ -500,6 +530,7 @@ impl Forge for LocalForge {
             .get_mut(id)
             .ok_or_else(|| Error::not_found(format!("pull request {id}")))?;
         if pr.info.state == PrState::Open {
+            pr.info = now(&repo, pr)?;
             pr.info.state = PrState::Closed;
             let ref_name = format!("refs/heads/{}", pr.info.branch);
             if let Some(r) = repo.try_find_reference(ref_name.as_str()).map_err(ext)? {

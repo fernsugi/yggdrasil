@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 # The yggd server image. Build from the repository root:
 #   docker build -f deploy/Dockerfile -t yggd .
-FROM rust:1.97-bookworm AS build
+FROM rust:1.98-bookworm AS build
 WORKDIR /src
 COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry \

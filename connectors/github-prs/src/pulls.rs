@@ -72,6 +72,12 @@ impl Config {
         }
         Ok(c)
     }
+
+    /// The address of the repository in the API.
+    fn address(&self) -> String {
+        let api = self.api_url.trim_end_matches('/');
+        format!("{api}/repos/{}", self.repository)
+    }
 }
 
 /// The time form of GitHub. Two of them compare as text.
@@ -120,6 +126,10 @@ impl Mark {
 /// Where the next call goes on.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Cursor {
+    /// The address of the repository that it belongs to. An older cursor does
+    /// not have it.
+    #[serde(default)]
+    pub of: Option<String>,
     /// Everything up to here was read by an earlier pass.
     pub done: Mark,
     /// The newest change that the running pass saw.
@@ -147,20 +157,32 @@ impl Window {
 }
 
 impl Cursor {
-    /// Read the cursor of the last call. The first call has none.
+    /// Read the cursor of the last call. The first call has none. The cursor
+    /// of another repository says nothing about this one, so the first pass
+    /// begins again. Yggdrasil drops what it has already.
     pub fn parse(text: Option<&str>, config: &Config) -> Result<Self, String> {
-        match text {
-            Some(t) => serde_json::from_str(t).map_err(|e| format!("bad cursor: {e}")),
-            None => Ok(Self {
-                done: Mark {
-                    at: config.since.clone(),
-                    seen: Vec::new(),
-                },
-                top: Mark::default(),
-                low: Mark::default(),
-                read: 0,
-            }),
+        let address = config.address();
+        if let Some(text) = text {
+            let old: Self = serde_json::from_str(text).map_err(|e| format!("bad cursor: {e}"))?;
+            // GitHub does not look at upper and lower case.
+            let same = |of: &String| of.eq_ignore_ascii_case(&address);
+            if old.of.as_ref().is_none_or(same) {
+                return Ok(Self {
+                    of: Some(address),
+                    ..old
+                });
+            }
         }
+        Ok(Self {
+            of: Some(address),
+            done: Mark {
+                at: config.since.clone(),
+                seen: Vec::new(),
+            },
+            top: Mark::default(),
+            low: Mark::default(),
+            read: 0,
+        })
     }
 
     /// The next page. It has the last place that was read and as many new
@@ -195,9 +217,8 @@ impl Cursor {
 pub fn url(config: &Config, cursor: &Cursor) -> String {
     let Window { size, page } = cursor.window(config.per_page);
     format!(
-        "{}/repos/{}/pulls?state=closed&sort=updated&direction=desc&per_page={size}&page={page}",
-        config.api_url.trim_end_matches('/'),
-        config.repository,
+        "{}/pulls?state=closed&sort=updated&direction=desc&per_page={size}&page={page}",
+        config.address(),
     )
 }
 
@@ -567,6 +588,61 @@ mod tests {
             }
         }
         assert_eq!(ids, [id(5), id(4)]);
+    }
+
+    /// The cursor belongs to the entry in the allowlist, and an admin can
+    /// change the repository there.
+    #[test]
+    fn another_repository_is_read_from_the_beginning() {
+        let all: Vec<Value> = (1..=5).map(|n| pull(n, n as u32, true)).collect();
+        let mut cursor = None;
+        pass(&all, &mut cursor);
+        let c = config();
+        let other = Config {
+            repository: "acme/billing".into(),
+            ..config()
+        };
+        let mut state = Cursor::parse(cursor.as_deref(), &other).unwrap();
+        assert_eq!(state, Cursor::parse(None, &other).unwrap());
+        // All of these are older than what the first repository had.
+        let older: Vec<Value> = (1..=2).map(|n| pull(n, 0, true)).collect();
+        let body = serve(&older, &state);
+        let got = page(&other, &mut state, &body).unwrap();
+        let ids: Vec<String> = got.items.into_iter().map(|i| i.id).collect();
+        assert_eq!(ids, ["acme/billing#1", "acme/billing#2"]);
+        // The same name on another server is another repository.
+        let server = Config {
+            api_url: "https://github.example.com/api/v3".into(),
+            ..config()
+        };
+        let state = Cursor::parse(cursor.as_deref(), &server).unwrap();
+        assert_eq!(state.done, Mark::default());
+        // Another way to write the same address changes nothing.
+        let same = Config {
+            repository: "Acme/Payments".into(),
+            api_url: "https://api.github.com/".into(),
+            ..config()
+        };
+        let state = Cursor::parse(cursor.as_deref(), &same).unwrap();
+        assert_eq!(
+            state.done,
+            Cursor::parse(cursor.as_deref(), &c).unwrap().done
+        );
+        assert_eq!(state.done.at, Some(at(5)));
+    }
+
+    #[test]
+    fn a_cursor_of_an_older_version_goes_on() {
+        let old = json!({
+            "done": { "at": at(4), "seen": [4] },
+            "top": { "at": null, "seen": [] },
+            "low": { "at": null, "seen": [] },
+            "read": 0,
+        });
+        let mut cursor = Some(old.to_string());
+        let all: Vec<Value> = (1..=5).map(|n| pull(n, n as u32, true)).collect();
+        assert_eq!(pass(&all, &mut cursor).0, [id(5)]);
+        assert!(cursor.unwrap().contains("repos/acme/payments"));
     }
 
     #[test]

@@ -12,6 +12,7 @@ use std::time::Duration;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::filter::LevelFilter;
 use ygg_connect::ConnectConfig;
+use ygg_core::env::variable;
 use ygg_core::{Error, Result};
 use ygg_forge::{GitHubConfig, GitHubForge, GiteaConfig, GiteaForge};
 use ygg_mcp::{Auth, AuthConfig};
@@ -265,26 +266,35 @@ impl Default for ModelsConfig {
 }
 
 impl ModelsConfig {
-    /// The API keys that the models need: (config field, variable name).
-    fn key_envs(&self) -> Vec<(String, String)> {
-        fn decider(c: &DeciderConfig) -> Option<&str> {
+    /// The model servers that need an API key.
+    fn keyed(&self) -> Vec<KeyedModel<'_>> {
+        // The field with the address, the address, the variable of the key.
+        type Server<'a> = Option<(&'static str, &'a str, &'a str)>;
+        fn server<'a>(field: &'static str, url: &'a str, key: &'a Option<String>) -> Server<'a> {
+            key.as_deref().map(|key| (field, url, key))
+        }
+        fn decider(c: &DeciderConfig) -> Server<'_> {
             match c {
                 DeciderConfig::Baseline {} => None,
-                DeciderConfig::OpenaiCompatible(c) => c.api_key_env.as_deref(),
-                DeciderConfig::Anthropic(c) => Some(&c.api_key_env),
-                DeciderConfig::HttpDecide(c) => c.api_key_env.as_deref(),
+                DeciderConfig::OpenaiCompatible(c) => {
+                    server("base_url", &c.base_url, &c.api_key_env)
+                }
+                DeciderConfig::Anthropic(c) => Some(("base_url", &c.base_url, &c.api_key_env)),
+                DeciderConfig::HttpDecide(c) => server("url", &c.url, &c.api_key_env),
             }
         }
-        fn writer(c: &WriterConfig) -> Option<&str> {
+        fn writer(c: &WriterConfig) -> Server<'_> {
             match c {
                 WriterConfig::Baseline {} => None,
-                WriterConfig::OpenaiCompatible(c) => c.api_key_env.as_deref(),
-                WriterConfig::Anthropic(c) => Some(&c.api_key_env),
+                WriterConfig::OpenaiCompatible(c) => {
+                    server("base_url", &c.base_url, &c.api_key_env)
+                }
+                WriterConfig::Anthropic(c) => Some(("base_url", &c.base_url, &c.api_key_env)),
             }
         }
         let embedder = match &self.embedder {
             EmbedderConfig::Baseline {} => None,
-            EmbedderConfig::OpenaiCompatible(c) => c.api_key_env.as_deref(),
+            EmbedderConfig::OpenaiCompatible(c) => server("base_url", &c.base_url, &c.api_key_env),
         };
         let mut slots = vec![
             ("decider".to_string(), decider(&self.decider)),
@@ -299,13 +309,33 @@ impl ModelsConfig {
             slots.push(("auditor.writer".to_string(), writer(&r.writer)));
         }
         if let Some(TranscriberConfig::OpenaiCompatible(c)) = &self.transcriber {
-            slots.push(("transcriber".to_string(), c.api_key_env.as_deref()));
+            let server = server("base_url", &c.base_url, &c.api_key_env);
+            slots.push(("transcriber".to_string(), server));
         }
         slots
             .into_iter()
-            .filter_map(|(slot, name)| Some((format!("models.{slot}.api_key_env"), name?.into())))
+            .filter_map(|(slot, server)| {
+                let (field, url, key) = server?;
+                Some(KeyedModel {
+                    slot: format!("models.{slot}"),
+                    field,
+                    url,
+                    key,
+                })
+            })
             .collect()
     }
+}
+
+/// A model server that gets an API key with each request.
+struct KeyedModel<'a> {
+    /// The slot, for example `models.writer`.
+    slot: String,
+    /// The field with the address.
+    field: &'static str,
+    url: &'a str,
+    /// The variable with the key.
+    key: &'a str,
 }
 
 /// Where notices go.
@@ -543,8 +573,8 @@ impl Config {
     /// Parse config text. `base` is the folder that every relative path starts
     /// at: `data_dir`, `queue.creds_file` and the paths in `connect`.
     pub fn parse(text: &str, base: &Path) -> Result<Self> {
-        let mut cfg: Config =
-            serde_yaml_ng::from_str(text).map_err(|e| Error::invalid(format!("config: {e}")))?;
+        let mut cfg: Config = serde_yaml_ng::from_str(text)
+            .map_err(|e| Error::invalid(format!("config: {}", without_value(&e.to_string()))))?;
         if cfg.data_dir.is_relative() {
             cfg.data_dir = base.join(&cfg.data_dir);
         }
@@ -572,7 +602,10 @@ impl Config {
 
     /// The environment variables that hold secrets: (config field, variable name).
     pub fn secret_envs(&self) -> Vec<(String, String)> {
-        let mut out = self.models.key_envs();
+        let keys = self.models.keyed().into_iter();
+        let mut out: Vec<(String, String)> = keys
+            .map(|m| (format!("{}.api_key_env", m.slot), m.key.to_string()))
+            .collect();
         if let StoreConfig::Postgres(pg) = &self.store {
             out.push(("store.url_env".into(), pg.url_env.clone()));
         }
@@ -627,6 +660,13 @@ impl Config {
         !self.local_paths().is_empty()
     }
 
+    /// True when a part is a server, which can be away for a while.
+    pub fn uses_servers(&self) -> bool {
+        matches!(self.store, StoreConfig::Postgres(_))
+            || matches!(self.queue, QueueConfig::Nats(_))
+            || !matches!(self.forge, ForgeConfig::Local { .. })
+    }
+
     /// Check the config before a start. Each problem gives a message that
     /// says what to change.
     pub fn validate(&self, mode: Mode, env: Env<'_>) -> Result<()> {
@@ -655,7 +695,7 @@ impl Config {
                 return Err(Error::invalid("models.reviewers: a reviewer needs a name"));
             }
         }
-        check_level(&self.log.level)?;
+        check_level("log.level", &self.log.level)?;
         self.check_auth()?;
         for host in &self.allowed_hosts {
             check_host(host)?;
@@ -714,32 +754,47 @@ impl Config {
 
     /// What works, but is a risk. For `yggd check` and the log at the start.
     pub fn warnings(&self) -> Vec<String> {
-        let mut addresses = Vec::new();
+        // (config field, address, the scheme to use, what an observer gets)
+        let mut addresses: Vec<(String, &str, &str, &str)> = Vec::new();
         match &self.forge {
-            ForgeConfig::Gitea(c) => addresses.push(("forge.url", c.url.as_str(), "https")),
-            ForgeConfig::GitHub(c) => addresses.push(("forge.api_url", &c.api_url, "https")),
+            ForgeConfig::Gitea(c) => {
+                addresses.push(("forge.url".into(), &c.url, "https", "the login"));
+            }
+            ForgeConfig::GitHub(c) => {
+                addresses.push(("forge.api_url".into(), &c.api_url, "https", "the login"));
+            }
             ForgeConfig::Local { .. } => {}
+        }
+        for m in self.models.keyed() {
+            let field = format!("{}.{}", m.slot, m.field);
+            addresses.push((field, m.url, "https", "the API key"));
+        }
+        if let Some(oidc) = &self.auth.oidc {
+            // `Auth::new` refuses it when the signing keys come from there.
+            let field = "auth.oidc.issuer".to_string();
+            addresses.push((field, &oidc.issuer, "https", "the login of the people"));
         }
         if let QueueConfig::Nats(c) = &self.queue
             && (c.token_env.is_some() || c.user_env.is_some())
         {
-            addresses.extend(c.url.split(',').map(|url| ("queue.url", url.trim(), "tls")));
+            let urls = c.url.split(',').map(str::trim);
+            addresses.extend(urls.map(|url| ("queue.url".into(), url, "tls", "the login")));
         }
         let open = |url: &str| {
             // Without a scheme, the NATS client takes nats://.
             let (scheme, rest) = url.split_once("://").unwrap_or(("nats", url));
-            let host = rest.split('/').next().unwrap_or_default();
-            // A name without a dot is one of a container network or of the
-            // same machine.
-            matches!(scheme.to_ascii_lowercase().as_str(), "http" | "nats")
-                && host.contains(['.', '['])
-                && !is_local_host(host)
+            match scheme.to_ascii_lowercase().as_str() {
+                "nats" => ygg_http::clear_text(&format!("http://{rest}")),
+                _ => ygg_http::clear_text(url),
+            }
         };
         let logins = addresses
             .into_iter()
-            .filter(|(_, url, _)| open(url))
-            .map(|(field, url, scheme)| {
-                format!("{field}: the login can go over the network in clear text to {url}. Use {scheme}:// when the server is on another machine")
+            .filter(|(_, url, ..)| open(url))
+            .map(|(field, url, scheme, what)| {
+                // What comes after the ? can be a key.
+                let url = url.split('?').next().unwrap_or_default();
+                format!("{field}: {what} can go over the network in clear text to {url}. Use {scheme}:// when the server is on another machine")
             });
         let gone = self.connect.folders.iter().filter(|f| !f.path.is_dir());
         let folders = gone.map(|f| {
@@ -934,6 +989,38 @@ pub(crate) fn in_field(field: &str, e: Error) -> Error {
     }
 }
 
+/// The text of a YAML error without the value from the file: that can be a
+/// secret in the wrong place. The place and what was expected are enough.
+fn without_value(error: &str) -> String {
+    let kinds = [
+        "invalid type: ",
+        "invalid value: ",
+        "unknown variant ",
+        "unknown field ",
+    ];
+    let starts = kinds.iter().filter_map(|k| Some((error.find(k)?, *k)));
+    let Some((at, kind)) = starts.min() else {
+        return error.to_string();
+    };
+    let (start, value) = error.split_at(at + kind.len());
+    // The value can hold these words too, so the last ones count.
+    let end = [", expected ", ", there are no "]
+        .iter()
+        .find_map(|words| value.rfind(words))
+        .unwrap_or(value.len());
+    let (value, rest) = value.split_at(end);
+    let name = |c: char| c.is_ascii_alphanumeric() || "_-`".contains(c);
+    let shown = match kind {
+        // The name of a field helps. With another sign in it, it can be a name
+        // and its value without a space between them.
+        "unknown field " if value.chars().all(name) => value,
+        "unknown field " => "",
+        // `string "..."` or "integer `...`": the first word is no value.
+        _ => value.split(['"', '`']).next().unwrap_or_default(),
+    };
+    format!("{}{rest}", format!("{start}{shown}").trim_end())
+}
+
 /// The longest time in the config: ten years, in seconds.
 const MAX_SECONDS: u64 = 10 * 366 * 24 * 3600;
 
@@ -947,7 +1034,8 @@ pub fn resolve_secret(env: Env<'_>, field: &str, name: &str) -> Result<String> {
     match env(name) {
         Some(v) if !v.trim().is_empty() => Ok(v),
         _ => Err(Error::invalid(format!(
-            "the environment variable {name} (from {field}) is not set or empty"
+            "{} is not set or empty",
+            variable(field, name)
         ))),
     }
 }
@@ -1006,10 +1094,10 @@ fn is_local_host(entry: &str) -> bool {
 
 /// Check the log filter. The filter syntax takes any word as a module name,
 /// so `warning` would hide every line without an error.
-fn check_level(level: &str) -> Result<()> {
+pub(crate) fn check_level(name: &str, level: &str) -> Result<()> {
     let wrong = |what: &str| {
         Error::invalid(format!(
-            "log.level: {what}; use error, warn, info, debug, trace or off, and module=level for single parts"
+            "{name}: {what}; use error, warn, info, debug, trace or off, and module=level for single parts"
         ))
     };
     if level.trim().is_empty() {
@@ -1165,10 +1253,9 @@ mod tests {
         let old = |n: &str| (n == "ACME_OLD").then(|| value.clone());
         cfg.validate(Mode::Job, &old).unwrap();
         let err = cfg.validate(Mode::Job, &no_env).unwrap_err().to_string();
-        assert!(
-            err.contains("tickets") && err.contains("ACME_NEW or ACME_OLD"),
-            "{err}"
-        );
+        for part in ["tickets", "ACME_NEW", "ACME_OLD"] {
+            assert!(err.contains(part), "{err}");
+        }
         // A folder that is not there is no reason to stop.
         let warnings = cfg.warnings();
         assert!(warnings[0].contains("/srv/ygg/drop"), "{warnings:?}");
@@ -1401,6 +1488,58 @@ mod tests {
         ));
         assert!(err.contains("notifier.secret_env"), "{err}");
         assert!(!err.contains(&secret), "{err}");
+        // Many tokens have only letters, digits and `_`, like a name.
+        let part = "aB3".repeat(12);
+        for secret in [["ghp", &part].join("_"), "ab12".repeat(10)] {
+            let key = format!("api_key_env: {secret}");
+            for (field, part) in [
+                (
+                    "forge.token_env",
+                    format!(
+                        "forge: {{ kind: github, owner: acme, repo: memory, token_env: {secret} }}"
+                    ),
+                ),
+                (
+                    "queue.token_env",
+                    format!(
+                        "queue: {{ kind: nats, url: 'tls://nats.example.com', token_env: {secret} }}"
+                    ),
+                ),
+                (
+                    "store.url_env",
+                    format!("store: {{ kind: postgres, url_env: {secret} }}"),
+                ),
+                (
+                    "models.writer.api_key_env",
+                    format!(
+                        "models: {{ writer: {{ kind: openai-compatible, base_url: 'https://models.example.com/v1', model: m, {key} }} }}"
+                    ),
+                ),
+                (
+                    "secret_env",
+                    format!(
+                        "connect: {{ webhooks: [{{ source: tickets, secret_env: [{secret}] }}] }}"
+                    ),
+                ),
+                (
+                    "secret_env",
+                    format!(
+                        "connect: {{ webhooks: [{{ source: tickets, secret_env: {secret} }}] }}"
+                    ),
+                ),
+                (
+                    "token_env",
+                    format!(
+                        "connect: {{ mcp: [{{ source: wiki, url: 'https://mcp.example.com', token_env: {secret}, tool: t, fields: {{ id: /id, time: /time, content: /text }} }}] }}"
+                    ),
+                ),
+            ] {
+                let cfg = parse(&format!("auth: {{ dev_actor: dev }}\n{part}")).unwrap();
+                let err = cfg.validate(Mode::Serve, &no_env).unwrap_err().to_string();
+                assert!(err.contains(field), "{field}: {err}");
+                assert!(!err.contains(&secret), "{field}: {err}");
+            }
+        }
         // A password in the URL.
         for url in [
             format!("https://user:{secret}@hooks.example.com/x"),
@@ -1414,6 +1553,71 @@ mod tests {
             assert!(err.contains("notifier.url"), "{err}");
             assert!(!err.contains(&secret), "{err}");
         }
+        // A value that cannot be read at all: the text of the YAML reader.
+        let number = "4711".repeat(4);
+        let tricky = format!("a\", expected `b`, expected {secret}");
+        for (yaml, place) in [
+            (
+                format!("connect: {{ webhooks: [{{ source: tickets, secret_env: {number} }}] }}"),
+                "webhooks[0]: secret_env must be a name or a list of names",
+            ),
+            (
+                format!(
+                    "connect: {{ webhooks: [{{ source: tickets, secret_env: [[{secret}]] }}] }}"
+                ),
+                "webhooks[0]: secret_env must be a name or a list of names",
+            ),
+            (
+                format!("store: {{ kind: postgres, url_env: {number} }}"),
+                "config: invalid type: integer, expected a string",
+            ),
+            (
+                format!("store: {{ kind: postgres, url_env: -{number}.5 }}"),
+                "config: invalid type: floating point, expected a string",
+            ),
+            (
+                format!("store: {{ kind: {secret} }}"),
+                "store.kind: unknown variant, expected `memory`",
+            ),
+            (
+                format!("workers: {{ idle_seconds: {secret} }}"),
+                "workers.idle_seconds: invalid type: string, expected u64 at line 1",
+            ),
+            (
+                format!("workers: {{ idle_seconds: '{tricky}' }}"),
+                "workers.idle_seconds: invalid type: string, expected u64 at line 1",
+            ),
+            (
+                format!(
+                    "connect: {{ webhooks: [{{ source: tickets, secret_env: S, window_seconds: {number} }}] }}"
+                ),
+                "window_seconds: invalid value: integer, expected u32",
+            ),
+            (
+                format!("notifier: '{tricky}'"),
+                "notifier: invalid type: string, expected",
+            ),
+            (
+                format!(
+                    "connect: {{ mcp: [{{ source: wiki, url: 'https://mcp.example.com', tool: t, since: {secret} }}] }}"
+                ),
+                "connect.mcp[0]: since is not a time",
+            ),
+            // Without a space, the name and the value are one name.
+            (
+                format!("workers: {{ idle_seconds:{secret} }}"),
+                "workers: unknown field, expected one of",
+            ),
+            (secret.clone(), "invalid type: string, expected struct"),
+        ] {
+            let err = parse(&yaml).unwrap_err().to_string();
+            assert!(err.contains(place), "{place}: {err}");
+            for hidden in [&secret, &number] {
+                assert!(!err.contains(hidden), "{place}: {err}");
+            }
+        }
+        let err = parse("workers: { idle: 5 }").unwrap_err().to_string();
+        assert!(err.contains("unknown field `idle`, expected"), "{err}");
         // A blank secret counts as missing.
         let cfg =
             parse("notifier: { kind: webhook, url: 'https://hooks.example.com', secret_env: S }")
@@ -1754,6 +1958,38 @@ mod tests {
     }
 
     #[test]
+    fn the_signing_keys_come_only_over_https() {
+        let cfg = |oidc: &str| {
+            let text =
+                format!("listen: 127.0.0.1:0\nauth: {{ oidc: {{ audience: yggdrasil, {oidc} }} }}");
+            parse(&text).unwrap()
+        };
+        for (oidc, field) in [
+            ("issuer: 'http://id.example.com'", "auth.oidc.issuer"),
+            (
+                "issuer: 'https://id.example.com', jwks_uri: 'http://10.0.0.7/keys'",
+                "auth.oidc.jwks_uri",
+            ),
+        ] {
+            let err = crate::run::check(&cfg(oidc), &no_env).unwrap_err();
+            let err = err.to_string();
+            assert!(err.contains(field) && err.contains("https"), "{err}");
+        }
+        for oidc in [
+            "issuer: 'https://id.example.com'",
+            "issuer: 'http://127.0.0.1:8080'",
+            "issuer: 'http://keycloak:8080/realms/acme'",
+        ] {
+            let shown = crate::run::check(&cfg(oidc), &no_env).unwrap();
+            assert!(!shown.contains("warning"), "{shown}");
+        }
+        // The keys are safe, but people type their password there.
+        let split = "issuer: 'http://id.example.com', jwks_uri: 'https://id.example.com/keys'";
+        let shown = crate::run::check(&cfg(split), &no_env).unwrap();
+        assert!(shown.contains("warning: auth.oidc.issuer"), "{shown}");
+    }
+
+    #[test]
     fn a_login_in_clear_text_gives_a_warning() {
         let nats = "queue: { kind: nats, token_env: T, url: ";
         let gitea = "forge: { kind: gitea, owner: acme, repo: memory, token_env: T, url: ";
@@ -1782,6 +2018,29 @@ mod tests {
                 assert!(warnings[0].starts_with(field), "{warnings:?}");
                 let shown = crate::run::check(&cfg, &all_set).unwrap();
                 assert!(shown.contains(&format!("warning: {field}")), "{shown}");
+            }
+        }
+        // The key of a model server.
+        let chat = "kind: openai-compatible, model: m, base_url: 'http://models.example.com/v1'";
+        for (models, field) in [
+            (format!("writer: {{ {chat}, api_key_env: K }}"), Some("models.writer.base_url")),
+            (
+                "decider: { kind: http-decide, url: 'http://models.example.com/decide?code=hush', api_key_env: K }".into(),
+                Some("models.decider.url"),
+            ),
+            (
+                format!("reviewers: {{ main: {{ vendor: a, writer: {{ {chat}, api_key_env: K }} }} }}"),
+                Some("models.reviewers.main.writer.base_url"),
+            ),
+            (format!("writer: {{ {chat} }}"), None),
+        ] {
+            let cfg = parse(&format!("models: {{ {models} }}")).unwrap();
+            let warnings = cfg.warnings();
+            assert_eq!(warnings.len(), usize::from(field.is_some()), "{warnings:?}");
+            if let Some(field) = field {
+                assert!(warnings[0].starts_with(field), "{warnings:?}");
+                assert!(warnings[0].contains("http://models.example.com/"), "{warnings:?}");
+                assert!(!warnings[0].contains("hush"), "{warnings:?}");
             }
         }
         // Without a login there is nothing to steal.
@@ -1823,7 +2082,7 @@ mod tests {
             ),
             (
                 "store: { kind: postgres, url_env: YGG_POSTGRES_URL, word_search: magic }",
-                "unknown variant `magic`",
+                "unknown variant, expected",
             ),
             (
                 "store: { kind: postgres, url_env: YGG_POSTGRES_URL }\nmodels: { embedder: { kind: openai-compatible, base_url: 'http://m.internal/v1', model: e, dim: 60000 } }",

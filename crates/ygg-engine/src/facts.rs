@@ -4,7 +4,7 @@
 //! proposer says about the change.
 
 use crate::ask;
-use crate::asked::Asked;
+use crate::asked::{Asked, NoReview};
 use crate::describe::{parts, source_only};
 use crate::engine::{Engine, Loaded};
 use crate::review::by_hand;
@@ -103,17 +103,18 @@ impl Engine {
         record: &PrRecord,
         diff: &PrDiff,
         asked: &mut Asked,
-    ) -> Result<(Vec<Facts>, Vec<String>, Option<String>)> {
+    ) -> std::result::Result<(Vec<Facts>, Vec<String>, Option<String>), NoReview> {
         let look = self.look_at(l, record, diff).await?;
         let notes = self.instructions(l, &look.texts, asked).await?;
         let facts = self.facts(record, diff, &look, &notes).await?;
         let mut level = None;
         if self.models.decider.semantic() {
             let order = l.policy.levels.order();
+            let question = ask::risk(&l.policy.levels);
             let sections = self.sections(&l.tree, diff).await?;
             let mut highest = None;
             for part in parts(&sections, LEVEL_CHARS) {
-                let answer = self.decide_once(asked, &part, &ask::risk(order)).await?;
+                let answer = self.decide_once(asked, &part, &question).await?;
                 let (step, p) = answer.best();
                 highest = highest.max((p >= ask::RISK_MIN).then_some(step));
             }
@@ -234,7 +235,7 @@ impl Engine {
         l: &Loaded,
         texts: &[(String, String)],
         asked: &mut Asked,
-    ) -> Result<Vec<String>> {
+    ) -> std::result::Result<Vec<String>, NoReview> {
         let mut notes = Vec::new();
         for (what, text) in texts {
             if !l.scanner.injection_hits(text).is_empty() {

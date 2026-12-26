@@ -176,9 +176,14 @@ impl Forge for MemoryForge {
         self.repo().pr(id)?.comments.push(text.into());
         Ok(())
     }
-    async fn merge(&self, id: &str, head: &str, _: &str) -> Result<Merged> {
+    async fn merge(&self, seen: &PrInfo, _: &str) -> Result<Merged> {
+        let (id, head) = (&seen.id, &seen.head_commit);
         let mut repo = self.repo();
         let info = repo.open(id, head)?;
+        if seen.base_commit != info.base_commit {
+            let e = format!("{id} was compared with another commit");
+            return Err(Error::Conflict(e));
+        }
         let main = repo.main.clone().unwrap_or_default();
         let base = repo.files(&info.base_commit)?.clone();
         let theirs = repo.files(head)?.clone();

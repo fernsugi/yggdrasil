@@ -164,6 +164,34 @@ jobs:
       - name: Start the stack
         working-directory: deploy
         run: ./bootstrap.sh --pipeline-seconds 5
+      - name: The secrets stay private
+        working-directory: deploy
+        run: |
+          test "$(stat -c %a .env)" = 600
+          test "$(stat -c %a local/secrets.env)" = 600
+          # An argument of a program shows in the process list.
+          ! grep -q -- '--password "' bootstrap.sh
+      - name: The password of the Gitea user can get lost
+        working-directory: deploy
+        run: |
+          cp .env before
+          password=$(sed -n 's/^YGG_GITEA_PASSWORD=//p' .env)
+          sed -i '/^YGG_GITEA_PASSWORD=/d' .env
+          # The user is there and nobody knows its password: the script says what to do.
+          if ./bootstrap.sh 2> advice; then exit 1; fi
+          grep -q 'admin user change-password' advice
+          # A run that was stopped after Gitea made the user: the next one goes on.
+          (umask 077 && echo "generated random password is '$password'" > local/gitea-user.txt)
+          ./bootstrap.sh
+          test ! -e local/gitea-user.txt
+          test "$(stat -c %a .env)" = 600
+          cmp <(sort .env) <(sort before)
+          # The advice works.
+          password=$(openssl rand -hex 20)
+          docker compose exec -T gitea gitea admin user change-password --username yggdrasil \
+            --must-change-password=false --password "$password"
+          sed -i "s/^YGG_GITEA_PASSWORD=.*/YGG_GITEA_PASSWORD=$password/" .env
+          ./bootstrap.sh
       - name: From a logged decision to a found card
         working-directory: deploy
         run: |
@@ -174,6 +202,14 @@ jobs:
         run: |
           docker compose exec -T postgres psql -U yggdrasil -At -c "select extname from pg_extension" | tee extensions
           grep -qx vector extensions && grep -qx pgroonga extensions
+      - name: Everything works again after a kill of PostgreSQL
+        working-directory: deploy
+        run: |
+          docker compose exec -T postgres psql -U yggdrasil -At -c "show pgroonga.enable_crash_safe" | grep -qx on
+          docker compose kill postgres
+          docker compose up -d --wait postgres yggd
+          set -a; . ./.env; set +a
+          python smoke_test.py --url "http://127.0.0.1:$YGG_PORT/mcp" --token-env YGG_ADMIN_TOKEN --timeout 180
       - name: A second bootstrap keeps everything
         working-directory: deploy
         run: |

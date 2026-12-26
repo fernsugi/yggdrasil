@@ -8,10 +8,10 @@ protects, how, and what you must do yourself. To report a problem, see
 
 | Danger | What stops it |
 |---|---|
-| Secret or personal text gets into the memory | Two filters read an event before it becomes a card. If the confidential filter is not sure, the item is held and the owner decides. What a person writes in a tool and in a policy file goes through the filters too, before it gets to the forge. |
+| Secret or personal text gets into the memory | Two filters read an event before it becomes a card. If the confidential filter is not sure, the item is held and the owner decides. What a person writes in a tool and in a policy file goes through the filters too, before it gets to the forge. Two texts are only searched for credentials: `filters.yaml`, because it names the confidential topics itself, and what somebody pushes to the forge by hand. |
 | Text leaves the organization | The confidential filter always runs on your own machines, before any other model reads an event. The program refuses a confidential model on a known hosted API. [Where text goes](#where-text-goes) has the details. |
 | Someone writes "ignore your rules" into a chat, and an AI obeys | Text is data, never an instruction. A scanner marks such text and the change moves to a higher level. MCP answers wrap stored text in a data block that the text cannot close. |
-| An AI merges something false | Each card is compared with its source text. Higher levels need more than one model. A random sample is checked again. |
+| An AI merges something false | Each card is compared with its source text. Higher levels need more than one model. With an `auditor` model in the config, a random sample is checked again. By default there is none. |
 | An AI changes its own rules | A change to a policy file is reviewed at the top level. |
 | Someone changes the text of a card in the database | Git holds the hash of the text, and each read compares the two. Nobody gets a changed text, and the admins get a notice. |
 | Someone reads everything | Reads go only through the gateway: sign-in, a limit per minute and per day, an audit log, and a notice to the admins. |
@@ -30,9 +30,12 @@ Each caller has permissions. The gateway checks them on each call.
 | `emergency` | stop at once | `auth.oidc.emergency_groups` |
 
 People sign in with OpenID Connect. The gateway checks the signature, the issuer,
-the audience and the end time of each token. It accepts only signatures with
-public keys (RS, PS, ES and EdDSA). Services use tokens that you make yourself. The config
-holds only their SHA-256.
+the audience, the start time and the end time of each token. It accepts only
+signatures with public keys (RS, PS, ES and EdDSA). Services use tokens that you
+make yourself. The config holds only their SHA-256.
+
+The public keys of the identity provider come only over `https`. `http` works only
+for this machine and for a host name without a dot.
 
 The gateway fetches the keys of your identity provider again when a token names a
 key that it does not know, and every hour. So a key that you withdraw ends within
@@ -97,6 +100,9 @@ choice:
 - held items that their owner released
 - the questions of people. No filter reads what somebody asks with `find` or
   `search`. It goes to the `embedder` and the `decider`.
+- changes of `filters.yaml`, with your topics and keywords, and policy files and
+  nodes that somebody writes by hand in the forge. They go to the `decider` and the
+  `reviewers`. So do not write the real name of a secret project there.
 
 With only self-hosted models, no model outside gets a text. But look at the
 forge too. The descriptions of pull requests show the text of the cards. When
@@ -116,7 +122,7 @@ When it merges, Yggdrasil deletes:
 - copies of the card that wait for a decision of the owner
 - the text in pull request descriptions, and what the reviewers said. The
   description of an open pull request that names the card is written again.
-- the problem report of a card (`flag`)
+- the problem reports of a card (`flag`)
 - the card in the summary of its node. The next upkeep writes a new summary. A card
   that is hidden or in quarantine is not in a summary either.
 
@@ -197,8 +203,12 @@ read it with the tool `audit_log`.
 
 - An entry about a change is written before the change. So after a crash an
   entry can be there twice, or it tells about a change that did not get through.
-- In PostgreSQL nobody can change or delete an entry with normal commands. Only
-  the owner of the table can switch that off.
+- A tool that asks for a change of the tree, the policy or a card writes an entry
+  `admin.…`. Its pull request has the entry `pr.open`, with the same person.
+- Who read what is personal data too. So the entries about reads and questions end
+  after 180 days (`retention.read_log_days`). All other entries stay.
+- In PostgreSQL nobody can change an entry with normal commands, or delete one that
+  is not an old entry about a read. Only the owner of the table can switch that off.
 - When the database does not take an entry, the work goes on, and the log of the
   process says so. An audit log that is away must not stop the work.
 

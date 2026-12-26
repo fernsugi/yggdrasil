@@ -7,7 +7,7 @@
 //! module keeps the allowlist honest: a trust tier needs a key that the
 //! organization knows, and a stranger cannot take a name that looks familiar.
 
-use crate::policy::{ConnectorEntry, Connectors, Tier};
+use crate::policy::{ConnectorEntry, Connectors, Tier, is_one_line};
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -105,6 +105,11 @@ impl Connectors {
             if name.trim().is_empty() || !names.insert(name) {
                 return bad(format!(
                     "the publisher {name:?} has no name or is listed twice"
+                ));
+            }
+            if ![name].into_iter().chain(&p.names).all(|n| is_one_line(n)) {
+                return bad(format!(
+                    "a name of the publisher {name:?} has a line break or a control character"
                 ));
             }
             if p.tier == Tier::Community {
@@ -303,6 +308,8 @@ mod tests {
             signature: "0".repeat(128),
             hosts: vec!["api.example.com".into()],
             secrets: vec![],
+            data_types: None,
+            languages: vec![],
             poll_seconds: 300,
             config: serde_json::json!({}),
         }
@@ -433,6 +440,11 @@ mod tests {
         with(&|_| {}).unwrap();
         assert!(with(&|p| p.tier = Tier::Community).is_err());
         assert!(with(&|p| p.name = " ".into()).is_err());
+        for text in ["Acme\n\nLabs", "Acme\u{2028}", "Acme \u{202e}Labs"] {
+            assert!(with(&|p| p.name = text.into()).is_err(), "{text:?}");
+            assert!(with(&|p| p.names = vec![text.into()]).is_err(), "{text:?}");
+        }
+        with(&|p| p.name = "アクメ Labs".into()).unwrap();
         assert!(with(&|p| p.keys = vec![]).is_err());
         assert!(with(&|p| p.keys = vec!["abc".into()]).is_err());
         assert!(with(&|p| p.names = vec!["".into()]).is_err());

@@ -43,6 +43,34 @@ pub async fn main_branch(w: &World) -> Main {
     Main { head, nodes, cards }
 }
 
+/// Everything that was done, for a person who looks for the reason of a
+/// failure: the audit log, and each pull request with its changes.
+pub async fn done(w: &World) -> Vec<String> {
+    let all = AuditQuery {
+        limit: Some(1_000),
+        ..Default::default()
+    };
+    let mut audit = w.store.audit_query(&all).await.unwrap();
+    audit.reverse();
+    let line = |e: &AuditEntry| {
+        format!(
+            "{} {} {} {} {}",
+            e.at, e.actor, e.action, e.target, e.detail
+        )
+    };
+    let mut lines: Vec<String> = audit.iter().map(line).collect();
+    for r in w.store.list_prs(false).await.unwrap() {
+        let ops = serde_json::to_string(&r.ops).unwrap();
+        let flags = r.flags.iter().cloned().collect::<Vec<_>>().join(", ");
+        let comments = w.forge.comments(&r.id).join(" / ");
+        lines.push(format!(
+            "pull request {} {:?} {:?} {}: {:?}, sources {:?}, marks [{flags}], {ops}, {comments:?}",
+            r.id, r.kind, r.state, r.level, r.title, r.sources
+        ));
+    }
+    lines
+}
+
 /// Everything that is wrong now.
 pub async fn problems(w: &World) -> Vec<String> {
     let main = main_branch(w).await;
@@ -447,7 +475,7 @@ pub async fn open_by_hand(w: &World, name: &str, changes: Vec<FileChange>) -> St
 
 /// A person merges a pull request in the forge.
 pub async fn merge_by_hand(w: &World, pr: &str) {
-    let head = w.forge.get_pr(pr).await.unwrap().head_commit;
-    let merged = w.forge.merge(pr, &head, "Merged by hand").await.unwrap();
+    let pr = w.forge.get_pr(pr).await.unwrap();
+    let merged = w.forge.merge(&pr, "Merged by hand").await.unwrap();
     assert!(matches!(merged, Merged::Done(_)), "{merged:?}");
 }

@@ -55,6 +55,12 @@ fn failed_key(what: &str) -> String {
     format!("failed:{what}")
 }
 
+/// How long something waits after so many failures: half an hour, then twice as
+/// long each time, up to a day.
+pub(crate) fn longer(times: u32) -> ChronoDuration {
+    ChronoDuration::minutes(15 << times.min(7)).min(DAY)
+}
+
 /// What two cards say, without the links and people that others add to them.
 fn both_say(a: &CardContent, b: &CardContent) -> Result<Value> {
     let (a, b) = if a.id <= b.id { (a, b) } else { (b, a) };
@@ -180,8 +186,7 @@ impl Engine {
         let before = self.store.kv_get(ns::LEFT, &key).await?;
         let before = before.and_then(|v| serde_json::from_value::<Failed>(v).ok());
         let times = before.map_or(0, |f| f.times).saturating_add(1);
-        let wait = ChronoDuration::minutes(15 << times.min(7)).min(DAY);
-        let until = self.now() + wait;
+        let until = self.now() + longer(times);
         let note = json!(Failed { times, until });
         self.store.kv_put(ns::LEFT, &key, note).await?;
         self.note_error("upkeep.models", what, &e).await;

@@ -39,10 +39,11 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use futures::StreamExt;
 use hmac::{Hmac, KeyInit, Mac};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use sha2::Sha256;
 use tokio::sync::{Semaphore, SemaphorePermit};
+use ygg_core::env::variable;
 use ygg_core::event::EventKind;
 use ygg_core::{Error, Result};
 use ygg_engine::Engine;
@@ -74,7 +75,8 @@ pub struct WebhookSource {
     pub source: String,
     /// Names of one or two environment variables that hold the signing
     /// secret. Two at once let you change the secret without a gap: a
-    /// request can use either of them.
+    /// request can use either of them. One name can stand without a list.
+    #[serde(deserialize_with = "one_or_list")]
     pub secret_env: Vec<String>,
     /// The team for events that name none.
     #[serde(default)]
@@ -96,6 +98,20 @@ pub struct WebhookSource {
     /// server, in seconds.
     #[serde(default = "default_window")]
     pub window_seconds: u32,
+}
+
+fn one_or_list<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Vec<String>, D::Error> {
+    // An error does not repeat the value: it can be the secret itself.
+    #[derive(Deserialize)]
+    #[serde(untagged, expecting = "secret_env must be a name or a list of names")]
+    enum Names {
+        One(String),
+        List(Vec<String>),
+    }
+    Ok(match Names::deserialize(d)? {
+        Names::One(name) => vec![name],
+        Names::List(names) => names,
+    })
 }
 
 fn default_body_bytes() -> usize {
@@ -174,9 +190,11 @@ pub(crate) fn signing_secrets(
             secrets.push(value);
         }
         if secrets.is_empty() {
+            let names = config.secret_env.iter();
+            let names: Vec<String> = names.map(|n| variable("secret_env", n)).collect();
             return Err(fault(
                 name,
-                format!("no signing secret: set {}", config.secret_env.join(" or ")),
+                format!("no signing secret: set {}", names.join(" or ")),
             ));
         }
         out.push(secrets);
@@ -211,9 +229,11 @@ impl Receiver {
             let name = &config.source;
             if secrets.len() < config.secret_env.len() {
                 // One of two can be missing while a secret is changed.
+                let names = config.secret_env.iter();
+                let names: Vec<String> = names.map(|n| variable("secret_env", n)).collect();
                 tracing::warn!(
                     source = %name,
-                    variables = %config.secret_env.join(", "),
+                    variables = %names.join(", "),
                     "one of the variables for the signing secret is not set"
                 );
             }

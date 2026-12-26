@@ -78,6 +78,11 @@ pub enum Command {
     Job {
         /// Which pass.
         which: JobArg,
+        /// Only for sync: also take a store that belongs to another tree, for
+        /// example after you restored an old backup of the repository. The
+        /// cards that are not in this repository leave the store.
+        #[arg(long)]
+        take_over: bool,
         /// The deployment config.
         #[arg(long)]
         config: PathBuf,
@@ -136,16 +141,19 @@ pub enum JobArg {
     Connect,
 }
 
-impl From<JobArg> for Job {
-    fn from(j: JobArg) -> Self {
-        match j {
+impl JobArg {
+    fn job(self, take_over: bool) -> Result<Job> {
+        if take_over && self != Self::Sync {
+            return Err(Error::invalid("--take-over works only with yggd job sync"));
+        }
+        Ok(match self {
             JobArg::Pipeline => Job::Pipeline,
             JobArg::Review => Job::Review,
             JobArg::Upkeep => Job::Upkeep,
             JobArg::Redteam => Job::Redteam,
-            JobArg::Sync => Job::Sync,
+            JobArg::Sync => Job::Sync { take_over },
             JobArg::Connect => Job::Connect,
-        }
+        })
     }
 }
 
@@ -248,9 +256,14 @@ fn execute(cli: Cli) -> Result<ExitCode> {
             };
             block_on(run::stdio(&cfg, &actor, env, &when_empty))?;
         }
-        Command::Job { which, config } => {
+        Command::Job {
+            which,
+            take_over,
+            config,
+        } => {
+            let which = which.job(take_over)?;
             let cfg = load(&config)?;
-            let report = block_on(run::job(&cfg, which.into(), env))?;
+            let report = block_on(run::job(&cfg, which, env))?;
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
         Command::Init {
@@ -346,6 +359,25 @@ mod tests {
             cli.command,
             Command::Job {
                 which: JobArg::Redteam,
+                ..
+            }
+        ));
+        // Only a person takes over a store, and only sync does it.
+        assert_eq!(
+            JobArg::Sync.job(false).unwrap(),
+            Job::Sync { take_over: false }
+        );
+        assert_eq!(
+            JobArg::Sync.job(true).unwrap(),
+            Job::Sync { take_over: true }
+        );
+        assert!(JobArg::Upkeep.job(true).is_err());
+        let line = ["yggd", "job", "sync", "--take-over", "--config", "c.yaml"];
+        let cli = Cli::try_parse_from(line).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Job {
+                take_over: true,
                 ..
             }
         ));

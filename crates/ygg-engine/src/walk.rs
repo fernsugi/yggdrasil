@@ -8,6 +8,14 @@ use ygg_core::text::truncate_chars;
 use ygg_core::tree::{NodeMeta, Tree};
 use ygg_core::{Error, Result};
 
+/// Most characters of a question or a text that the search and the walk look at.
+/// The start of a longer one says what it is about.
+pub(crate) const LONGEST_QUERY: usize = 2_000;
+
+/// The most options of one question. Many decision models answer with one
+/// letter, and there are 26.
+const MOST_OPTIONS: usize = 26;
+
 /// A leaf that the walk reached, with the probability of its path.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Reached {
@@ -61,7 +69,7 @@ impl Engine {
         if tree.is_empty() {
             return Err(Error::invalid("the tree has no nodes"));
         }
-        let state = truncate_chars(state, 2000);
+        let state = truncate_chars(state, LONGEST_QUERY);
         let beam = beam.max(1);
         // A path: the node reached so far (None = above the top level).
         let mut open: Vec<(Option<NodeId>, f32, usize)> = vec![(None, 1.0, 0)];
@@ -108,9 +116,38 @@ impl Engine {
         Ok(leaves)
     }
 
-    /// Ask the decision model which of these nodes fits. Gives one probability
-    /// for each node.
+    /// Which of these nodes fits? Gives one probability for each node. Many
+    /// nodes are asked in rounds: the best ones of each part go on. The others
+    /// get 0.
     async fn pick(&self, state: &str, nodes: &[&NodeMeta]) -> Result<Vec<f32>> {
+        let mut left: Vec<usize> = (0..nodes.len()).collect();
+        while left.len() > MOST_OPTIONS {
+            let parts = left.len().div_ceil(MOST_OPTIONS);
+            let best = (MOST_OPTIONS / parts).max(1);
+            let rounds = left
+                .chunks(left.len().div_ceil(parts))
+                .map(|part| async move {
+                    let these: Vec<_> = part.iter().map(|&i| nodes[i]).collect();
+                    let probs = self.ask_which(state, &these).await?;
+                    let prob = |at: usize| probs.get(at).copied().unwrap_or(0.0);
+                    let mut order: Vec<usize> = (0..part.len()).collect();
+                    order.sort_by(|&a, &b| prob(b).total_cmp(&prob(a)));
+                    order.truncate(best);
+                    Ok::<_, Error>(order.into_iter().map(|at| part[at]).collect::<Vec<_>>())
+                });
+            left = futures::future::try_join_all(rounds).await?.concat();
+            left.sort_unstable();
+        }
+        let these: Vec<_> = left.iter().map(|&i| nodes[i]).collect();
+        let mut probs = vec![0.0; nodes.len()];
+        for (i, prob) in left.into_iter().zip(self.ask_which(state, &these).await?) {
+            probs[i] = prob;
+        }
+        Ok(probs)
+    }
+
+    /// Ask the decision model which of these nodes fits.
+    async fn ask_which(&self, state: &str, nodes: &[&NodeMeta]) -> Result<Vec<f32>> {
         let q = ask::branch(nodes.iter().copied());
         let answers = self
             .models

@@ -116,6 +116,19 @@ before it.
   is tried again: after 30 seconds, then after twice as long each time, up to one
   hour. After five failures in a row, a pass leaves its other events for later.
   The admins get the notice `pipeline_stuck`, once an hour at most.
+- **A reviewer does not answer.** The pull request waits. The model is asked again
+  after 30 seconds, then after twice as long each time, up to one hour. The admins
+  get the notice `model_silent` after five failures. The other reviewers go on.
+  After the waiting time the change moves to the next level, like every change
+  without an approval. When a reviewer can read all cards but one, this one leaves
+  the pull request after three tries, and its owner gets it.
+- **The decision model does not answer.** It helps to choose the level. So the pull
+  request keeps its level and waits, and nobody reviews it before the model answers.
+  Its team hears about it once a day, and the admins get `model_silent` after five
+  failures. When the model works but refuses the text of this change three times, more
+  waiting does not help. After the waiting time the change gets the highest level.
+- **The key of a model is wrong.** The same as no answer: events and pull requests
+  wait until you correct it. Nothing is lost.
 - **One event fails while others work.** After three failures its team gets it as
   a held item. Nothing is lost, and the other events do not wait.
 - **Nothing works for about three days.** Then each event becomes a held item.
@@ -174,9 +187,10 @@ At the top level a "no" closes it, and the owners of its cards get them as held
 items. The no of a person is stronger: only people of a higher level overrule it.
 See [Policy](policy.md).
 
-After a merge a small random sample is checked again by an independent model.
-If that check fails, the card is hidden at once, a pull request puts it in
-quarantine, and the branch gets a stricter level for some days.
+After a merge, a small random sample is checked again by an independent model, when
+the config has an `auditor`. By default there is none. If that check fails, the card
+is hidden at once, a pull request puts it in quarantine, and the branch gets a
+stricter level for some days.
 
 Git shows only a hash of each card. So the description of a pull request tells
 everything that merges, in the same words that the reviewers read. After a push,
@@ -189,7 +203,9 @@ A person can also merge or close a pull request in the forge. The store follows
 the main branch. This is also true for a card that somebody takes out of a file:
 readers do not get it any more, and its text is deleted after
 `retention.staged_gc_hours`. When the card comes back before that, all is as
-before.
+before. To close a pull request there is a no: the text of its new cards is
+deleted at once, and no owner gets them as held items. So use the tool
+`approve_change` to say no.
 
 A change can wait days for a person. The merge bot looks at it in every pass, but
 asks a model each question about the same text only once. It keeps the answers in
@@ -201,6 +217,10 @@ the store until the change is merged or closed.
 meaning, a search by words, and a walk through the tree. The answer has the
 cards, their place in the tree and their sources. It fits in a token budget.
 Decided cards come before proposed ones. Replaced cards lead to the new card.
+
+In a store with many thousand cards, the search by words looks only at the most
+promising ones. [Operations](operations.md#word-search-in-postgresql) says what it
+can miss.
 
 If a model does not answer in 0.8 seconds, `find` answers without it. The answer
 then names the missing part in `unavailable`. You can give it more time

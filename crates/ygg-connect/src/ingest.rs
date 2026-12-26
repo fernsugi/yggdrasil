@@ -9,11 +9,11 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use ygg_core::event::{Event, HintAction, Hints, Link, parse_time};
+use ygg_core::event::{Event, HintAction, Hints, Link, MAX_ID_BYTES, parse_time};
 use ygg_core::{Error, Result};
 use ygg_engine::{Actor, Engine, Scope, check_person};
 
-use crate::sandbox::RawEvent;
+use crate::sandbox::{RawEvent, Redactor};
 
 /// Source names that connectors cannot use: `harness` marks what people and
 /// agents log through the gateway.
@@ -23,9 +23,11 @@ pub const RESERVED_SOURCES: [&str; 1] = ["harness"];
 /// say where a card comes from and who confirmed it.
 pub const RESERVED_LINKS: [&str; 2] = ["source", "confirmed-by"];
 
-/// Most people and most links of one event.
-pub(crate) const MAX_PEOPLE: usize = 500;
-const MAX_LINKS: usize = 200;
+/// Most reasons that one batch keeps, and the size of a reason in bytes. The
+/// events come from outside: what is written about them must not need more
+/// memory than they do.
+const MAX_REASONS: usize = 10;
+const MAX_REASON_BYTES: usize = 500;
 
 /// What the people ids in the events of a source are.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,8 +55,19 @@ pub struct Ingest {
 pub struct Submitted {
     /// Events that the engine took. The queue drops the ones it already has.
     pub accepted: usize,
-    /// Events that can never be taken: their id and the reason.
+    /// Number of events that can never be taken.
+    pub refused_count: usize,
+    /// The first of them: the start of their id and the reason.
     pub refused: Vec<(String, String)>,
+}
+
+impl Submitted {
+    /// Count events that were refused, and keep the first reasons.
+    pub(crate) fn refuse(&mut self, events: Vec<(String, String)>) {
+        self.refused_count += events.len();
+        let room = MAX_REASONS.saturating_sub(self.refused.len());
+        self.refused.extend(events.into_iter().take(room));
+    }
 }
 
 /// Why [`Ingest::submit_prepared`] stopped.
@@ -105,16 +118,29 @@ impl Ingest {
     /// others go on, so one bad item cannot block a source for ever. Any
     /// other error stops the batch: submit the whole batch again later.
     pub async fn submit(&self, events: Vec<RawEvent>) -> Result<Submitted> {
+        self.submit_from(events, &Redactor::default()).await
+    }
+
+    /// The same for events of a caller that has read `secrets`. The ids and
+    /// the reasons do not have them.
+    pub(crate) async fn submit_from(
+        &self,
+        events: Vec<RawEvent>,
+        secrets: &Redactor,
+    ) -> Result<Submitted> {
         let mut out = Submitted::default();
         for raw in events {
-            let id = raw.id.clone();
+            let id = secrets.clean_start(&raw.id, MAX_ID_BYTES);
             let result = match self.prepare(raw, None).await {
                 Ok(event) => self.engine.submit(&self.actor, event).await,
                 Err(e) => Err(e),
             };
             match result {
                 Ok(_) => out.accepted += 1,
-                Err(Error::Invalid(reason)) => out.refused.push((id, reason)),
+                Err(Error::Invalid(reason)) => {
+                    let reason = secrets.clean_start(&reason, MAX_REASON_BYTES);
+                    out.refuse(vec![(id, reason)]);
+                }
                 Err(e) => return Err(e),
             }
         }
@@ -142,10 +168,11 @@ impl Ingest {
     /// [`Error::Invalid`]; any other error comes from the store.
     pub async fn prepare(&self, raw: RawEvent, hints: Option<Hints>) -> Result<Event> {
         let time = parse_time(&raw.time)
-            .ok_or_else(|| Error::invalid(format!("the time {:?} is not RFC 3339", raw.time)))?;
-        if raw.people.len() > MAX_PEOPLE || raw.links.len() > MAX_LINKS {
-            return Err(Error::invalid("too many people or links"));
-        }
+            .ok_or_else(|| Error::invalid("the time is not in RFC 3339"))?
+            // Nothing is said later than it comes in. With a wrong date in the
+            // future it would win against every later decision.
+            .min(self.engine.now());
+        Event::check_lists(raw.people.len(), raw.links.len())?;
         if let Some((kind, _)) = raw
             .links
             .iter()
@@ -171,7 +198,7 @@ impl Ingest {
             id: raw.id,
             time,
             people: self.people_ids(&raw.people).await?,
-            lang: raw.lang.filter(|l| !l.is_empty()),
+            lang: raw.lang,
             team: raw.team.filter(|t| !t.is_empty()),
             title: raw.title.filter(|t| !t.is_empty()),
             content: raw.content,
@@ -182,7 +209,8 @@ impl Ingest {
                 .collect(),
             hints,
             submitted_by: None,
-        };
+        }
+        .without_long_fields();
         event.validate()?;
         Ok(event)
     }

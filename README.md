@@ -20,7 +20,7 @@ Yggdrasil keeps that memory:
 
 ## Try it
 
-You need Rust 1.97 and a C compiler. Nothing else: no database, no Docker, no model.
+You need Rust 1.98 and a C compiler. Nothing else: no database, no Docker, no model.
 
 ```bash
 cargo run --release -p yggd -- dev

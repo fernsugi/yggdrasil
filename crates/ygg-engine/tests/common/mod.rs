@@ -13,14 +13,14 @@ use flaky::{Faults, FlakyStore};
 use futures::future::BoxFuture;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Semaphore;
-use ygg_core::card::{CardContent, CardRecord, Draft};
+use ygg_core::card::{CardContent, CardRecord, Draft, DraftStatus};
 use ygg_core::event::{Event, EventKind, Hints};
 use ygg_core::ids::{CardId, ContentHash, NodeId};
-use ygg_core::policy;
+use ygg_core::policy::{self, LevelSpec, LevelsFile};
 use ygg_core::ports::{
     Answer, Brief, Comparison, Decider, Delivery, Embedder, Forge, ManualClock, Merged, NewPr,
     Notice, Notifier, PrInfo, PrState, Question, Queue, Relation, SourceDoc, SourceOutcome, Store,
@@ -85,13 +85,28 @@ pub fn lead() -> Actor {
     Actor::member("emp-5").with_groups(["leads"])
 }
 
+/// The default levels, with other settings for some of them.
+pub fn levels(changes: &[(&str, &str)]) -> String {
+    set_levels(policy::default_file("levels").unwrap(), changes)
+}
+
+/// A levels file with other settings for some of its levels.
+pub fn set_levels(file: &str, changes: &[(&str, &str)]) -> String {
+    let mut file: LevelsFile = serde_yaml_ng::from_str(file).unwrap();
+    for (name, settings) in changes {
+        let level = file.levels.get_mut(*name).unwrap();
+        let new: LevelSpec = serde_yaml_ng::from_str(settings).unwrap();
+        *level = LevelSpec {
+            meant_for: level.meant_for.take(),
+            ..new
+        };
+    }
+    serde_yaml_ng::to_string(&file).unwrap()
+}
+
 /// Every change waits for a person.
 pub fn with_leads() -> Setup {
-    let levels = policy::default_file("levels").unwrap().replace(
-        "L0: { approve: ai }",
-        "L0: { approve: [\"ai:main\", \"human:leads\"] }",
-    );
-    Setup::default().levels(&levels)
+    Setup::default().levels(&levels(&[("L0", "approve: [ai:main, human:leads]")]))
 }
 
 pub async fn doc(w: &World, key: &str) -> SourceDoc {
@@ -188,6 +203,10 @@ pub struct Script {
     pub relation: Mutex<Option<Relation>>,
     /// `review_change` fails when the description holds one of these words.
     pub bad_changes: Mutex<Vec<String>>,
+    /// No usable answer about two cards when one of them has such a word.
+    pub unreadable: Mutex<Vec<String>>,
+    /// Number of `compare` calls.
+    pub compares: Mutex<usize>,
     /// Number of `verify` calls.
     pub verify_calls: Mutex<usize>,
     /// What the writers got to check: the name of the writer, and the text.
@@ -251,6 +270,15 @@ impl Writer for ScriptedWriter {
         Ok(drafts)
     }
     async fn compare(&self, existing: &CardContent, new: &CardContent) -> Result<Comparison> {
+        *self.script.compares.lock().unwrap() += 1;
+        let unreadable = self.script.unreadable.lock().unwrap().clone();
+        let both = [&existing.what, &new.what];
+        if unreadable
+            .iter()
+            .any(|w| both.iter().all(|c| c.contains(w)))
+        {
+            return Err(Error::invalid("no usable answer"));
+        }
         let scripted = *self.script.relation.lock().unwrap();
         match scripted {
             Some(relation) => Ok(Comparison {
@@ -260,9 +288,16 @@ impl Writer for ScriptedWriter {
             None => BaselineWriter.compare(existing, new).await,
         }
     }
-    async fn verify(&self, card: &CardContent, sources: &[String]) -> Result<Verdict> {
+    async fn verify(
+        &self,
+        card: &CardContent,
+        status: DraftStatus,
+        sources: &[Event],
+    ) -> Result<Verdict> {
         *self.script.verify_calls.lock().unwrap() += 1;
-        let read = format!("{} {}\n{}", card.hash(), card.what, sources.join("\n"));
+        let texts = sources.iter().map(|e| e.content.as_str());
+        let texts = texts.collect::<Vec<_>>().join("\n");
+        let read = format!("{} {}\n{texts}", card.hash(), card.what);
         self.script.read(&self.name, read);
         let text = card.search_text();
         let bad = self
@@ -278,7 +313,7 @@ impl Writer for ScriptedWriter {
                 "the sources do not support {word:?}"
             )));
         }
-        BaselineWriter.verify(card, sources).await
+        BaselineWriter.verify(card, status, sources).await
     }
     async fn summarize(
         &self,
@@ -430,8 +465,14 @@ pub struct FlakyForge {
     pub unlisted: Mutex<BTreeSet<String>>,
     /// These files have no text, for example a symbolic link.
     pub without_text: Mutex<BTreeSet<String>>,
+    /// In these commits, these files are links to a file of the repository. The
+    /// server gives the text of that one.
+    pub links: Mutex<BTreeSet<(String, String)>>,
     /// The server does not answer at all.
     pub down: AtomicBool,
+    /// Requests for the main branch and for files end without an answer after
+    /// this many milliseconds. 0: the server answers.
+    pub silent: AtomicU64,
     /// This happens while the server closes the next pull request.
     pub at_close: Mutex<Option<BoxFuture<'static, ()>>>,
 }
@@ -448,9 +489,25 @@ fn take(counter: &AtomicUsize) -> bool {
     false
 }
 
+impl FlakyForge {
+    async fn wait(&self) -> Result<()> {
+        let limit = self.silent.load(Ordering::SeqCst);
+        if limit == 0 {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(limit)).await;
+        Err(Error::external("operation timed out"))
+    }
+}
+
 #[async_trait]
 impl Forge for FlakyForge {
+    async fn is_public(&self) -> Result<Option<bool>> {
+        self.wait().await?;
+        self.inner.is_public().await
+    }
     async fn head(&self) -> Result<Option<String>> {
+        self.wait().await?;
         if self.down.load(Ordering::SeqCst) {
             return Err(Error::external("the forge does not answer"));
         }
@@ -460,6 +517,7 @@ impl Forge for FlakyForge {
         self.inner.init(files, message).await
     }
     async fn read(&self, rev: &str, path: &str) -> Result<Option<Vec<u8>>> {
+        self.wait().await?;
         if self.down.load(Ordering::SeqCst) {
             return Err(ygg_core::Error::external("the forge does not answer"));
         }
@@ -469,7 +527,14 @@ impl Forge for FlakyForge {
         self.inner.read(rev, path).await
     }
     async fn list(&self, rev: &str) -> Result<Vec<(String, String)>> {
-        self.inner.list(rev).await
+        let mut files = self.inner.list(rev).await?;
+        for (commit, link) in self.links.lock().unwrap().iter() {
+            let of_it = files
+                .iter_mut()
+                .filter(|(path, _)| commit == rev && path == link);
+            of_it.for_each(|(_, id)| *id = format!("120000:{id}"));
+        }
+        Ok(files)
     }
     async fn open_pr(&self, new: NewPr) -> Result<PrInfo> {
         if take(&self.fail_opens) {
@@ -516,18 +581,19 @@ impl Forge for FlakyForge {
     async fn comment(&self, id: &str, text: &str) -> Result<()> {
         self.inner.comment(id, text).await
     }
-    async fn merge(&self, id: &str, head: &str, message: &str) -> Result<Merged> {
+    async fn merge(&self, seen: &PrInfo, message: &str) -> Result<Merged> {
         let pushed = std::mem::take(&mut *self.push_at_merge.lock().unwrap());
         if !pushed.is_empty() {
-            let now = self.inner.get_pr(id).await?.head_commit;
-            self.inner.commit_to_pr(id, &now, pushed, "quick").await?;
+            let now = self.inner.get_pr(&seen.id).await?.head_commit;
+            let pushed = self.inner.commit_to_pr(&seen.id, &now, pushed, "quick");
+            pushed.await?;
         }
         let other = self.merged_before.lock().unwrap().take();
         if let Some(other) = other {
             let pr = self.inner.open_pr(other).await?;
-            self.inner.merge(&pr.id, &pr.head_commit, "quick").await?;
+            self.inner.merge(&pr, "quick").await?;
         }
-        self.inner.merge(id, head, message).await
+        self.inner.merge(seen, message).await
     }
     async fn close(&self, id: &str) -> Result<()> {
         if take(&self.fail_closes) {
@@ -689,7 +755,9 @@ impl World {
             hide_merged_paths: AtomicBool::new(false),
             unlisted: Mutex::default(),
             without_text: Mutex::default(),
+            links: Mutex::default(),
             down: AtomicBool::new(false),
+            silent: AtomicU64::new(0),
             at_close: Mutex::default(),
         });
         let engine = Arc::new(Engine::new(
@@ -980,7 +1048,12 @@ impl Writer for SlowWriter {
     async fn compare(&self, a: &CardContent, b: &CardContent) -> Result<Comparison> {
         BaselineWriter.compare(a, b).await
     }
-    async fn verify(&self, card: &CardContent, sources: &[String]) -> Result<Verdict> {
+    async fn verify(
+        &self,
+        card: &CardContent,
+        status: DraftStatus,
+        sources: &[Event],
+    ) -> Result<Verdict> {
         self.verifies.lock().unwrap().push(card.title.clone());
         let text = card.search_text();
         self.work(&text).await?;
@@ -992,7 +1065,7 @@ impl Writer for SlowWriter {
                 issues: vec!["not in the sources".into()],
             });
         }
-        BaselineWriter.verify(card, sources).await
+        BaselineWriter.verify(card, status, sources).await
     }
     async fn summarize(
         &self,

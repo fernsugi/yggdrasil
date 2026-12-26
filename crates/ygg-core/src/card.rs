@@ -285,6 +285,15 @@ impl Pointer {
         }
     }
 
+    /// The other cards that this pointer names.
+    pub fn relations(&self) -> impl Iterator<Item = &CardId> {
+        self.supersedes
+            .iter()
+            .chain(&self.conflicts_with)
+            .chain(&self.see_also)
+            .chain(&self.superseded_by)
+    }
+
     /// The state that the other fields tell.
     pub fn usual_status(&self) -> CardStatus {
         if self.superseded_by.is_some() || self.note.as_deref() == Some(EXPIRED) {
@@ -295,6 +304,15 @@ impl Pointer {
             CardStatus::Proposed
         } else {
             CardStatus::Active
+        }
+    }
+
+    /// Does the card say that something was decided, or does it only propose it?
+    pub fn draft_status(&self) -> DraftStatus {
+        if self.review_by.is_some() || self.status == CardStatus::Proposed {
+            DraftStatus::Proposed
+        } else {
+            DraftStatus::Decided
         }
     }
 

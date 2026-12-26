@@ -15,7 +15,7 @@ use ygg_core::CardId;
 use ygg_core::card::CardStatus;
 use ygg_core::event::HintAction;
 use ygg_core::ids::NodeId;
-use ygg_core::ports::{PrKind, PrState, Relation, SourceOutcome, Store};
+use ygg_core::ports::{Forge as _, PrKind, PrState, Relation, SourceOutcome, Store};
 use ygg_core::repo::Op;
 use ygg_engine::{Actor, FindOptions};
 
@@ -166,6 +166,39 @@ async fn a_transcript_that_comes_late_does_not_win() {
     assert_eq!(late.pointer.superseded_by, Some(newer));
     assert_eq!(answers(&w).await, ["20s"]);
     assert_whole(&w).await;
+}
+
+/// A source with a wrong clock. Its event counts from the moment when it came.
+#[tokio::test]
+async fn a_date_in_the_future_does_not_win_against_later_decisions() {
+    // In the same pass, and when the first decision is on record already.
+    for passes in [1, 2] {
+        let w = World::new().await;
+        let mut first = w.event("slack", "t-1", "payments", &timeout("10s"));
+        first.time += Duration::days(30_000);
+        let first = w.send(first).await;
+        if passes == 2 {
+            w.settle().await;
+        }
+        w.clock.advance(Duration::hours(1));
+        let second = w.say("slack", "t-2", "payments", &changed("15s")).await;
+        w.settle().await;
+        let old = id_of(&w, &first).await;
+        let new = card_of(&w, &second).await;
+        assert_eq!(new.pointer.supersedes, [old], "{passes}");
+        assert_eq!(answers(&w).await, ["15s"], "{passes}");
+        // The update of a person.
+        w.clock.advance(Duration::hours(1));
+        let what = "The payment API timeout is 20s.";
+        let update = hinted(&w, "log-3", HintAction::Update, &new.content.id, what);
+        let person = Actor::member("emp-7");
+        let update = w.engine.submit(&person, update).await.unwrap();
+        w.settle().await;
+        let last = card_of(&w, &update).await;
+        assert_eq!(last.pointer.supersedes, [new.content.id], "{passes}");
+        assert_eq!(answers(&w).await, ["20s"], "{passes}");
+        assert_whole(&w).await;
+    }
 }
 
 #[tokio::test]
@@ -703,6 +736,143 @@ async fn a_card_that_counts_again_is_compared_also_after_a_stop() {
     assert_whole(&w).await;
 }
 
+/// No model can read one of the two. The other one is compared, and the models
+/// are not asked in every pass.
+#[tokio::test]
+async fn a_card_that_no_model_can_compare_does_not_stop_the_others() {
+    // Which of the two comes first depends on the names of the cards.
+    for bad in ["timeout", "logs"] {
+        let (writer, script) = ScriptedWriter::new("test/writer");
+        let w = World::with(Setup {
+            writer: Some(writer),
+            ..Setup::default()
+        })
+        .await;
+        let admin = World::admin();
+        let logs = |days: u32| format!("We decided to keep the service logs for {days} days.");
+        let old = [
+            decide(&w, "t-1", "payments", &timeout("10s")).await,
+            decide(&w, "l-1", "payments", &logs(30)).await,
+        ];
+        for id in &old {
+            w.engine.quarantine(&admin, id, "check it").await.unwrap();
+        }
+        w.settle().await;
+        let new = [
+            decide(&w, "t-2", "payments", &timeout("15s")).await,
+            decide(&w, "l-2", "payments", &logs(60)).await,
+        ];
+        script.unreadable.lock().unwrap().push(bad.into());
+        for id in &old {
+            let release = w.engine.release_quarantine(&admin, id, "fine");
+            release.await.unwrap();
+        }
+        w.settle().await;
+        let replaced = async |i: usize| {
+            let by = on_main(&w, &old[i]).await.pointer.superseded_by;
+            by == Some(new[i].clone())
+        };
+        let (fails, works) = if bad == "timeout" { (0, 1) } else { (1, 0) };
+        assert!(replaced(works).await, "{bad}: the other one is compared");
+        assert!(!replaced(fails).await);
+        let asked = *script.compares.lock().unwrap();
+        for _ in 0..20 {
+            w.clock.advance(Duration::seconds(30));
+            w.engine.run_review().await.unwrap();
+        }
+        let more = *script.compares.lock().unwrap() - asked;
+        assert!(more <= 1, "{bad}: asked {more} times in ten minutes");
+        // The model can read it later.
+        script.unreadable.lock().unwrap().clear();
+        w.clock.advance(Duration::days(1));
+        w.settle().await;
+        assert!(replaced(fails).await, "{bad}");
+        assert!(w.store.kv_list("returned").await.unwrap().is_empty());
+        assert_whole(&w).await;
+    }
+}
+
+/// Only the other card would change. Who refuses that has answered the
+/// question about the card that counts again.
+#[tokio::test]
+async fn a_refused_comparison_does_not_come_again() {
+    const TITLE: &str = "Compare cards that count again";
+    for in_the_forge in [true, false] {
+        let w = World::with(with_leads()).await;
+        let admin = World::admin();
+        let compares = async || {
+            let mut prs = w.store.list_prs(false).await.unwrap();
+            prs.retain(|r| r.title == TITLE);
+            prs
+        };
+        // A person says yes to everything else.
+        let settle = async || {
+            for _ in 0..4 {
+                w.cycle().await;
+                for pr in w.engine.run_review().await.unwrap().waiting {
+                    if w.store.get_pr(&pr).await.unwrap().unwrap().title != TITLE {
+                        vote(&w, &pr).await;
+                    }
+                }
+            }
+        };
+        w.say("slack", "t-1", "payments", &timeout("10s")).await;
+        settle().await;
+        let old = id_of(&w, "slack:t-1").await;
+        w.engine.quarantine(&admin, &old, "check it").await.unwrap();
+        settle().await;
+        let idea = "Maybe we should set the payment API timeout to 20s.";
+        w.say("slack", "t-2", "payments", idea).await;
+        settle().await;
+        assert_eq!(status_of(&w, "slack:t-2").await, CardStatus::Proposed);
+        let end = w.engine.release_quarantine(&admin, &old, "fine").await;
+        end.unwrap();
+        settle().await;
+        let [pr] = compares().await.try_into().unwrap();
+        assert_eq!(pr.state, PrState::Open);
+        if in_the_forge {
+            w.forge.close(&pr.id).await.unwrap();
+        } else {
+            let who = lead();
+            let no = w.engine.approve_change(&who, &pr.id, false, "leave it");
+            no.await.unwrap();
+        }
+        settle().await;
+        assert_eq!(compares().await.len(), 1, "in the forge: {in_the_forge}");
+        assert!(w.store.kv_list("returned").await.unwrap().is_empty());
+        assert_whole(&w).await;
+    }
+}
+
+/// The forge takes no pull request for a long time. Each try leaves the text of
+/// the new card in the store, and that must not hide the merged one.
+#[tokio::test]
+async fn many_failed_tries_do_not_make_an_update_a_new_card() {
+    let w = World::new().await;
+    let old = decide(&w, "t-1", "payments", &timeout("10s")).await;
+    w.clock.advance(Duration::hours(1));
+    w.say("slack", "t-2", "payments", &timeout("15s")).await;
+    w.flaky_forge.fail_opens.store(20, Ordering::SeqCst);
+    for _ in 0..400 {
+        // The time is a part of the card, so each try has a text of its own.
+        w.clock.advance(Duration::minutes(6));
+        w.engine.run_pipeline().await.unwrap();
+        w.redeliver().await;
+        if w.flaky_forge.fail_opens.load(Ordering::SeqCst) == 0 {
+            break;
+        }
+    }
+    assert_eq!(w.flaky_forge.fail_opens.load(Ordering::SeqCst), 0);
+    for _ in 0..12 {
+        w.redeliver().await;
+        w.settle().await;
+    }
+    let new = id_of(&w, "slack:t-2").await;
+    assert_eq!(on_main(&w, &old).await.pointer.superseded_by, Some(new));
+    assert_eq!(answers(&w).await, ["15s"]);
+    assert_whole(&w).await;
+}
+
 #[tokio::test]
 async fn a_held_card_is_compared_when_its_owner_releases_it() {
     let main = SlowWriter::new(0);
@@ -827,4 +997,85 @@ async fn a_card_in_quarantine_can_be_deleted() {
     delete(&w, &id).await;
     assert!(w.store.get_card(&id).await.unwrap().is_none());
     assert_whole(&w).await;
+}
+
+// ---- which cards are compared
+
+/// A writer that sees a conflict between any two cards that it gets.
+fn always_a_conflict() -> Setup {
+    let (writer, script) = ScriptedWriter::new("test/writer");
+    *script.relation.lock().unwrap() = Some(Relation::Conflict);
+    Setup {
+        writer: Some(writer),
+        ..Setup::default()
+    }
+}
+
+/// Two similar cards are about different things, and the decision model says
+/// so. Then nobody asks the larger model. But a small model can be wrong and
+/// sure: it does not decide alone about two cards that are nearly equal.
+#[tokio::test]
+async fn the_decision_model_clears_similar_cards_about_other_things() {
+    let other = "We decided to set the unrelated-topic API timeout to 60s.";
+    let nearly_equal = "We decided to set the payment API timeout to 60s (unrelated-topic).";
+    for (text, status) in [
+        (timeout("60s").as_str(), CardStatus::Conflict),
+        (other, CardStatus::Active),
+        (nearly_equal, CardStatus::Conflict),
+    ] {
+        let w = World::with(Setup {
+            semantic: true,
+            ..always_a_conflict().settings("dedup: { similarity_threshold: 0.3 }")
+        })
+        .await;
+        decide(&w, "t-1", "payments", &timeout("10s")).await;
+        decide(&w, "t-2", "payments", text).await;
+        let decider = w.decider.as_ref().unwrap();
+        assert!(decider.calls.lock().unwrap()["same_topic"] > 0, "{text}");
+        for key in ["slack:t-1", "slack:t-2"] {
+            assert_eq!(status_of(&w, key).await, status, "{text}");
+        }
+        assert_whole(&w).await;
+    }
+}
+
+/// A general rule and a decision that breaks it look different, but they share
+/// a word. A decision model that reads meaning can say if they have to do with
+/// each other. Without one, only similar cards are compared.
+#[tokio::test]
+async fn a_general_rule_is_compared_with_the_cards_that_break_it() {
+    let rule = "Every outgoing call of every service has a timeout of 5 seconds. No exceptions.";
+    let cleared = "Every outgoing unrelated-topic call has a timeout of 5 seconds. No exceptions.";
+    for (semantic, rule, status) in [
+        (true, rule, CardStatus::Conflict),
+        (true, cleared, CardStatus::Active),
+        (false, rule, CardStatus::Active),
+    ] {
+        let w = World::with(Setup {
+            semantic,
+            ..always_a_conflict()
+        })
+        .await;
+        decide(&w, "t-1", "payments", &timeout("10s")).await;
+        decide(&w, "t-2", "platform", rule).await;
+        for key in ["slack:t-1", "slack:t-2"] {
+            assert_eq!(status_of(&w, key).await, status, "{semantic} {rule}");
+        }
+        assert_whole(&w).await;
+    }
+}
+
+/// How similar two cards must be to be compared is a setting.
+#[tokio::test]
+async fn the_threshold_says_which_cards_are_compared() {
+    for (threshold, status) in [("0.3", CardStatus::Conflict), ("1.0", CardStatus::Active)] {
+        let settings = format!("dedup: {{ similarity_threshold: {threshold} }}");
+        let w = World::with(always_a_conflict().settings(&settings)).await;
+        decide(&w, "t-1", "payments", &timeout("10s")).await;
+        decide(&w, "t-2", "payments", OTHER_TEAM).await;
+        for key in ["slack:t-1", "slack:t-2"] {
+            assert_eq!(status_of(&w, key).await, status, "{threshold}");
+        }
+        assert_whole(&w).await;
+    }
 }

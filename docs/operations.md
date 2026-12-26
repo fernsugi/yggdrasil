@@ -47,23 +47,42 @@ without `parent` is a top level. An `id` has only small letters, digits and `-`:
   summary: The payment API, its limits and its partners.
 ```
 
-`serve` stops with one clear line when a part is missing or refuses the login.
-It never shows a secret.
+`serve` stops with one clear line when a setting is wrong or a server refuses the
+login. It never shows a secret.
+
+When a server is away at the start, for example because the machine has just
+booted, `serve` tries again for five minutes. The log has one warning with the
+reason for each try. After that `serve` ends with an error. The other commands do
+not wait.
 
 An example for systemd:
 
 ```ini
+[Unit]
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=0
+
 [Service]
 User=yggd
 EnvironmentFile=/etc/yggd/secrets.env
 ExecStart=/usr/local/bin/yggd serve --config /etc/yggd/config.yaml
 Restart=on-failure
+RestartSec=5
 TimeoutStopSec=40
+
+[Install]
+WantedBy=multi-user.target
 ```
 
+`StartLimitIntervalSec=0` belongs to `RestartSec`: without it, systemd gives up
+after five starts in a short time, and yggd stays down until a person looks.
+
 `TimeoutStopSec` (or `terminationGracePeriodSeconds`, or `stop_grace_period`)
-must be longer than `workers.shutdown_seconds`. A normal stop finishes the
-current work and gives the leases back, so that another process goes on at once.
+must be longer than `workers.shutdown_seconds`. A normal stop refuses new
+connections at once. The running calls get their answers, the workers finish
+their pass, and the leases go back, so that another process goes on at once. What
+needs longer than `workers.shutdown_seconds` is cut.
 
 ## TLS and the reverse proxy
 
@@ -121,20 +140,26 @@ does not.
 
 - Version 16 or newer, with the extension pgvector.
 - PGroonga gives fast word search in every language. Without it, yggd uses
-  `pg_trgm`, which comes with PostgreSQL. Texts in Chinese, Japanese or Korean
-  need PGroonga for good results. PGroonga has the PostgreSQL license. The
+  `pg_trgm`, which comes with PostgreSQL. It is as fast for languages with spaces
+  between the words. Texts in Chinese, Japanese, Korean or Thai need PGroonga:
+  without it, such a search reads all cards. PGroonga has the PostgreSQL license. The
   library that it needs, Groonga, has the LGPL 2.1. Both run only inside your
   database server.
 - The user must be able to make the schema and the extensions. If it may not,
   let an admin make them before the first start. The log then shows the SQL that
   an admin must run once, to keep readers away from the text.
+- `yggd` also makes the role `ygg_reader` on the database server, without a login, and
+  gives it to nobody. Who gets it can read the text of all merged cards directly in
+  the database, except hidden ones and those in quarantine. No limit counts there,
+  and nothing is in the audit log. When `yggd` may not make roles, the log has a
+  warning, and all else works.
 - `max_connections` counts for each process.
 - Turn on TLS when the database is on another machine: `?sslmode=verify-full`.
 - The database holds the plain text of all cards and sources. Encrypt its disk
   and its backups.
 
-The length of the search vectors is fixed at the first start. For an embedding
-model with another length, use a new schema. See
+The length of the search vectors is fixed at the first start. With an embedding
+model of another length, `yggd` does not start. See
 [Change the embedding model](#change-the-embedding-model).
 
 ## NATS
@@ -162,6 +187,17 @@ An event stays in the queue until its pull request exists.
   answer with the tool `approve_change`.
 - Let only the service account merge. A merge by hand in the forge skips the
   review, and Yggdrasil takes over what is on the main branch.
+- You can push to an open pull request, or open one by hand. The merge bot reads all
+  of it and merges only the commits that it has looked at. When somebody pushes in the
+  last moment, it looks again.
+- Symbolic links are not allowed. A pull request with one is closed. On the main
+  branch a link in place of a file stops the sync with an error, until the file is
+  back.
+- A pull request with more than 1,000 commits, or one that took in the main branch
+  many times, is not merged as it is. Yggdrasil makes the change again on the newest
+  main branch.
+- When the answer of the forge is lost, a branch without a pull request can stay
+  there. You can delete it.
 - Leave merge commits on. Yggdrasil merges with a merge commit.
 
 GitHub allows 5000 requests in an hour. The merge bot needs about 3 in each pass
@@ -182,6 +218,12 @@ A common split:
   signed webhooks.
 - one or two processes with workers. They also poll the connectors, call the MCP
   sources and read the drop folders.
+
+A gateway loads the WASM connectors that have a webhook at its start and after each
+change of the allowlist. So it needs the packages folder too.
+
+A process that has no good policy, or that cannot read the newest one, starts no
+connector, and it leaves the state of the connectors alone. The others go on.
 
 When a process is killed, its leases end after five minutes. Until then no
 other process merges. After a normal stop there is no wait.
@@ -207,7 +249,9 @@ yggd job sync     --config config.yaml   # the store follows the main branch
 yggd job connect  --config config.yaml   # one look at the connectors, MCP sources and drop folders
 ```
 
-Each prints a report as JSON.
+Each prints a report as JSON. All of them refuse a store that belongs to another
+repository. Never put `--take-over` (see [Backup](#backup)) into cron: this flag
+turns that check off.
 
 ## Watch it
 
@@ -240,24 +284,26 @@ names its receiver: a team, a person or `admin`.
 | `hold_expired` | a held item was deleted, because nobody decided |
 | `draft` | new cards name this person, and they wait for some hours before the merge (`drafts.wait_hours`) |
 | `merged` | a change merged at a level that tells somebody (L1 and higher by default) |
-| `escalation` | a pull request moved to a higher level, or waits too long at the highest one |
+| `escalation` | a pull request moved to a higher level, or waits too long at the highest one, or nobody can review it |
 | `flagged` | somebody reported a problem with a card |
-| `proposal_expired` | nobody decided a proposal in time |
+| `proposal_expired` | nobody decided a proposal in time, and the change that ends it has merged |
 | `off_the_record_refused` | a reviewer kept cards that somebody wanted out |
-| `audit_failed` | the second check of a merge found a mistake |
+| `audit_failed` | the second check of a merge found a mistake. `cards` names the cards that go into quarantine |
 | `bulk_read` | somebody read more cards than the limit of a day |
+| `many_writes` | somebody wrote more often than the limit of a minute. One notice a day for each person. Maybe a program is in a loop |
 | `pipeline_stuck` | events fail again and again |
+| `model_silent` | a reviewer, the auditor or the decision model gives no usable answer again and again. One notice an hour for each of them |
 | `worker_failing` | a background worker fails for 5 minutes or more, for example because a server is away |
 | `worker_works_again` | the end of `worker_failing` |
-| `source_failing` | a connector, MCP source or drop folder has failed for an hour, a connector is refused, or a webhook has only refused calls for an hour: maybe a token or a secret changed |
-| `source_works_again` | the end of `source_failing` |
-| `file_failed` | a drop folder cannot use a file. It is in `failed/`. One notice an hour stands for all files |
+| `source_failing` | a connector, MCP source or drop folder has failed for an hour, a connector is refused, or a webhook (also the one of a connector) has only refused calls for an hour: maybe a token or a secret changed |
+| `source_works_again` | the end of `source_failing`. For a drop folder: no file in it gives trouble any more, for example a recording that waits for its model |
+| `file_failed` | a drop folder cannot use a file. It is in `failed/`. The notice says what is wrong, not what is in the file. One notice an hour stands for all files |
 | `missing_content` | the main branch has cards without a text in the store |
 | `change_dropped` | a change that a person asked for does not fit the main branch any more; ask for it again |
 | `quarantine_refused` | the pull request of a quarantine was closed, so the card is shown again |
 | `cards_removed` | cards left the main branch without a deletion, for example by hand |
 | `misplaced_files` | somebody moved or copied the folder of a node by hand. `health` says where the files belong |
-| `policy_broken` | the main branch has a policy file that is not valid |
+| `policy_broken` | the main branch has a policy file that is not valid. The notice comes once for each new commit, and it can come again after a restart, but not every day. `health` shows the problem until it is repaired |
 | `changed_content` | the text of a card was changed in the database, so nobody can read the card now |
 | `redteam` | attack texts got past the checks |
 | `emergency_stop` | somebody turned a switch |
@@ -271,14 +317,16 @@ A webhook notice is a JSON body `{id, at, kind, to, title, detail}`. It is signe
 in the same way as `/ingest`: `X-Ygg-Signature` is `v1=` and the HMAC-SHA256 of
 `X-Ygg-Timestamp`, a dot and the body. A receiver can turn it into a chat
 message or a mail. After a crash the same notice can come again, with another
-`id`. A notice that waited for the webhook in the moment of the crash is lost.
+`id`. Notices wait while the receiver is away, but only in memory: when `yggd` ends
+in that time, they are lost. See [Configuration](configuration.md#notifier).
 
 **When a model has trouble with one text**, the upkeep goes on with the others. It
 tries this node, or this pair of cards, again after 30 minutes, then after twice as
 long each time, up to one day. `health` shows the error (`upkeep.models`).
 
 **Logs** go to standard error, as text or JSON. They hold no card text and no
-secrets.
+secrets. The level `trace` is different: a library then writes whole questions and
+answers into the log. Do not use it with real data.
 
 ## Backup
 
@@ -299,8 +347,38 @@ run `yggd job sync`. The store then follows the main branch:
   card comes back in Git before that. The admins get a notice (`cards_removed`).
 
 If you restore the *repository* from an old backup, yggd stops at the start,
-because the store knows a newer commit. Run `yggd job sync` once to say that this
-is right.
+because the store knows a newer commit. The same happens when `forge` or `store` in
+the config names the wrong one, so look at that first. If this repository is
+right, say so once by hand:
+
+```sh
+yggd job sync --take-over --config config.yaml
+```
+
+The cards that are not in this repository then leave the store, as above.
+
+**The word index of PGroonga** is not in the WAL of PostgreSQL. After a restore
+from WAL, a failover to a standby or a power loss it can miss texts, and then the
+search by words does not find them. The compose files switch on the crash-safe way
+of PGroonga, which repairs the index after a crash. On your own server set the same
+two options:
+
+```
+shared_preload_libraries = 'pgroonga_crash_safer'
+pgroonga.enable_crash_safe = on
+```
+
+After a restore or a failover, make the index again. That takes a minute or two
+with 300,000 cards:
+
+```sql
+reindex index ygg_card_versions_pgroonga;
+```
+
+yggd also looks at every start: it searches for the 30 newest texts and for 70
+others. When one is missing, it makes the index again and says so in the log. An
+index that misses only a few old texts can stay unnoticed. A restore with `pg_dump`
+needs none of this, because it makes all indexes new. `pg_trgm` has no such problem.
 
 A deletion is not in your old backups. Delete there too, or keep backups for a
 short time. After a restore, the store deletes again what Git says is deleted,
@@ -315,13 +393,46 @@ Stop, replace the program, start. The database schema updates itself at the
 start. Make a backup first: an older program cannot use a newer schema. With
 several processes, stop all of them first.
 
+When the new version needs another index for the word search, the first start makes
+it. With 300,000 cards that takes about a minute. The log says so.
+
 ## Change the embedding model
 
-Search vectors of two models do not fit together. After a change, old cards are
-found by words only, and duplicates of old cards are found less well. There is no
-tool yet that makes the vectors again. So choose the model before you have many
-cards. If you must change it, start with a new database schema and send the
-sources again.
+Choose the model before the first real card, and take one that you can keep for
+years. A model on your own machines stays as long as you want. A provider can end a
+hosted one. The same model on another server is no change.
+
+Search vectors of two models do not fit together, and there is no tool yet that
+makes the vectors of old cards again. So there is no safe way today to move all
+cards to a new model:
+
+- **A new model with vectors of the same length:** `yggd` starts, and at each start
+  the log has a warning. New cards get vectors of the new model. Old cards are found
+  by words only. A new decision is not compared with old cards any more, unless it
+  names them. So a repeat becomes a second card, and nobody notices when it
+  contradicts an old one. An old card gets a new vector when its text changes.
+- **A new model with another length:** with PostgreSQL, `yggd` does not start. Some
+  models can make shorter vectors: see `send_dimensions` in
+  [Models](models.md#openai-compatible).
+
+Never start with an empty schema on the same repository, and never send old events
+again to get new vectors:
+
+- The text of the cards is only in the old schema. Without it, nobody can read
+  them.
+- Only the old schema knows which events are off the record, and from which events
+  somebody deleted a card. The texts that people wanted out would come back.
+- What people logged with a tool does not come again.
+
+If you must have the new model, start a second deployment beside the old one, with a
+schema, a NATS server or account and an empty repository of its own. `init` takes
+your policy files with `--policy-dir`. Move the sources to it, and give it only new
+events. A connector or an MCP source that starts from nothing can read old items
+too, so look at its settings first, for example `since`. Keep the old deployment
+running with its old model, without sources: people still read there, delete cards
+and take events off the record. The two do not compare their cards.
+
+A trial with test data only can start again with everything empty.
 
 ## When something is wrong
 
@@ -330,7 +441,7 @@ sources again.
 | Wrong or dangerous things get merged | `emergency_stop` with `merge` or `all`. Then look at `audit_log`. |
 | One card is wrong | `quarantine` hides it at once. `propose_update` corrects it. |
 | Nothing merges | `health`: is a switch on? Do reviews wait for a person? Does the model answer? |
-| New decisions do not show up | By default the pipeline runs once an hour (`batch.window_minutes`). Then `health` and `ygg_queue_depth`. |
+| New decisions do not show up | By default the pipeline runs once an hour (`batch.window_minutes`). Then `health` and `ygg_queue_depth`. An event that fails is tried again after 30 seconds, then after twice as long each time, up to an hour. |
 | HTTP 403 for everyone after a change of the proxy | `allowed_hosts` and the `Host` header |
 | A connector is `refused` | its `last_error` in `health` says why |
 | The store and the main branch do not match | `yggd job sync`. It compares the store with every file of the main branch. |
@@ -342,8 +453,39 @@ sources again.
 Measured on one machine with 4 cores that was busy with other work. Your numbers
 will be different: measure them with `deploy/smoke_test.py`.
 
-- Word search with PostgreSQL and 30,000 cards: 0.6 seconds for a question of 13
-  words. The goal of the design is 0.2 seconds.
 - A connector can use 256 MiB of memory, and four run at a time. Plan 2 GB for
   them in the worst case.
 - The models need the most. See [models.md](models.md).
+
+### Word search in PostgreSQL
+
+The goal of the design is 0.2 seconds. Measured on the same machine without other
+work, with 132 questions of 1 to 32 words and cards of 640 characters:
+
+| Cards | half of the searches take at most | 95 of 100 searches take at most |
+|---|---|---|
+| 5,000 | 0.08 seconds | 0.10 seconds |
+| 30,000 | 0.09 seconds | 0.12 seconds |
+| 300,000 | 0.11 seconds | 0.18 seconds |
+
+These are the numbers with PGroonga. With `pg_trgm` they are the same or a little
+lower.
+
+A small store looks at every card that has a word of the question. For a question of
+12 words that takes too long from about 5,000 cards on, for one of five words from
+about 9,000. A larger store looks only at the most promising cards:
+
+- It finds every card with a rare word of the question, and nearly every one with
+  many of its words.
+- It can miss a card that has only some frequent words of the question. Of the ten
+  best cards of a complete search it finds 9 with 30,000 cards, and 8 with 300,000.
+  `find` also searches by meaning and in the tree, so it can still find such a card.
+- A word that is in more than half of the cards finds nothing when the question has
+  other words. So a search can give fewer cards than you asked for.
+- Only the first 64 characters of a word count, for example of a pasted hash.
+- Only the first 64 different words of a question count. A question that long takes
+  0.14 seconds with 30,000 cards. With 300,000 cards it takes 0.25 seconds, and
+  sometimes 0.4.
+- Without PGroonga, a question in Chinese, Japanese, Korean or Thai reads all cards.
+  With 38,000 cards that takes 0.35 seconds, and with twice as many twice as long.
+  With PGroonga it takes 0.06 seconds.

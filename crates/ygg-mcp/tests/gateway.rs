@@ -7,6 +7,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
 use common::{call, connect, gateway, text, token};
 use rmcp::model::CallToolRequestParams;
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -390,6 +391,20 @@ async fn single_sign_on_checks_the_token_and_maps_groups() {
         .await
         .unwrap();
     assert!(admin.scopes.contains(&Scope::Admin) && admin.scopes.contains(&Scope::Emergency));
+    // One group can come as a plain string. Its name can have spaces.
+    for (group, scopes) in [
+        ("payments, ygg-admins", [Scope::Read, Scope::Write].into()),
+        ("payments ygg-admins", [Scope::Read, Scope::Write].into()),
+        (
+            "ygg-admins",
+            BTreeSet::from([Scope::Read, Scope::Write, Scope::Admin]),
+        ),
+    ] {
+        let token = idp.sign(claims("emp-3", json!(group)));
+        let one = auth.authenticate(Some(&token)).await.unwrap();
+        assert_eq!(one.groups, [group.to_string()].into());
+        assert_eq!(one.scopes, scopes, "{group}");
+    }
     let svc = auth
         .authenticate(Some(&idp.sign(claims("svc-connector", json!([])))))
         .await
@@ -413,6 +428,9 @@ async fn single_sign_on_checks_the_token_and_maps_groups() {
         .await,
         "expired"
     );
+    let from = |start: i64| json!({ "iss": idp.url, "aud": "yggdrasil", "sub": "emp-1", "nbf": start, "exp": now() + 1200 });
+    assert!(refused(idp.sign(from(now() + 600))).await, "not valid yet");
+    assert!(!refused(idp.sign(from(now() - 5))).await, "valid by now");
     assert!(
         refused(idp.sign(
             json!({ "iss": idp.url, "aud": "other-app", "sub": "emp-1", "exp": now() + 600 })
@@ -489,6 +507,45 @@ async fn single_sign_on_checks_the_token_and_maps_groups() {
         json!(["payments"])
     );
     client.cancel().await.unwrap();
+}
+
+/// A provider behind a proxy can name the address that the proxy sees.
+#[tokio::test]
+async fn keys_that_would_come_in_clear_text_are_refused() {
+    let idp = idp().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let discovery = json!({ "issuer": url, "jwks_uri": "http://id.example.com/keys" });
+    let app = axum::Router::new().fallback(move || async move { axum::Json(discovery) });
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let auth = |oidc: Value| {
+        let config: AuthConfig = serde_json::from_value(json!({ "oidc": oidc })).unwrap();
+        Auth::new(config, ygg_http::client(Duration::from_secs(5)))
+    };
+    let one = auth(json!({ "issuer": url, "audience": "yggdrasil" })).unwrap();
+    let claims = json!({ "iss": url, "aud": "yggdrasil", "sub": "emp-1", "exp": now() + 600 });
+    let error = one.authenticate(Some(&idp.sign(claims))).await.unwrap_err();
+    let error = error.to_string();
+    assert!(error.contains("http://id.example.com/keys"), "{error}");
+    assert!(
+        error.contains("jwks_uri") && error.contains("https"),
+        "{error}"
+    );
+    // The addresses of the config stop the start.
+    let open = "http://id.example.com";
+    for (oidc, field) in [
+        (
+            json!({ "issuer": open, "audience": "a" }),
+            "auth.oidc.issuer",
+        ),
+        (
+            json!({ "issuer": "https://id.example.com", "audience": "a", "jwks_uri": open }),
+            "auth.oidc.jwks_uri",
+        ),
+    ] {
+        let error = auth(oidc).err().unwrap().to_string();
+        assert!(error.contains(field), "{error}");
+    }
 }
 
 /// The provider changes its keys while Yggdrasil runs. A new key counts soon,

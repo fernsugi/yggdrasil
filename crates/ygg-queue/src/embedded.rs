@@ -54,10 +54,9 @@ struct Message {
 
 struct Inner {
     file: Option<File>,
-    /// Length of the file, up to the last complete line.
-    len: u64,
-    /// A write failed, and the file can have a part of a line behind `len`.
-    torn: bool,
+    /// A write failed, and the file can have a part of a line behind this
+    /// length.
+    torn: Option<u64>,
     next_seq: u64,
     pending: BTreeMap<u64, Message>,
     dedup: BTreeSet<String>,
@@ -111,7 +110,6 @@ impl EmbeddedQueue {
         let queue = Self::build(Some(file), Some(path), visibility, records);
         {
             let mut inner = queue.lock();
-            inner.len = len as u64;
             // A damaged log stays as it is for now: someone can want to repair it.
             if inner.acked_in_log > 0 && !damaged {
                 queue.compact(&mut inner)?;
@@ -128,8 +126,7 @@ impl EmbeddedQueue {
     ) -> Self {
         let mut inner = Inner {
             file,
-            len: 0,
-            torn: false,
+            torn: None,
             next_seq: 1,
             pending: BTreeMap::new(),
             dedup: BTreeSet::new(),
@@ -202,8 +199,7 @@ impl EmbeddedQueue {
         std::fs::rename(&tmp, path)?;
         // The same open file goes on under the new name.
         inner.file = Some(out);
-        inner.len = lines.len() as u64;
-        inner.torn = false;
+        inner.torn = None;
         inner.acked_in_log = 0;
         Ok(())
     }
@@ -227,18 +223,18 @@ impl Inner {
             return Ok(());
         };
         let line = line(record)?;
-        if self.torn {
-            file.set_len(self.len)?;
-            self.torn = false;
+        if let Some(good) = self.torn {
+            file.set_len(good)?;
+            self.torn = None;
         }
+        let start = file.metadata()?.len();
         let written = file.write_all(line.as_bytes());
         if let Err(e) = written.and_then(|()| file.sync_data()) {
             // For example a full disk. The next line must not get glued to
             // the part that was written.
-            self.torn = file.set_len(self.len).is_err();
+            self.torn = file.set_len(start).is_err().then_some(start);
             return Err(e.into());
         }
-        self.len += line.len() as u64;
         Ok(())
     }
 
@@ -246,11 +242,10 @@ impl Inner {
     fn clear(&mut self) -> Result<()> {
         if let Some(file) = &mut self.file {
             file.set_len(0)?;
+            self.torn = None;
+            self.acked_in_log = 0;
             file.sync_data()?;
         }
-        self.len = 0;
-        self.torn = false;
-        self.acked_in_log = 0;
         Ok(())
     }
 }
@@ -429,7 +424,7 @@ mod tests {
         file.write_all(b"{\"t\":\"pub\",\"seq\":2,\"subj").unwrap();
         {
             let mut inner = q.lock();
-            assert!(inner.torn, "the part could not be cut off");
+            assert!(inner.torn.is_some(), "the part could not be cut off");
             inner.file = Some(good);
         }
         q.publish("s", b"two", Some("2")).await.unwrap();
@@ -438,6 +433,22 @@ mod tests {
         drop(q);
         let q = EmbeddedQueue::open(dir.path(), SOON).unwrap();
         assert_eq!(texts(&q).await, ["one", "two"], "both are in the file");
+    }
+
+    /// The log was emptied, but the disk did not say so. Then the disk is full.
+    #[tokio::test]
+    async fn an_emptied_log_gets_no_hole() {
+        let dir = tempfile::tempdir().unwrap();
+        let q = EmbeddedQueue::open(dir.path(), SOON).unwrap();
+        q.publish("s", b"one", None).await.unwrap();
+        q.lock().file.as_ref().unwrap().set_len(0).unwrap();
+        let good = break_the_file(&q);
+        q.publish("s", b"two", None).await.unwrap_err();
+        q.lock().file = Some(good);
+        q.publish("s", b"two", None).await.unwrap();
+        drop(q);
+        let q = EmbeddedQueue::open(dir.path(), SOON).unwrap();
+        assert_eq!(texts(&q).await, ["two"]);
     }
 
     #[tokio::test]

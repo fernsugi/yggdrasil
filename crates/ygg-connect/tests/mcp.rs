@@ -4,6 +4,7 @@
 mod common;
 
 use std::borrow::Cow;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -800,6 +801,172 @@ async fn a_server_that_never_ends_its_pages_is_an_error() {
     });
     w.wait(30);
     assert_eq!(good(&c).await.pages, 1);
+}
+
+/// A page that always fails, behind the pages that one run reads. The runs
+/// that read the pages before it work, but the source does not.
+#[tokio::test]
+async fn a_page_that_always_fails_is_told_to_the_admins() {
+    let w = World::new();
+    let wiki = serve(Kind::New);
+    let up = Arc::new(AtomicBool::new(false));
+    let works = up.clone();
+    wiki.answer(move |a| match a["cursor"].as_str() {
+        None => Ok(result(
+            json!({ "pages": [page("1", "2026-12-01")], "next_cursor": "b" }),
+        )),
+        Some(_) if works.load(Ordering::SeqCst) => {
+            Ok(result(json!({ "pages": [page("2", "2026-12-02")] })))
+        }
+        Some(_) => Err(ErrorData::internal_error("too large", None)),
+    });
+    let c = w.connect(&wiki, json!({ "max_pages": 1 }));
+    let mut notices = Vec::new();
+    for _ in 0..6 * 60 {
+        pass(&c).await;
+        notices.extend(w.notices.take());
+        w.wait(60);
+    }
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(notices[0].starts_with("source_failing: "), "{notices:?}");
+    assert!(notices[0].contains("too large"), "{notices:?}");
+    assert_eq!(w.state().await["state"], "error");
+    assert_eq!(w.ids().await, ["1"]);
+
+    up.store(true, Ordering::SeqCst);
+    for _ in 0..60 {
+        pass(&c).await;
+        w.wait(60);
+    }
+    assert_eq!(w.ids().await, ["2"]);
+    assert_eq!(
+        w.notices.take(),
+        ["source_works_again: The MCP source acme-wiki works again"]
+    );
+    assert_eq!(w.state().await["state"], "ok");
+}
+
+/// The page before the bad one is read again after an outage of the queue. The
+/// source still does not get past the bad one.
+#[tokio::test]
+async fn a_page_that_is_read_twice_does_not_hide_the_page_that_fails() {
+    let w = World::new();
+    let wiki = serve(Kind::New);
+    let first = |id: &'static str| {
+        move |a: &Value| match a["cursor"].as_str() {
+            None => Ok(result(
+                json!({ "pages": [page(id, "2026-12-01")], "next_cursor": "b" }),
+            )),
+            Some(_) => Err(ErrorData::internal_error("too large", None)),
+        }
+    };
+    wiki.answer(first("1"));
+    let c = w.connect(&wiki, json!({ "max_pages": 1 }));
+    let hours = async |hours: usize| {
+        let mut errors = Vec::new();
+        for _ in 0..hours * 60 {
+            errors.extend(pass(&c).await.error);
+            w.wait(60);
+        }
+        errors
+    };
+    hours(6).await;
+    let notices = w.notices.take();
+    assert_eq!(notices.len(), 1, "{notices:?}");
+
+    wiki.answer(first("2"));
+    w.faults.lose("publish acme-wiki:2");
+    let errors = hours(12).await;
+    assert!(
+        errors.iter().any(|e| e.contains("connection lost")),
+        "{errors:?}"
+    );
+    w.faults.clear();
+    hours(12).await;
+    assert_eq!(w.ids().await, ["1", "2"]);
+    assert_eq!(w.notices.take(), Vec::<String>::new());
+    assert_eq!(w.state().await["state"], "error");
+}
+
+/// Some tools count the pages up for ever, also behind the last item.
+#[tokio::test]
+async fn a_list_that_never_ends_is_read_again_from_the_start() {
+    let w = World::new();
+    let wiki = serve(Kind::New);
+    // `gap` empty pages stand between the two items.
+    let list = |items: Vec<Value>, gap: u64| {
+        move |a: &Value| {
+            let n = a["cursor"].as_u64().unwrap_or(0);
+            let item = match n {
+                0 => Some(&items[0]),
+                _ if n == gap + 1 => items.get(1),
+                _ => None,
+            };
+            let item: Vec<&Value> = item.into_iter().collect();
+            Ok(result(json!({ "pages": item, "next_cursor": n + 1 })))
+        }
+    };
+    let since = |calls: Vec<Value>| -> Vec<Value> {
+        let first = calls.into_iter().filter(|c| c["cursor"].is_null());
+        first.map(|c| c["updated_since"].clone()).collect()
+    };
+    let runs = async |c: &Connect, n: usize| {
+        for _ in 0..n {
+            good(c).await;
+            w.wait(300);
+        }
+    };
+    let c = w.connect(&wiki, json!({ "max_pages": 2 }));
+    // Some empty pages in the middle are no end.
+    wiki.answer(list(
+        vec![page("1", "2026-12-01"), page("2", "2026-12-02")],
+        9,
+    ));
+    runs(&c, 5).await;
+    assert_eq!(w.ids().await, ["1"]);
+    runs(&c, 1).await;
+    assert_eq!(w.ids().await, ["2"]);
+    assert_eq!(w.state().await.get("last_error"), None);
+    // But at some time it is over, and the next run asks for what is new.
+    runs(&c, 5).await;
+    assert_eq!(since(wiki.calls()), [Value::Null]);
+    let warning = async || w.state().await["last_error"].to_string();
+    assert!(warning().await.contains("always names a next page"));
+    wiki.answer(list(vec![page("3", "2026-12-03")], 0));
+    runs(&c, 1).await;
+    assert_eq!(w.ids().await, ["3"]);
+    assert_eq!(since(wiki.calls()), ["2026-12-02T00:00:00Z"]);
+    // The warning stays until a list has an end.
+    assert!(warning().await.contains("always names a next page"));
+    assert_eq!(w.state().await["state"], "ok");
+    wiki.answer(|_| Ok(result(json!({ "pages": [page("4", "2026-12-04")] }))));
+    runs(&c, 2).await;
+    assert_eq!(w.ids().await, ["4"]);
+    assert_eq!(w.state().await.get("last_error"), None);
+}
+
+/// The place of a source that an older version saved.
+#[tokio::test]
+async fn a_saved_place_of_an_older_version_counts() {
+    let w = World::new();
+    let wiki = serve(Kind::New);
+    wiki.pages(vec![
+        vec![page("1", "2026-12-01")],
+        vec![page("2", "2026-12-02")],
+    ]);
+    let c = w.connect(&wiki, json!({ "max_pages": 1 }));
+    good(&c).await;
+    let row = w.store.kv_get("connector.mcp", "acme-wiki").await;
+    let mut row = row.unwrap().unwrap();
+    for new in ["pages", "stuck_after", "empty", "endless"] {
+        assert!(row.as_object_mut().unwrap().remove(new).is_some(), "{new}");
+    }
+    let saved = w.store.kv_put("connector.mcp", "acme-wiki", row);
+    saved.await.unwrap();
+    w.wait(300);
+    good(&c).await;
+    assert_eq!(w.ids().await, ["1", "2"]);
+    assert_eq!(wiki.calls()[1]["cursor"], "1");
 }
 
 // --------------------------------------------------------------------- since

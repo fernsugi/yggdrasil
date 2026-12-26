@@ -16,6 +16,7 @@
 #     signature: "<ed25519 signature of the sha256, hex>"
 #     hosts: ["api.github.com"]      # the only hosts the connector can reach
 #     secrets: ["GITHUB_TOKEN"]      # the only secrets the connector can read
+#     data_types: ["code"]           # the only kinds of items that it can bring
 #     poll_seconds: 300
 #     config: { repository: "acme/payments", team: "payments" }
 connectors: []

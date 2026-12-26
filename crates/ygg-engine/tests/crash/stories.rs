@@ -3,7 +3,6 @@
 use super::run::Run;
 use crate::common::*;
 use ygg_core::card::CardStatus;
-use ygg_core::policy;
 use ygg_core::ports::{Forge, Relation};
 use ygg_engine::{Actor, Engine};
 
@@ -39,11 +38,9 @@ pub async fn two_teams(run: &mut Run) {
 
 /// Every small change waits for a person.
 pub fn voted() -> Setup {
-    let person = "approve: [\"ai:main\", \"human:leads\"]";
-    let levels = policy::default_file("levels").unwrap();
-    let levels = levels.replace("L0: { approve: ai }", &format!("L0: {{ {person} }}"));
-    let levels = levels.replace("L1: { approve: ai,", &format!("L1: {{ {person},"));
-    Setup::default().levels(&levels)
+    let l0 = "{ approve: [ai:main, human:leads] }";
+    let l1 = "{ approve: [ai:main, human:leads], notify: owner }";
+    Setup::default().levels(&levels(&[("L0", l0), ("L1", l1)]))
 }
 
 /// An update waits for a vote. A person changes the state of the old card in
@@ -180,10 +177,7 @@ pub async fn by_hand(run: &mut Run) {
     let forge = run.forge.get();
     for pr in forge.open_prs().await.unwrap() {
         if pr.title.contains("payments") {
-            forge
-                .merge(&pr.id, &pr.head_commit, "by hand")
-                .await
-                .unwrap();
+            forge.merge(&pr, "by hand").await.unwrap();
         } else {
             forge.close(&pr.id).await.unwrap();
         }

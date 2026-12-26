@@ -19,14 +19,14 @@ def test_build_examples_uses_labels_and_skips_unlabelled():
     ex = train.build_examples(CASES)
     assert len(ex) == 1
     assert ex[0]["answer"] == "C"
-    assert "C. z" in ex[0]["prompt"] and "s1" in ex[0]["prompt"]
+    assert 'C. "z"' in ex[0]["prompt"] and '"s1"' in ex[0]["prompt"]
 
 
 def test_shuffle_keeps_the_answer_consistent():
     for seed in range(5):
         ex = train.build_examples(CASES, shuffle_options=True, seed=seed)[0]
         letter = ex["answer"]
-        assert f"{letter}. z" in ex["prompt"]
+        assert f'{letter}. "z"' in ex["prompt"]
 
 
 def test_heavy_packages_are_not_imported():

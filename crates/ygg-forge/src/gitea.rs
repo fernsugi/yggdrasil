@@ -6,8 +6,9 @@
 
 use crate::local::{check_head, check_path};
 use crate::remote::{
-    self, Api, Entry, MERGE_LIMIT, MERGE_PATIENCE, Trees, author_of, by_path, check_branch,
-    check_names, escape, identity, is_commit_id, is_status, number, split_message,
+    self, Api, Check, Entry, MERGE_LIMIT, MERGE_PATIENCE, MOST_COMMITS, Own, Trees, author_of,
+    by_path, check_branch, check_names, escape, file_id, identity, is_commit_id, is_status, number,
+    object_id, split_message,
 };
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -15,7 +16,8 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use ygg_core::ports::{Forge, Merged, NewPr, PrInfo, PrState};
 use ygg_core::repo::FileChange;
@@ -28,6 +30,9 @@ const PAGE: &str = "50";
 const TREE_PAGE: &str = "1000";
 /// Above this number of files, one full list is cheaper than single lookups.
 const MANY_FILES: usize = 24;
+
+/// How many corrected merge bases to remember.
+const MEMORY: usize = 2_000;
 
 /// Extra time for each file of a commit. A busy server needs about 20 ms.
 const TIME_PER_FILE: Duration = Duration::from_millis(100);
@@ -64,6 +69,8 @@ fn default_branch() -> String {
 pub struct GiteaForge {
     api: Api,
     config: GiteaConfig,
+    /// The right merge base for a head commit, where the server was wrong.
+    bases: Mutex<HashMap<String, String>>,
 }
 
 #[derive(Deserialize)]
@@ -151,6 +158,8 @@ struct TreePage {
 #[derive(Deserialize)]
 struct TreeEntry {
     path: String,
+    #[serde(default)]
+    mode: String,
     #[serde(rename = "type")]
     kind: String,
     sha: String,
@@ -261,7 +270,11 @@ impl GiteaForge {
             env,
             vec![("accept", "application/json")],
         )?;
-        Ok(Self { api, config })
+        Ok(Self {
+            api,
+            config,
+            bases: Mutex::default(),
+        })
     }
 
     /// Check that the repository exists and that the token can write to it.
@@ -485,7 +498,8 @@ impl GiteaForge {
         // The API needs to know if a file is new, and the blob it replaces.
         let mut known: HashMap<String, String> = HashMap::new();
         if changes.len() > MANY_FILES {
-            known.extend(self.files(commit).await?);
+            let files = self.files(commit).await?.into_iter();
+            known.extend(files.map(|(path, id)| (path, object_id(&id).to_string())));
         } else {
             for path in changes.keys() {
                 if let Some(c) = self.content(commit, path).await? {
@@ -645,7 +659,8 @@ impl GiteaForge {
                 &pull.number.to_string(),
                 json!({ "title": format!("\"{}\"", new.title) }),
             )
-            .await?;
+            .await
+            .map_err(Error::external)?;
             pull = self.pull(&pull.number.to_string()).await?;
         }
         Ok(pull)
@@ -720,6 +735,11 @@ impl GiteaForge {
                 .merge_base(pull.merge_base, &main.sha, &head.sha)
                 .await?;
         }
+        if pull.is_open()
+            && let Some(base) = self.right_base(&pull.head.sha)
+        {
+            pull.merge_base = base;
+        }
         Ok(pull.info())
     }
 
@@ -733,37 +753,25 @@ impl GiteaForge {
         if !shown.is_empty() && self.is_part_of(&shown, main).await? {
             return Ok(shown);
         }
-        let mut own = BTreeSet::new();
-        let mut parents = BTreeSet::new();
-        for page in 1u64.. {
-            let commits = self.commits_without(head, main, page, PAGE).await?;
-            if commits.is_empty() {
-                break;
-            }
-            for c in commits {
-                own.insert(c.sha);
-                parents.extend(c.parents.into_iter().map(|p| p.sha));
-            }
-        }
-        // There are several when the branch took in the main branch. Then
-        // the newest one counts.
-        let mut found: Option<String> = None;
-        for p in parents.difference(&own) {
-            let older = match &found {
-                Some(f) => self.is_part_of(p, f).await?,
-                None => false,
-            };
-            if !older {
-                found = Some(p.clone());
-            }
-        }
-        Ok(found.unwrap_or_else(|| head.to_string()))
+        let base = remote::base_of(self, main, head).await?;
+        // Compared with the main branch, no file is missing in any case.
+        Ok(base.map_or_else(|| main.to_string(), |b| b.commit))
     }
 
-    /// True when `commit` is in the history of `tip`.
-    async fn is_part_of(&self, commit: &str, tip: &str) -> Result<bool> {
-        let more = self.commits_without(commit, tip, 1, "1").await?;
-        Ok(more.is_empty())
+    /// For open pull requests, the server looks for the merge base in the
+    /// background too. When a merge finds out that it was wrong, the next look
+    /// starts at the right one.
+    fn right_base(&self, head: &str) -> Option<String> {
+        let bases = self.bases.lock().unwrap_or_else(|p| p.into_inner());
+        bases.get(head).cloned()
+    }
+
+    fn note_base(&self, head: &str, base: String) {
+        let mut bases = self.bases.lock().unwrap_or_else(|p| p.into_inner());
+        if bases.len() >= MEMORY {
+            bases.clear();
+        }
+        bases.insert(head.to_string(), base);
     }
 
     /// Commits in the history of `tip` that are not in the history of `base`.
@@ -822,11 +830,11 @@ impl Trees for GiteaForge {
             .tree(id, false)
             .await?
             .into_iter()
-            .map(|e| Entry {
-                folder: e.kind == "tree",
-                path: e.path,
-                id: e.sha,
+            .map(|e| match e.kind == "tree" {
+                true => (e.path, e.sha, true),
+                false => (e.path, file_id(&e.mode, e.sha), false),
             })
+            .map(|(path, id, folder)| Entry { path, id, folder })
             .collect())
     }
 
@@ -836,8 +844,31 @@ impl Trees for GiteaForge {
             .await?
             .into_iter()
             .filter(|e| e.kind != "tree")
-            .map(|e| (e.path, e.sha))
+            .map(|e| (e.path, file_id(&e.mode, e.sha)))
             .collect())
+    }
+
+    async fn own_commits(&self, main: &str, head: &str) -> Result<Option<Vec<Own>>> {
+        let mut own = Vec::new();
+        for page in 1u64.. {
+            let commits = self.commits_without(head, main, page, PAGE).await?;
+            if commits.is_empty() {
+                break;
+            }
+            own.extend(commits.into_iter().map(|c| {
+                let parents = c.parents.into_iter().map(|p| p.sha);
+                (c.sha, parents.collect())
+            }));
+            if own.len() > MOST_COMMITS {
+                return Ok(None);
+            }
+        }
+        Ok(Some(own))
+    }
+
+    async fn is_part_of(&self, commit: &str, tip: &str) -> Result<bool> {
+        let more = self.commits_without(commit, tip, 1, "1").await?;
+        Ok(more.is_empty())
     }
 }
 
@@ -979,10 +1010,11 @@ impl Forge for GiteaForge {
         };
         match self.open_from(&new, &head).await {
             Ok(pull) => Ok(pull.info()),
-            Err(e) => {
+            Err(e) if remote::is_refusal(&e) => {
                 self.undo_branch(&new.branch, &[&head]).await;
                 Err(clear(e))
             }
+            Err(e) => Err(remote::not_known(&new.branch, &e)),
         }
     }
 
@@ -1062,9 +1094,10 @@ impl Forge for GiteaForge {
         Ok(())
     }
 
-    async fn merge(&self, id: &str, head: &str, message: &str) -> Result<Merged> {
+    async fn merge(&self, seen: &PrInfo, message: &str) -> Result<Merged> {
+        let id = &seen.id;
         let pull = self.open_pull(id).await?;
-        check_head(id, head, &pull.head.sha)?;
+        check_head(id, &seen.head_commit, &pull.head.sha)?;
         let (title, text) = split_message(message);
         let body = json!({
             "Do": "merge",
@@ -1085,8 +1118,13 @@ impl Forge for GiteaForge {
                 .await?
                 .ok_or_else(|| Error::internal("main branch vanished"))?;
             if main != checked {
-                if remote::overlaps(self, &pull.merge_base, &pull.head.sha, &main).await? {
-                    return Ok(Merged::Conflict);
+                match remote::check_merge(self, seen, &main).await? {
+                    Check::Fine => {}
+                    Check::Conflict => return Ok(Merged::Conflict),
+                    Check::OtherBase(base) => {
+                        self.note_base(&pull.head.sha, base);
+                        return Err(remote::other_base(id));
+                    }
                 }
                 checked = main;
                 deadline = limit.min(Instant::now() + MERGE_PATIENCE);

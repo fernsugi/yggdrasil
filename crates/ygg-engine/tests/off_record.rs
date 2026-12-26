@@ -3,12 +3,13 @@
 
 mod common;
 
+use common::state::{assert_whole, merge_by_hand};
 use common::*;
 use std::sync::atomic::Ordering;
+use ygg_core::Error;
 use ygg_core::card::CardStatus;
 use ygg_core::event::{HintAction, Hints};
 use ygg_core::ports::{Forge, Merged, PrState, Relation, SourceOutcome, Store};
-use ygg_core::{Error, policy};
 use ygg_engine::Actor;
 
 const KEY: &str = "google-meet:rec-1";
@@ -253,10 +254,7 @@ async fn a_request_while_the_reviewer_reads_counts() {
 
 #[tokio::test]
 async fn a_refused_removal_stays_refused_until_a_person_asks_again() {
-    let levels = policy::default_file("levels").unwrap().replace(
-        "L1: { approve: ai, notify: owner }",
-        "L1: { approve: [\"ai:main\", \"human:leads\"] }",
-    );
+    let levels = levels(&[("L1", "approve: [ai:main, human:leads]")]);
     let w = World::with(Setup::default().levels(&levels)).await;
     w.say("google-meet", "rec-1", "payments", CANARY).await;
     w.settle().await;
@@ -394,6 +392,38 @@ async fn an_older_decision_counts_again() {
     }
 }
 
+/// Somebody deleted the newest decision of a chain. The one before it can go
+/// too, and the first one stays old.
+#[tokio::test]
+async fn the_middle_of_a_chain_can_go_after_its_end() {
+    for off_the_record in [true, false] {
+        let w = World::new().await;
+        for (key, text) in [("slack:t-1", TIMEOUT), (KEY, NEWER), ("slack:t-3", LATER)] {
+            w.send(of(&w, key, &["emp-1"], text)).await;
+            w.settle().await;
+        }
+        let middle = card_of(&w, KEY).await.content.id;
+        let last = card_of(&w, "slack:t-3").await.content.id;
+        let admin = World::admin();
+        let gone = w.engine.request_deletion(&admin, &last, "wrong").await;
+        gone.unwrap();
+        w.settle().await;
+        if off_the_record {
+            ask(&w, "emp-1", KEY).await.unwrap();
+        } else {
+            let gone = w.engine.request_deletion(&admin, &middle, "wrong").await;
+            gone.unwrap();
+        }
+        w.settle().await;
+        assert!(card(&w, &middle).await.is_none(), "{off_the_record}");
+        let first = card_of(&w, "slack:t-1").await.pointer;
+        assert_eq!(first.status, CardStatus::Superseded);
+        assert_eq!(first.superseded_by, Some(last));
+        assert!(!w.everything().await.contains("large refunds"));
+        assert_whole(&w).await;
+    }
+}
+
 #[tokio::test]
 async fn a_conflict_ends_when_one_side_goes() {
     for off_the_record in [true, false] {
@@ -526,13 +556,34 @@ async fn a_deletion_that_a_person_merges_in_the_forge_cleans_up_too() {
     let admin = World::admin();
     let pr = w.engine.request_deletion(&admin, &id, "privacy request");
     let pr = pr.await.unwrap();
-    let head = w.forge.get_pr(&pr).await.unwrap().head_commit;
-    let merged = w.forge.merge(&pr, &head, "Merged by hand").await.unwrap();
+    let seen = w.forge.get_pr(&pr).await.unwrap();
+    let merged = w.forge.merge(&seen, "Merged by hand").await.unwrap();
     assert!(matches!(merged, Merged::Done(_)), "{merged:?}");
     assert_eq!(w.engine.run_review().await.unwrap().merged, [pr]);
     assert!(card(&w, &id).await.is_none());
     assert!(doc(&w, "slack:t-1").await.event.is_none());
     assert!(!w.everything().await.contains("payment API timeout"));
+}
+
+/// People merge a change, and the deletion of its card after it, before the
+/// merge bot looks. Nobody refused the event: it had a card.
+#[tokio::test]
+async fn a_card_can_come_and_go_before_the_merge_bot_looks() {
+    let w = World::new().await;
+    w.say("slack", "t-1", "payments", TIMEOUT).await;
+    let pr = w.engine.run_pipeline().await.unwrap().prs.remove(0);
+    merge_by_hand(&w, &pr).await;
+    // The store follows. Everything else after a merge comes later.
+    w.engine.sync().await.unwrap();
+    let (cards, _) = carded(&w, "slack:t-1").await;
+    let admin = World::admin();
+    let gone = w.engine.request_deletion(&admin, &cards[0], "wrong");
+    merge_by_hand(&w, &gone.await.unwrap()).await;
+    w.settle().await;
+    assert!(card(&w, &cards[0]).await.is_none());
+    assert_eq!(carded(&w, "slack:t-1").await.0, cards);
+    assert!(doc(&w, "slack:t-1").await.event.is_none());
+    assert_whole(&w).await;
 }
 
 #[tokio::test]

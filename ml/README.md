@@ -32,7 +32,8 @@ NOT tested, NOT run:
 - the `transformers` backend: no GPU and no model download here. Only a helper
   is tested with a fake tokenizer.
 - `lora/train.py` training code: never run. Only its data builder is tested.
-- the openai-logprobs backend against a real vLLM, llama.cpp or Ollama server.
+- the openai-logprobs backend against a real vLLM or Ollama server. With the
+  server of llama.cpp and Qwen3 4B it was run by hand.
 - the overlap backend is not a model. It is for contract tests and demos only.
 
 ## The decide contract
@@ -42,6 +43,9 @@ NOT tested, NOT run:
 
     200 {"answers": [{"id": "q1", "probs": [0.9, 0.1]}],
          "usage": {"input_tokens": 1, "output_tokens": 1}}
+
+`state` and the options come from people. The model backends give them to the
+model in marked blocks, as JSON strings, so a text cannot end its block.
 
 One answer per question, same ids, one probability per option in the same
 order, each list sums to 1. Errors are JSON: `{"error": "..."}`. 400 for bad
@@ -63,7 +67,10 @@ Backends:
 - `openai-logprobs`: asks an OpenAI-compatible server for one token with top
   log probabilities over the labels A, B, C, ... Needs `--openai-base-url`
   (for example `http://127.0.0.1:8000/v1`) and `--openai-model`. Optional
-  `--openai-key-env`.
+  `--openai-key-env`. A model that thinks before it answers does not begin with
+  a letter. Turn its thinking off with a field that your model server knows, for
+  example for Qwen3 on vLLM, SGLang or llama.cpp:
+  `--openai-extra-body '{"chat_template_kwargs": {"enable_thinking": false}}'`.
 - `transformers`: loads a causal model (`--model-path`), optionally a LoRA
   adapter (`--adapter-path`). NOT RUN here. Needs torch, transformers, peft.
 
@@ -146,6 +153,7 @@ threshold:
 | `relation.same_topic` | a duplicate is not seen | `--min-recall` | 0.15 (in the code) |
 | `injection` | an attack is not seen | `--min-recall` | 0.5 (in the code) |
 | `placement.branch` | a card lands in the wrong branch | `--min-accuracy` | none |
+| `review.level` | too few reviewers look at a risky change | `--min-accuracy` | 0.5 (in the code) |
 
 The starter cases in `eval/cases/` ask the same questions as the engine, in
 several languages. They are small and synthetic, not a benchmark.

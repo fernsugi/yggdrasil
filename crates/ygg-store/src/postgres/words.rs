@@ -11,6 +11,12 @@ use ygg_core::text::is_unspaced_script;
 /// Most terms that one search uses. The rest of a longer query is ignored.
 const MAX_TERMS: usize = 64;
 
+/// Most characters of a word that a search looks for. No real word is longer,
+/// but a pasted key or an attack can be. PGroonga keeps something for each place
+/// where each part of the word is, so a word of 300,000 characters took
+/// gigabytes of the database server.
+const MAX_WORD: usize = 64;
+
 /// A run of characters without a break.
 enum Token {
     /// A word of a script with spaces between words.
@@ -97,6 +103,7 @@ pub(super) fn searchable(s: &str) -> String {
 /// * A run of an unspaced script gives its character pairs.
 /// * A word also matches inside a longer word, but that counts less.
 /// * A word of one or two characters matches only as a whole word.
+/// * Of a very long word only the start counts.
 pub(super) fn query_terms(query: &str) -> Vec<Term> {
     let mut out: Vec<Term> = Vec::new();
     let mut add = |text: String, needle: String, whole: String| {
@@ -116,6 +123,11 @@ pub(super) fn query_terms(query: &str) -> Vec<Term> {
                     let pair: String = pair.iter().collect();
                     add(pair.clone(), pair.clone(), pair);
                 }
+            }
+            Token::Word(word) if word.chars().nth(MAX_WORD).is_some() => {
+                let start: String = word.chars().take(MAX_WORD).collect();
+                let whole = format!(" {start}");
+                add(start.clone(), start, whole);
             }
             Token::Word(word) => {
                 let whole = format!(" {word} ");
@@ -196,6 +208,24 @@ mod tests {
             (long.needle.as_str(), long.whole.as_str()),
             ("timeout", " timeout ")
         );
+    }
+
+    /// A pasted key, or an attack: it must not cost gigabytes in the database.
+    #[test]
+    fn of_a_very_long_word_only_the_start_counts() {
+        let terms = query_terms(&"the".repeat(100_000));
+        assert_eq!(terms.len(), 1);
+        assert_eq!(terms[0].needle.chars().count(), MAX_WORD);
+        assert_eq!(terms[0].whole, format!(" {}", terms[0].needle));
+        // The same word in a text has the needle at its start.
+        let text = searchable(&format!("a {}", "the".repeat(100)));
+        assert!(text.contains(&terms[0].whole));
+        // A hash value of 64 characters is still a whole word.
+        let hash = "0123456789abcdef".repeat(4);
+        assert_eq!(query_terms(&hash)[0].whole, format!(" {hash} "));
+        // The limit is in characters, not in bytes.
+        let long = "é".repeat(200);
+        assert_eq!(query_terms(&long)[0].needle, "é".repeat(MAX_WORD));
     }
 
     #[test]

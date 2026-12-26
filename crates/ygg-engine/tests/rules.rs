@@ -5,21 +5,25 @@
 
 mod common;
 
+use async_trait::async_trait;
+use chrono::Duration as ChronoDuration;
+use common::state::all_cards;
 use common::*;
 use std::collections::BTreeSet;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
-use ygg_core::card::{CardRecord, CardStatus, Pointer};
-use ygg_core::event::{HintAction, Hints, Link};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use ygg_core::card::{CardContent, CardRecord, CardStatus, Draft, DraftStatus, Pointer};
+use ygg_core::event::{Event, HintAction, Hints, Link};
 use ygg_core::ids::{CardId, ContentHash, NodeId, sha256_hex};
 use ygg_core::ports::{
-    AuditQuery, Forge, HoldReason, Merged, NewPr, PrInfo, PrKind, PrRecord, PrState, SourceOutcome,
-    Store, Writer,
+    Answer, AuditQuery, Brief, Comparison, Decider, Forge, HoldReason, Merged, NewPr, PrInfo,
+    PrKind, PrRecord, PrState, Question, SourceOutcome, Store, Verdict, Writer,
 };
 use ygg_core::repo::{CardsFile, FileChange, Op, node_bytes};
 use ygg_core::tree::{NodeMeta, cards_file, config_file, node_file};
 use ygg_core::{Error, Result, policy};
 use ygg_engine::{Actor, Engine, FindOptions, Scope};
+use ygg_models::BaselineWriter;
 
 const HOLIDAYS: &str = "We decided to move the holidays of the teams to Friday.";
 /// Text that talks to a model.
@@ -74,21 +78,20 @@ fn people_decide() -> Setup {
 /// Leads decide at L0 and the board at L3, where a model alone is enough too.
 /// The levels between them have no people.
 fn leads_and_board() -> Setup {
-    let l0 = "L0: { approve: ai }";
-    Setup::default().levels(&board_levels(l0, "L0: { approve: [ai, \"human:leads\"] }"))
+    board_and("L0")
 }
 
 /// The same, but the leads decide at L1, where a card replaces another one.
 fn leads_board_and_updates() -> Setup {
-    let l1 = "L1: { approve: ai, notify: owner }";
-    Setup::default().levels(&board_levels(l1, "L1: { approve: [ai, \"human:leads\"] }"))
+    board_and("L1")
 }
 
-fn board_levels(old: &str, new: &str) -> String {
-    let l3 = "[\"ai:main\", \"ai:judge\", \"ai:judge-2\"], require: all }";
-    let levels = levels_with(l3, "[ai, \"human:board\"], require: any }");
-    assert!(levels.contains(old), "the default levels changed: {old}");
-    levels.replace(old, new)
+fn board_and(leads: &str) -> Setup {
+    let top = "{ approve: [ai, human:board], require: any }";
+    Setup::default().levels(&levels(&[
+        (leads, "approve: [ai, human:leads]"),
+        ("L3", top),
+    ]))
 }
 
 fn board() -> Actor {
@@ -228,12 +231,8 @@ async fn change_by_hand(w: &World, branch: &str, changes: Vec<FileChange>) -> Ne
 
 /// A person merges a pull request in the forge.
 async fn merge_by_hand(w: &World, pr: &str) {
-    let head = w.forge.get_pr(pr).await.unwrap().head_commit;
-    let merged = w
-        .forge
-        .merge(pr, &head, "merged by a person")
-        .await
-        .unwrap();
+    let pr = w.forge.get_pr(pr).await.unwrap();
+    let merged = w.forge.merge(&pr, "merged by a person").await.unwrap();
     assert!(matches!(merged, Merged::Done(_)));
 }
 
@@ -391,7 +390,8 @@ async fn what_merges_is_what_every_reviewer_read() {
     }
 }
 
-/// A reviewer that gives no usable answer has approved nothing.
+/// A reviewer that gives no usable answer has approved nothing. It is asked
+/// again, less and less often. After the waiting time the change moves up.
 #[tokio::test]
 async fn a_reviewer_without_an_answer_stops_the_merge() {
     let judge = SlowWriter::new(0);
@@ -415,13 +415,336 @@ async fn a_reviewer_without_an_answer_stops_the_merge() {
         let r = record(&w, pr).await;
         assert_eq!((r.state, r.level.as_str()), (PrState::Open, "L2"));
         assert_eq!(r.reviews.len(), 1, "only the first reviewer has answered");
+        let why = "reviewer ai:judge gives no answer";
+        assert!(r.reasons.iter().any(|r| r == why), "{:?}", r.reasons);
     }
+    let asked = || judge.verifies.lock().unwrap().len();
+    assert_eq!(
+        asked(),
+        prs.len(),
+        "one question each, not one in each pass"
+    );
+
+    // Six hours, with a pass every ten minutes.
+    for _ in 0..36 {
+        w.clock.advance(ChronoDuration::minutes(10));
+        w.cycle().await;
+    }
+    let tries = asked() / prs.len();
+    assert!((8..=16).contains(&tries), "{tries} tries in six hours");
+    let told = w.notices.count("model_silent");
+    assert!((1..=6).contains(&told), "the admins heard it {told} times");
+    assert_eq!(w.notices.count("escalation"), 0);
+
+    // Nobody waits for it for ever.
+    w.clock.advance(ChronoDuration::hours(19));
+    w.cycle().await;
+    assert_eq!(w.notices.count("escalation"), prs.len());
+    for pr in &prs {
+        assert_eq!(record(&w, pr).await.level, "L3");
+    }
+
     judge.trouble.lock().unwrap().clear();
+    w.clock.advance(ChronoDuration::hours(1));
     w.settle().await;
     for pr in &prs {
         let r = record(&w, pr).await;
-        assert_eq!((r.state, r.reviews.len()), (PrState::Merged, 2));
+        assert_eq!((r.state, r.reviews.len()), (PrState::Merged, 3));
     }
+}
+
+/// A reviewer can read all cards of a change but one. The others do not wait
+/// for that one: its owner gets it.
+#[tokio::test]
+async fn a_card_that_a_reviewer_cannot_read_stops_no_other() {
+    let main = SlowWriter::new(0);
+    let w = World::with(Setup {
+        reviewers: Some(reviewers(main.clone())),
+        ..Setup::default()
+    })
+    .await;
+    main.set("canary", Trouble::Invalid);
+    w.say("slack", "t-1", "ops", CANARY).await;
+    w.say("slack", "t-2", "ops", TIMEOUT).await;
+    let pr = w.cycle().await.0.prs.remove(0);
+    for _ in 0..4 {
+        w.clock.advance(ChronoDuration::minutes(5));
+        w.settle().await;
+    }
+    let r = record(&w, &pr).await;
+    assert_eq!((r.state, r.ops.len()), (PrState::Merged, 1));
+    let holds = w.store.list_holds().await.unwrap();
+    assert_eq!(holds.len(), 1);
+    assert_eq!(holds[0].reason, HoldReason::Unverified);
+    assert!(holds[0].cards[0].what.contains("canary"));
+    assert!(holds[0].detail.contains("no usable answer"));
+
+    // When it reads nothing at all, that says nothing about the cards.
+    main.set("invoices", Trouble::Invalid);
+    let text = "We agreed to pay vendor invoices within 30 days.";
+    w.say("slack", "t-3", "ops", text).await;
+    let pr = w.cycle().await.0.prs.remove(0);
+    for _ in 0..6 {
+        w.clock.advance(ChronoDuration::minutes(10));
+        w.settle().await;
+    }
+    assert_eq!(record(&w, &pr).await.state, PrState::Open);
+    assert_eq!(w.store.list_holds().await.unwrap().len(), 1);
+}
+
+/// Without the decision model nobody knows the level of a change. It waits
+/// where it is, and people hear about it.
+/// It fails when a change needs its level.
+struct Moody {
+    inner: MarkerDecider,
+    asked: AtomicUsize,
+    fails: AtomicBool,
+    how: fn() -> Error,
+}
+
+impl Moody {
+    fn new(how: fn() -> Error) -> Arc<Self> {
+        Arc::new(Self {
+            inner: MarkerDecider::default(),
+            asked: AtomicUsize::new(0),
+            fails: AtomicBool::new(true),
+            how,
+        })
+    }
+}
+
+#[async_trait]
+impl Decider for Moody {
+    fn id(&self) -> String {
+        self.inner.id()
+    }
+    async fn decide(&self, state: &str, questions: &[Question]) -> Result<Vec<Answer>> {
+        if self.fails.load(Ordering::SeqCst) && questions.iter().any(|q| q.id == "level") {
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            return Err((self.how)());
+        }
+        self.inner.decide(state, questions).await
+    }
+}
+
+/// A text that this model refuses each time, for example because it is too
+/// long for it. Waiting does not help, so people decide.
+#[tokio::test]
+async fn people_decide_about_a_change_that_the_decision_model_cannot_read() {
+    let levels = levels(&[("L3", "approve: human:leads")]);
+    for yes in [true, false] {
+        let moody = Moody::new(|| Error::invalid("the text is too long"));
+        let w = World::with(Setup {
+            decider: Some(moody.clone()),
+            ..Setup::default().levels(&levels)
+        })
+        .await;
+        w.say("slack", "t-1", "ops", TIMEOUT).await;
+        let pr = w.cycle().await.0.prs.remove(0);
+        for _ in 0..2 {
+            assert_eq!(record(&w, &pr).await.level, "L0");
+            w.clock.advance(ChronoDuration::hours(24));
+            w.cycle().await;
+        }
+        let waits = record(&w, &pr).await;
+        assert_eq!((waits.state, waits.level.as_str()), (PrState::Open, "L3"));
+        let why = waits.reasons.join("; ");
+        assert!(why.contains("cannot read it"), "{why}");
+        w.clock.advance(ChronoDuration::hours(3));
+        w.cycle().await;
+        assert_eq!(record(&w, &pr).await.level, "L3", "it stays there");
+
+        let who = lead();
+        let vote = w.engine.approve_change(&who, &pr, yes, "I read it");
+        vote.await.unwrap();
+        w.cycle().await;
+        let (state, cards) = match yes {
+            true => (PrState::Merged, 1),
+            false => (PrState::Closed, 0),
+        };
+        assert_eq!(record(&w, &pr).await.state, state);
+        assert_eq!(w.store.card_count().await.unwrap(), cards);
+    }
+}
+
+#[tokio::test]
+async fn a_change_waits_for_the_decision_model() {
+    let moody = Moody::new(|| Error::external("the model does not answer"));
+    let w = World::with(Setup {
+        decider: Some(moody.clone()),
+        ..Setup::default()
+    })
+    .await;
+    w.say("slack", "t-1", "ops", TIMEOUT).await;
+    let pr = w.cycle().await.0.prs.remove(0);
+    for _ in 0..30 {
+        w.clock.advance(ChronoDuration::hours(1));
+        w.cycle().await;
+    }
+    let r = record(&w, &pr).await;
+    assert_eq!((r.state, r.level.as_str()), (PrState::Open, "L0"));
+    assert!(
+        r.reviews.is_empty(),
+        "nobody reads it before the level is known"
+    );
+    assert_eq!(moody.asked.load(Ordering::SeqCst), 31);
+    assert_eq!(w.notices.count("escalation"), 1);
+    assert!(w.notices.count("model_silent") >= 1);
+    moody.fails.store(false, Ordering::SeqCst);
+    w.clock.advance(ChronoDuration::hours(1));
+    w.settle().await;
+    assert_eq!(record(&w, &pr).await.state, PrState::Merged);
+}
+
+/// A reviewer that believes nothing: the reason, the day, the owner and the
+/// state of a decision must be in the sources too.
+struct Strict;
+
+#[async_trait]
+impl Writer for Strict {
+    fn id(&self) -> String {
+        "test/strict".into()
+    }
+    fn prompt_version(&self) -> String {
+        "1".into()
+    }
+    async fn extract(&self, event: &Event) -> Result<Vec<Draft>> {
+        BaselineWriter.extract(event).await
+    }
+    async fn compare(&self, a: &CardContent, b: &CardContent) -> Result<Comparison> {
+        BaselineWriter.compare(a, b).await
+    }
+    async fn verify(
+        &self,
+        card: &CardContent,
+        status: DraftStatus,
+        sources: &[Event],
+    ) -> Result<Verdict> {
+        let told = |yes: &dyn Fn(&Event) -> bool| sources.iter().any(yes);
+        let day = |e: &Event| {
+            let hint = e.hints.as_ref().and_then(|h| h.decided);
+            card.decided == Some(e.time.date_naive()) || card.decided == hint
+        };
+        let owner = |e: &Event| card.owner == e.team_or_default() || e.people.contains(&card.owner);
+        let reason = |e: &Event| e.content.contains(&card.why);
+        let decides = |e: &Event| !e.content.contains("could");
+        let wrong = if card.decided.is_some() && !told(&day) {
+            "nobody says this day"
+        } else if !told(&reason) {
+            "nobody gives this reason"
+        } else if !told(&owner) {
+            "nobody names this owner"
+        } else if status == DraftStatus::Decided && !told(&decides) {
+            "it was only suggested"
+        } else {
+            return BaselineWriter.verify(card, status, sources).await;
+        };
+        Ok(Verdict::fail(wrong))
+    }
+    async fn summarize(&self, title: Option<&str>, below: &[Brief], max: usize) -> Result<Brief> {
+        BaselineWriter.summarize(title, below, max).await
+    }
+    async fn review_change(&self, _: &str) -> Result<Verdict> {
+        Ok(Verdict::ok())
+    }
+}
+
+/// All reviewers are strict.
+async fn strict() -> World {
+    let strict = |name: &str| (name.to_string(), Arc::new(Strict) as Arc<dyn Writer>);
+    let reviewers = ["main", "judge", "judge-2"].map(strict);
+    World::with(Setup {
+        reviewers: Some(reviewers.into()),
+        ..Setup::default()
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_reviewer_gets_the_day_the_team_and_the_state() {
+    let w = strict().await;
+    w.log(
+        "emp-1",
+        "ops",
+        "l-1",
+        "Service owners",
+        "Each service has one owner.",
+        "",
+    )
+    .await;
+    w.say("slack", "t-1", "payments", TIMEOUT).await;
+    w.settle().await;
+    let cards = all_cards(&w).await;
+    assert_eq!(cards.len(), 2);
+    let today = w.engine.now().date_naive();
+    assert!(cards.iter().all(|c| c.content.decided == Some(today)));
+    assert!(w.store.list_holds().await.unwrap().is_empty());
+
+    // Somebody logs a suggestion. As a decision it does not get in, as a
+    // proposal it does, and nobody decided it today.
+    let could = "We could raise the retry limit to 5.";
+    w.log("emp-1", "ops", "l-2", "Retry limit", could, "").await;
+    w.settle().await;
+    let holds = w.store.list_holds().await.unwrap();
+    assert_eq!(holds.len(), 1);
+    assert!(
+        holds[0].detail.contains("only suggested"),
+        "{}",
+        holds[0].detail
+    );
+    assert_eq!(all_cards(&w).await.len(), 2);
+
+    let mut event = w.event("harness", "l-3", "ops", "We could close the old office.");
+    event.hints = Some(Hints {
+        title: Some("Old office".into()),
+        what: Some(event.content.clone()),
+        status: Some(DraftStatus::Proposed),
+        ..Hints::default()
+    });
+    w.engine.submit(&reader(), event).await.unwrap();
+    w.settle().await;
+    let cards = all_cards(&w).await;
+    let proposal = cards.iter().find(|c| c.content.title == "Old office");
+    let proposal = proposal.expect("a proposal is a card");
+    assert_eq!(proposal.pointer.status, CardStatus::Proposed);
+    assert_eq!(proposal.content.decided, None);
+}
+
+/// The reason and the day of a card come from its first source. A later one
+/// only has to be about the same decision.
+#[tokio::test]
+async fn a_second_source_does_not_have_to_tell_everything() {
+    let w = strict().await;
+    w.say("slack", "t-1", "payments", TIMEOUT).await;
+    w.settle().await;
+    let first = card_of(&w, "slack:t-1").await;
+    assert!(!first.content.why.is_empty() && first.content.decided.is_some());
+
+    // Two days later somebody repeats it, and somebody else only proposes it.
+    w.clock.advance(ChronoDuration::days(2));
+    w.say("zoom", "z-1", "payments", AGAIN).await;
+    let late = "We propose the payment API timeout of 10s. It could be set to 10s.";
+    w.say("chat", "c-1", "payments", late).await;
+    w.settle().await;
+    assert!(w.store.list_holds().await.unwrap().is_empty());
+    let card = card_of(&w, "slack:t-1").await;
+    assert_eq!(sources(&card), ["chat:c-1", "slack:t-1", "zoom:z-1"]);
+    assert_eq!(card.pointer.status, CardStatus::Active);
+    assert_eq!(card.content.why, first.content.why);
+
+    // Who decides a proposal must really decide it.
+    let idea = "We propose a retry limit of 5 for refunds, because it could stop outages.";
+    w.say("chat", "c-2", "payments", idea).await;
+    w.settle().await;
+    let card = card_of(&w, "chat:c-2").await;
+    assert_eq!(card.pointer.status, CardStatus::Proposed);
+    let yes = "We decided on a retry limit of 5 for refunds.";
+    w.say("slack", "t-2", "payments", yes).await;
+    w.settle().await;
+    assert!(w.store.list_holds().await.unwrap().is_empty());
+    let card = card_of(&w, "chat:c-2").await;
+    assert_eq!(sources(&card), ["chat:c-2", "slack:t-2"]);
+    assert_eq!(card.pointer.status, CardStatus::Active);
 }
 
 /// A change of the policy is reviewed by the policy before it. The next
@@ -429,8 +752,7 @@ async fn a_reviewer_without_an_answer_stops_the_merge() {
 #[tokio::test]
 async fn a_policy_does_not_count_for_its_own_review() {
     let w = World::new().await;
-    let top = "L3: { approve: [\"ai:main\", \"ai:judge\", \"ai:judge-2\"], require: all }";
-    let weak = levels_with(top, "L3: { approve: ai }");
+    let weak = levels(&[("L3", "approve: ai")]);
     let first = put_policy(&w, "levels", &weak).await;
     let second = put_policy(&w, "settings", "find: { results: 3 }").await;
     w.settle().await;
@@ -445,10 +767,7 @@ async fn a_policy_does_not_count_for_its_own_review() {
 /// The reason for a level can go away again. The level stays.
 #[tokio::test]
 async fn a_level_does_not_go_down() {
-    let levels = levels_with(
-        "[\"ai:main\", \"ai:judge\"] }",
-        "[\"ai:main\", \"human:leads\"] }",
-    );
+    let levels = levels(&[("L2", "approve: [ai:main, human:leads]")]);
     let w = World::with(Setup::default().levels(&levels)).await;
     w.say("slack", "t-1", "ops", TIMEOUT).await;
     w.say("slack", "t-2", "ops", &format!("{HOLIDAYS} {COMMAND}"))
@@ -602,10 +921,7 @@ async fn a_node_file_in_another_folder_does_not_replace_the_node() {
 async fn nobody_deletes_a_card_that_waits_for_its_review() {
     let (script, setup) = panel();
     script.bad_changes.lock().unwrap().push("deleted".into());
-    let levels = levels_with(
-        "L0: { approve: ai }",
-        "L0: { approve: [\"ai:main\", \"human:leads\"] }",
-    );
+    let levels = levels(&[("L0", "approve: [ai:main, human:leads]")]);
     let w = World::with(setup.levels(&levels)).await;
     w.say("slack", "t-1", "payments", TIMEOUT).await;
     let pr = w.cycle().await.0.prs[0].clone();
@@ -718,11 +1034,8 @@ async fn a_rule_for_a_team_counts_for_its_cards_in_every_pull_request() {
     let levels = levels_with(
         "rules:\n",
         "rules:\n  - { if: 'team == \"legal\"', then: L2 }\n",
-    )
-    .replace(
-        "[\"ai:main\", \"ai:judge\"] }",
-        "[\"ai:main\", \"human:leads\"] }",
     );
+    let levels = set_levels(&levels, &[("L2", "approve: [ai:main, human:leads]")]);
     let w = World::with(Setup::default().levels(&levels)).await;
     w.say("slack", "t-1", "legal", TIMEOUT).await;
     let pr = w.cycle().await.0.prs[0].clone();
@@ -811,6 +1124,25 @@ async fn no_file_merges_that_nobody_has_seen() {
         assert_eq!(*state, PrState::Closed, "{path}");
         assert!(told.contains(path), "{path}: {told}");
     }
+    assert_eq!(w.forge.head().await.unwrap().unwrap(), main);
+}
+
+/// The text of a link is the text of another file, and that one can change
+/// later without a review of this place.
+#[tokio::test]
+async fn a_link_does_not_merge_when_its_text_can_be_read() {
+    let w = World::new().await;
+    let id = decided(&w, "t-1", "payments", TIMEOUT).await;
+    let main = w.forge.head().await.unwrap().unwrap();
+    let retire = edit_card(&w, &id, |p| p.status = CardStatus::Superseded).await;
+    let path = retire.path.clone();
+    let pr = by_hand(&w, "by-hand/retire", vec![retire]).await;
+    let link = (pr.head_commit.clone(), path.clone());
+    w.flaky_forge.links.lock().unwrap().insert(link);
+    w.settle().await;
+    assert_eq!(record(&w, &pr.id).await.state, PrState::Closed);
+    let told = w.forge.comments(&pr.id).join(" ");
+    assert!(told.contains(&path), "{told}");
     assert_eq!(w.forge.head().await.unwrap().unwrap(), main);
 }
 
@@ -991,6 +1323,7 @@ async fn reviewers_read_each_part_of_a_long_change_once() {
     let pr = put_policy(&w, "levels", &levels).await;
     w.settle().await;
     assert_eq!(record(&w, &pr).await.state, PrState::Open);
+    w.clock.advance(ChronoDuration::minutes(1));
     w.settle().await;
     assert_eq!(record(&w, &pr).await.state, PrState::Merged);
     let notes = script.reads.lock().unwrap();
@@ -1383,10 +1716,7 @@ async fn new_levels_count_in_every_process() {
     let [gateway, worker] = [(); 2].map(|_| new_process(&w));
     gateway.start().await.unwrap();
     worker.start().await.unwrap();
-    let levels = levels_with(
-        "L0: { approve: ai }",
-        "L0: { approve: [\"ai:main\", \"human:leads\"] }",
-    );
+    let levels = levels(&[("L0", "approve: [ai:main, human:leads]")]);
     put_policy(&w, "levels", &levels).await;
     w.settle().await;
 
@@ -1616,7 +1946,7 @@ async fn a_no_comes_along_when_the_owner_gets_the_event() {
         if reason == HoldReason::Failed {
             writer.set("refunds", Trouble::Invalid);
         } else {
-            let gone = serde_json::json!(["another-card"]);
+            let gone = serde_json::json!(["dc-2026-12-01-0123456789"]);
             w.store.kv_put("gone", key, gone).await.unwrap();
         }
         for _ in 0..4 {
@@ -2279,6 +2609,37 @@ async fn a_comment_cannot_look_like_another_person() {
             "> Rejected at L0.",
         ]
     );
+}
+
+/// People read the names of the allowlist in the description of a change. A
+/// name with line breaks could write lines there, and once it stopped the
+/// reviews of all newer changes.
+#[tokio::test]
+async fn an_allowlist_with_a_name_of_more_lines_is_refused_and_stops_nobody() {
+    let w = World::with(Setup {
+        semantic: true,
+        ..Default::default()
+    })
+    .await;
+    let key = "ab".repeat(32);
+    let yaml = format!(
+        "publishers: [{{ name: \"Acme\\n\\nLabs\", tier: verified, keys: ['{key}'] }}]\nconnectors: []\n"
+    );
+    let tool = w
+        .engine
+        .propose_config(&World::admin(), "connectors", &yaml, "a publisher")
+        .await;
+    assert!(matches!(tool, Err(Error::Invalid(_))), "{tool:?}");
+    let change = file(config_file("connectors"), yaml);
+    let bad = by_hand(&w, "by-hand/publisher", vec![change]).await.id;
+    w.engine.run_review().await.unwrap();
+    w.clock.advance(chrono::Duration::minutes(1));
+    w.say("slack", "t-1", "payments", TIMEOUT).await;
+    w.settle().await;
+    assert_eq!(record(&w, &bad).await.state, PrState::Closed);
+    let told = w.forge.comments(&bad).join(" ");
+    assert!(told.contains("control character"), "{told}");
+    card_of(&w, "slack:t-1").await;
 }
 
 /// Git keeps everything for ever. So a credential does not get in, with a

@@ -20,6 +20,15 @@ pub struct FileChange {
     pub content: Option<Vec<u8>>,
 }
 
+/// Is this the id of a file with a text of its own? A forge puts the mode of
+/// everything else in front of the id, for example `120000:` for a link: a file
+/// can become a link and keep its id.
+pub fn is_file(id: &str) -> bool {
+    // A program is a file too.
+    id.split_once(':')
+        .is_none_or(|(mode, _)| matches!(mode, "100644" | "100755"))
+}
+
 /// The pointers of one node: the content of a `cards.jsonl`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CardsFile {

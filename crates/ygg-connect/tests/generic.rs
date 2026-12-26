@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use chrono::TimeDelta;
 use common::flaky::Faults;
 use common::world::{Notices, Slots, engine, take};
+use common::{all_logs, record_logs};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 use ygg_connect::receiver::signature;
@@ -18,8 +19,10 @@ use ygg_connect::{Connect, ConnectConfig, FolderReport, RunState};
 use ygg_core::Error;
 use ygg_core::event::{Event, EventKind};
 use ygg_core::ids::sha256_hex;
-use ygg_core::ports::{AuditQuery, Clock, ManualClock, Recording, Store, Transcriber, Transcript};
-use ygg_engine::{Actor, CONNECTOR_STATE, Engine, default_seed};
+use ygg_core::ports::{
+    AuditQuery, Clock, ManualClock, Recording, SourceOutcome, Store, Transcriber, Transcript,
+};
+use ygg_engine::{Actor, CONNECTOR_STATE, Engine, FindOptions, default_seed};
 use ygg_http::reqwest;
 use ygg_queue::EmbeddedQueue;
 use ygg_store::MemoryStore;
@@ -373,11 +376,14 @@ async fn a_list_is_taken_whole_or_not_at_all() {
         e
     };
     for (bad, want) in [
-        (with("b", "source", json!("acme-hr")), "names the source"),
+        (
+            with("b", "source", json!("acme-hr")),
+            "names another source",
+        ),
         (with("b", "time", json!("soon")), "RFC 3339"),
         (with("b", "content", json!("  ")), "content is empty"),
         (with("b", "content", json!("x".repeat(1_000_001))), "larger"),
-        (with("b", "type", json!("gossip")), "gossip"),
+        (with("b", "type", json!("gossip")), "`type` is not one of"),
         (with("b", "team", json!("A B")), "team"),
         (with("b", "links", json!([{ "source": "x:1" }])), "reserved"),
         (
@@ -428,6 +434,29 @@ async fn a_list_is_taken_whole_or_not_at_all() {
     assert_eq!(events[2].people, ["emp-1", "emp-2"]);
 }
 
+/// A link or a language code that is far too long says little. The text counts.
+#[tokio::test]
+async fn an_event_goes_on_without_a_link_that_is_too_long() {
+    let w = World::new().await;
+    let c = w.connect(tickets(json!({})));
+    let api = Api::new(c.router()).await;
+    let mut e = event("a");
+    e["lang"] = json!("e".repeat(500));
+    e["links"] = json!([
+        { "document": format!("https://docs.example/{}", "a".repeat(10_000)) },
+        { "ticket": "https://tickets.example/a" },
+    ]);
+    let (status, reply) = api
+        .signed("acme-tickets", "A", w.now(), &e.to_string())
+        .await;
+    assert_eq!(status, 202, "{reply}");
+    let taken = w.take().await.remove(0);
+    // As without a code: the text says which language it is.
+    assert_eq!(taken.lang.as_deref(), Some("en"));
+    let links: Vec<_> = taken.links.iter().map(|l| l.target.as_str()).collect();
+    assert_eq!(links, ["https://tickets.example/a"]);
+}
+
 #[tokio::test]
 async fn large_bodies_and_the_emergency_stop() {
     let w = World::new().await;
@@ -463,8 +492,10 @@ async fn signing_secrets_are_checked_at_the_start() {
         try_one(json!([{ "source": "a", "secret_env": ["UNSET_1", "A"] }])),
         ""
     );
+    // A single name is a list with one.
+    assert_eq!(try_one(json!([{ "source": "a", "secret_env": "A" }])), "");
     let e = try_one(json!([{ "source": "a", "secret_env": ["UNSET_1", "UNSET_2"] }]));
-    assert!(e.contains("UNSET_1 or UNSET_2"), "{e}");
+    assert!(e.contains("UNSET_1") && e.contains("UNSET_2"), "{e}");
     let e = try_one(json!([{ "source": "a", "secret_env": [] }]));
     assert!(e.contains("one or two"), "{e}");
     let e = try_one(
@@ -487,6 +518,10 @@ async fn a_dropped_file_becomes_a_pull_request() {
     let w = World::new().await;
     let c = w.folder(json!({ "team": "payments", "kind": "meeting" }));
     w.put("Timeouts 決定.md", DECISION);
+    let written = w.clock.now() - TimeDelta::days(1);
+    let file = w.drop_dir().join("Timeouts 決定.md");
+    let file = std::fs::File::options().append(true).open(file).unwrap();
+    file.set_modified(written.into()).unwrap();
     let report = pass(&c).await;
     assert_eq!((report.files, report.events), (1, 1), "{report:?}");
     let events = w.queue_events().await;
@@ -495,8 +530,7 @@ async fn a_dropped_file_becomes_a_pull_request() {
     assert_eq!((e.source.as_str(), e.kind), ("notes", EventKind::Meeting));
     assert_eq!(e.title.as_deref(), Some("Timeouts 決定.md"));
     assert_eq!(e.team.as_deref(), Some("payments"));
-    let age = chrono::Utc::now() - e.time;
-    assert!(age.num_seconds().abs() < 120, "the time of the file: {age}");
+    assert_eq!(e.time, written, "the time of the file");
     assert_eq!(names(&w.drop_dir()), ["done", "failed"]);
     assert_eq!(names(&w.drop_dir().join("done")), ["Timeouts 決定.md"]);
 
@@ -570,6 +604,64 @@ async fn every_file_type() {
     assert!(!all.contains("sam@") && !all.contains("lee@"), "{all}");
 }
 
+/// A wrong clock, or a date on purpose. The event counts from the moment when
+/// it came in, so a later update wins.
+#[tokio::test]
+async fn nothing_is_said_later_than_it_came_in() {
+    let w = World::new().await;
+    let c = w.folder(json!({}));
+    let mail = format!(
+        "Message-ID: <m-1@example.com>\r\nDate: Fri, 1 Jan 2100 00:00:00 +0000\r\n\r\n{DECISION}\r\n"
+    );
+    w.put("a.eml", mail);
+    let mut other = event("b");
+    other["time"] = json!("2100-01-01T00:00:00Z");
+    other["content"] = json!("Lunch is at noon.");
+    w.put("b.json", other.to_string());
+    let mut past = event("c");
+    past["content"] = json!("Tea is at four.");
+    w.put("c.json", past.to_string());
+    assert_eq!(pass(&c).await.files, 3);
+    for e in w.queue_events().await {
+        let want = match e.id.as_str() {
+            "c" => "2026-12-05T10:00:00+00:00",
+            _ => "2026-12-10T09:00:00+00:00",
+        };
+        assert_eq!(e.time.to_rfc3339(), want, "{}", e.id);
+    }
+
+    let settle = async || {
+        w.engine.run_pipeline().await.unwrap();
+        w.engine.run_review().await.unwrap();
+    };
+    let card_of = async |key: &str| {
+        let doc = w.store.get_source(key).await.unwrap().unwrap();
+        let SourceOutcome::Carded { cards, .. } = doc.outcome else {
+            panic!("{key}: {:?}", doc.outcome);
+        };
+        w.store.get_card(&cards[0]).await.unwrap().unwrap()
+    };
+    settle().await;
+    let old = card_of("notes:m-1@example.com").await.content.id;
+    w.clock.advance(TimeDelta::hours(1));
+    let what = "The payment API timeout is 20s now.";
+    let mut update = event("log-1");
+    update["source"] = json!("harness");
+    update["time"] = json!(w.clock.now());
+    update["content"] = json!(what);
+    update["hints"] = json!({ "action": "update", "card": old, "what": what });
+    let update = serde_json::from_value(update).unwrap();
+    let person = Actor::member("emp-1");
+    let key = w.engine.submit(&person, update).await.unwrap();
+    settle().await;
+    let new = card_of(&key).await.pointer;
+    assert_eq!((new.supersedes, new.superseded_by), (vec![old], None));
+    let options = FindOptions::default();
+    let found = w.engine.find(&person, "payment API timeout", &options);
+    let found = found.await.unwrap().results;
+    assert_eq!(found[0].what, what);
+}
+
 #[tokio::test]
 async fn mapped_people_do_not_turn_mail_addresses_into_people() {
     let w = World::new().await;
@@ -623,7 +715,7 @@ async fn bad_files_go_to_failed_with_the_reason() {
     let failed = w.drop_dir().join("failed");
     assert_eq!(names(&failed).len(), 20);
     for (name, want) in [
-        ("named.json", "event 1: the event names the source"),
+        ("named.json", "event 1: the event names another source"),
         ("lines.jsonl", "line 3: "),
         ("broken.json", "not JSON"),
         ("broken.yaml", "not YAML"),
@@ -665,6 +757,56 @@ async fn bad_files_go_to_failed_with_the_reason() {
         assert_eq!(pass(&c).await.failed, 1);
         assert_eq!(w.notices.take().len(), more);
     }
+}
+
+/// What is in an event can be an address or a signed link. The log, the audit
+/// log and the notices keep a text for ever, so an error says only what is
+/// wrong with which field.
+#[tokio::test]
+async fn an_error_does_not_repeat_what_is_in_the_event() {
+    let w = World::new().await;
+    let mut config = tickets(json!({}));
+    config["folders"] = json!([{ "source": "notes", "path": "drop", "settle_seconds": 0 }]);
+    let c = w.connect(config);
+    let api = Api::new(c.router()).await;
+    record_logs();
+    let mark = format!("MARK-{}", "sam@example.com");
+    for field in ["people", "links", "time", "type", "source"] {
+        let mut bad = event("a");
+        bad[field] = json!(mark);
+        w.put("a.json", bad.to_string());
+        assert_eq!(pass(&c).await.failed, 1, "{field}");
+        let state = w.state("folder/notes").await;
+        let error = state["last_error"].as_str().unwrap();
+        assert!(error.contains(field) && !error.contains(&mark), "{error}");
+
+        w.clock.advance(TimeDelta::hours(2));
+        let body = bad.to_string();
+        let reply = api.signed("acme-tickets", "A", w.now(), &body).await;
+        assert_eq!(reply.0, 422);
+        let state = w.state("webhook/acme-tickets").await;
+        let error = state["last_error"].as_str().unwrap();
+        assert!(error.contains(field) && !error.contains(&mark), "{error}");
+    }
+    // The YAML parser names the keys around the place that it cannot read.
+    let key = "MARK-key";
+    w.put("b.yaml", format!("{{ id: a, {key}: {{ [1]: x }} }}"));
+    assert_eq!(pass(&c).await.failed, 1);
+    let everything = format!(
+        "{:?} {} {:?} {}",
+        errors(&w).await,
+        w.state("folder/notes").await,
+        w.notices.take(),
+        all_logs()
+    );
+    assert!(everything.contains("not YAML"));
+    for value in [&mark, key] {
+        assert!(!everything.contains(value), "{value}: {everything}");
+    }
+    // Next to the file there is more.
+    let reason = w.drop_dir().join("failed/b.yaml.error.txt");
+    let reason = std::fs::read_to_string(reason).unwrap();
+    assert!(reason.contains(key), "{reason}");
 }
 
 #[tokio::test]
@@ -786,6 +928,61 @@ async fn a_file_waits_until_it_is_settled() {
     let waited = changed.elapsed();
     assert!(waited >= Duration::from_millis(950), "{waited:?}");
     assert_eq!(w.take().await[0].content, "First half, second half.");
+}
+
+/// A process that makes only one pass waits once for new files.
+#[tokio::test(start_paused = true)]
+async fn one_pass_takes_the_files_that_came_just_now() {
+    let w = World::new().await;
+    let c = w.folder(json!({ "settle_seconds": 60 }));
+    let start = tokio::time::Instant::now();
+    c.settle().await;
+    assert_eq!(start.elapsed(), Duration::ZERO, "there is no file");
+    w.put("a.txt", "Text.");
+    c.settle().await;
+    assert_eq!(pass(&c).await.files, 1);
+    assert!(start.elapsed() >= Duration::from_secs(60));
+}
+
+/// A program always uses the same name, and its next file can come at any
+/// moment: also while the last one is moved.
+#[tokio::test]
+async fn a_file_that_replaces_another_one_is_read() {
+    let w = World::new().await;
+    let c = w.folder(json!({}));
+    let done = w.drop_dir().join("done");
+    std::fs::create_dir(&done).unwrap();
+    // The search for a free name takes a while.
+    std::fs::write(done.join("a.txt"), "").unwrap();
+    for n in 2..3000 {
+        std::fs::write(done.join(format!("a-{n}.txt")), "").unwrap();
+    }
+    for round in 0..40 {
+        w.put("a.txt", format!("First {round}."));
+        w.put(".a.tmp", format!("Second {round}."));
+        let dir = w.drop_dir();
+        let thread = Arc::new(Mutex::new(None));
+        let handle = thread.clone();
+        count_publishes(&w.faults, move |_| {
+            let dir = dir.clone();
+            let replace = move || {
+                std::thread::sleep(Duration::from_micros(round * 300));
+                std::fs::rename(dir.join(".a.tmp"), dir.join("a.txt")).unwrap();
+            };
+            *handle.lock().unwrap() = Some(std::thread::spawn(replace));
+        });
+        pass(&c).await;
+        w.faults.clear();
+        thread.lock().unwrap().take().unwrap().join().unwrap();
+        assert_eq!(pass(&c).await.error, None);
+        assert_eq!(names(&w.drop_dir()), ["done", "failed"]);
+    }
+    let read: Vec<String> = w.take().await.into_iter().map(|e| e.content).collect();
+    for name in names(&done) {
+        let text = std::fs::read_to_string(done.join(&name)).unwrap();
+        assert!(text.is_empty() || read.contains(&text), "{name}: {text}");
+    }
+    assert_eq!(read.len(), 80);
 }
 
 #[tokio::test]
@@ -1312,6 +1509,215 @@ async fn a_recording_waits_for_its_model() {
     assert_eq!(texts, ["A note.", "We raise the timeout."]);
 }
 
+impl World {
+    /// Let time pass, on both clocks.
+    async fn wait(&self, minutes: i64) {
+        self.clock.advance(TimeDelta::minutes(minutes));
+        let time = Duration::from_secs(60 * minutes.unsigned_abs());
+        tokio::time::advance(time).await;
+    }
+}
+
+/// Notes go on while the model is away. The admins hear of it once, and
+/// nobody says that the folder works again.
+#[tokio::test(start_paused = true)]
+async fn good_files_do_not_hide_that_the_model_is_away() {
+    let w = World::new().await;
+    let up = Arc::new(AtomicBool::new(false));
+    let is_up = up.clone();
+    let ear = Ear::new(move |r| {
+        heard(match is_up.load(Ordering::SeqCst) {
+            true => Ok(words(&r)),
+            false => Err(Error::external("no connection")),
+        })
+    });
+    let c = w.listening(json!({}), &ear);
+    w.put("a.mp3", "We raise the timeout.");
+    let mut notices = Vec::new();
+    for n in 0..7 {
+        w.put(&format!("{n}.txt"), format!("Note {n}."));
+        assert_eq!(pass(&c).await.files, 1);
+        let state = w.state("folder/notes").await;
+        assert_eq!(
+            (&state["state"], &state["events"]),
+            (&json!("error"), &json!(n + 1))
+        );
+        assert_eq!(state["last_success"], json!(w.clock.now()));
+        notices.extend(w.notices.take());
+        w.wait(30).await;
+    }
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(notices[0].starts_with("source_failing: "), "{notices:?}");
+    // A new process does not know at its first look what is wrong.
+    let c = w.listening(json!({ "settle_seconds": 5 }), &ear);
+    assert_eq!(pass(&c).await.error, None);
+    assert!(w.notices.take().is_empty());
+    w.wait(1).await;
+    assert!(pass(&c).await.error.is_some());
+    assert!(w.notices.take().is_empty());
+    up.store(true, Ordering::SeqCst);
+    w.wait(60).await;
+    assert_eq!(pass(&c).await.error, None);
+    assert_eq!(
+        w.notices.take(),
+        ["source_works_again: The drop folder notes works again"]
+    );
+}
+
+/// The model reads all recordings but one, and its error does not say that
+/// the file is bad.
+#[tokio::test(start_paused = true)]
+async fn a_recording_that_fails_for_a_day_is_a_bad_file() {
+    let w = World::new().await;
+    let ear = Ear::new(|r| {
+        heard(match r.bytes.as_slice() {
+            b"bad" => Err(Error::external("cannot decode")),
+            _ => Ok(words(&r)),
+        })
+    });
+    let mut c = w.listening(json!({}), &ear);
+    w.put("a.mp3", "bad");
+    let known = async || w.store.kv_list("connector.folder").await.unwrap().len();
+    let mut hours = 0;
+    while w.drop_dir().join("a.mp3").exists() {
+        assert!(hours < 30);
+        if hours % 3 == 0 {
+            w.put(&format!("{hours}.mp3"), format!("Meeting {hours}."));
+        }
+        if hours == 12 {
+            // A new process goes on with the same day.
+            c = w.listening(json!({}), &ear);
+        }
+        pass(&c).await;
+        w.wait(60).await;
+        hours += 1;
+    }
+    assert!(hours > 24, "{hours}");
+    let reason = w.drop_dir().join("failed/a.mp3.error.txt");
+    let reason = std::fs::read_to_string(reason).unwrap();
+    assert!(reason.contains("cannot decode"), "{reason}");
+    assert!(reason.contains("reads other recordings"), "{reason}");
+    let kinds: Vec<String> = w.notices.take();
+    let kinds: Vec<&str> = kinds.iter().map(|n| n.split(':').next().unwrap()).collect();
+    assert_eq!(
+        kinds,
+        ["source_failing", "file_failed", "source_works_again"]
+    );
+    assert_eq!(known().await, 0);
+    assert_eq!(pass(&c).await.error, None);
+}
+
+/// While the model reads nothing at all, no recording is a bad file.
+#[tokio::test(start_paused = true)]
+async fn recordings_wait_for_days_when_the_model_is_away() {
+    let w = World::new().await;
+    let ear = Ear::new(|r| {
+        heard(match r.bytes.as_slice() {
+            b"early" => Ok(words(&r)),
+            _ => Err(Error::external("no connection")),
+        })
+    });
+    let c = w.listening(json!({}), &ear);
+    w.put("a.mp3", "One.");
+    pass(&c).await;
+    // The model works for a moment, but then not for days.
+    w.put("early.mp3", "early");
+    pass(&c).await;
+    w.put("b.mp3", "Two.");
+    for _ in 0..72 {
+        assert!(pass(&c).await.error.is_some());
+        w.wait(60).await;
+    }
+    assert_eq!(names(&w.drop_dir()), ["a.mp3", "b.mp3", "done", "failed"]);
+    assert!(names(&w.drop_dir().join("failed")).is_empty());
+    // The files are gone: nothing about them stays in the store.
+    std::fs::remove_file(w.drop_dir().join("a.mp3")).unwrap();
+    std::fs::remove_file(w.drop_dir().join("b.mp3")).unwrap();
+    assert_eq!(pass(&c).await.error, None);
+    assert!(
+        w.store
+            .kv_list("connector.folder")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// The time of an outage says nothing about a recording. After three days
+/// without the model, some more failures do not make it a bad file.
+#[tokio::test(start_paused = true)]
+async fn an_outage_does_not_make_a_recording_a_bad_file() {
+    let w = World::new().await;
+    // What the model does not read now. At first that is everything.
+    let away = Arc::new(Mutex::new(String::new()));
+    let is_away = away.clone();
+    let ear = Ear::new(move |r| {
+        let words = words(&r);
+        heard(match words.text.contains(&*is_away.lock().unwrap()) {
+            true => Err(Error::external("no connection")),
+            false => Ok(words),
+        })
+    });
+    let c = w.listening(json!({}), &ear);
+    w.put("a.mp3", "One.");
+    w.put("b.mp3", "Two.");
+    for _ in 0..72 {
+        assert_eq!(pass(&c).await.files, 0);
+        w.wait(60).await;
+    }
+    // It comes back, but it is away again at each try of the first one.
+    *away.lock().unwrap() = "One.".into();
+    for n in 0..5 {
+        w.put(&format!("{n}.mp3"), format!("Meeting {n}."));
+        assert_eq!(pass(&c).await.failed, 0);
+        assert!(w.drop_dir().join("a.mp3").exists());
+        w.wait(60).await;
+    }
+    *away.lock().unwrap() = "nothing".into();
+    assert_eq!(pass(&c).await.error, None);
+    let texts: Vec<String> = w.take().await.into_iter().map(|e| e.content).collect();
+    assert_eq!((texts.len(), texts.last().unwrap().as_str()), (7, "One."));
+    assert!(names(&w.drop_dir().join("failed")).is_empty());
+}
+
+/// `yggd job connect` from cron: each pass is a new process.
+#[tokio::test(start_paused = true)]
+async fn a_bad_recording_is_found_when_each_pass_is_a_new_process() {
+    let w = World::new().await;
+    let ear = Ear::new(|r| {
+        heard(match r.bytes.as_slice() {
+            b"bad" => Err(Error::external("cannot decode")),
+            _ => Ok(words(&r)),
+        })
+    });
+    w.put("a.mp3", "bad");
+    // It does not get the file at each pass: the waits get longer.
+    for _ in 0..24 {
+        let error = pass(&w.listening(json!({}), &ear)).await.error.unwrap();
+        assert!(
+            error.contains("a.mp3") && error.contains("cannot decode"),
+            "{error}"
+        );
+        w.wait(5).await;
+    }
+    assert_eq!(ear.calls(), 7);
+    let mut hours = 2;
+    while w.drop_dir().join("a.mp3").exists() {
+        assert!(hours < 30);
+        if hours % 3 == 0 {
+            w.put(&format!("{hours}.mp3"), format!("Meeting {hours}."));
+        }
+        pass(&w.listening(json!({}), &ear)).await;
+        w.wait(60).await;
+        hours += 1;
+    }
+    assert!(hours > 24, "{hours}");
+    let reason = w.drop_dir().join("failed/a.mp3.error.txt");
+    let reason = std::fs::read_to_string(reason).unwrap();
+    assert!(reason.contains("reads other recordings"), "{reason}");
+    assert_eq!(pass(&w.listening(json!({}), &ear)).await.error, None);
+}
+
 /// The model needs much longer than a lease lasts.
 #[tokio::test(start_paused = true)]
 async fn a_long_recording_keeps_the_folder() {
@@ -1389,6 +1795,24 @@ async fn texts_come_between_two_recordings() {
 }
 
 // ------------------------------------------------------------- hostile files
+
+/// A small file must not stop the server.
+#[tokio::test]
+async fn e_mails_inside_of_e_mails_cannot_use_up_the_stack() {
+    let w = World::new().await;
+    let c = w.folder(json!({}));
+    let nested = "Content-Type: message/rfc822\r\n\r\n".repeat(100_000);
+    w.put("nested.eml", nested);
+    w.put(
+        "good.eml",
+        "From: a@example.com\r\n\r\nWe agreed on 10 seconds.",
+    );
+    let report = pass(&c).await;
+    assert_eq!((report.files, report.failed), (1, 1), "{report:?}");
+    let failed = names(&w.drop_dir().join("failed"));
+    assert_eq!(failed, ["nested.eml", "nested.eml.error.txt"]);
+    assert_eq!(w.take().await[0].content, "We agreed on 10 seconds.");
+}
 
 /// 90 KB of YAML that stand for more than 100 million values.
 #[tokio::test]

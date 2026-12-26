@@ -13,6 +13,14 @@ services:
   postgres:
     build:
       context: ./postgres
+    # The word index of PGroonga is not in the WAL of PostgreSQL. With these two
+    # options it is whole again after a crash of the machine.
+    command:
+      - postgres
+      - -c
+      - shared_preload_libraries=pgroonga_crash_safer
+      - -c
+      - pgroonga.enable_crash_safe=on
     environment:
       POSTGRES_DB: yggdrasil
       POSTGRES_USER: yggdrasil

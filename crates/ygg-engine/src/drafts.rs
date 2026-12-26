@@ -4,8 +4,8 @@
 //! card wait for some hours, so that there is time for this.
 
 use crate::actor::Actor;
-use crate::engine::{Engine, ns};
-use crate::off_record::{cards_of, people_in};
+use crate::engine::Engine;
+use crate::off_record::{cards_of, mark_of, people_in};
 use crate::people::is_opaque;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde::{Deserialize, Serialize};
@@ -157,8 +157,14 @@ impl Engine {
         if actor.is_admin() || people_in(event).contains(&actor.id) {
             return Ok(true);
         }
+        // The change of a team brings the cards of many events. And an event can
+        // name a merged card that gets its link only when that change merges.
+        let mark = mark_of(event);
+        let from_it = |card: &CardContent| card.links.contains(&mark);
         for id in cards_of(doc) {
-            if let Some(card) = self.store.get_card(id).await? {
+            if let Some(card) = self.store.get_card(id).await?
+                && from_it(&card.content)
+            {
                 let hidden = card.hidden || card.pointer.status == CardStatus::Quarantined;
                 if !hidden || Self::owner_or_admin(actor, &card.content.owner).is_ok() {
                     return Ok(true);
@@ -167,12 +173,13 @@ impl Engine {
         }
         for record in self.open_changes().await? {
             if record.sources.contains(&doc.key)
-                && !self.drafts_for(actor, &record).await?.is_empty()
+                && self.drafts_for(actor, &record).await?.iter().any(from_it)
             {
                 return Ok(true);
             }
         }
-        let holds = self.store.list_holds().await?;
+        let key = std::slice::from_ref(&doc.key);
+        let holds = self.store.holds_about(key).await?;
         Ok(holds.iter().any(|hold| {
             hold.sources.contains(&doc.key) && Self::owner_or_admin(actor, &hold.owner).is_ok()
         }))
@@ -251,10 +258,13 @@ impl Engine {
             return Ok(out);
         }
         for (_, p) in &diff.cards_added {
-            if let Some(note) = self.store.kv_get(ns::FLAGGED, p.id.as_str()).await? {
-                let text = |field: &str| note[field].as_str().unwrap_or_default().to_string();
-                let why = format!("{} reported a problem: {}", text("by"), text("reason"));
-                out.push((p.id.clone(), why));
+            let reports = self.reports_about(&p.id).await?;
+            let said = reports.iter().map(|(_, note)| {
+                let text = |field: &str| note[field].as_str().unwrap_or_default();
+                format!("{} reported a problem: {}", text("by"), text("reason"))
+            });
+            if !reports.is_empty() {
+                out.push((p.id.clone(), said.collect::<Vec<_>>().join("; ")));
             }
         }
         Ok(out)

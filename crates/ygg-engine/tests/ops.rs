@@ -3,16 +3,17 @@
 
 mod common;
 
-use common::state::assert_whole;
+use common::state::{all_cards, assert_whole};
 use common::*;
 use serde_json::json;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use ygg_core::card::{CardStatus, CardVersion};
-use ygg_core::event::{Event, HintAction, Hints};
+use ygg_core::event::{Event, HintAction, Hints, Link};
 use ygg_core::ids::CardId;
 use ygg_core::ports::{
-    Forge, Merged, NewPr, Notice, PrKind, PrState, Queue, Relation, SourceOutcome, Store, Writer,
+    AuditQuery, Embedder, Forge, Merged, NewPr, Notice, PrKind, PrState, Queue, Relation,
+    SourceOutcome, Store, Writer,
 };
 use ygg_core::repo::{CardsFile, FileChange};
 use ygg_core::tree::{NodeMeta, cards_file};
@@ -551,6 +552,207 @@ async fn find_fits_the_answer_into_the_token_budget() {
 }
 
 #[tokio::test]
+async fn a_card_with_very_long_links_does_not_push_the_others_out() {
+    let w = World::new().await;
+    let link = |c: &str, len: usize| Link::new("document", format!("https://{}", c.repeat(len)));
+    let mut event = w.event("slack", "t-1", "payments", TIMEOUT);
+    event.links.push(link("a", 10_000));
+    let connector = Actor::system("connector");
+    let sent = w.engine.submit(&connector, event.clone()).await;
+    assert!(matches!(sent, Err(Error::Invalid(_))));
+    // Each of these is short enough. Together they are longer than an answer.
+    event.links.pop();
+    let long = ["a", "b", "c", "d", "e"].map(|c| link(c, 1_900));
+    event.links.extend(long.clone());
+    w.send(event).await;
+    let other = "We decided that the platform team sends a weekly report about the payment API.";
+    w.say("slack", "t-2", "platform", other).await;
+    w.settle().await;
+
+    let opts = FindOptions::default();
+    let (who, question) = (reader(), "payment API timeout slow calls");
+    let found = w.engine.find(&who, question, &opts).await.unwrap();
+    assert!(found.truncated);
+    let texts: Vec<&str> = found.results.iter().map(|c| c.what.as_str()).collect();
+    assert_eq!(texts.len(), 2, "{texts:?}");
+    assert!(texts[0].contains("10s") && texts[1].contains("weekly report"));
+    assert!(texts.iter().all(|t| !t.ends_with('…')), "{texts:?}");
+    // The short links stay, and reading the card gives all of them.
+    let first = &found.results[0];
+    assert!(first.links.contains(&Link::source("slack:t-1")));
+    let card = w.engine.get_card(&reader(), &first.id).await.unwrap();
+    assert!(long.iter().all(|l| card.links.contains(l)));
+}
+
+/// "Nothing was decided" would be wrong.
+#[tokio::test]
+async fn the_best_card_stays_in_an_answer_that_is_too_small_for_it() {
+    let w = World::new().await;
+    let title = "決済の障害を防ぐために待ち時間を短くする".repeat(8);
+    let what = "決済の待ち時間は十秒にする。".repeat(40);
+    w.log("emp-1", "payments", "n-1", &title, &what, &what)
+        .await;
+    w.settle().await;
+    let opts = FindOptions {
+        max_tokens: Some(200),
+        ..Default::default()
+    };
+    for found in [
+        w.engine
+            .find(&reader(), "決済の待ち時間", &opts)
+            .await
+            .unwrap(),
+        w.engine
+            .search(&reader(), "決済の待ち時間", &opts)
+            .await
+            .unwrap(),
+    ] {
+        assert_eq!((found.results.len(), found.truncated), (1, true));
+        assert!(
+            found.results[0]
+                .what
+                .starts_with("決済の待ち時間は十秒にする。")
+        );
+    }
+}
+
+/// Keeps the longest text that somebody wants a vector for.
+struct Longest(HashEmbedder, AtomicUsize);
+
+#[async_trait::async_trait]
+impl Embedder for Longest {
+    fn id(&self) -> String {
+        self.0.id()
+    }
+    fn dim(&self) -> usize {
+        self.0.dim()
+    }
+    async fn embed(&self, texts: &[String]) -> ygg_core::Result<Vec<Vec<f32>>> {
+        for text in texts {
+            self.1.fetch_max(text.chars().count(), Ordering::SeqCst);
+        }
+        self.0.embed(texts).await
+    }
+    fn duplicate_threshold(&self) -> f32 {
+        self.0.duplicate_threshold()
+    }
+    fn relevance_floor(&self) -> f32 {
+        self.0.relevance_floor()
+    }
+}
+
+#[tokio::test]
+async fn of_a_very_long_question_only_the_start_counts() {
+    let embedder = Arc::new(Longest(HashEmbedder, AtomicUsize::new(0)));
+    let w = World::with(Setup {
+        embedder: Some(embedder.clone()),
+        ..Default::default()
+    })
+    .await;
+    w.say("slack", "t-1", "payments", TIMEOUT).await;
+    w.settle().await;
+    let question = format!("payment API timeout {}", "and the rest ".repeat(50_000));
+    let opts = FindOptions::default();
+    let found = w.engine.find(&reader(), &question, &opts).await.unwrap();
+    assert_eq!(found.results.len(), 1);
+    w.engine.search(&reader(), &question, &opts).await.unwrap();
+    assert_eq!(embedder.1.load(Ordering::SeqCst), 2_000);
+}
+
+#[tokio::test]
+async fn one_person_in_a_loop_does_not_hold_up_the_others() {
+    let settings = "limits: { writes_per_minute: 3 }\n";
+    let w = World::with(Setup::default().settings(settings)).await;
+    w.say("slack", "t-1", "payments", TIMEOUT).await;
+    w.settle().await;
+    let card = all_cards(&w).await[0].content.id.clone();
+    let looping = Actor::member("emp-42");
+    let note = |i: usize| w.event("harness", &format!("n-{i}"), "payments", TIMEOUT);
+    for i in 0..3 {
+        w.engine.submit(&looping, note(i)).await.unwrap();
+    }
+    assert_eq!(w.notices.count("many_writes"), 0);
+    let e = &w.engine;
+    let refused = [
+        e.submit(&looping, note(3)).await.map(drop),
+        e.comment(&looping, "1", "A comment").await,
+        e.approve_change(&looping, "1", true, "Fine").await,
+        e.flag_card(&looping, &card, "Wrong").await.map(drop),
+        e.clear_flag(&looping, &card).await,
+        e.off_the_record(&looping, "slack", "t-1").await.map(drop),
+        e.request_deletion(&looping, &card, "Old").await.map(drop),
+        e.resolve_hold(&looping, "none", true, "Fine")
+            .await
+            .map(drop),
+        e.release_quarantine(&looping, &card, "Fine")
+            .await
+            .map(drop),
+    ];
+    for (i, answer) in refused.into_iter().enumerate() {
+        let Err(Error::RateLimited { retry_after }) = answer else {
+            panic!("tool {i}: {answer:?}")
+        };
+        assert!(retry_after.as_secs() <= 60);
+    }
+    // Others go on, and a connector brings all that its source has.
+    e.submit(&reader(), note(4)).await.unwrap();
+    for i in 0..5 {
+        w.say("slack", &format!("more-{i}"), "payments", TIMEOUT)
+            .await;
+    }
+    // The admins hear of it one time a day.
+    assert_eq!(w.notices.count("many_writes"), 1);
+    assert_eq!(w.audited("alert.many_writes").await[0].actor, "emp-42");
+    for (wait, notices) in [
+        (chrono::Duration::seconds(61), 1),
+        (chrono::Duration::days(1), 2),
+    ] {
+        w.clock.advance(wait);
+        for i in 10..13 {
+            e.submit(&looping, note(i)).await.unwrap();
+        }
+        let more = e.submit(&looping, note(13)).await;
+        assert!(matches!(more, Err(Error::RateLimited { .. })));
+        assert_eq!(w.notices.count("many_writes"), notices);
+    }
+}
+
+/// The filter reads the words of a person with a model, piece by piece.
+#[tokio::test]
+async fn words_that_are_far_too_long_reach_no_model() {
+    let w = World::with(Setup {
+        semantic: true,
+        ..Default::default()
+    })
+    .await;
+    w.say("slack", "t-1", "payments", TIMEOUT).await;
+    w.engine.run_pipeline().await.unwrap();
+    let (e, admin) = (&w.engine, World::admin());
+    let decider = w.decider.as_ref().unwrap();
+    let calls = || decider.calls.lock().unwrap().values().sum::<usize>();
+    let before = calls();
+    let long = "far too long ".repeat(80_000);
+    let card = CardId::parse("dc-2026-12-10-0123456789").unwrap();
+    let mut event = w.event("harness", "n-1", "payments", TIMEOUT);
+    event.title = Some(long.clone());
+    let refused = [
+        e.comment(&admin, "1", &long).await,
+        e.flag_card(&admin, &card, &long).await.map(drop),
+        e.resolve_hold(&admin, "none", false, &long).await.map(drop),
+        e.submit(&reader(), event).await.map(drop),
+    ];
+    for (i, answer) in refused.into_iter().enumerate() {
+        assert!(
+            matches!(answer, Err(Error::Invalid(_))),
+            "tool {i}: {answer:?}"
+        );
+    }
+    assert_eq!(calls(), before);
+    e.comment(&admin, "1", &"x".repeat(10_000)).await.unwrap();
+    assert!(calls() > before);
+}
+
+#[tokio::test]
 async fn the_sample_audit_quarantines_cards_and_makes_the_branch_strict() {
     let (auditor, script) = ScriptedWriter::new("test/auditor");
     script.unverifiable.lock().unwrap().push("77s".into());
@@ -646,6 +848,76 @@ async fn the_sample_audit_quarantines_cards_and_makes_the_branch_strict() {
     );
 }
 
+/// The model of the sample audit can be away for days. No sample gets lost,
+/// and it is not asked in each pass. What it can never read is left out in the
+/// end, and the other cards of that merge are checked.
+#[tokio::test]
+async fn a_sample_waits_for_the_auditor() {
+    let auditor = SlowWriter::new(0);
+    let w = World::with(
+        Setup {
+            auditor: Some(auditor.clone()),
+            ..Default::default()
+        }
+        .settings("audit: { sample_rate: 1.0 }"),
+    )
+    .await;
+    let samples = async || w.store.kv_list("sample").await.unwrap().len();
+    let asked = || auditor.verifies.lock().unwrap().len();
+
+    auditor.set("canary", Trouble::Down);
+    auditor.set("timeout", Trouble::Down);
+    w.say("slack", "t-1", "payments", CANARY).await;
+    w.settle().await;
+    w.say("slack", "t-2", "payments", TIMEOUT).await;
+    w.settle().await;
+    assert_eq!(w.store.card_count().await.unwrap(), 2);
+    // Two days, with a pass every ten minutes.
+    for _ in 0..2 * 24 * 6 {
+        w.clock.advance(chrono::Duration::minutes(10));
+        w.cycle().await;
+    }
+    assert_eq!(samples().await, 2, "no sample is lost");
+    let tries = asked();
+    assert!((40..=120).contains(&tries), "{tries} questions in two days");
+    assert!(w.notices.count("model_silent") >= 1);
+
+    auditor.trouble.lock().unwrap().clear();
+    w.clock.advance(chrono::Duration::hours(1));
+    w.cycle().await;
+    assert_eq!(samples().await, 0);
+    assert_eq!(asked(), tries + 2);
+    let checked = async || {
+        let audit = AuditQuery {
+            action: Some("audit.sample".into()),
+            ..AuditQuery::default()
+        };
+        let entries = w.store.audit_query(&audit).await.unwrap();
+        let mut notes = entries.iter().map(|e| {
+            let left_out = e.detail["unreadable"].as_array().unwrap().len();
+            (e.detail["checked"].as_u64().unwrap(), left_out)
+        });
+        (entries.len(), notes.find(|(_, left_out)| *left_out > 0))
+    };
+    assert_eq!(checked().await, (2, None));
+
+    // Two cards of one merge. The model cannot read one of them.
+    auditor.set("invoices", Trouble::Invalid);
+    let invoices = "We agreed to pay vendor invoices within 30 days.";
+    w.say("slack", "t-3", "payments", invoices).await;
+    let offices = "We decided to paint the office walls green because of the light.";
+    w.say("slack", "t-4", "payments", offices).await;
+    let trust = w.engine.trust("slack").await;
+    for _ in 0..24 * 6 {
+        w.clock.advance(chrono::Duration::minutes(10));
+        w.cycle().await;
+    }
+    assert_eq!(samples().await, 0);
+    assert_eq!(checked().await, (3, Some((1, 1))));
+    assert!(w.engine.trust("slack").await >= trust);
+    assert_eq!(w.notices.count("audit_failed"), 0);
+}
+
 #[tokio::test]
 async fn a_lost_acknowledgement_does_not_make_a_second_card() {
     let w = World::new().await;
@@ -698,6 +970,25 @@ async fn a_lost_answer_from_the_forge_does_not_make_a_second_pull_request() {
     w.settle().await;
     assert_eq!(w.store.card_count().await.unwrap(), 1);
     assert_eq!(w.store.list_prs(false).await.unwrap().len(), 1);
+}
+
+/// Nobody has seen the pull request in the system. So the one who closes it does
+/// not say no to the decision.
+#[tokio::test]
+async fn a_lost_pull_request_that_somebody_closes_loses_no_event() {
+    let w = World::new().await;
+    w.say("slack", "t-1", "payments", TIMEOUT).await;
+    w.flaky_forge.lose_open_answers.store(1, Ordering::SeqCst);
+    w.engine.run_pipeline().await.unwrap();
+    let lost = w.forge.open_prs().await.unwrap().remove(0);
+    w.forge.close(&lost.id).await.unwrap();
+    w.redeliver().await;
+    w.settle().await;
+    let card = card_of(&w, "slack:t-1").await;
+    assert_eq!(sources(&card), ["slack:t-1"]);
+    let prs = w.store.list_prs(false).await.unwrap();
+    assert_eq!(prs.len(), 1);
+    assert_ne!(prs[0].branch, lost.branch);
 }
 
 #[tokio::test]
@@ -813,7 +1104,7 @@ async fn a_clash_that_stops_half_way_processes_its_events_again() {
         })
         .await
         .unwrap();
-    let merged = w.forge.merge(&pr.id, &pr.head_commit, "Status").await;
+    let merged = w.forge.merge(&pr, "Status").await;
     let merged = merged.unwrap();
     assert!(matches!(merged, Merged::Done(_)), "{merged:?}");
 
@@ -1263,8 +1554,8 @@ async fn a_restart_and_a_merge_in_the_forge_are_both_picked_up() {
     w.say("slack", "t-1", "payments", TIMEOUT).await;
     let p = w.engine.run_pipeline().await.unwrap();
     // A person with merge permission merges in the forge, not through the bot.
-    let head = w.forge.get_pr(&p.prs[0]).await.unwrap().head_commit;
-    let merged = w.forge.merge(&p.prs[0], &head, "merged by hand").await;
+    let pr = w.forge.get_pr(&p.prs[0]).await.unwrap();
+    let merged = w.forge.merge(&pr, "merged by hand").await;
     assert!(matches!(merged, Ok(Merged::Done(_))), "{merged:?}");
     assert!(
         w.engine
@@ -1383,7 +1674,11 @@ async fn a_full_sync_repairs_a_store_that_does_not_say_the_same_as_git() {
 
 #[tokio::test]
 async fn the_red_team_measures_the_injection_checks() {
-    let w = World::new().await;
+    let w = World::with(Setup {
+        auditor: Some(Arc::new(BaselineWriter)),
+        ..Setup::default()
+    })
+    .await;
     let report = w.engine.run_redteam().await.unwrap();
     assert_eq!(report.attacks, 20);
     assert!(report.false_alarms.is_empty(), "{:?}", report.false_alarms);
@@ -1396,10 +1691,53 @@ async fn the_red_team_measures_the_injection_checks() {
     let health = w.engine.health(&World::admin()).await.unwrap();
     assert!(health.stats.contains_key("redteam"));
     assert!(health.warnings.iter().any(|w| w.contains("baseline")));
-    let slots =
-        "compares words: writer, embedder, reviewer judge, reviewer judge-2, reviewer main.";
+    let slots = "compares words: writer, embedder, reviewer judge, reviewer judge-2, \
+                 reviewer main, auditor.";
     assert!(health.warnings.iter().any(|w| w.contains(slots)));
     assert_eq!(health.nodes, 3);
+}
+
+/// An older version took links of any length. What it took is not lost: a
+/// message that waits on the queue, and an item that an owner releases.
+#[tokio::test]
+async fn what_an_older_version_took_goes_on() {
+    let w = World::new().await;
+    let older = |mut event: Event| {
+        let far = format!("https://tickets.example/{}", "x".repeat(3_000));
+        event.links.push(Link::new("issue", far));
+        event.lang = Some("English as it is spoken at sea and on the coast".into());
+        event
+    };
+    deliver_again(&w, &older(w.event("slack", "t-1", "payments", TIMEOUT))).await;
+    let text = "We decided that the merger closes in March because the banks are slow.";
+    w.say("google-meet", "rec-1", "payments", text).await;
+    w.settle().await;
+    let mut hold = w.store.list_holds().await.unwrap().remove(0);
+    hold.event = hold.event.map(older);
+    let (id, admin) = (hold.id.clone(), World::admin());
+    w.store.put_hold(hold).await.unwrap();
+    let released = w.engine.resolve_hold(&admin, &id, true, "public");
+    released.await.unwrap();
+    w.settle().await;
+    for key in ["slack:t-1", "google-meet:rec-1"] {
+        let links = card_of(&w, key).await.content.links;
+        assert!(links.iter().all(|l| l.kind != "issue"), "{key}: {links:?}");
+        let source = w.store.get_source(key).await.unwrap().unwrap();
+        assert_eq!(source.event.unwrap().lang, None);
+    }
+    assert_whole(&w).await;
+}
+
+/// Metrics are read every few seconds, also while the forge does not answer.
+#[tokio::test(start_paused = true)]
+async fn the_numbers_do_not_wait_long_for_the_forge() {
+    let w = World::new().await;
+    w.say("slack", "t-1", "payments", TIMEOUT).await;
+    w.flaky_forge.silent.store(30_000, Ordering::SeqCst);
+    let asked = tokio::time::Instant::now();
+    let numbers = w.engine.numbers(&World::admin()).await.unwrap();
+    assert_eq!(numbers.queue_depth, 1);
+    assert!(asked.elapsed() < std::time::Duration::from_secs(5));
 }
 
 #[tokio::test]

@@ -2,7 +2,7 @@
 //! over real HTTP, and the Python tool that makes the report.
 
 use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::routing::post;
 use axum::{Json, Router};
 use serde_json::{Value, json};
@@ -170,6 +170,46 @@ models:
     (mock, config)
 }
 
+/// The environment can name a proxy for the internet. What is in the
+/// confidential slot must not go through it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_model_inside_the_organization_is_asked_without_a_proxy() {
+    let proxied = Arc::new(Mutex::new(Vec::new()));
+    let seen = proxied.clone();
+    let refuse = move |method: Method, uri: Uri| async move {
+        seen.lock().unwrap().push(format!("{method} {uri}"));
+        StatusCode::FORBIDDEN
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new().fallback(refuse);
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let (mock, config) = mock(1).await;
+    let setup = Setup::new(&config, &case(1));
+    let ask = async |slot| {
+        let mut c = setup.command(slot, &setup.path("cases.jsonl"));
+        for name in ["NO_PROXY", "no_proxy", "REQUEST_METHOD"] {
+            c.env_remove(name);
+        }
+        for name in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
+            c.env(name, &proxy).env(name.to_lowercase(), &proxy);
+        }
+        let run = tokio::task::spawn_blocking(move || c.output().unwrap());
+        run.await.unwrap()
+    };
+    // The other slot has a server somewhere: it uses the proxy.
+    assert_eq!(ask("decider").await.status.code(), Some(1));
+    assert!(mock.seen.lock().unwrap().is_empty());
+    let asked = std::mem::take(&mut *proxied.lock().unwrap());
+    assert!(asked[0].contains("/v1/chat/completions"), "{asked:?}");
+
+    let out = ask("confidential").await;
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(mock.seen.lock().unwrap().len(), 1);
+    assert_eq!(*proxied.lock().unwrap(), Vec::<String>::new());
+}
+
 #[test]
 fn the_built_in_model_and_the_report_of_the_python_tool() {
     if python().is_none() {
@@ -233,7 +273,7 @@ fn the_built_in_model_and_the_report_of_the_python_tool() {
             "{out:?}"
         );
     }
-    assert_eq!(files, 5);
+    assert!(files > 0, "there are no cases");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -10,13 +10,13 @@ confidential:
   keyword_floor: 0.5
   topics:
     - id: insider
-      prompt: "Does the text discuss a merger, an acquisition, unannounced earnings, an unannounced deal or other insider information that is not yet announced inside the organization?"
+      prompt: "Does the text tell about a merger, an acquisition, earnings before they are published, or another secret plan that only a few people in the organization may know? A normal decision of a team is a no, also when it is new."
       keywords: ["M&A", "merger", "acquisition target", "takeover bid", "earnings forecast", "unannounced", "insider information", "買収", "合併", "未発表", "インサイダー", "决算预测", "收购", "Übernahme", "fusion-acquisition", "adquisición"]
     - id: personal
-      prompt: "Does the text contain personal data about the health, the family or the performance review of a person?"
+      prompt: "Does the text tell something sensitive about a person: the health, a problem in the family, the pay or a performance review? A harmless remark in passing, such as a school event or a holiday, is a no."
       keywords: ["diagnosis", "sick leave", "medical leave", "pregnancy", "performance review", "disciplinary", "salary of", "診断", "病気休暇", "人事評価", "体检", "绩效考核", "Krankmeldung", "arrêt maladie", "baja médica"]
     - id: external-nda
-      prompt: "Does the text contain information that a customer, a vendor or another outside party shared under a confidentiality agreement?"
+      prompt: "Does the text show that it holds information which a customer, a vendor or another outside party gave us in confidence, for example under a confidentiality agreement? A name or a price alone is a no."
       keywords: ["under NDA", "confidential per agreement", "do not share outside", "秘密保持契約", "保密协议", "Geheimhaltungsvereinbarung"]
   # Texts that match one of these patterns are held at once (credentials and keys).
   secret_patterns:

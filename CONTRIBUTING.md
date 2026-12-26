@@ -11,7 +11,7 @@ Thank you for your help. Issues, ideas and pull requests are welcome.
 
 ## Build and test
 
-You need Rust 1.97 or newer and a C compiler (`cc`). OpenSSL and CMake are not needed.
+You need Rust 1.98 or newer and a C compiler (`cc`). OpenSSL and CMake are not needed.
 
 ```bash
 cargo test --workspace
@@ -29,18 +29,20 @@ cargo test --workspace
 scripts/test-servers.sh stop
 ```
 
-Two tests of the engine can look for trouble much longer than in a normal run.
+Three tests of the engine can look for trouble much longer than in a normal run.
 Use them after a change of the pipeline, the merge bot or the upkeep:
 
 ```bash
 # Random histories: people, votes, deletions and servers that fail.
 YGG_TEST_EXPLORE=500 cargo test -p ygg-engine --test histories
+YGG_TEST_EXPLORE=500 cargo test -p ygg-engine --test privacy random_histories
 # Short stories. Each call to the store, the queue and the forge goes wrong once.
 YGG_TEST_EXPLORE=100000 cargo test -p ygg-engine --test crash
 ```
 
 A failure names the seed or the call. `YGG_TEST_SEED=17` and `YGG_TEST_CALL=17`
-repeat only this one.
+repeat only this one. Each run starts at seed 0. Use both variables to try other
+histories: `YGG_TEST_SEED=5000 YGG_TEST_EXPLORE=500` tries 500 from seed 5000 on.
 
 The machine-learning tools have their own tests: `python -m pytest ml/tests`.
 

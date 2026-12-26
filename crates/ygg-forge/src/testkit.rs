@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 use ygg_core::Error;
-use ygg_core::ports::{Forge, Merged, NewPr, PrState};
+use ygg_core::ports::{Forge, Merged, NewPr, PrInfo, PrState};
 use ygg_core::repo::FileChange;
 
 fn put(path: &str, text: &str) -> FileChange {
@@ -26,6 +26,13 @@ fn pr(tag: &str, base: &str, name: &str, changes: Vec<FileChange>) -> NewPr {
         message: format!("{name}\n\nmade by the forge test suite"),
         author: Some("emp-123".into()),
         changes,
+    }
+}
+/// What a caller knows who has looked at another commit of the branch.
+fn at(p: &PrInfo, head: &str) -> PrInfo {
+    PrInfo {
+        head_commit: head.into(),
+        ..p.clone()
     }
 }
 
@@ -129,10 +136,20 @@ pub async fn run_all(f: Arc<dyn Forge>, tag: &str) {
             Err(Error::Conflict(_))
         ));
         assert!(matches!(
-            f.merge(&p1.id, old, "too early").await,
+            f.merge(&at(&p1, old), "too early").await,
             Err(Error::Conflict(_))
         ));
     }
+    // Nor does it merge when the caller compared it with another commit.
+    let seen = PrInfo {
+        base_commit: head2.clone(),
+        ..at(&p1, &head2)
+    };
+    assert!(matches!(
+        f.merge(&seen, "compared with something else").await,
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(f.head().await.unwrap().as_ref(), Some(&start));
     assert_eq!(f.head().await.unwrap().unwrap(), start);
     assert_eq!(f.get_pr(&p1.id).await.unwrap().head_commit, head2);
     f.set_body(&p1.id, "new body").await.unwrap();
@@ -151,7 +168,7 @@ pub async fn run_all(f: Arc<dyn Forge>, tag: &str) {
         .unwrap();
 
     // Merge the first.
-    let Merged::Done(m1) = f.merge(&p1.id, &head2, "merge one").await.unwrap() else {
+    let Merged::Done(m1) = f.merge(&at(&p1, &head2), "merge one").await.unwrap() else {
         panic!("first merge must work")
     };
     assert_eq!(f.head().await.unwrap().unwrap(), m1);
@@ -167,12 +184,12 @@ pub async fn run_all(f: Arc<dyn Forge>, tag: &str) {
     assert!(f.read(&m1, &b).await.unwrap().is_none());
     assert!(!f.open_prs().await.unwrap().iter().any(|p| p.id == p1.id));
     assert!(
-        f.merge(&p1.id, &head2, "again").await.is_err(),
+        f.merge(&at(&p1, &head2), "again").await.is_err(),
         "a merged pull request cannot merge again"
     );
 
     // The second does not touch the same file: it merges although main moved.
-    let Merged::Done(m2) = f.merge(&p2.id, &p2.head_commit, "merge two").await.unwrap() else {
+    let Merged::Done(m2) = f.merge(&p2, "merge two").await.unwrap() else {
         panic!("second merge must work")
     };
     assert_eq!(
@@ -185,18 +202,13 @@ pub async fn run_all(f: Arc<dyn Forge>, tag: &str) {
     );
 
     // The third changed the same file as the first: conflict, nothing changes.
-    assert_eq!(
-        f.merge(&p3.id, &p3.head_commit, "merge three")
-            .await
-            .unwrap(),
-        Merged::Conflict
-    );
+    assert_eq!(f.merge(&p3, "merge three").await.unwrap(), Merged::Conflict);
     assert_eq!(f.head().await.unwrap().unwrap(), m2);
     assert_eq!(f.get_pr(&p3.id).await.unwrap().state, PrState::Open);
     f.close(&p3.id).await.unwrap();
     f.close(&p3.id).await.unwrap(); // closing twice is harmless
     assert_eq!(f.get_pr(&p3.id).await.unwrap().state, PrState::Closed);
-    assert!(f.merge(&p3.id, &p3.head_commit, "closed").await.is_err());
+    assert!(f.merge(&p3, "closed").await.is_err());
 
     // Delete a file through a pull request.
     // A branch from an older commit: main is merged in, not overwritten.
@@ -210,11 +222,7 @@ pub async fn run_all(f: Arc<dyn Forge>, tag: &str) {
         .await
         .unwrap();
     assert_eq!(p4.base_commit, m1);
-    let Merged::Done(m4a) = f
-        .merge(&p4.id, &p4.head_commit, "merge four")
-        .await
-        .unwrap()
-    else {
+    let Merged::Done(m4a) = f.merge(&p4, "merge four").await.unwrap() else {
         panic!("merge from an old base must work")
     };
     assert_eq!(
@@ -227,11 +235,7 @@ pub async fn run_all(f: Arc<dyn Forge>, tag: &str) {
         .open_pr(pr(tag, &now, "five", vec![del(&c)]))
         .await
         .unwrap();
-    let Merged::Done(m4) = f
-        .merge(&p4.id, &p4.head_commit, "merge four")
-        .await
-        .unwrap()
-    else {
+    let Merged::Done(m4) = f.merge(&p4, "merge four").await.unwrap() else {
         panic!("fourth merge must work")
     };
     assert!(f.read(&m4, &c).await.unwrap().is_none());

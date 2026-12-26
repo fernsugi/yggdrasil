@@ -64,7 +64,7 @@ Read the stored source text of a card (a transcript, a thread). Use the `source`
 
 ### `get_change`
 
-Read the record of a pull request: level, reasons, reviews, state. While it is open, `cards` has the new texts of the cards that name you or belong to your team, and all of them when you decide about it.
+Read the record of a pull request: level, reasons, reviews, state, and `head`, its newest commit. While it is open, `cards` has the new texts of the cards that name you or belong to your team, and all of them when you decide about it.
 
 | Argument | Type | Meaning |
 |---|---|---|
@@ -72,12 +72,12 @@ Read the record of a pull request: level, reasons, reviews, state. While it is o
 
 ### `review_queue`
 
-List what waits for a decision that you can make: held items, pull requests that wait for a group you are in, and cards of your teams that are in conflict, in quarantine or reported. `drafts` are new cards that name you and are not merged yet: read them with `get_change`. Admins see everything. A long held text is cut: read all of it with `hold`.
+List what waits for a decision that you can make: held items, pull requests that wait for a group you are in, and cards of your teams that are in conflict, in quarantine or reported. `drafts` are new cards that name you and are not merged yet: read them with `get_change`. Admins see everything. A long held text is cut: read all of it with `hold`. `more_holds` counts the held items that did not fit in: get them with `offset`. `more_flagged` counts reports that did not fit in.
 
 | Argument | Type | Meaning |
 |---|---|---|
 | `hold` | string | Give only this held item, with its text |
-| `offset` | integer, at least 0 | Start of a long text at this character (default 0) |
+| `offset` | integer, at least 0 | With `hold`: start of a long text at this character. Without it: how many held items to skip (default 0) |
 
 ### `whoami`
 
@@ -109,7 +109,7 @@ Record a decision, a change or work information. It goes through the filters and
 
 ### `propose_update`
 
-Replace an existing card with a newer decision. The old card stays in the history as superseded.
+Replace an existing card with a newer decision. The new card has the same owner. The old card stays in the history as superseded.
 
 | Argument | Type | Meaning |
 |---|---|---|
@@ -174,13 +174,14 @@ Decide a held item of your team: release it into the pipeline, or discard it. Wh
 
 ### `approve_change`
 
-Approve or reject a pull request as a member of a group that its level names. Only needed where the organization added human approvers. Only people of a higher level can overrule your no.
+Approve or reject a pull request as a member of a group that its level names. Only needed where the organization added human approvers. Only people of a higher level can overrule your no. Pass the `head` of the change that you showed to the person: when new commits came since, the vote is refused, and you must read the change again and show it. The answer names the commit that the vote counts for.
 
 | Argument | Type | Meaning |
 |---|---|---|
 | `change` (required) | string | Pull request id |
 | `approve` (required) | boolean |  |
 | `reason` (required) | string | Why. Goes into the audit log and the pull request, so no credentials and nothing confidential. |
+| `head` | string | `head` from `get_change` or `review_queue`, as it was when the person read the change |
 
 ### `release_quarantine`
 

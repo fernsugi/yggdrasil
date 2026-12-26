@@ -15,7 +15,7 @@ use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use ygg_core::ports::Embedder;
@@ -33,6 +33,8 @@ const WHY: &str = "Slow calls blocked the queue during an outage.";
 struct Mock {
     /// How the chat model behaves.
     chat: AtomicU8,
+    /// The chat model and the embedder answer after a second.
+    slow: AtomicBool,
     /// Requests by kind: the schema name of a chat call, `embeddings`, or `decide:<question id>`.
     seen: Mutex<BTreeMap<String, usize>>,
 }
@@ -43,6 +45,19 @@ impl Mock {
     }
     fn hits(&self, kind: &str) -> usize {
         self.seen.lock().unwrap().get(kind).copied().unwrap_or(0)
+    }
+    /// Wait until a request of this kind came in.
+    async fn asked(&self, kind: &str) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while self.hits(kind) == 0 {
+            assert!(Instant::now() < deadline, "nobody asked for {kind}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    async fn think(&self) {
+        if self.slow.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
     }
 }
 
@@ -73,10 +88,11 @@ async fn chat(
             "status": "decided", "decided": null, "context": null, "owner": null, "lang": "en"
         }] }),
         "compare" => json!({ "relation": "different", "rationale": "Two topics." }),
-        "verify" | "review_change" => json!({ "ok": true, "issues": [] }),
+        "verify" | "verify_link" | "review_change" => json!({ "ok": true, "issues": [] }),
         "summarize" => json!({ "title": "Payments", "summary": "Payment decisions." }),
         other => panic!("no such task: {other}"),
     };
+    mock.think().await;
     let text = match mock.chat.load(Ordering::SeqCst) {
         SILENT => std::future::pending().await,
         BROKEN => "{ \"drafts\": [ this is not JSON".to_string(),
@@ -91,6 +107,7 @@ async fn chat(
 /// Vectors from word hashing, so that texts with common words are near.
 async fn embeddings(State(mock): State<Arc<Mock>>, Json(body): Json<Value>) -> Json<Value> {
     mock.count("embeddings");
+    mock.think().await;
     let texts: Vec<String> = serde_json::from_value(body["input"].clone()).unwrap();
     let vectors = ygg_models::HashEmbedder.embed(&texts).await.unwrap();
     let data: Vec<Value> = vectors
@@ -374,11 +391,7 @@ async fn the_shutdown_limit_ends_a_pass_that_hangs() {
     let running = start(&cfg).await;
     let client = connect(&running).await;
     call(&client, "submit_event", meeting()).await;
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while mock.hits("extract") == 0 {
-        assert!(Instant::now() < deadline, "the writer was not asked");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    mock.asked("extract").await;
     client.cancel().await.unwrap();
 
     // The model never answers. The pass gets three quarters of the second. The
@@ -397,6 +410,42 @@ async fn the_shutdown_limit_ends_a_pass_that_hangs() {
     find_when(&client, 1, query()).await;
     client.cancel().await.unwrap();
     running.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_lets_the_running_calls_finish() {
+    let (mock, api, decider) = mock_servers().await;
+    mock.slow.store(true, Ordering::SeqCst);
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(dir.path(), &api, &decider);
+    // Only the job that a person starts reads the queue.
+    cfg.workers.enabled = false;
+    // A question of a person, and a job of an admin.
+    for (tool, args, model) in [
+        ("find", query(), "embeddings"),
+        ("run_job", json!({ "job": "pipeline" }), "extract"),
+    ] {
+        let running = start(&cfg).await;
+        let address = running.addr;
+        let client = connect(&running).await;
+        if tool == "run_job" {
+            call(&client, "submit_event", meeting()).await;
+        }
+        let answer = tokio::spawn(async move { call(&client, tool, args).await });
+        mock.asked(model).await;
+        assert!(!answer.is_finished(), "{tool}: the model still thinks");
+        let stopped = tokio::spawn(running.shutdown());
+        // The listener is closed long before the answer.
+        while tokio::net::TcpStream::connect(address).await.is_ok() {
+            assert!(!answer.is_finished(), "{tool}: a new caller gets in");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let answer = answer.await.expect("the call gets its answer");
+        if tool == "run_job" {
+            assert_eq!(answer["events"], 1, "{answer}");
+        }
+        stopped.await.unwrap().unwrap();
+    }
 }
 
 #[tokio::test]

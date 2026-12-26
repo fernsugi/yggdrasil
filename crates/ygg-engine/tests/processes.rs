@@ -10,7 +10,7 @@ use common::{
 use futures::FutureExt as _;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use ygg_core::NodeId;
 use ygg_core::ports::{Forge, PrState, Store};
 use ygg_core::tree::Tree;
@@ -109,6 +109,29 @@ async fn a_gateway_follows_what_another_process_merges() {
         .unwrap();
     assert_eq!(found.results.len(), 1, "{found:?}");
     assert!(!found.results[0].path.is_empty());
+}
+
+/// Many people work with a gateway that must read the new policy, and the forge
+/// answers nothing.
+#[tokio::test]
+async fn callers_do_not_wait_one_after_the_other_for_a_forge_that_is_away() {
+    let w = World::new().await;
+    let gateway = another(&w).await;
+    change_policy_and_tree(&w).await;
+    w.flaky_forge.silent.store(400, Ordering::SeqCst);
+    let start = Instant::now();
+    let calls = (0..20).map(|_| gateway.refresh());
+    for done in futures::future::join_all(calls).await {
+        let e = done.unwrap_err();
+        assert!(e.to_string().contains("timed out"), "{e}");
+    }
+    let took = start.elapsed();
+    assert!(took < Duration::from_secs(3), "{took:?}");
+    // An old error stops nobody: the next call asks again.
+    assert!(gateway.refresh().await.is_err());
+    w.flaky_forge.silent.store(0, Ordering::SeqCst);
+    assert!(gateway.refresh().await.unwrap());
+    assert!(knows(&gateway, "research"));
 }
 
 #[tokio::test]

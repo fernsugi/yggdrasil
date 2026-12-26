@@ -196,7 +196,9 @@ async fn jobs_run_one_pass_each() {
     // Nothing waits any more.
     let report = yggd::run::job(&cfg, Job::Pipeline, &no_env).await.unwrap();
     assert_eq!(report["events"], 0, "{report}");
-    let report = yggd::run::job(&cfg, Job::Sync, &no_env).await.unwrap();
+    let report = yggd::run::job(&cfg, Job::Sync { take_over: false }, &no_env)
+        .await
+        .unwrap();
     assert_eq!(report["missing"], json!([]), "{report}");
     let report = yggd::run::job(&cfg, Job::Upkeep, &no_env).await.unwrap();
     assert!(report.get("prs").is_some(), "{report}");
@@ -426,6 +428,7 @@ async fn a_store_that_belongs_to_another_tree_is_refused() {
     let refused = |e: ygg_core::Error| {
         let e = e.to_string();
         assert!(e.contains("store: it belongs to another tree"), "{e}");
+        assert!(e.contains("yggd job sync --take-over"), "{e}");
     };
     refused(init(&second, "Example").await.unwrap_err());
 
@@ -440,12 +443,18 @@ async fn a_store_that_belongs_to_another_tree_is_refused() {
     // Now both repositories have a tree.
     let start = yggd::run::start(&second, Mode::Serve, &no_env, &WhenEmpty::Refuse);
     refused(start.await.err().unwrap());
-    for job in [Job::Pipeline, Job::Review, Job::Upkeep, Job::Redteam] {
+    // Also the sync that runs from cron.
+    let sync = Job::Sync { take_over: false };
+    for job in [Job::Pipeline, Job::Review, Job::Upkeep, Job::Redteam, sync] {
         refused(yggd::run::job(&second, job, &no_env).await.unwrap_err());
     }
-    yggd::run::job(&first, Job::Review, &no_env).await.unwrap();
+    for job in [Job::Review, sync] {
+        yggd::run::job(&first, job, &no_env).await.unwrap();
+    }
 
     // The way out after a restore of the repository, on purpose only.
-    yggd::run::job(&second, Job::Sync, &no_env).await.unwrap();
+    let take_over = Job::Sync { take_over: true };
+    yggd::run::job(&second, take_over, &no_env).await.unwrap();
+    yggd::run::job(&second, sync, &no_env).await.unwrap();
     yggd::run::job(&second, Job::Review, &no_env).await.unwrap();
 }

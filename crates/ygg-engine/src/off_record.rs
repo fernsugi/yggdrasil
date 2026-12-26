@@ -11,7 +11,7 @@
 //! Each one first writes what it does and then looks at what the others wrote,
 //! so one of them always sees the other.
 
-use crate::actor::{Actor, Scope};
+use crate::actor::Actor;
 use crate::again::{TRIES, changes};
 use crate::checked::is_changed;
 use crate::engine::{Engine, Loaded, ns};
@@ -187,7 +187,7 @@ impl Engine {
     /// Take an event off the record. Its people and the admins can do this,
     /// also before the event arrives. Gives a text that says what happens.
     pub async fn off_the_record(&self, actor: &Actor, source: &str, id: &str) -> Result<String> {
-        actor.require(Scope::Write)?;
+        self.write_call(actor).await?;
         Event::validate_key(source, id)?;
         let key = format!("{source}:{id}");
         if !actor.is_admin() && !self.takes_part(&key, &actor.id).await? {
@@ -267,7 +267,7 @@ impl Engine {
         for record in self.store.list_prs(true).await? {
             cards.extend(self.contents(&record).await?);
         }
-        for hold in self.store.list_holds().await? {
+        for hold in self.store.holds_about(&[key.to_string()]).await? {
             cards.extend(hold.cards);
         }
         let mark = Link::source(key);
@@ -280,7 +280,7 @@ impl Engine {
     }
 
     async fn held_event(&self, key: &str) -> Result<Option<Event>> {
-        let holds = self.store.list_holds().await?;
+        let holds = self.store.holds_about(&[key.to_string()]).await?;
         Ok(holds
             .into_iter()
             .filter_map(|h| h.event)
@@ -416,7 +416,8 @@ impl Engine {
 
     /// Take an event out of everything that is held.
     async fn clear_holds(&self, key: &str, removal: &Removal) -> Result<()> {
-        for mut hold in self.store.list_holds().await? {
+        let names = [key.to_string(), removal.mark.target.clone()];
+        for mut hold in self.store.holds_about(&names).await? {
             if hold.event.as_ref().is_some_and(|e| e.key() == key) {
                 self.store.remove_hold(&hold.id).await?;
                 continue;
@@ -478,7 +479,7 @@ impl Engine {
 
     /// A card that never merged is gone. So is what a person reported about it.
     async fn forget_flag(&self, card: &CardId) -> Result<()> {
-        self.store.kv_delete(ns::FLAGGED, card.as_str()).await
+        self.forget_reports(card).await
     }
 
     /// A held card waits for its owner. Its event can be off the record since.
@@ -634,7 +635,7 @@ impl Engine {
         if !cards.is_empty() || !clean {
             return Ok(());
         }
-        let mut finished = self.store.list_prs(false).await?;
+        let mut finished = self.store.prs_about(&[key.to_string()]).await?;
         finished.retain(|r| r.state != PrState::Open && r.sources.iter().any(|k| k == key));
         // A person can have merged a pull request before we knew that it has
         // something from this event. Then nobody noted its cards.
@@ -800,7 +801,7 @@ impl Engine {
             return Ok(keys);
         }
         // The events of its pull requests are on record.
-        for record in self.store.list_prs(false).await? {
+        for record in self.store.prs_about(&[id.to_string()]).await? {
             let has_it = |op: &Op| matches!(op, Op::PutCard { pointer, .. } if pointer.id == *id);
             if !record.ops.iter().any(has_it) {
                 continue;

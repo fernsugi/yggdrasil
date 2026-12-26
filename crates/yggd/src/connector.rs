@@ -193,6 +193,8 @@ fn sign(path: &Path, key: &Path, tier: Tier) -> Result<Done> {
         sha256,
         hosts: manifest.hosts,
         secrets: manifest.secrets,
+        data_types: Some(manifest.data_types),
+        languages: vec![],
         poll_seconds: if manifest.poll { POLL_SECONDS } else { 0 },
         config: json!({}),
     };
@@ -206,7 +208,8 @@ fn sign(path: &Path, key: &Path, tier: Tier) -> Result<Done> {
     };
     Ok(Done::good(format!(
         "# For config/connectors.yaml of the tree repository.\n\
-         # hosts and secrets are what the connector asks for. It gets only what stays here.\n\
+         # hosts, secrets and data_types are what the connector asks for. It gets only\n\
+         # what stays here.\n\
          {known}{}",
         yaml(&list)?
     )))

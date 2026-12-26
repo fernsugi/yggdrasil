@@ -72,10 +72,14 @@ pub struct SourceState {
 
 impl SourceState {
     fn good(&mut self) -> News {
+        self.clear();
+        News::works(&mut self.failing)
+    }
+
+    fn clear(&mut self) {
         self.state = RunState::Ok;
         self.last_error = None;
         self.last_error_in = None;
-        News::works(&mut self.failing)
     }
 
     fn bad(&mut self, what: &str, text: &str) {
@@ -164,6 +168,21 @@ impl Recorder {
             s.last_success = Some(now);
             s.events += events as u64;
             s.good()
+        })
+        .await;
+    }
+
+    /// A file was taken. It says nothing about the other files: only a whole
+    /// pass can say that the folder works ([`Recorder::works`]).
+    pub(crate) async fn took_file(&self, events: usize) {
+        let now = self.engine.now();
+        self.change(|s| {
+            s.last_success = Some(now);
+            s.events += events as u64;
+            if s.last_error_in.as_deref() == Some(FILE) {
+                s.clear();
+            }
+            News::Nothing
         })
         .await;
     }

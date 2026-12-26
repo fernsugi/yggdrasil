@@ -15,7 +15,8 @@ yggd check --config config.yaml   # finds mistakes, calls nothing, shows no secr
 
 - **Secrets are never in the file.** A field that ends in `_env` holds the *name*
   of an environment variable. `yggd` reads it at the start, and stops when it is
-  missing or empty.
+  missing or empty. Write the name in capital letters: a message shows other names
+  not at all, because they can be the secret itself.
 - **An unknown field is an error.** So a typing mistake does not go unseen.
 - **A relative path** starts at the folder of the config file.
 - **A change needs a restart.**
@@ -123,14 +124,18 @@ Each slot has a `kind` and its own fields: [models.md](models.md).
 
 | Field | Default | Meaning |
 |---|---|---|
-| `issuer` | | The address of the identity provider. |
+| `issuer` | | The address of the identity provider, with `https`. |
 | `audience` | | The value of `aud` that a token must have. |
-| `jwks_uri` | from the provider | Where the public keys are. |
+| `jwks_uri` | from the provider | Where the public keys are, with `https`. |
 | `id_claim` | `sub` | The claim with the person id. This id gets onto cards, so do not take the e-mail address. |
-| `groups_claim` | `groups` | The claim with the groups. |
+| `groups_claim` | `groups` | The claim with the groups: a list, or a text that is the name of one group. |
 | `admin_groups` | none | Groups with the permission `admin`. |
 | `emergency_groups` | none | Groups with the permission `emergency`. |
 | `ingest_ids` | none | Ids that may send events for a source. |
+
+Who can change the public keys on their way can sign in as anybody. So yggd reads
+them only over `https`. `http` works for this machine and for a host name without
+a dot, for example a container.
 
 ## `notifier`
 
@@ -141,7 +146,26 @@ Each slot has a `kind` and its own fields: [models.md](models.md).
 | `url` | | The receiver. `https`, or `http` on this machine. |
 | `secret_env` | | The variable with the signing secret. |
 | `timeout_seconds` | 10 | The longest time of one request. |
-| `queue_size` | 1000 | Notices that can wait. More are dropped, with a line in the log. |
+| `queue_size` | 1000 | Notices that can wait, with those that are put aside. More are lost. |
+
+Webhook notices are sent one after the other. A notice that does not work is sent
+again after 5 seconds, then after twice as long each time, up to 5 minutes:
+
+- **There is no connection to the receiver.** All notices wait and keep their order.
+- **The receiver is too busy (408, 429), has an error of its own (500 and higher) or
+  does not answer in time.** After three rounds the notice is put aside, and the next
+  ones are sent. It is tried again later, so the order can change. As long as the
+  receiver takes no notice at all, all of them wait. A round counts against a notice
+  only when the receiver took another notice since the round before. After ten of
+  these rounds the notice is lost: about half an hour at least.
+- **The receiver gives another answer.** The notice is lost at once. So answer 400 to a
+  notice that you cannot use.
+
+Notices are also lost when the queue is full, or when `yggd` stops while they wait. The
+log names each lost notice, and `health` says how many are lost and how many wait.
+
+The lines of `kind: log` have the target `notice`. They are in the log at every
+level, unless your own filter names `notice`.
 
 ## `workers`
 
@@ -149,7 +173,7 @@ An interval of 0 turns that worker off.
 
 | Field | Default | Meaning |
 |---|---|---|
-| `enabled` | `true` | `false` makes a gateway without workers. It still takes signed webhooks. |
+| `enabled` | `true` | `false` makes a gateway without workers. It still takes signed webhooks, also for the WASM connectors, so it needs `connect.packages`. |
 | `pipeline_seconds` | from the policy | Time between two passes of the pipeline. Without it, `settings.batch.window_minutes` of the policy counts. |
 | `idle_seconds` | 5 | The same, when that policy value is 0. |
 | `review_seconds` | 30 | Time between two passes of the merge bot. A gateway looks for merged changes in this interval. |
@@ -168,7 +192,7 @@ connectors are allowed is policy (`config/connectors.yaml` in the tree repositor
 | `packages` | `packages`, next to the config file | The folder with the package files (`*.wasm`). |
 | `secrets.env_prefix` | `YGG_SECRET_` | The secret `NAME` of a connector is in the variable `<prefix>NAME`. |
 | `secrets.dir` | none | A folder with one file for each secret. It is asked first. |
-| `webhooks` | none | Sources that send to `/ingest/<source>`: `source`, `secret_env` (a list of one or two), `team`, `kind`, `people`, `max_body_bytes`, `max_events`, `window_seconds`. |
+| `webhooks` | none | Sources that send to `/ingest/<source>`: `source`, `secret_env` (a name, or a list of one or two), `team`, `kind`, `people`, `max_body_bytes`, `max_events`, `window_seconds`. |
 | `folders` | none | Drop folders: `source`, `path`, `kind`, `team`, `people`, `settle_seconds`, `poll_seconds`, `max_file_bytes`, `max_events`, `on_success`, `keep_days` (30), `charset`. |
 | `mcp` | none | MCP servers that are read like a connector: `source`, `url`, `token_env` (the variable with the bearer token), `tool`, `arguments`, `items`, `next`, `fields` (`id`, `time`, `content`, `title`, `people`, `lang`, `team`, `link`), `kind`, `team`, `people`, `since`, `poll_seconds`, `max_pages`, `timeout_seconds`, `max_response_bytes`. [How it works](connector-sdk.md#use-an-mcp-server-that-exists). |
 | `limits` | see the example | Limits for one call into a WASM connector: `fuel`, `timeout`, `memory_bytes`, `max_events`, `max_requests` and more. |
@@ -183,7 +207,7 @@ shows every field.
 | Field | Default | Meaning |
 |---|---|---|
 | `format` | `text` | `text` or `json`. |
-| `level` | `info,rmcp=warn` | A filter, for example `info,ygg_engine=debug`. The variable `RUST_LOG` wins. |
+| `level` | `info,rmcp=warn` | A filter, for example `info,ygg_engine=debug`. The variable `RUST_LOG` wins. When `RUST_LOG` is not a valid filter, there is a warning and `level` counts. |
 
 ## Environment variables
 

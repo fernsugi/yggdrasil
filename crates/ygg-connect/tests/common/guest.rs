@@ -94,8 +94,6 @@ pub enum Guest {
     Secret(String),
     /// `poll` reads a secret and returns it as the id of an event.
     SecretId(String),
-    /// `poll` reads a secret and returns it as the time of an event.
-    SecretTime(String),
     /// `poll` returns the config text as content.
     Config,
     /// `poll` writes `lines` log lines and returns an empty batch.
@@ -381,11 +379,10 @@ fn wat(guest: &Guest) -> String {
                 cl = e + 68,
             )
         }
-        Guest::Secret(name) | Guest::SecretId(name) | Guest::SecretTime(name) => {
+        Guest::Secret(name) | Guest::SecretId(name) => {
             // Where the field is in the event record.
             let field = match guest {
                 Guest::SecretId(_) => 4,
-                Guest::SecretTime(_) => 12,
                 _ => 64,
             };
             let (np, nl) = img.bytes(name.as_bytes());

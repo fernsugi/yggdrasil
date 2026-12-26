@@ -369,6 +369,10 @@ impl BaselineWriter {
     /// missing: assistants often send an empty text for a field.
     pub(crate) fn draft_from_hints(event: &Event) -> Option<Draft> {
         let h = event.hints.as_ref()?;
+        let kind = h.kind.unwrap_or_default();
+        let status = h.status.unwrap_or_default();
+        // Nobody decided a proposal or a piece of information on that day.
+        let decided = status == DraftStatus::Decided && kind != CardKind::Info;
         let event_title = given(&event.title);
         let what = given(&h.what).unwrap_or_else(|| event.content.clone());
         let title = given(&h.title)
@@ -377,12 +381,14 @@ impl BaselineWriter {
                 truncate_chars(sentences(&what).first().copied().unwrap_or(&what), 90)
             });
         Some(Draft {
-            kind: h.kind.unwrap_or_default(),
+            kind,
             title,
             what,
             why: h.why.clone().unwrap_or_default(),
-            status: h.status.unwrap_or_default(),
-            decided: h.decided.or(Some(event.time.date_naive())),
+            status,
+            decided: h
+                .decided
+                .or_else(|| decided.then(|| event.time.date_naive())),
             context: event_title,
             owner: given(&h.owner),
             lang: event.lang.clone(),
@@ -502,11 +508,20 @@ impl Writer for BaselineWriter {
         })
     }
 
-    async fn verify(&self, card: &CardContent, sources: &[String]) -> Result<Verdict> {
+    async fn verify(
+        &self,
+        card: &CardContent,
+        _: DraftStatus,
+        sources: &[Event],
+    ) -> Result<Verdict> {
         if sources.is_empty() {
             return Ok(Verdict::fail("the card has no source text"));
         }
-        let haystack = sources.join("\n").to_lowercase();
+        let texts = sources
+            .iter()
+            .flat_map(|e| [e.title.as_ref(), Some(&e.content)]);
+        let texts: Vec<&str> = texts.flatten().map(String::as_str).collect();
+        let haystack = texts.join("\n").to_lowercase();
         let hay_terms: BTreeSet<String> = terms(&haystack).into_iter().collect();
         let mut issues = Vec::new();
         for v in value_tokens(&card.what) {
@@ -736,6 +751,32 @@ mod tests {
             (d.len(), d[0].title.as_str(), d[0].why.as_str()),
             (1, "Timeout 30s to 10s", "Outage on 12/1.")
         );
+        let today = Some(e.time.date_naive());
+        assert_eq!(d[0].decided, today);
+
+        // Nobody decided a proposal or a piece of information today.
+        let day = async |hints: Hints| {
+            let mut e = e.clone();
+            e.hints = Some(hints);
+            BaselineWriter.extract(&e).await.unwrap().remove(0).decided
+        };
+        let proposed = Hints {
+            status: Some(DraftStatus::Proposed),
+            ..e.hints.clone().unwrap()
+        };
+        assert_eq!(day(proposed.clone()).await, None);
+        let info = Hints {
+            kind: Some(CardKind::Info),
+            ..e.hints.clone().unwrap()
+        };
+        assert_eq!(day(info).await, None);
+        // The sender knows better.
+        let given = NaiveDate::from_ymd_opt(2026, 11, 2);
+        let decided = Hints {
+            decided: given,
+            ..proposed
+        };
+        assert_eq!(day(decided).await, given);
     }
 
     #[tokio::test]
@@ -769,15 +810,16 @@ mod tests {
 
     #[tokio::test]
     async fn verify_needs_the_values_in_the_sources() {
-        let w = BaselineWriter;
         let c = card("payments-team", "The payment API timeout is 10s");
-        let good = ["We decided to set the payment API timeout to 10s.".to_string()];
-        let bad = ["We decided to set the payment API timeout to 30s.".to_string()];
-        assert!(w.verify(&c, &good).await.unwrap().ok);
-        assert!(!w.verify(&c, &bad).await.unwrap().ok);
-        assert!(!w.verify(&c, &[]).await.unwrap().ok);
-        let unrelated = ["Lunch menu for Friday".to_string()];
-        assert!(!w.verify(&c, &unrelated).await.unwrap().ok);
+        let ok = async |sources: &[&str]| {
+            let sources: Vec<Event> = sources.iter().map(|text| event(text)).collect();
+            let verdict = BaselineWriter.verify(&c, DraftStatus::Decided, &sources);
+            verdict.await.unwrap().ok
+        };
+        assert!(ok(&["We decided to set the payment API timeout to 10s."]).await);
+        assert!(!ok(&["We decided to set the payment API timeout to 30s."]).await);
+        assert!(!ok(&[]).await);
+        assert!(!ok(&["Lunch menu for Friday"]).await);
     }
 
     #[tokio::test]

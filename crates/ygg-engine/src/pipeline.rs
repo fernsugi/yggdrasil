@@ -11,25 +11,26 @@ use crate::engine::{Engine, Loaded, ns};
 use crate::fit::Change;
 use crate::keep::InWork;
 use crate::off_record::MERGED_DUPLICATE;
-use crate::relate::{Related, Said, still_newest};
+use crate::relate::{Related, Said, said_when, still_newest};
 use crate::review::REFUSED;
 use crate::walk::chunks;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use futures::stream::FuturesOrdered;
 use futures::{FutureExt as _, StreamExt as _};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::Duration;
 use ygg_core::card::{
     CardContent, CardRecord, CardStatus, CardVersion, Draft, DraftStatus, Pointer,
 };
 use ygg_core::event::{Event, HintAction, Link, is_slug};
-use ygg_core::ids::{CardId, ContentHash, NodeId, sha256_hex};
+use ygg_core::ids::{CardId, ContentHash, NodeId, from_store, sha256_hex};
 use ygg_core::ports::{
-    Delivery, Hold, HoldReason, NewPr, Notice, PrKind, PrRecord, PrState, SourceDoc, SourceOutcome,
+    Decider, Delivery, Hold, HoldReason, NewPr, Notice, PrKind, PrRecord, PrState, SourceDoc,
+    SourceOutcome,
 };
 use ygg_core::repo::{Op, PrDiff, Workspace};
 use ygg_core::text::detect_lang;
@@ -46,6 +47,8 @@ const MOST_FAILURES: u64 = 80;
 const FAILURES_IN_A_ROW: usize = 5;
 /// How long an event waits that was put back without a failure.
 const PUT_BACK: Duration = Duration::from_secs(30);
+/// The same when the next try can work at once.
+const SOON: Duration = Duration::from_secs(15);
 
 /// The start of the branch names of our own pull requests.
 pub(crate) const OUR_BRANCHES: &str = "ygg/";
@@ -67,14 +70,28 @@ fn retry_wait(failures: u64) -> Duration {
     Duration::from_secs((30u64 << doublings).min(3600))
 }
 
+fn failures_of(note: Option<Value>) -> Failures {
+    let note = note.and_then(|v| serde_json::from_value(v).ok());
+    note.unwrap_or_default()
+}
+
+/// There is no pull request for a batch. Can one of its events be the reason,
+/// and not the forge?
+fn can_be_one_event(e: &Error) -> bool {
+    !matches!(
+        e,
+        Error::External(_) | Error::RateLimited { .. } | Error::Unavailable(_) | Error::Denied(_)
+    )
+}
+
 /// Run a piece of work so that a panic in it is an error.
-async fn contained<T>(work: impl Future<Output = Result<T>>) -> Result<T> {
-    // The text of a panic can hold a part of the event. It stays in the
+pub(crate) async fn contained<T>(work: impl Future<Output = Result<T>>) -> Result<T> {
+    // The text of a panic can hold a part of an event or a card. It stays in the
     // error output of the process and does not go to the audit log.
     AssertUnwindSafe(Box::pin(work))
         .catch_unwind()
         .await
-        .unwrap_or_else(|_| Err(Error::internal("a bug: the work on this event panicked")))
+        .unwrap_or_else(|_| Err(Error::internal("a bug: the work on this item panicked")))
 }
 
 /// What one pipeline pass did.
@@ -133,6 +150,9 @@ struct Failures {
     own: u64,
     /// When it failed first, in milliseconds since 1970.
     first: i64,
+    /// The part of its batch that it comes with, see [`Batch`].
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    part: String,
 }
 
 /// The changes one event adds to a batch.
@@ -193,6 +213,8 @@ struct Item {
     twin: bool,
     /// It comes again, and people refused what it gave before: the level.
     refused: Option<String>,
+    /// The part of its batch, see [`Batch`].
+    part: String,
 }
 
 /// What all events of one pass share.
@@ -245,6 +267,12 @@ fn same_words(a: &Event, b: &Event) -> bool {
     a.title == b.title && a.hints == b.hints && a.content_hash() == b.content_hash()
 }
 
+/// Did the sender write the parts of the card? Then the writer reads nothing.
+fn has_parts(event: &Event) -> bool {
+    let what = event.hints.as_ref().and_then(|h| h.what.as_ref());
+    what.is_some_and(|what| !what.trim().is_empty())
+}
+
 /// Two workers finished the same event. The first record stays, and it names
 /// the cards of both.
 fn both(mut first: SourceDoc, second: SourceDoc) -> SourceDoc {
@@ -270,6 +298,10 @@ struct Batch {
     team: String,
     /// The level where people refused what these events gave before.
     refused: Option<String>,
+    /// One event can be the reason that there is no pull request for all of
+    /// them. So the next try is in two halves, `a` and `b`, then in quarters
+    /// like `ab`. In the end only this one waits. Empty: not divided.
+    part: String,
     plan: Plan,
     /// Events that wait for the pull request.
     waiting: Vec<(Item, Outcome)>,
@@ -278,10 +310,11 @@ struct Batch {
 }
 
 impl Batch {
-    fn new(team: &str, refused: Option<String>) -> Self {
+    fn new(team: &str, item: &Item) -> Self {
         Self {
             team: team.to_string(),
-            refused,
+            refused: item.refused.clone(),
+            part: item.part.clone(),
             plan: Plan::default(),
             waiting: Vec::new(),
             texts: BTreeMap::new(),
@@ -323,7 +356,8 @@ enum Outcome {
 impl Engine {
     /// Accept an event and put it on the queue. This is the only way in.
     pub async fn submit(&self, actor: &Actor, mut event: Event) -> Result<String> {
-        if !actor.scopes.contains(&Scope::Ingest) {
+        let person = !actor.scopes.contains(&Scope::Ingest);
+        if person {
             actor.require(Scope::Write)?;
             if event.source != "harness" {
                 return Err(Error::Denied(
@@ -338,7 +372,17 @@ impl Engine {
         }
         event.validate()?;
         // The queue takes events also while the store does not answer.
-        if self.flag("stop.ingest").await.unwrap_or(false) {
+        let count = async {
+            match person {
+                true => self.write_call(actor).await,
+                false => Ok(()),
+            }
+        };
+        let (counted, stopped) = futures::join!(count, self.flag("stop.ingest"));
+        if let Err(e @ Error::RateLimited { .. }) = counted {
+            return Err(e);
+        }
+        if stopped.unwrap_or(false) {
             return Err(Error::Unavailable(
                 "ingestion is stopped by the emergency stop".into(),
             ));
@@ -403,9 +447,12 @@ impl Engine {
         };
         let mut items: Vec<Item> = Vec::new();
         for delivery in deliveries {
-            match serde_json::from_slice::<Event>(&delivery.payload)
+            // What an older version took goes on, also when it is too long for
+            // this one.
+            match from_store::<Event>(&delivery.payload)
                 .map_err(Error::from)
-                .and_then(|e| e.validate().map(|()| e))
+                .map(Event::without_long_fields)
+                .and_then(|e| e.check().map(|()| e))
             {
                 Ok(event) => {
                     let mut item = Item {
@@ -413,6 +460,7 @@ impl Engine {
                         event,
                         twin: false,
                         refused: None,
+                        part: String::new(),
                     };
                     match self.keep_owner(&mut item.event).await {
                         Ok(()) => items.push(item),
@@ -437,9 +485,21 @@ impl Engine {
                 item.refused = refused.get(&item.event.key()).cloned();
             }
         }
+        if items.iter().any(|i| i.delivery.attempt > 1) {
+            let failures = self.store.kv_list(ns::FAILURES).await?.into_iter();
+            let failures: BTreeMap<String, Value> = failures.collect();
+            for item in &mut items {
+                let failures = failures.get(&item.event.key());
+                item.part = failures_of(failures.cloned()).part;
+            }
+        }
+        let now = self.now();
+        // The parts of an older batch come before new events.
         items.sort_by_cached_key(|i| {
             let team = i.event.team_or_default().to_string();
-            (team, i.refused.clone(), i.event.time)
+            let new = i.part.is_empty();
+            let said = said_when(&i.event, now);
+            (team, i.refused.clone(), new, i.part.clone(), said)
         });
         let mut texts = BTreeSet::new();
         for item in &mut items {
@@ -480,7 +540,9 @@ impl Engine {
             let mut failures_in_a_row = 0;
             while let Some((item, read)) = read_items.recv().await {
                 let team = item.event.team_or_default();
-                let other = |b: &mut Batch| b.team != team || b.refused != item.refused;
+                let other = |b: &mut Batch| {
+                    b.team != team || b.refused != item.refused || b.part != item.part
+                };
                 if let Some(done) = batch.take_if(other) {
                     Box::pin(self.close_batch(&pass, done, &work, &mut report)).await;
                 }
@@ -494,12 +556,19 @@ impl Engine {
                     work.nack(&item.delivery, PUT_BACK).await;
                     continue;
                 }
-                let batch = batch.get_or_insert_with(|| Batch::new(team, item.refused.clone()));
+                let batch = batch.get_or_insert_with(|| Batch::new(team, &item));
+                // What a filter drops says nothing about the other models.
+                let has_drafts = matches!(read, Ok(Read::Drafts(_)));
                 match Box::pin(self.plan_item(&pass, batch, &item, read)).await {
                     Ok((outcome, plan)) => {
-                        failures_in_a_row = 0;
-                        self.last_event_ok
-                            .store(self.now().timestamp_millis(), Ordering::Relaxed);
+                        if has_drafts {
+                            failures_in_a_row = 0;
+                            let now = self.now().timestamp_millis();
+                            self.last_event_ok.store(now, Ordering::Relaxed);
+                            if !has_parts(&item.event) {
+                                self.last_read_ok.store(now, Ordering::Relaxed);
+                            }
+                        }
                         self.take_outcome(batch, item, outcome, plan, &work, &mut report)
                             .await;
                     }
@@ -631,34 +700,19 @@ impl Engine {
         }
         let all = format!("{}\n{}", event.text_around(), event.content);
         if let Some(hold) = self.must_hold(l, event, &all).await? {
-            return Ok(hold);
-        }
-
-        // Relevance filter: if not sure, keep. Needs a model that reads meaning.
-        if self.models.decider.semantic() && event.hints.is_none() {
-            let rel = &l.policy.filters.relevance;
-            let q = ask::irrelevant(&l.policy.filters);
-            let text = match &event.title {
-                Some(t) => format!("{t}\n{}", event.content),
-                None => event.content.clone(),
-            };
-            let mut least = 1.0f32;
-            for chunk in chunks(&text, 6000) {
-                let a = self
-                    .models
-                    .decider
-                    .decide(&chunk, std::slice::from_ref(&q))
-                    .await?;
-                least = least.min(a.first().map_or(0.0, |a| a.yes()));
-                if least < rel.drop_threshold {
-                    break;
+            // Nobody has to read the private talk of others. Only this model
+            // may see a text that can be confidential.
+            let private = match hold {
+                Read::Hold(HoldReason::Confidential, _) => {
+                    self.irrelevant(l, &*self.models.confidential, event)
+                        .await?
                 }
-            }
-            if least >= rel.drop_threshold {
-                return Ok(Read::Drop(format!(
-                    "not work-related (probability {least:.2})"
-                )));
-            }
+                _ => None,
+            };
+            return Ok(private.unwrap_or(hold));
+        }
+        if let Some(drop) = self.irrelevant(l, &*self.models.decider, event).await? {
+            return Ok(drop);
         }
 
         // A participant confirms an existing card.
@@ -786,7 +840,10 @@ impl Engine {
             if card.pointer.usual_status() == CardStatus::Superseded {
                 let news = match &card.pointer.superseded_by {
                     Some(by) => match self.current(batch, &plan, by).await? {
-                        Some(by) => self.said_at(batch, &plan, &by.content).await? < event.time,
+                        Some(by) => {
+                            self.said_at(batch, &plan, &by.content).await?
+                                < said_when(event, self.now())
+                        }
                         // Deleted. Nobody knows what came first.
                         None => false,
                     },
@@ -816,7 +873,7 @@ impl Engine {
             return Ok(None);
         }
         let key = event.key();
-        plan.said.insert(key.clone(), event.time);
+        plan.said.insert(key.clone(), said_when(event, self.now()));
         for (id, card) in &cards {
             self.plan_link(&mut plan, card, event).await?;
             let idea = self.is_idea(id, &first.key).await?;
@@ -848,7 +905,7 @@ impl Engine {
         refused: Option<&str>,
     ) -> Result<(Outcome, Plan)> {
         let mut plan = Plan::default();
-        plan.said.insert(event.key(), event.time);
+        plan.said.insert(event.key(), said_when(event, self.now()));
         let outcome = match read {
             Read::Later | Read::SameWords(_) => {
                 return Err(Error::internal("an event was not read"));
@@ -941,22 +998,18 @@ impl Engine {
         report: &mut PipelineReport,
     ) {
         let key = item.event.key();
-        if item.delivery.attempt > 1 {
-            for notes in [ns::FAILURES, ns::WAITS] {
-                if let Err(e) = self.store.kv_delete(notes, &key).await {
-                    tracing::warn!(key, notes, error = %e, "cannot clear a note of an event");
-                }
-            }
-        }
+        self.clear_note(ns::WAITS, &item).await;
         match &outcome {
             Outcome::Deferred(why) => {
                 tracing::debug!(key, why, "event waits");
+                self.clear_note(ns::FAILURES, &item).await;
                 report.deferred += 1;
                 work.nack(&item.delivery, PUT_BACK).await;
                 return;
             }
             Outcome::WaitsFor(prs) => {
                 tracing::debug!(key, ?prs, "event waits for other pull requests");
+                self.clear_note(ns::FAILURES, &item).await;
                 // Without the note the models read the event again in each pass.
                 if let Err(e) = self.store.kv_put(ns::WAITS, &key, json!(prs)).await {
                     tracing::warn!(key, error = %e, "cannot note what an event waits for");
@@ -974,6 +1027,7 @@ impl Engine {
             _ => {}
         }
         if plan.planned.is_empty() && !batch.brings(&outcome) {
+            self.clear_note(ns::FAILURES, &item).await;
             self.record(&item, outcome, None, work, report).await;
         } else {
             batch.plan.absorb(plan);
@@ -981,9 +1035,17 @@ impl Engine {
         }
     }
 
-    /// An event failed. Try it again later, with growing waits. When only this
-    /// event fails, its owner gets it soon. When nothing works, all events
-    /// wait, and the admins hear about it.
+    /// An event came this far, so what an earlier try noted has no use.
+    async fn clear_note(&self, notes: &str, item: &Item) {
+        if item.delivery.attempt > 1 {
+            let key = item.event.key();
+            if let Err(e) = self.store.kv_delete(notes, &key).await {
+                tracing::warn!(key, notes, error = %e, "cannot clear a note of an event");
+            }
+        }
+    }
+
+    /// The filters or the models failed for this event.
     async fn take_failure(
         &self,
         l: &Loaded,
@@ -992,9 +1054,31 @@ impl Engine {
         work: &InWork,
         report: &mut PipelineReport,
     ) {
+        self.note_error("pipeline.event", &item.event.key(), e)
+            .await;
+        let others = if has_parts(&item.event) {
+            &self.last_event_ok
+        } else {
+            &self.last_read_ok
+        };
+        self.try_later(l, item, e, others, work, report).await;
+    }
+
+    /// An event failed. Try it again later, with growing waits. When only this
+    /// event fails, its owner gets it soon. When nothing works, all events
+    /// wait, and the admins hear about it. `others`: when this step last worked
+    /// for any event.
+    async fn try_later(
+        &self,
+        l: &Loaded,
+        item: Item,
+        e: &Error,
+        others: &AtomicI64,
+        work: &InWork,
+        report: &mut PipelineReport,
+    ) {
         let key = item.event.key();
-        self.note_error("pipeline.event", &key, e).await;
-        let failures = match self.count_failure(&key, e).await {
+        let failures = match self.count_failure(&key, e, others).await {
             Ok(failures) => failures,
             Err(e) => {
                 tracing::warn!(key, error = %e, "cannot count a failure");
@@ -1024,11 +1108,9 @@ impl Engine {
         work.nack(&item.delivery, retry_wait(failures.all)).await;
     }
 
-    async fn count_failure(&self, key: &str, e: &Error) -> Result<Failures> {
+    async fn count_failure(&self, key: &str, e: &Error, others: &AtomicI64) -> Result<Failures> {
         let before = self.store.kv_get(ns::FAILURES, key).await?;
-        let mut failures: Failures = before
-            .and_then(|v| serde_json::from_value(v).ok())
-            .unwrap_or_default();
+        let mut failures = failures_of(before);
         if failures.all == 0 {
             failures.first = self.now().timestamp_millis();
         }
@@ -1036,7 +1118,7 @@ impl Engine {
         // A model that gives no usable answer to anybody is not the fault of
         // the event. The time also counts right after a restart and with
         // several processes.
-        let others_work = self.last_event_ok.load(Ordering::Relaxed) >= failures.first;
+        let others_work = others.load(Ordering::Relaxed) >= failures.first;
         if !e.is_retryable() && (failures.all == 1 || others_work) {
             failures.own += 1;
         }
@@ -1077,6 +1159,7 @@ impl Engine {
         let Batch {
             team,
             refused,
+            part,
             plan,
             mut waiting,
             ..
@@ -1153,7 +1236,10 @@ impl Engine {
         match opened.await {
             Ok(record) => {
                 report.prs.push(record.id.clone());
+                let now = self.now().timestamp_millis();
+                self.last_open_ok.store(now, Ordering::Relaxed);
                 for (item, outcome) in waiting {
+                    self.clear_note(ns::FAILURES, &item).await;
                     self.record(&item, outcome, Some(&record.id), work, report)
                         .await;
                 }
@@ -1161,12 +1247,33 @@ impl Engine {
             Err(e) => {
                 // No pull request: nothing is recorded, every event comes back.
                 self.note_error("pipeline.open_pr", &team, &e).await;
-                report.failed += waiting.len();
-                for (item, _) in &waiting {
-                    work.nack(&item.delivery, Duration::from_secs(15)).await;
+                let all = waiting.len();
+                let halves = all > 1 && can_be_one_event(&e);
+                for (i, (item, _)) in waiting.into_iter().enumerate() {
+                    if !halves {
+                        self.try_later(&pass.loaded, item, &e, &self.last_open_ok, work, report)
+                            .await;
+                        continue;
+                    }
+                    let half = if 2 * i < all { "a" } else { "b" };
+                    let key = item.event.key();
+                    if let Err(e) = self.note_part(&key, format!("{part}{half}")).await {
+                        tracing::warn!(key, error = %e, "cannot divide a batch");
+                    }
+                    report.failed += 1;
+                    work.nack(&item.delivery, SOON).await;
                 }
             }
         }
+    }
+
+    /// The next try of this event is with this part of its batch.
+    async fn note_part(&self, key: &str, part: String) -> Result<()> {
+        let before = self.store.kv_get(ns::FAILURES, key).await?;
+        let mut failures = failures_of(before);
+        failures.part = part;
+        let note = serde_json::to_value(failures)?;
+        self.store.kv_put(ns::FAILURES, key, note).await
     }
 
     async fn any_ended(&self, waiting: &[(Item, Outcome)]) -> Result<bool> {
@@ -1298,7 +1405,36 @@ impl Engine {
         report.failed += 1;
         self.note_error("pipeline.record_source", &item.event.key(), e)
             .await;
-        work.nack(&item.delivery, Duration::from_secs(15)).await;
+        work.nack(&item.delivery, SOON).await;
+    }
+
+    /// The relevance filter: if not sure, keep. Needs a model that reads
+    /// meaning. What a person logged is never dropped.
+    async fn irrelevant(
+        &self,
+        l: &Loaded,
+        model: &dyn Decider,
+        event: &Event,
+    ) -> Result<Option<Read>> {
+        if !model.semantic() || event.hints.is_some() {
+            return Ok(None);
+        }
+        let limit = l.policy.filters.relevance.drop_threshold;
+        let q = ask::irrelevant(&l.policy.filters);
+        let text = match &event.title {
+            Some(t) => format!("{t}\n{}", event.content),
+            None => event.content.clone(),
+        };
+        let mut least = 1.0f32;
+        for chunk in chunks(&text, 6000) {
+            let a = model.decide(&chunk, std::slice::from_ref(&q)).await?;
+            least = least.min(a.first().map_or(0.0, |a| a.yes()));
+            if least < limit {
+                return Ok(None);
+            }
+        }
+        let why = format!("not work-related (probability {least:.2})");
+        Ok(Some(Read::Drop(why)))
     }
 
     /// What the filters say about this text of an event: its owner must look
@@ -1534,7 +1670,7 @@ impl Engine {
         let said = Said {
             content: &content,
             embedding: &embedding,
-            at: event.time,
+            at: said_when(event, self.now()),
             proposed,
             returned: None,
         };
@@ -1570,7 +1706,7 @@ impl Engine {
         };
         let hash = self.stage(plan, &content, embedding.clone()).await?;
         let mut pointer = Pointer::new(content.id.clone(), hash, CardStatus::Active);
-        pointer.review_by = proposed.then(|| self.review_day(event.time));
+        pointer.review_by = proposed.then(|| self.review_day(said.at));
         self.set_idea(&content.id, &key, proposed).await?;
         if !related.older.is_empty() {
             plan.updated += 1;
@@ -1649,13 +1785,18 @@ impl Engine {
         flags: BTreeSet<String>,
     ) -> Result<PrRecord> {
         let name = branch_of(kind, seed);
-        if let Some(record) = self.opened_before(&name).await? {
-            return self.keep_opened(record, &staged).await;
-        }
-        Box::pin(self.open_on(
-            l, name, kind, team, author, title, about, ops, staged, sources, flags,
-        ))
-        .await
+        let texts = staged.clone();
+        let opened = async {
+            if let Some(record) = self.opened_before(&name).await? {
+                return self.keep_opened(record, &staged).await;
+            }
+            Box::pin(self.open_on(
+                l, &name, kind, team, author, title, about, ops, staged, sources, flags,
+            ))
+            .await
+        };
+        let opened = opened.await;
+        self.or_discard(&texts, opened).await
     }
 
     /// Like [`Engine::open_change`], for a change that took time to plan. It
@@ -1674,23 +1815,37 @@ impl Engine {
         flags: BTreeSet<String>,
     ) -> Result<PrRecord> {
         let name = branch_of(kind, seed);
-        if let Some(record) = self.opened_before(&name).await? {
-            return self.keep_opened(record, &change.staged).await;
-        }
-        let l = self.newest_main().await?;
-        let staged = change.staged.clone();
-        let ops = match self.fit_to_main(&l, kind, change).await {
-            Ok(ops) => ops,
-            Err(e) => {
-                // It is planned again, with texts of its own.
-                self.discard(&staged, None).await?;
-                return Err(e);
+        let texts = change.staged.clone();
+        let opened = async {
+            if let Some(record) = self.opened_before(&name).await? {
+                return self.keep_opened(record, &change.staged).await;
             }
+            let l = self.newest_main().await?;
+            let staged = change.staged.clone();
+            let ops = self.fit_to_main(&l, kind, change).await?;
+            Box::pin(self.open_on(
+                &l, &name, kind, team, author, title, about, ops, staged, sources, flags,
+            ))
+            .await
         };
-        Box::pin(self.open_on(
-            &l, name, kind, team, author, title, about, ops, staged, sources, flags,
-        ))
-        .await
+        let opened = opened.await;
+        self.or_discard(&texts, opened).await
+    }
+
+    /// A change that got no pull request is planned again, with texts of its
+    /// own. So the texts of this try go. Only what the forge can have in a pull
+    /// request stays: its answer can be lost.
+    async fn or_discard(
+        &self,
+        staged: &[ContentHash],
+        opened: Result<PrRecord>,
+    ) -> Result<PrRecord> {
+        if opened.is_err()
+            && let Err(e) = self.discard_unasked(staged).await
+        {
+            tracing::warn!(error = %e, "cannot delete the texts of a change that was not opened");
+        }
+        opened
     }
 
     /// The change has its pull request already. Texts that only this try staged
@@ -1707,7 +1862,7 @@ impl Engine {
     async fn open_on(
         &self,
         l: &Loaded,
-        name: String,
+        name: &str,
         kind: PrKind,
         team: Option<&str>,
         author: Option<&str>,
@@ -1768,7 +1923,7 @@ impl Engine {
         let body = self.body(&about, kind, ws.tree(), &diff).await?;
         let mut record = PrRecord {
             id: String::new(),
-            branch: name.clone(),
+            branch: name.to_string(),
             kind,
             team: team.map(str::to_string),
             author: author.map(str::to_string),
@@ -1799,21 +1954,28 @@ impl Engine {
             author: record.author.clone(),
             changes: changes.clone(),
         };
-        self.note_opening(&name, &record, &changes).await?;
-        let info = match self.forge.open_pr(new(&record)).await {
-            Err(Error::Conflict(_)) => {
-                // Another worker had the same change and was faster.
-                if let Some(known) = self.opened_before(&name).await? {
-                    return self.keep_opened(known, &record.staged).await;
-                }
-                // Somebody has a branch with this name. It is not ours.
-                let other = uuid::Uuid::new_v4().simple().to_string();
-                record.branch = format!("{name}-{}", &other[..6]);
-                self.note_opening(&name, &record, &changes).await?;
-                self.forge.open_pr(new(&record)).await?
+        self.note_opening(name, &record, &changes).await?;
+        let mut info = self.forge.open_pr(new(&record)).await;
+        if let Err(Error::Conflict(_)) = info {
+            // Another worker had the same change and was faster.
+            if let Some(known) = self.opened_before(name).await? {
+                return self.keep_opened(known, &record.staged).await;
             }
-            info => info?,
-        };
-        self.put_opened(&name, record, &info).await
+            // Somebody has a branch with this name. It is not ours.
+            let other = uuid::Uuid::new_v4().simple().to_string();
+            record.branch = format!("{name}-{}", &other[..6]);
+            self.note_opening(name, &record, &changes).await?;
+            info = self.forge.open_pr(new(&record)).await;
+        }
+        match info {
+            Ok(info) => self.put_opened(name, record, &info).await,
+            Err(e) => {
+                if !e.is_retryable() {
+                    // The forge said no, so there is no such pull request.
+                    self.store.kv_delete(ns::OPENING, name).await?;
+                }
+                Err(e)
+            }
+        }
     }
 }

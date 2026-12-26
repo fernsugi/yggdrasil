@@ -9,7 +9,7 @@
 
 use crate::engine::{Engine, ns};
 use serde_json::json;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use ygg_core::Result;
 use ygg_core::ids::NodeId;
 use ygg_core::ports::Notice;
@@ -103,5 +103,13 @@ impl Engine {
         let note = self.store.kv_get(ns::SYNC, ASTRAY).await?;
         let note = note.and_then(|v| serde_json::from_value(v).ok());
         Ok(note.unwrap_or_default())
+    }
+
+    /// The nodes of these files. Upkeep leaves them alone: a change of their
+    /// cards waits, and so would everything else in the same pull request.
+    pub(crate) async fn nodes_astray(&self) -> Result<BTreeSet<NodeId>> {
+        let files = self.astray().await?;
+        let nodes = files.keys().filter_map(|path| NodeFile::of(path));
+        Ok(nodes.map(|file| file.id).collect())
     }
 }

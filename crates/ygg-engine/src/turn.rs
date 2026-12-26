@@ -168,9 +168,9 @@ impl Forge for InTurn {
         self.0.comment(id, text).await
     }
 
-    async fn merge(&self, id: &str, head: &str, message: &str) -> Result<Merged> {
+    async fn merge(&self, seen: &PrInfo, message: &str) -> Result<Merged> {
         still_ours().await?;
-        self.0.merge(id, head, message).await
+        self.0.merge(seen, message).await
     }
 
     async fn close(&self, id: &str) -> Result<()> {

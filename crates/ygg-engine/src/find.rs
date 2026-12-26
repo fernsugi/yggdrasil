@@ -3,6 +3,7 @@
 
 use crate::actor::{Actor, Scope};
 use crate::engine::Engine;
+use crate::walk::LONGEST_QUERY;
 use chrono::{NaiveDate, Timelike};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -23,6 +24,8 @@ const WALK: &str = "tree walk";
 /// How many times a search goes from a replaced card to the one that replaced
 /// it.
 const MAX_REPLACED: usize = 8;
+/// Longest link in an answer that is over its budget, in characters.
+const LONG_LINK: usize = 300;
 
 /// Options of a find call.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -159,14 +162,39 @@ pub struct Part<T> {
     pub next_offset: Option<usize>,
 }
 
+/// Characters of a held text in the review queue. A title and the hints of an
+/// event always get this much room.
+pub(crate) const PREVIEW_CHARS: usize = 600;
+
+/// Shorten what an event says beside its content. A tool sends the same words
+/// as hints and as content: they leave the answer. Other words stay, up to
+/// `max` characters. Call it before the content is cut.
+pub(crate) fn shorten_around(event: &mut Event, max: usize) {
+    let max = max.max(PREVIEW_CHARS);
+    if let Some(hints) = &mut event.hints {
+        let content = &event.content;
+        hints.title.take_if(|w| event.title.as_ref() == Some(&*w));
+        hints.what.take_if(|w| content.contains(&*w));
+        hints.why.take_if(|w| content.contains(&*w));
+        let words = [&mut hints.title, &mut hints.what, &mut hints.why];
+        for words in words.into_iter().flatten() {
+            *words = truncate_chars(words, max);
+        }
+    }
+    if let Some(title) = &mut event.title {
+        *title = truncate_chars(title, max);
+    }
+}
+
 impl Part<()> {
-    /// Cut a text to the part that starts at this character.
-    pub(crate) fn cut(text: Option<&mut String>, offset: usize, max: Option<usize>) -> Self {
+    /// Cut the content of an event to the part that starts at this character.
+    pub(crate) fn cut(event: Option<&mut Event>, offset: usize, max: Option<usize>) -> Self {
         let max = max.unwrap_or(PART_CHARS).clamp(1, MAX_PART_CHARS);
         let (mut chars, mut next_offset) = (0, None);
-        if let Some(text) = text {
-            chars = text.chars().count();
-            (*text, next_offset) = part(text, offset, max);
+        if let Some(event) = event {
+            shorten_around(event, max);
+            chars = event.content.chars().count();
+            (event.content, next_offset) = part(&event.content, offset, max);
         }
         Self {
             item: (),
@@ -248,26 +276,53 @@ impl Engine {
         self.read_count(actor, 0).await
     }
 
-    /// Count a call against the limit per minute.
+    /// Count a call that reads against the limit per minute.
     pub(crate) async fn read_call(&self, actor: &Actor) -> Result<()> {
         actor.require(Scope::Read)?;
-        let limits = &self.loaded().policy.settings.limits;
-        let now = self.now();
-        let minute = now.format("%Y%m%d%H%M");
-        let n = self
-            .store
-            .incr(
-                &format!("reads:{}:{minute}", actor.id),
-                1,
-                Duration::from_secs(120),
-            )
-            .await?;
-        if n > limits.reads_per_minute {
-            return Err(Error::RateLimited {
-                retry_after: Duration::from_secs(u64::from(60 - now.second().min(59))),
-            });
+        let limit = self.loaded().policy.settings.limits.reads_per_minute;
+        self.call_of_this_minute("reads", actor, limit).await
+    }
+
+    /// Count a call that writes against the limit per minute. A program in a
+    /// loop would keep the models busy, and the events of all others would wait.
+    pub(crate) async fn write_call(&self, actor: &Actor) -> Result<()> {
+        actor.require(Scope::Write)?;
+        let limit = self.loaded().policy.settings.limits.writes_per_minute;
+        let counted = self.call_of_this_minute("writes", actor, limit).await;
+        if matches!(counted, Err(Error::RateLimited { .. })) {
+            // Tell the admins one time a day.
+            let day = self.now().format("%Y%m%d");
+            let told = format!("writes-told:{}:{day}", actor.id);
+            let told = self.store.incr(&told, 1, Duration::from_secs(2 * 86_400));
+            if told.await.is_ok_and(|n| n == 1) {
+                let detail = json!({ "actor": actor.id, "limit": limit });
+                self.audit(&actor.id, "alert.many_writes", &actor.id, detail.clone())
+                    .await;
+                self.notifier
+                    .notify(Notice {
+                        kind: "many_writes".into(),
+                        to: "admin".into(),
+                        title: format!(
+                            "{} wrote more than {limit} times in a minute. It can be a program in a loop",
+                            actor.id
+                        ),
+                        detail,
+                    })
+                    .await;
+            }
         }
-        Ok(())
+        counted
+    }
+
+    async fn call_of_this_minute(&self, what: &str, actor: &Actor, limit: u64) -> Result<()> {
+        let now = self.now();
+        let key = format!("{what}:{}:{}", actor.id, now.format("%Y%m%d%H%M"));
+        if self.store.incr(&key, 1, Duration::from_secs(120)).await? <= limit {
+            return Ok(());
+        }
+        Err(Error::RateLimited {
+            retry_after: Duration::from_secs(u64::from(60 - now.second().min(59))),
+        })
     }
 
     /// Count the cards that a read call returns against the daily budget of
@@ -392,10 +447,19 @@ impl Engine {
                 for c in &mut out {
                     c.what = truncate_chars(&c.what, text_limit);
                     c.why = truncate_chars(&c.why, text_limit / 2);
+                    // No card may push the others out. Reading it gives the rest.
+                    c.links.retain(|l| l.target.chars().count() <= LONG_LINK);
                     c.links.truncate(4);
+                    for cards in [&mut c.supersedes, &mut c.conflicts_with, &mut c.see_also] {
+                        cards.truncate(4);
+                    }
                 }
-            } else {
+            } else if out.len() > 1 {
                 out.pop();
+            } else {
+                // A bit too long is better than no answer.
+                out[0].links.clear();
+                break;
             }
         }
         Ok((out, truncated))
@@ -451,7 +515,7 @@ impl Engine {
     pub async fn find(&self, actor: &Actor, query: &str, opts: &FindOptions) -> Result<FindResult> {
         let started = Instant::now();
         self.read_start(actor).await?;
-        let query = query.trim();
+        let query = &truncate_chars(query.trim(), LONGEST_QUERY);
         if query.is_empty() {
             return Err(Error::invalid("the query is empty"));
         }
@@ -519,6 +583,7 @@ impl Engine {
     ) -> Result<FindResult> {
         let started = Instant::now();
         self.read_start(actor).await?;
+        let query = &truncate_chars(query, LONGEST_QUERY);
         let l = self.loaded();
         let k = l.policy.settings.find.search_k;
         let (meaning, words) = futures::join!(self.by_meaning(query, k), self.by_words(query, k));
@@ -659,7 +724,7 @@ impl Engine {
         };
         let mut event =
             event.ok_or_else(|| Error::not_found(format!("source {key}: no text is kept")))?;
-        let part = Part::cut(Some(&mut event.content), offset, max);
+        let part = Part::cut(Some(&mut event), offset, max);
         self.read_count(actor, 10).await?;
         self.audit(
             &actor.id,

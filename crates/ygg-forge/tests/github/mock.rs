@@ -63,6 +63,8 @@ pub struct Repo {
     pub stale_heads: usize,
     /// Every open pull request has a conflict.
     pub unmergeable: bool,
+    /// The list of pull requests is not there.
+    pub hide_pulls: bool,
 }
 
 /// A pull request in the mock.
@@ -212,14 +214,25 @@ impl Repo {
     }
 
     fn write_commit(&self, tree: &str, parents: &[&str], message: &str, who: [&str; 4]) -> String {
-        let mut raw = format!("tree {tree}\n");
-        for p in parents {
-            raw += &format!("parent {p}\n");
-        }
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs();
+        self.write_commit_at(now, tree, parents, message, who)
+    }
+
+    fn write_commit_at(
+        &self,
+        now: u64,
+        tree: &str,
+        parents: &[&str],
+        message: &str,
+        who: [&str; 4],
+    ) -> String {
+        let mut raw = format!("tree {tree}\n");
+        for p in parents {
+            raw += &format!("parent {p}\n");
+        }
         let [an, ae, cn, ce] = who;
         raw += &format!(
             "author {an} <{ae}> {now} +0000\ncommitter {cn} <{ce}> {now} +0000\n\n{message}"
@@ -250,6 +263,46 @@ impl Repo {
             "by hand",
             [person[0], person[1], person[0], person[1]],
         )
+    }
+
+    /// A person makes a commit with the files of its first parent and one
+    /// change. No branch has it yet. From several places where two branches
+    /// parted, Git shows the one with the latest `time`.
+    pub fn person_makes(&self, time: u64, parents: &[&str], path: &str, text: &str) -> String {
+        let blob = self.git(&["hash-object", "-w", "--stdin"], text.as_bytes());
+        let change = [(path.to_string(), Some(blob))];
+        let tree = self.write_tree(Some(parents[0]), &change).unwrap();
+        let who = [
+            "A Person",
+            "person@example.com",
+            "A Person",
+            "person@example.com",
+        ];
+        self.write_commit_at(1_700_000_000 + time, &tree, parents, "by hand", who)
+    }
+
+    /// A person makes a branch and opens a pull request.
+    pub fn person_opens(&mut self, branch: &str, head: &str) -> usize {
+        self.set_tip(branch, Some(head));
+        self.add_pull(REPO, branch, head.into(), "main", "by hand", "")
+    }
+
+    /// A person replaces a file by a link. The id stays the same.
+    pub fn person_links(&mut self, branch: &str, path: &str) {
+        let parent = self.tip(branch).unwrap();
+        let blob = self.ls(&parent, &[], Some(path))[0][2].clone();
+        self.git(&["read-tree", &parent], b"");
+        let input = format!("120000 {blob}\t{path}\0");
+        self.git(&["update-index", "-z", "--index-info"], input.as_bytes());
+        let tree = self.git(&["write-tree"], b"");
+        let who = [
+            "A Person",
+            "person@example.com",
+            "A Person",
+            "person@example.com",
+        ];
+        let id = self.write_commit(&tree, &[&parent], "link", who);
+        self.set_tip(branch, Some(&id));
     }
 
     /// A person moves a file on a branch, without a change of its text.
@@ -699,13 +752,23 @@ impl Repo {
                     });
                 }
                 files.truncate(300);
-                Ok((
-                    200,
-                    json!({ "merge_base_commit": { "sha": base }, "files": files, "commits": [] }),
-                ))
+                let range = format!("{a}..{b}");
+                let ids = self.git(&["rev-list", "--reverse", "--topo-order", &range], b"");
+                let commits: Vec<Value> = ids.lines().map(|id| self.commit_json(id)).collect();
+                let mut v = json!({
+                    "merge_base_commit": { "sha": base },
+                    "total_commits": commits.len(),
+                    "commits": page(commits),
+                });
+                // The files are in the first page only.
+                if query.get("page").is_none_or(|n| n == "1") {
+                    v["files"] = json!(files);
+                }
+                Ok((200, v))
             }
 
             // ------------------------------------------------- pull requests
+            ("GET", ["pulls"]) if self.hide_pulls => fail(403, "Try again later."),
             ("GET", ["pulls"]) => {
                 let is = |key: &str, value: &str| query.get(key).is_none_or(|v| v == value);
                 let state = query.get("state").map_or("open", |s| s.as_str());
@@ -890,6 +953,7 @@ impl Hub {
             checking: 0,
             stale_heads: 0,
             unmergeable: false,
+            hide_pulls: false,
         };
         let made = Command::new("git")
             .args(["init", "-q", "--bare", "-b", "main"])

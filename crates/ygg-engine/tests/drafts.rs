@@ -7,9 +7,12 @@ mod common;
 use chrono::Duration;
 use common::*;
 use serde_json::json;
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use ygg_core::Error;
 use ygg_core::card::{CardStatus, Pointer};
-use ygg_core::event::{HintAction, Hints};
+use ygg_core::event::{HintAction, Hints, Link};
 use ygg_core::ids::{CardId, NodeId};
 use ygg_core::ports::{HoldReason, PrRecord, PrState, Relation, Store};
 use ygg_core::repo::Op;
@@ -341,6 +344,50 @@ async fn the_source_of_a_draft_is_for_its_people() {
     assert_eq!(can().await, [true, true, false, true, false]);
 }
 
+/// The events of a team share a pull request. Who can read one card of it, or
+/// a merged card that an event repeats, cannot read what the others said.
+#[tokio::test]
+async fn a_shared_change_does_not_share_its_sources() {
+    let w = World::with(with_leads()).await;
+    let reads = async |who: &Actor, key: &str| {
+        let part = w.engine.get_source(who, key, 0, None).await;
+        let none = |e: &Error| assert!(e.to_string().contains("no text is kept"), "{e}");
+        part.inspect_err(none).is_ok()
+    };
+    let yes = async |pr: &str| {
+        let vote = w.engine.approve_change(&lead(), pr, true, "right").await;
+        vote.unwrap();
+        w.settle().await;
+    };
+    let (one, other) = ("google-meet:rec-1", "slack:t-9");
+    let (ann, bob) = (person("emp-1"), person("emp-8"));
+    w.send(of(&w, one, &["emp-1"], TIMEOUT)).await;
+    w.send(of(&w, other, &["emp-8"], CANARY)).await;
+    let (pipeline, _) = w.cycle().await;
+    let [pr] = pipeline.prs.try_into().unwrap();
+    let open = record(&w, &pr).await;
+    assert_eq!(open.sources, [one, other]);
+    for (who, own, others) in [(&ann, one, other), (&bob, other, one)] {
+        let drafts = w.engine.read_drafts(who, &open).await.unwrap();
+        assert_eq!(drafts.len(), 1);
+        assert!(reads(who, own).await, "{own}");
+        assert!(!reads(who, others).await, "{others}");
+    }
+    yes(&pr).await;
+    assert!(reads(&ann, other).await && reads(&bob, one).await);
+
+    // It repeats a card that everybody can read, and says something new.
+    let both = format!("{AGAIN} We agreed to pay vendor invoices within 30 days.");
+    let third = "zoom:z-1";
+    w.send(of(&w, third, &["emp-1"], &both)).await;
+    w.cycle().await;
+    assert!(reads(&ann, third).await);
+    assert!(!reads(&bob, third).await, "nobody approved it yet");
+    let pr = carded(&w, third).await.1.unwrap();
+    yes(&pr).await;
+    assert!(reads(&bob, third).await);
+}
+
 #[tokio::test]
 async fn an_update_of_a_card_can_be_stopped_too() {
     let w = World::with(a_day_to_read()).await;
@@ -363,7 +410,55 @@ async fn an_update_of_a_card_can_be_stopped_too() {
     state::assert_whole(&w).await;
 }
 
+#[tokio::test]
+async fn an_owner_reads_what_everybody_says_about_a_draft() {
+    let w = World::with(with_leads()).await;
+    let (_, id) = draft(&w, "slack:t-1", TIMEOUT).await;
+    let (one, two) = (person("emp-1"), World::admin());
+    w.engine.flag_card(&one, &id, "it was 12s").await.unwrap();
+    w.engine.flag_card(&two, &id, "a typo").await.unwrap();
+    w.cycle().await;
+    let queue = w.engine.review_queue(&owner()).await.unwrap();
+    let detail = &queue.holds[0].detail;
+    assert!(
+        detail.contains("it was 12s") && detail.contains("a typo"),
+        "{detail}"
+    );
+    assert!(w.store.kv_list("flagged").await.unwrap().is_empty());
+}
+
 // ---- the queue of an owner
+
+#[tokio::test]
+async fn a_report_does_not_replace_the_one_of_somebody_else() {
+    let w = World::new().await;
+    w.say("slack", "t-1", "payments", TIMEOUT).await;
+    w.settle().await;
+    let id = card_of(&w, "slack:t-1").await.content.id;
+    // An older version kept one report for a card.
+    let old = json!({ "by": "emp-7", "reason": "old", "at": w.engine.now() });
+    w.store.kv_put("flagged", id.as_str(), old).await.unwrap();
+    for (who, why) in [
+        (reader(), "it has data of a customer"),
+        (person("emp-1"), "a typo"),
+        // A person has one report: the newest.
+        (person("emp-1"), "two typos"),
+    ] {
+        w.engine.flag_card(&who, &id, why).await.unwrap();
+    }
+    let queue = async || w.engine.review_queue(&owner()).await.unwrap().flagged;
+    let flagged = queue().await;
+    assert!(flagged.iter().all(|(card, _)| card == id.as_str()));
+    let mut reasons: Vec<&str> = flagged
+        .iter()
+        .map(|(_, n)| n["reason"].as_str().unwrap())
+        .collect();
+    reasons.sort_unstable();
+    assert_eq!(reasons, ["it has data of a customer", "old", "two typos"]);
+    w.engine.clear_flag(&owner(), &id).await.unwrap();
+    assert_eq!(queue().await, []);
+    assert_eq!(w.store.kv_list("flagged").await.unwrap(), []);
+}
 
 #[tokio::test]
 async fn an_owner_sees_what_happens_to_the_cards_of_the_team() {
@@ -413,6 +508,128 @@ async fn a_long_held_text_is_read_in_parts() {
     assert_eq!(all, talk);
     let other = w.engine.get_hold(&reader(), &hold.id, 0).await;
     assert!(matches!(other, Err(Error::Denied(_))), "{other:?}");
+}
+
+/// The tool `log_decision` sends the same words as hints and as content.
+#[tokio::test]
+async fn an_answer_has_the_words_of_a_logged_decision_only_once() {
+    fn size(v: &impl serde::Serialize) -> usize {
+        serde_json::to_string(v).unwrap().len()
+    }
+    let w = World::new().await;
+    let long = "We agreed the merger closes in March. ".repeat(900);
+    let title = "Merger";
+    w.log(
+        "emp-1",
+        "payments",
+        "log-1",
+        title,
+        long.trim(),
+        "It is time.",
+    )
+    .await;
+    // Words that are only in the hints stay, but not all of them.
+    let mut other = w.event("tickets", "t-1", "payments", "The merger is off.");
+    other.hints = Some(Hints {
+        what: Some(long.clone()),
+        ..Default::default()
+    });
+    w.send(other).await;
+    w.cycle().await;
+    let queue = w.engine.review_queue(&owner()).await.unwrap();
+    assert_eq!(queue.holds.len(), 2);
+    for hold in &queue.holds {
+        assert!(size(hold) < 5_000, "{}", size(hold));
+        let id = &hold.event.as_ref().unwrap().id;
+        let part = w.engine.get_hold(&owner(), &hold.id, 0).await.unwrap();
+        assert!(size(&part) < 22_000, "{}", size(&part));
+        let hints = part.item.event.unwrap().hints.unwrap();
+        assert_eq!(hints.what.is_some(), id == "t-1", "{id}");
+    }
+
+    let long = format!("{TIMEOUT} {}", "They talked about lunch. ".repeat(2000));
+    let why = "Slow calls blocked the queue.";
+    let key = w
+        .log("emp-1", "payments", "log-2", "Payment API", &long, why)
+        .await;
+    w.settle().await;
+    let part = w.engine.get_source(&reader(), &key, 0, Some(100)).await;
+    let part = part.unwrap();
+    assert!(size(&part) < 2_000, "{}", size(&part));
+    assert_eq!(part.item.content.chars().count(), 100);
+}
+
+#[tokio::test]
+async fn many_held_items_come_in_several_answers() {
+    let mut w = World::new().await;
+    for n in 0..35 {
+        let text = format!("The merger number {n} closes in March.");
+        w.say("google-meet", &format!("rec-{n}"), "payments", &text)
+            .await;
+    }
+    w.settle().await;
+    let mut seen = BTreeSet::new();
+    let first = w.engine.review_queue(&owner()).await.unwrap();
+    assert_eq!((first.holds.len(), first.more_holds), (30, 5));
+    let rest = w.engine.review_queue_after(&owner(), 30).await.unwrap();
+    assert_eq!((rest.holds.len(), rest.more_holds), (5, 0));
+    seen.extend(first.holds.into_iter().chain(rest.holds).map(|h| h.id));
+    assert_eq!(seen.len(), 35);
+    let end = w.engine.review_queue_after(&owner(), 99).await.unwrap();
+    assert!(end.holds.is_empty() && end.more_holds == 0);
+    let other = w.engine.review_queue(&reader()).await.unwrap();
+    assert!(other.holds.is_empty() && other.more_holds == 0);
+
+    // Only what an answer shows is read. All texts together can be too much
+    // for the memory of the process.
+    let faults = w.with_outages().await;
+    let read = Arc::new(AtomicUsize::new(0));
+    let counter = read.clone();
+    faults.set(move |call| {
+        counter.fetch_add(call.starts_with("get_hold ").into(), Ordering::SeqCst);
+        let all = ["list_holds", "holds_about"].map(|name| call.starts_with(name));
+        let all = all.contains(&true);
+        all.then(|| Error::external("this reads the texts of all"))
+    });
+    for who in [owner(), World::admin()] {
+        read.store(0, Ordering::SeqCst);
+        let first = w.engine.review_queue(&who).await.unwrap();
+        assert_eq!((first.holds.len(), first.more_holds), (30, 5));
+        assert_eq!(read.load(Ordering::SeqCst), 30, "{}", who.id);
+    }
+}
+
+/// Everybody can report a card with many words, and send an event with many
+/// names.
+#[tokio::test]
+async fn long_lists_do_not_fill_the_queue() {
+    let w = World::new().await;
+    w.say("slack", "t-1", "payments", TIMEOUT).await;
+    w.settle().await;
+    let id = card_of(&w, "slack:t-1").await.content.id;
+    let long = "This is not right. ".repeat(500);
+    for n in 0..52 {
+        let who = Actor::member(format!("emp-{n}"));
+        w.engine.flag_card(&who, &id, &long).await.unwrap();
+    }
+    let queue = w.engine.review_queue(&World::admin()).await.unwrap();
+    assert_eq!((queue.flagged.len(), queue.more_flagged), (50, 2));
+    let (card, note) = &queue.flagged[0];
+    assert_eq!(card, id.as_str());
+    assert!(note["reason"].as_str().unwrap().chars().count() < 700);
+
+    let mut other = w.event("tickets", "t-1", "payments", "The merger is off.");
+    other.people = (0..500).map(|n| format!("emp-{n}")).collect();
+    let link = |n| Link::new("issue", format!("PAY-{n}"));
+    other.links = (0..199).map(link).collect();
+    let far = format!("https://tickets.example/{}", "x".repeat(1_900));
+    other.links.insert(0, Link::new("issue", far));
+    w.send(other).await;
+    w.cycle().await;
+    let queue = w.engine.review_queue(&World::admin()).await.unwrap();
+    let held = queue.holds[0].event.as_ref().unwrap();
+    assert_eq!((held.people.len(), held.links.len()), (20, 20));
+    assert!(serde_json::to_string(held).unwrap().len() < 3_000);
 }
 
 #[tokio::test]

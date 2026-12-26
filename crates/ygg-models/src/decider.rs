@@ -89,7 +89,8 @@ const DECIDER_SYSTEM: &str = "You are a decision model. You read one state and \
 answer typed questions about it. The options of each question are in the data \
 block \"options\", under the id of the question. For each question give one \
 probability per option, in the order of the options, each between 0 and 1, \
-summing to 1. Answer every question exactly once, using its id. Judge by \
+summing to 1. So for the options \"yes\" and \"no\" the first number is the \
+probability of yes. Answer every question exactly once, using its id. Judge by \
 meaning, in any language. Give only the JSON answer.";
 
 pub(crate) fn decide_schema() -> Value {
@@ -240,7 +241,7 @@ impl HttpDecider {
                 .clone()
                 .unwrap_or_else(|| url.host_str().unwrap_or_default().to_string())
         );
-        let http = http_client(config.timeout_secs)?;
+        let http = http_client(config.timeout_secs, config.self_hosted)?;
         Ok(Self {
             config,
             key,

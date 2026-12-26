@@ -9,7 +9,7 @@ use crate::checked::is_changed;
 use crate::describe::code;
 use crate::drafts::Draft;
 use crate::engine::{CONNECTOR_STATE, Engine, Loaded, ns};
-use crate::find::Part;
+use crate::find::{PREVIEW_CHARS, Part, shorten_around};
 use crate::off_record::{DELETES, people_in};
 use crate::quarantine::Quarantine;
 use crate::review::{REFUSED, is_described, state_of};
@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use ygg_core::card::{CardContent, CardStatus, CardVersion, Pointer};
-use ygg_core::event::Event;
+use ygg_core::event::{Event, Link};
 use ygg_core::ids::{CardId, NodeId, sha256_hex};
 use ygg_core::math::line_diff;
 use ygg_core::policy::{
@@ -46,6 +46,9 @@ pub struct Waiting {
     pub id: String,
     /// Title.
     pub title: String,
+    /// The newest commit. A vote names it: [`Engine::approve_commit`].
+    #[serde(default)]
+    pub head: String,
     /// Level.
     pub level: String,
     /// Why it has this level.
@@ -62,6 +65,9 @@ pub struct ReviewQueue {
     /// Held items. Of a long text only the start: [`Engine::get_hold`] gives
     /// all of it.
     pub holds: Vec<Hold>,
+    /// How many held items come after these.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub more_holds: usize,
     /// Pull requests that wait for an approval.
     pub waiting: Vec<Waiting>,
     /// Pull requests with new cards that name the caller.
@@ -70,8 +76,12 @@ pub struct ReviewQueue {
     pub conflicts: Vec<String>,
     /// Quarantined cards.
     pub quarantined: Vec<String>,
-    /// Cards that someone flagged, with the reason.
+    /// Cards that someone flagged, with the person and the reason. A card is
+    /// here once for each person.
     pub flagged: Vec<(String, Value)>,
+    /// How many of these reports are not in this answer.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub more_flagged: usize,
 }
 
 /// The state of the system, for operators and their agents.
@@ -116,8 +126,56 @@ pub struct PolicyFile {
     pub built_in: bool,
 }
 
-/// Characters of a held text in the review queue.
-const PREVIEW_CHARS: usize = 600;
+/// Held items in one answer of the review queue. Everybody can make many of
+/// them, and an AI client takes only so much from one call.
+const HOLDS_IN_QUEUE: usize = 30;
+
+/// Reports in one answer of the review queue, for the same reason.
+const REPORTS_IN_QUEUE: usize = 50;
+
+/// People of a held item in the review queue, and its links.
+const NAMES_IN_QUEUE: usize = 20;
+
+/// How long a look at the setup waits for the forge. It must give its numbers
+/// also when the forge is away.
+const FORGE_LOOK: std::time::Duration = std::time::Duration::from_secs(2);
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
+/// The start of a held item. [`Engine::get_hold`] gives all of it.
+fn preview(mut hold: Hold) -> Hold {
+    let few = |people: &mut Vec<String>, links: &mut Vec<Link>| {
+        people.truncate(NAMES_IN_QUEUE);
+        // Half a link leads nowhere.
+        links.retain(|l| l.target.chars().count() <= PREVIEW_CHARS);
+        links.truncate(NAMES_IN_QUEUE);
+    };
+    for card in &mut hold.cards {
+        for text in [&mut card.what, &mut card.why] {
+            *text = truncate_chars(text, PREVIEW_CHARS);
+        }
+        few(&mut card.people, &mut card.links);
+    }
+    if let Some(event) = &mut hold.event {
+        shorten_around(event, PREVIEW_CHARS);
+        event.content = truncate_chars(&event.content, PREVIEW_CHARS);
+        few(&mut event.people, &mut event.links);
+    }
+    hold
+}
+
+/// The key of a report about a card: each person has one for each card. The
+/// reports of older versions have only the card.
+fn report_key(card: &CardId, person: &str) -> String {
+    format!("{card}\n{person}")
+}
+
+/// The card that a report is about, from its key.
+pub(crate) fn reported_card(key: &str) -> &str {
+    key.split('\n').next().unwrap_or_default()
+}
 
 /// Why nobody can vote on this pull request any more.
 fn not_open(record: &PrRecord) -> Option<Error> {
@@ -143,6 +201,20 @@ pub(crate) fn has_credential(l: &Loaded, name: &str, text: &str) -> bool {
     l.scanner.has_secret(text) || config.any(|line| l.scanner.has_secret(&line))
 }
 
+/// Most characters of the words that a person can give to a tool.
+const MOST_WORDS: usize = 10_000;
+
+/// Refuse the words of a person before a model reads them, when they are far
+/// too long for a reason or a comment.
+fn short(what: &str, text: &str) -> Result<()> {
+    match text.chars().nth(MOST_WORDS) {
+        None => Ok(()),
+        Some(_) => Err(Error::invalid(format!(
+            "{what} is too long: write at most {MOST_WORDS} characters"
+        ))),
+    }
+}
+
 /// What to do about a credential in a policy file.
 pub(crate) const NO_CREDENTIALS: &str = "holds something that looks like a credential. A policy file must not hold one: name it under `secrets` of the connector, and give yggd its value in the environment";
 
@@ -150,23 +222,31 @@ impl Engine {
     /// Everything that waits for a decision. Admins see all of it, other
     /// actors what they own, and the drafts that name them.
     pub async fn review_queue(&self, actor: &Actor) -> Result<ReviewQueue> {
+        self.review_queue_after(actor, 0).await
+    }
+
+    /// The review queue without the first `skip` held items: the next ones,
+    /// when one answer does not have room for all.
+    pub async fn review_queue_after(&self, actor: &Actor, skip: usize) -> Result<ReviewQueue> {
         self.read_call(actor).await?;
         if let Err(e) = self.refresh().await {
             tracing::warn!(error = %e, "the review queue shows an older policy");
         }
         let l = self.loaded();
-        let mine =
-            |owner: &str| actor.is_admin() || actor.id == owner || actor.groups.contains(owner);
-        let mut q = ReviewQueue {
-            holds: self
-                .store
-                .list_holds()
-                .await?
-                .into_iter()
-                .filter(|h| mine(&h.owner))
-                .collect(),
-            ..Default::default()
-        };
+        let mut q = ReviewQueue::default();
+        let me = [&actor.id].into_iter().chain(&actor.groups);
+        let me: Vec<String> = me.cloned().collect();
+        let me = (!actor.is_admin()).then_some(me.as_slice());
+        let ids = self.store.hold_ids(me).await?;
+        let ids = ids.get(skip..).unwrap_or_default();
+        q.more_holds = ids.len().saturating_sub(HOLDS_IN_QUEUE);
+        for id in ids.iter().take(HOLDS_IN_QUEUE) {
+            // One after the other: together their texts can be too much. Somebody
+            // can decide one in this moment.
+            let hold = self.store.get_hold(id).await?;
+            let mine = |h: &Hold| me.is_none_or(|me| me.contains(&h.owner));
+            q.holds.extend(hold.filter(mine).map(preview));
+        }
         let votes = self.votes().await?;
         for mut r in self.store.list_prs(true).await? {
             if r.state != PrState::Open {
@@ -184,6 +264,7 @@ impl Engine {
                 q.waiting.push(Waiting {
                     id: r.id,
                     title: r.title,
+                    head: r.head,
                     level: r.level,
                     reasons: r.reasons,
                     missing: missing.iter().map(ToString::to_string).collect(),
@@ -205,9 +286,17 @@ impl Engine {
                 q.quarantined.push(card);
             }
         }
-        for (card, note) in self.store.kv_list(ns::FLAGGED).await? {
-            if self.decides_about(actor, &card).await? {
-                q.flagged.push((card, note));
+        for (key, mut note) in self.store.kv_list(ns::FLAGGED).await? {
+            let card = reported_card(&key);
+            if !self.decides_about(actor, card).await? {
+                continue;
+            }
+            if let Some(Value::String(reason)) = note.get_mut("reason") {
+                *reason = truncate_chars(reason, PREVIEW_CHARS);
+            }
+            match q.flagged.len() < REPORTS_IN_QUEUE {
+                true => q.flagged.push((card.to_string(), note)),
+                false => q.more_flagged += 1,
             }
         }
         if !q.holds.is_empty() {
@@ -215,13 +304,6 @@ impl Engine {
             let holds: Vec<&str> = q.holds.iter().map(|h| h.id.as_str()).collect();
             self.audit(&actor.id, "read.holds", "", json!({ "holds": holds }))
                 .await;
-        }
-        for hold in &mut q.holds {
-            let cards = hold.cards.iter_mut();
-            let texts = cards.flat_map(|c| [&mut c.what, &mut c.why]);
-            for text in texts.chain(hold.event.as_mut().map(|e| &mut e.content)) {
-                *text = truncate_chars(text, PREVIEW_CHARS);
-            }
         }
         Ok(q)
     }
@@ -241,8 +323,7 @@ impl Engine {
     pub async fn get_hold(&self, actor: &Actor, id: &str, offset: usize) -> Result<Part<Hold>> {
         self.read_call(actor).await?;
         let mut hold = self.held(actor, id).await?;
-        let text = hold.event.as_mut().map(|e| &mut e.content);
-        let part = Part::cut(text, offset, None);
+        let part = Part::cut(hold.event.as_mut(), offset, None);
         self.audit(&actor.id, "read.holds", "", json!({ "holds": [id] }))
             .await;
         Ok(part.of(hold))
@@ -264,7 +345,8 @@ impl Engine {
         release: bool,
         reason: &str,
     ) -> Result<String> {
-        actor.require(Scope::Write)?;
+        self.write_call(actor).await?;
+        short("the reason", reason)?;
         let hold = self.held(actor, id).await?;
         if release && hold.event.is_none() {
             // The description of a pull request tells it.
@@ -416,6 +498,7 @@ impl Engine {
 
     /// Approve or reject a pull request as a member of a group that its
     /// level names. Only needed where an organization added human approvers.
+    /// The vote is for the newest commit, whatever the person has read.
     pub async fn approve_change(
         &self,
         actor: &Actor,
@@ -423,7 +506,22 @@ impl Engine {
         approve: bool,
         reason: &str,
     ) -> Result<()> {
-        actor.require(Scope::Write)?;
+        let voted = self.approve_commit(actor, pr, None, approve, reason);
+        voted.await.map(|_| ())
+    }
+
+    /// Like [`Self::approve_change`], for the commit that the person has read
+    /// (`head` of [`Self::get_change`]). When others came after it, the vote is
+    /// refused. Gives the commit that the vote counts for.
+    pub async fn approve_commit(
+        &self,
+        actor: &Actor,
+        pr: &str,
+        head: Option<&str>,
+        approve: bool,
+        reason: &str,
+    ) -> Result<String> {
+        self.write_call(actor).await?;
         let record = self
             .store
             .get_pr(pr)
@@ -433,6 +531,15 @@ impl Engine {
         if !is_described(&record) {
             return Err(Error::Conflict(format!(
                 "pull request {pr} has new commits, and its description does not tell about them yet. Read it again in a minute"
+            )));
+        }
+        // After an older commit the merge bot itself only took something out.
+        let read =
+            |head: &str| head == record.head || record.earlier_heads.iter().any(|h| h == head);
+        if head.is_some_and(|head| !read(head)) {
+            return Err(Error::Conflict(format!(
+                "pull request {pr} has new commits that you did not read; the newest one is {}. Read the change again, and vote with its new head",
+                record.head
             )));
         }
         let l = self.with_policy().await?;
@@ -466,7 +573,7 @@ impl Engine {
             &actor.id,
             "admin.approve",
             pr,
-            json!({ "approve": approve, "reason": reason, "level": record.level }),
+            json!({ "approve": approve, "reason": reason, "level": record.level, "head": record.head }),
         )
         .await;
         for review in &reviews {
@@ -481,7 +588,7 @@ impl Engine {
             self.forget_votes(&now).await?;
             return Err(ended);
         }
-        Ok(())
+        Ok(record.head)
     }
 
     /// Read a policy file. Who writes a new text starts from this one.
@@ -528,7 +635,7 @@ impl Engine {
         // The filters name the topics that they look for.
         if name != "filters" {
             let new: Vec<&str> = diff.lines().filter_map(|l| l.strip_prefix("+ ")).collect();
-            self.check_words("the text", &new.join("\n")).await?;
+            self.check_text("the text", &new.join("\n")).await?;
         }
         self.audit(
             &actor.id,
@@ -587,7 +694,7 @@ impl Engine {
                 .flat_map(|n| n.words())
                 .collect();
             let new: Vec<&str> = node.words().filter(|w| !old.contains(w)).collect();
-            self.check_words(&format!("node {}", node.id), &new.join("\n"))
+            self.check_text(&format!("node {}", node.id), &new.join("\n"))
                 .await?;
             nodes.push(node.id.clone());
             ops.push(Op::PutNode { node });
@@ -630,7 +737,7 @@ impl Engine {
         card: &CardId,
         reason: &str,
     ) -> Result<String> {
-        actor.require(Scope::Write)?;
+        self.write_call(actor).await?;
         let l = self.newest_main().await?;
         // Who asks needs the right for the card that goes.
         let kept = self.kept_card(card).await?.map(|c| c.pointer.id);
@@ -729,7 +836,7 @@ impl Engine {
         card: &CardId,
         reason: &str,
     ) -> Result<Option<String>> {
-        actor.require(Scope::Write)?;
+        self.write_call(actor).await?;
         let Some(record) = self.store.get_card(card).await? else {
             return Err(self.no_card(card).await);
         };
@@ -786,7 +893,8 @@ impl Engine {
     /// the report is from a person in it, and waits for its owner. True for
     /// such a draft.
     pub async fn flag_card(&self, actor: &Actor, card: &CardId, reason: &str) -> Result<bool> {
-        actor.require(Scope::Write)?;
+        self.write_call(actor).await?;
+        short("the reason", reason)?;
         let merged = self.store.get_card(card).await?.map(|c| c.content);
         let is_draft = merged.is_none();
         let text = match merged {
@@ -810,7 +918,7 @@ impl Engine {
         self.store
             .kv_put(
                 ns::FLAGGED,
-                card.as_str(),
+                &report_key(card, &actor.id),
                 json!({ "by": actor.id, "reason": reason, "at": self.now() }),
             )
             .await?;
@@ -825,9 +933,24 @@ impl Engine {
         Ok(is_draft)
     }
 
-    /// Clear a flag after it was handled.
+    /// What people reported about a card.
+    pub(crate) async fn reports_about(&self, card: &CardId) -> Result<Vec<(String, Value)>> {
+        let mut reports = self.store.kv_list(ns::FLAGGED).await?;
+        reports.retain(|(key, _)| reported_card(key) == card.as_str());
+        Ok(reports)
+    }
+
+    /// Forget what people reported about a card.
+    pub(crate) async fn forget_reports(&self, card: &CardId) -> Result<()> {
+        for (key, _) in self.reports_about(card).await? {
+            self.store.kv_delete(ns::FLAGGED, &key).await?;
+        }
+        Ok(())
+    }
+
+    /// Clear all reports about a card after they were handled.
     pub async fn clear_flag(&self, actor: &Actor, card: &CardId) -> Result<()> {
-        actor.require(Scope::Write)?;
+        self.write_call(actor).await?;
         if !actor.is_admin() {
             let Some(merged) = self.store.get_card(card).await? else {
                 return Err(self.no_card(card).await);
@@ -836,12 +959,18 @@ impl Engine {
         }
         self.audit(&actor.id, "admin.clear_flag", card.as_str(), json!({}))
             .await;
-        self.store.kv_delete(ns::FLAGGED, card.as_str()).await
+        self.forget_reports(card).await
     }
 
     /// Everyone who can read the forge can read what a tool writes there. So
     /// the words of a person go through the filters first, like an event.
     pub(crate) async fn check_words(&self, what: &str, text: &str) -> Result<()> {
+        short(what, text)?;
+        self.check_text(what, text).await
+    }
+
+    /// The same for a text that can be long, such as a policy file.
+    async fn check_text(&self, what: &str, text: &str) -> Result<()> {
         let to_do = match self.unfit(&self.loaded(), text).await? {
             None => return Ok(()),
             Some((HoldReason::Secret, _)) => {
@@ -881,7 +1010,7 @@ impl Engine {
 
     /// Add a comment to a pull request.
     pub async fn comment(&self, actor: &Actor, pr: &str, text: &str) -> Result<()> {
-        actor.require(Scope::Write)?;
+        self.write_call(actor).await?;
         if self.store.get_pr(pr).await?.is_none() {
             return Err(Error::not_found(format!("pull request {pr}")));
         }
@@ -918,6 +1047,18 @@ impl Engine {
 
     /// The state of the system.
     pub async fn health(&self, actor: &Actor) -> Result<Health> {
+        let mut health = self.numbers(actor).await?;
+        let errors = AuditQuery {
+            action: Some("error.".into()),
+            limit: Some(10),
+            ..Default::default()
+        };
+        health.recent_errors = self.store.audit_query(&errors).await?;
+        Ok(health)
+    }
+
+    /// The same without the newest errors. Metrics are read every few seconds.
+    pub async fn numbers(&self, actor: &Actor) -> Result<Health> {
         actor.require(Scope::Admin)?;
         let l = self.loaded();
         let mut open_prs: BTreeMap<String, usize> = BTreeMap::new();
@@ -991,6 +1132,11 @@ impl Engine {
                 slots.push(format!("reviewer {name}"));
             }
         }
+        // It hides cards that do not have the words of their source.
+        let auditor = self.models.auditor.as_ref();
+        if auditor.is_some_and(|a| stand_in(a.writer.id())) {
+            slots.push("auditor".into());
+        }
         if !slots.is_empty() {
             warnings.push(format!("these model slots use an offline stand-in that compares words: {}. Use real models for real work", slots.join(", ")));
         }
@@ -1001,7 +1147,8 @@ impl Engine {
         }
         // Without an answer there is no warning: other parts say that the
         // forge is away.
-        if let Ok(Some(true)) = self.forge.is_public().await {
+        let public = tokio::time::timeout(FORGE_LOOK, self.forge.is_public()).await;
+        if let Ok(Ok(Some(true))) = public {
             warnings.push(PUBLIC_REPOSITORY.into());
         }
         let mut connectors: BTreeMap<String, Value> = l
@@ -1033,24 +1180,20 @@ impl Engine {
             let files: Vec<String> = files.collect();
             warnings.push(format!("these files of the main branch are in the wrong folder, so changes of their cards wait: {}. Move them in the forge", files.join(", ")));
         }
-        let errors = AuditQuery {
-            action: Some("error.".into()),
-            limit: Some(10),
-            ..Default::default()
-        };
+        warnings.extend(self.notifier.problem());
         Ok(Health {
             head: l.head.clone(),
             cards: self.store.card_count().await?,
             nodes: l.tree.len(),
             queue_depth: self.queue.depth().await?,
             open_prs,
-            holds: self.store.list_holds().await?.len(),
+            holds: self.store.hold_ids(None).await?.len(),
             flags,
             usage: self.models.usage(),
             warnings,
             stats: self.store.kv_list(ns::STATS).await?.into_iter().collect(),
             connectors,
-            recent_errors: self.store.audit_query(&errors).await?,
+            recent_errors: vec![],
         })
     }
 }

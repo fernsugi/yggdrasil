@@ -416,10 +416,7 @@ impl Run {
             }],
         };
         let pr = forge.open_pr(new).await.unwrap();
-        forge
-            .merge(&pr.id, &pr.head_commit, "By hand")
-            .await
-            .unwrap();
+        forge.merge(&pr, "By hand").await.unwrap();
     }
 
     /// A lead says yes to everything that waits for the leads.

@@ -276,6 +276,24 @@ async fn openai_chat_sends_the_documented_request_and_meters_usage() {
 }
 
 #[tokio::test]
+async fn openai_sends_the_extra_fields_of_the_config() {
+    let (base, m) = mock(|_, _| (200, oa_answer(r#"{"ok":true,"issues":[]}"#))).await;
+    let extra = "extra_body: { chat_template_kwargs: { enable_thinking: false }, top_k: 1 }";
+    let w = openai_writer(&base, extra);
+    assert!(w.review_change("move node a under b").await.unwrap().ok);
+    let body = &m.hits()[0].body;
+    assert_eq!(
+        body["chat_template_kwargs"],
+        json!({"enable_thinking": false})
+    );
+    assert_eq!(body["top_k"], 1);
+    // All of ours is still there.
+    assert_eq!(body["model"], "example-writer");
+    assert_eq!(body["response_format"]["type"], "json_schema");
+    assert_eq!(body["messages"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
 async fn openai_json_modes_differ_in_the_request() {
     let (base, m) =
         mock(|_, _| (200, oa_answer("```json\n{\"ok\":true,\"issues\":[]}\n```"))).await;
@@ -570,14 +588,15 @@ async fn http_errors_map_to_error_kinds() {
     })
     .await;
     let w = anthropic_writer(&base, "");
-    assert!(matches!(w.review_change("x").await, Err(Error::Denied(_))));
-    assert!(matches!(w.review_change("x").await, Err(Error::Denied(_))));
-    assert!(matches!(
-        w.review_change("x").await,
-        Err(Error::NotFound(_))
-    ));
+    // A wrong key or model name is not the fault of the text. The work waits
+    // until somebody repairs it, and the error says what the server said.
+    for status in ["401", "403", "404"] {
+        let e = w.review_change("x").await.unwrap_err();
+        assert!(e.is_retryable(), "{e}");
+        assert!(e.to_string().contains(&format!("HTTP {status}")), "{e}");
+    }
     assert!(matches!(w.review_change("x").await, Err(Error::Invalid(_))));
-    assert_eq!(m.hits().len(), 4, "client errors are not retried");
+    assert_eq!(m.hits().len(), 4, "the client itself does not try again");
 }
 
 // ---------------------------------------------------------- LlmWriter
@@ -766,14 +785,17 @@ async fn verify_summarize_and_review() {
     let v = w
         .verify(
             &card("payments", "Timeout is 10s."),
-            &["Timeout is 30s.".into()],
+            DraftStatus::Decided,
+            &[event("Timeout is 30s.")],
         )
         .await
         .unwrap();
     assert!(!v.ok);
     assert_eq!(v.issues.len(), 1);
     // No sources: no call.
-    assert!(!w.verify(&card("payments", "x"), &[]).await.unwrap().ok);
+    let any = card("payments", "x");
+    let nothing = w.verify(&any, DraftStatus::Decided, &[]).await;
+    assert!(!nothing.unwrap().ok);
     let b = w
         .summarize(
             None,
@@ -788,6 +810,157 @@ async fn verify_summarize_and_review() {
     assert_eq!(b.title, "Payments");
     assert!(w.review_change("split node n-1").await.unwrap().ok);
     assert_eq!(m.hits().len(), 3);
+}
+
+/// The blocks with data in the first message of a request, by name.
+fn blocks_of(request: &Value) -> BTreeMap<String, Value> {
+    // The content can be a text or a list of blocks.
+    let content = &request["messages"][0]["content"];
+    let text = content.as_str().map(str::to_string);
+    blocks(&text.unwrap_or_else(|| content.to_string()))
+}
+
+/// The blocks with data in a message, by name.
+fn blocks(message: &str) -> BTreeMap<String, Value> {
+    let mut out = BTreeMap::new();
+    for part in message.split("<yggdrasil-data name=\"").skip(1) {
+        let (name, rest) = part.split_once("\">").unwrap();
+        let (data, _) = rest.split_once("</yggdrasil-data>").unwrap();
+        out.insert(name.to_string(), serde_json::from_str(data).unwrap());
+    }
+    out
+}
+
+/// A later source of a card does not tell its reason and its day. So nobody
+/// asks for them.
+#[tokio::test]
+async fn a_new_source_of_a_card_gets_its_own_question() {
+    let (base, m) = mock(|_, _| (200, an_answer(r#"{"ok":true,"issues":[]}"#))).await;
+    let w = anthropic_writer(&base, "");
+    let c = card("payments", "Timeout is 10s.");
+    let sources = [event("As we said: the timeout is 10s.")];
+    assert!(w.verify_link(&c, &sources).await.unwrap().ok);
+    let asked = m.hits().pop().unwrap().body;
+    let system = asked["system"].to_string();
+    assert!(system.contains("check the new sources of a card"));
+    let blocks = blocks_of(&asked);
+    assert_eq!(blocks["card"], json!({ "title": c.title, "what": c.what }));
+    assert_eq!(blocks["sources"][0]["text"], sources[0].content);
+    // No sources: no call.
+    assert!(!w.verify_link(&c, &[]).await.unwrap().ok);
+    assert_eq!(m.hits().len(), 1);
+}
+
+/// A reviewer can check the day, the state and the owner of a decision: it
+/// gets the same facts as the writer.
+#[tokio::test]
+async fn a_reviewer_gets_the_facts_of_the_sources() {
+    let (base, m) = mock(|_, _| (200, an_answer(r#"{"ok":true,"issues":[]}"#))).await;
+    let w = anthropic_writer(&base, "");
+    let read = async |card: &CardContent, status, source: &Event| {
+        let sources = std::slice::from_ref(source);
+        assert!(w.verify(card, status, sources).await.unwrap().ok);
+        let mut blocks = blocks_of(&m.hits().pop().unwrap().body);
+        let card = blocks.remove("card").unwrap();
+        (card, blocks.remove("sources").unwrap())
+    };
+
+    let mut source = event("We decided today that the timeout is 10s.");
+    let c = card("payments", "Timeout is 10s.");
+    let (claims, sources) = read(&c, DraftStatus::Decided, &source).await;
+    assert_eq!(claims["decided"], "2026-12-03");
+    assert_eq!(claims["status"], "decided");
+    // The program set them. No source tells them.
+    assert_eq!(
+        (&claims["owner"], &claims["lang"]),
+        (&Value::Null, &Value::Null)
+    );
+    let facts = &sources[0];
+    assert!(
+        facts["time"]
+            .as_str()
+            .unwrap()
+            .starts_with("2026-12-03T10:00")
+    );
+    assert_eq!(facts["people"], json!(["emp-123"]));
+    assert_eq!(facts["team"], "payments");
+    assert_eq!(facts["title"], "payments weekly");
+    assert_eq!(facts["text"], "We decided today that the timeout is 10s.");
+
+    // A person as the owner is a claim, and so is what was only proposed.
+    let c = card("emp-123", "Timeout is 10s.");
+    let (claims, _) = read(&c, DraftStatus::Proposed, &source).await;
+    assert_eq!(claims["status"], "proposed");
+    assert_eq!(claims["owner"], "emp-123");
+
+    // What the sender filled in.
+    source.hints = Some(Hints {
+        decided: NaiveDate::from_ymd_opt(2026, 12, 1),
+        status: Some(DraftStatus::Decided),
+        ..Hints::default()
+    });
+    let info = CardContent {
+        kind: CardKind::Info,
+        ..c
+    };
+    let (claims, sources) = read(&info, DraftStatus::Decided, &source).await;
+    assert_eq!(claims["status"], Value::Null, "nobody decides information");
+    assert_eq!(sources[0]["set-by-sender"]["decided"], "2026-12-01");
+}
+
+/// All texts in a JSON value, without the names of the fields.
+fn texts_in(value: &Value) -> Vec<String> {
+    match value {
+        Value::String(s) => vec![s.clone()],
+        Value::Array(list) => list.iter().flat_map(texts_in).collect(),
+        Value::Object(map) => map.values().flat_map(texts_in).collect(),
+        _ => vec![],
+    }
+}
+
+/// The writer can use each fact of an event in a card, for example the number
+/// of a pull request. A reviewer that does not see it holds a good card.
+#[tokio::test]
+async fn a_reviewer_reads_all_that_the_writer_reads() {
+    let (base, m) = mock(|n, _| {
+        let text = match n {
+            0 => r#"{"drafts":[]}"#,
+            _ => r#"{"ok":true,"issues":[]}"#,
+        };
+        (200, an_answer(text))
+    })
+    .await;
+    let w = anthropic_writer(&base, "");
+    let mut source = event("The timeout is 10s.");
+    source.id = "payments/812".into();
+    source.lang = Some("en".into());
+    source.links = vec![Link::new("document", "https://wiki.example.com/timeouts")];
+    source.submitted_by = Some("code-host".into());
+    source.hints = Some(Hints {
+        title: Some("Lower the timeout".into()),
+        why: Some("The gateway was slow.".into()),
+        kind: Some(CardKind::Change),
+        status: Some(DraftStatus::Decided),
+        decided: NaiveDate::from_ymd_opt(2026, 12, 1),
+        owner: Some("team-gateway".into()),
+        ..Hints::default()
+    });
+    w.extract(&source).await.unwrap();
+    let written = blocks_of(&m.hits().pop().unwrap().body);
+    let sources = std::slice::from_ref(&source);
+    let c = card("payments", "Timeout is 10s.");
+    w.verify(&c, DraftStatus::Decided, sources).await.unwrap();
+    let checked = blocks_of(&m.hits().pop().unwrap().body);
+    w.verify_link(&c, sources).await.unwrap();
+    let linked = blocks_of(&m.hits().pop().unwrap().body);
+    let facts = texts_in(&written["event"]);
+    assert!(facts.len() > 12, "{facts:?}");
+    for blocks in [checked, linked] {
+        let seen = blocks["sources"].to_string();
+        for fact in &facts {
+            assert!(seen.contains(fact), "no {fact:?} in {seen}");
+        }
+    }
 }
 
 #[tokio::test]
@@ -947,7 +1120,7 @@ async fn embedder_batches_orders_and_checks_dim() {
     let e = build_embedder(&cfg, &no_env).unwrap();
     assert_eq!(e.id(), "openai-compatible/example-embedder");
     assert_eq!(e.dim(), 3);
-    assert!((e.duplicate_threshold() - 0.88).abs() < 1e-6);
+    assert!((e.duplicate_threshold() - 0.6).abs() < 1e-6);
     assert!((e.relevance_floor() - 0.35).abs() < 1e-6);
     let texts: Vec<String> = ["a", "bb", "ccc", "dddd", "eeeee"]
         .iter()

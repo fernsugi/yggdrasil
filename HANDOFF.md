@@ -4,7 +4,7 @@ A working file for the AI or person that continues the implementation.
 Keep it current: update it each time you stop. Remove it (or move what is
 still useful into `docs/`) before the implementation pull request is merged.
 
-- Last update: 2026-12-24 (eighth session)
+- Last update: 2026-12-25 (ninth session)
 - Branch: `feat/implementation`, made from `main` at `a52ad0e`
 - State of the branch: all eight CI jobs are green. One of them starts the whole
   compose stack and sends a decision through it. About 1,100 Rust tests and
@@ -53,12 +53,15 @@ How this is read (the owner agreed):
 | Memory store, PostgreSQL store, conformance suite | `crates/ygg-store` | done |
 | Embedded queue, NATS queue, conformance suite | `crates/ygg-queue` | done |
 | Local, Gitea/Forgejo and GitHub forges, conformance suite | `crates/ygg-forge` | done |
-| Engine | `crates/ygg-engine` | done; three reviews found about 110 gaps, and all are closed, each with a test that fails on the code before. The crash tests stop, break or delay every single step |
+| Engine | `crates/ygg-engine` | done. The crash tests stop, break or delay every single step |
 | MCP gateway | `crates/ygg-mcp` | done |
 | Connectors: WASM sandbox, packages, webhooks, drop folders, recordings, MCP servers as sources | `crates/ygg-connect`, `connectors/` | done |
 | Server binary | `crates/yggd` | done |
 | ML tools | `ml/` | done |
 | Deploy files, CI, docs | `deploy/`, `.github/`, `docs/` | done; the docs need a last check against the code |
+
+Four reviews with fresh eyes found about 170 gaps in all parts. All of them are
+closed. Nearly every repair has a test that fails on the code before.
 
 ### Work in progress
 
@@ -106,19 +109,15 @@ step small, commit often, push after each finished part.
 
 ## 5. Next steps, in order
 
-1. Measure the word search on a calm machine, and write the numbers into
-   `docs/operations.md` ("How big, how fast") and `docs/status.md` ("Size").
-2. A review with fresh eyes of what the third one did not read: the adapters
-   (`ygg-store`, `ygg-queue`, `ygg-forge`, `ygg-models`), the connectors
-   (`ygg-connect`, `connectors/`), `yggd`. And of the last repairs of the engine.
-3. Run the long tests on the result (see `CONTRIBUTING.md`) and close what they
-   find.
-4. Check the docs against the final code. Write what is not built into
+1. A review with fresh eyes of the repairs that the fourth review asked for, and
+   of the docs against the final code. What is not built must be in
    `docs/status.md`, all of it.
-5. Verify everything once more: all tests with real servers, clippy, fmt,
+2. Run the long tests on the result (see `CONTRIBUTING.md`) and close what they
+   find.
+3. Verify everything once more: all tests with real servers, clippy, fmt,
    `cargo deny check`, the official Python MCP client, answer time and size
    (target: less than 1 s, less than 2,000 tokens), the audit of section 9.
-6. ONE pull request from `feat/implementation` to `main` with an honest summary:
+4. ONE pull request from `feat/implementation` to `main` with an honest summary:
    built, verified, not verified, different from the design. **Do not merge.**
 
 ## 6. To state in the pull request
@@ -150,15 +149,21 @@ step small, commit often, push after each finished part.
 ## 7. Environment facts
 
 The cloud sandbox differs between sessions. Check first (`nproc`, `free -g`,
-`df -h`, `which go psql`), then plan. This session: 4 cores, 15 GB RAM, no GPU,
-no Docker daemon.
+`df -h`, `which go psql`), then plan. This session: 4 cores, 15 GB RAM, no GPU.
 
-- Rust 1.97 is here. CI uses the newest stable (1.100) with `-D warnings`, so
-  avoid functions that are newly deprecated.
+- The code needs Rust 1.98 (the e-mail parser asks for it). An older sandbox gets it
+  with `rustup toolchain install 1.98.0`. CI uses the newest stable (1.100) with
+  `-D warnings`, so avoid functions that are newly deprecated.
 - Two or three building agents at once are the practical limit. A target folder
   takes 10 to 25 GB: look at the free disk before you add a worktree.
 - Network: crates.io, PyPI, npm, the Go module proxy and the Ubuntu archive
-  work. GitHub works only for this repository. Docker registries are blocked.
+  work. GitHub works only for this repository. Docker Hub works, Codeberg does not.
+- Docker is installed, but no server runs. Start one yourself, as root:
+  `dockerd --data-root /var/tmp/docker`. So the steps of the CI job `stack` can run
+  here before a push. A build in a container needs `network: host`, the proxy
+  (`HTTPS_PROXY` as a build argument) and its CA. Make your own base images with
+  the same names that have the CA. For `apt` they also need `https://` in the
+  package sources. Set `COMPOSE_FILE=compose.yaml:<your override file>` for this.
 - `rustup target add wasm32-wasip2` works now, so the Rust guest builds here.
   `pip install componentize-py` works for the Python guest.
 - The dependency versions are newer than most model training data. Read the
@@ -167,7 +172,9 @@ no Docker daemon.
   This works without Docker:
   - PostgreSQL with pgvector: `apt-get install postgresql-16-pgvector`, then
     `initdb` and `pg_ctl` as the `postgres` user (the server refuses to run as root).
-    PGroonga is not in the Ubuntu archive: CI tests that path.
+    PGroonga is not in the Ubuntu archive. CI tests that path. Here the packages of
+    the Groonga project (its PPA on Launchpad) can be unpacked into a folder of
+    their own and started as a second server.
   - NATS: `go install github.com/nats-io/nats-server/v2@latest`.
   - Gitea: `go mod download code.gitea.io/gitea@<version>` gives the source
     through the Go proxy. Copy it out of the module cache, then

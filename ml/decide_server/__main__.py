@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 
@@ -26,7 +27,12 @@ def build_scorer(args: argparse.Namespace) -> Scorer:
             key = os.environ.get(args.openai_key_env)
             if not key:
                 raise SystemExit(f"environment variable {args.openai_key_env} is empty or unset")
-        return OpenAILogprobsScorer(args.openai_base_url, args.openai_model, key)
+        try:
+            return OpenAILogprobsScorer(
+                args.openai_base_url, args.openai_model, key, extra_body=args.openai_extra_body
+            )
+        except ValueError as e:
+            raise SystemExit(f"--openai-extra-body: {e}") from None
     if args.backend == "transformers":
         from .backends.transformers_backend import TransformersScorer
 
@@ -36,6 +42,16 @@ def build_scorer(args: argparse.Namespace) -> Scorer:
             args.model_path, args.adapter_path, args.device, args.prompt_format
         )
     raise SystemExit(f"unknown backend {args.backend}")
+
+
+def json_object(text: str) -> dict:
+    try:
+        value = json.loads(text)
+    except ValueError:
+        value = None
+    if not isinstance(value, dict):
+        raise argparse.ArgumentTypeError("must be a JSON object")
+    return value
 
 
 def parse_listen(text: str) -> tuple[str, int]:
@@ -57,6 +73,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--openai-base-url", help="for example http://127.0.0.1:8000/v1")
     p.add_argument("--openai-model")
     p.add_argument("--openai-key-env", help="env var with the key for the model server")
+    p.add_argument("--openai-extra-body", type=json_object, metavar="JSON",
+                   help="more fields for each request, for example "
+                        '{"chat_template_kwargs": {"enable_thinking": false}}')
     p.add_argument("--model-path", help="transformers: model folder or hub id")
     p.add_argument("--adapter-path", help="transformers: LoRA adapter folder")
     p.add_argument("--device", default="auto")

@@ -292,6 +292,12 @@ impl Connect {
         report
     }
 
+    /// Wait until the files that came into the folders just now are settled,
+    /// so that one [`Connect::cycle`] takes them.
+    pub async fn settle(&self) {
+        join_all(self.folders.iter().map(|f| f.settle())).await;
+    }
+
     /// Show the webhook sources, folders and MCP sources of the config in
     /// `health`, and drop the rows of the ones that are gone.
     async fn announce(&self) -> Result<()> {

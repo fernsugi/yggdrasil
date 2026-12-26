@@ -80,7 +80,7 @@ def test_probabilities_from_logprobs(mock):
     assert path == "/v1/chat/completions" and auth == "Bearer k1"
     assert body["max_tokens"] == 1 and body["logprobs"] is True and body["model"] == "demo-model"
     text = body["messages"][-1]["content"]
-    assert "A. x" in text and "B. y" in text and "C. z" in text and "state text" in text
+    assert 'A. "x"' in text and 'B. "y"' in text and 'C. "z"' in text and '"state text"' in text
 
 
 def test_whitespace_tokens_merge_and_other_tokens_are_ignored(mock):
@@ -108,6 +108,35 @@ def test_no_label_at_all_is_an_error(mock):
 
     with pytest.raises(BackendError):
         sc.score("s", Question("q", "p", ("x", "y")))
+
+
+def test_a_thinking_model_needs_more_fields(mock):
+    from decide_server.contract import Question
+
+    question = Question("q", "p", ("x", "y"))
+    thinks = tops(**{"<think>": 0.99})
+    with pytest.raises(BackendError, match="--openai-extra-body"):
+        OpenAILogprobsScorer(mock(thinks).base, "m").score("s", question)
+    extra = {"chat_template_kwargs": {"enable_thinking": False}}
+    m = mock(tops(A=0.9, B=0.1))
+    OpenAILogprobsScorer(m.base, "m", extra_body=extra).score("s", question)
+    body = m.requests[0][2]
+    assert body["chat_template_kwargs"] == {"enable_thinking": False}
+    assert body["max_tokens"] == 1 and body["model"] == "m"
+    for name in ["model", "messages", "max_tokens", "logprobs", "stream"]:
+        with pytest.raises(ValueError, match=name):
+            OpenAILogprobsScorer(m.base, "m", extra_body={name: 1})
+
+
+@pytest.mark.parametrize("bad", ["[1]", "no json", '{"model": "other"}'])
+def test_the_command_checks_the_extra_body(bad, capsys):
+    from decide_server.__main__ import main
+
+    args = ["--backend", "openai-logprobs", "--openai-base-url", "http://127.0.0.1:1/v1"]
+    with pytest.raises(SystemExit) as stopped:
+        main([*args, "--openai-model", "m", "--openai-extra-body", bad])
+    said = f"{stopped.value.code} {capsys.readouterr().err}"
+    assert "--openai-extra-body" in said
 
 
 def test_through_the_decide_server(mock, start):

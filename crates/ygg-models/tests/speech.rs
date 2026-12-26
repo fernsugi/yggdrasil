@@ -149,8 +149,11 @@ async fn errors_say_whether_a_new_try_can_help() {
             400,
             json!({ "error": { "message": "the file has no sound" } }),
         ),
-        3 => (401, json!({ "error": "no" })),
-        4 => (200, json!({ "words": [] })),
+        3 => (415, json!({ "error": "no such format" })),
+        // Some servers say it like this.
+        4 => (200, json!({ "error": "failed to read the audio data" })),
+        5 => (401, json!({ "error": "no" })),
+        6 => (200, json!({ "words": [] })),
         _ => (200, json!([])),
     })
     .await;
@@ -162,13 +165,18 @@ async fn errors_say_whether_a_new_try_can_help() {
         let calls = s.calls.lock().unwrap();
         assert_eq!(calls[0].file, calls[1].file);
     }
+    // The server works, but not with this file.
+    for why in [
+        "the file has no sound",
+        "no such format",
+        "failed to read the audio data",
+    ] {
+        let e = t.transcribe(recording("wav")).await.unwrap_err();
+        assert!(matches!(&e, Error::Invalid(m) if m.contains(why)), "{e}");
+    }
+    // It works again when somebody corrects the key.
     let e = t.transcribe(recording("wav")).await.unwrap_err();
-    assert!(
-        matches!(&e, Error::Invalid(m) if m.contains("the file has no sound")),
-        "{e}"
-    );
-    let e = t.transcribe(recording("wav")).await.unwrap_err();
-    assert!(matches!(e, Error::Denied(_)), "{e}");
+    assert!(e.is_retryable(), "{e}");
     for _ in 0..2 {
         let e = t.transcribe(recording("wav")).await.unwrap_err();
         assert!(

@@ -34,7 +34,7 @@ use crate::failing::{Failing, News};
 use crate::ingest::{Ingest, Submitted};
 use crate::limits::secs;
 use crate::package::{self, Verified};
-use crate::sandbox::{Compiled, Grant, Redactor, Sandbox, WebhookCall, WebhookReply};
+use crate::sandbox::{Compiled, Grant, Sandbox, WebhookCall, WebhookReply};
 
 /// Key-value namespace in the store for the cursors, by connector name.
 pub const CURSOR: &str = "connector.cursor";
@@ -61,6 +61,22 @@ const LEASE_MARGIN: Duration = Duration::from_secs(60);
 /// Webhook errors go to the audit log at most this often per connector,
 /// because anyone who knows the address can cause them.
 const WEBHOOK_ERROR_EVERY: Duration = Duration::from_secs(60);
+
+/// What a webhook error is about. The connector could not handle the call.
+const HOOK_CALL: &str = "webhook";
+/// The connector answered 400 or more, for example to a bad signature.
+const HOOK_ANSWER: &str = "webhook-answer";
+/// The store or the queue did not take the events.
+const HOOK_SUBMIT: &str = "webhook-submit";
+/// The package cannot be loaded now.
+const HOOK_LOAD: &str = "webhook-load";
+/// Events of a call or a poll were refused.
+const EVENTS: &str = "events";
+
+/// Trouble of the server itself. Nobody can cause it with a call.
+fn is_ours(what: &str) -> bool {
+    [HOOK_SUBMIT, HOOK_LOAD].contains(&what)
+}
 
 /// Settings of the runner.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -161,12 +177,21 @@ pub struct ConnectorState {
     pub events: u64,
     /// Events so far that are too large or have bad fields. They are not submitted.
     pub refused_events: u64,
+    /// Events so far of a kind that the allowlist does not grant. They are not
+    /// submitted.
+    pub left_out_events: u64,
     /// The last webhook call that worked.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_webhook: Option<DateTime<Utc>>,
-    /// The error of the last failed webhook call since then.
+    /// The error of the last failed webhook call since then. A call that
+    /// anyone can send does not replace an error of the server.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_webhook_error: Option<String>,
+    /// What this error is about: `webhook` (the connector failed),
+    /// `webhook-answer` (it answered 400 or more), `webhook-submit` (the store
+    /// or the queue), `webhook-load` (the package) or `events`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_webhook_error_in: Option<String>,
     /// Since when it does not run or no poll works, and whether the admins
     /// heard of it.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -192,6 +217,8 @@ pub struct PollReport {
     pub events: usize,
     /// Events that are too large or have bad fields.
     pub refused_events: usize,
+    /// Events of a kind that the allowlist does not grant.
+    pub left_out_events: usize,
     /// Why it failed or was refused.
     pub error: Option<String>,
 }
@@ -203,8 +230,9 @@ pub enum WebhookError {
     NotFound,
     /// Too many calls. Try again after this time.
     Busy(Duration),
-    /// The emergency stop is on, or the store or queue does not work now.
-    /// The service should send the call again.
+    /// The emergency stop is on, the store or queue does not work now, or this
+    /// process does not have the package or the policy yet. The service should
+    /// send the call again.
     Unavailable,
     /// The connector failed.
     Failed,
@@ -218,6 +246,7 @@ struct Ready {
     ingest: Ingest,
 }
 
+#[derive(Clone)]
 struct Refusal {
     reason: String,
     /// True when a later try can work without a change of the entry, for
@@ -240,12 +269,23 @@ impl Refusal {
     }
 }
 
-type Outcome = std::result::Result<Arc<Ready>, Refusal>;
+/// `None`: the package is good, but it serves no webhooks and this process
+/// does not poll it. Then it is not compiled.
+type Outcome = std::result::Result<Option<Arc<Ready>>, Refusal>;
+
+/// How the load of a package ended.
+struct Loaded {
+    /// Hash of the allowlist entry.
+    entry: String,
+    outcome: Outcome,
+    /// The state in the store and the audit log say so.
+    on_record: bool,
+}
 
 /// What the runner keeps in memory about one connector.
 struct Slot {
-    /// The checked package for the entry with this hash.
-    loaded: tokio::sync::Mutex<Option<(String, Outcome)>>,
+    /// Locked while the package is loaded, so that it is compiled once.
+    loaded: tokio::sync::Mutex<Option<Loaded>>,
     /// Held while the state in the store changes.
     state: tokio::sync::Mutex<()>,
     webhooks: Arc<Semaphore>,
@@ -409,14 +449,59 @@ impl Runner {
         }
     }
 
+    /// Keep the connectors with a webhook loaded until `cancel`, in a process
+    /// that does not poll: the first call must not wait for the compiler. The
+    /// state of the connectors belongs to the processes that poll them, so a
+    /// package that is missing here only goes to the log.
+    pub async fn serve(self: Arc<Self>, cancel: CancellationToken) {
+        while !cancel.is_cancelled() {
+            let pass = async {
+                if self.has_newest_policy(&cancel).await {
+                    let entries = self.entries();
+                    self.forget_code(&entries);
+                    for entry in &entries {
+                        let slot = self.slot(&entry.name);
+                        if let Err(e) = self.ready(&slot, entry, false).await {
+                            tracing::error!(connector = %entry.name, error = %e, "cannot load the connector");
+                        }
+                    }
+                }
+                tokio::time::sleep(self.config.tick).await;
+            };
+            tokio::select! {
+                () = cancel.cancelled() => {}
+                () = pass => {}
+            }
+        }
+    }
+
+    /// Load the policy that another process merged. False when this process
+    /// has no policy, or when it has an old one and cannot read the new one.
+    async fn has_newest_policy(&self, cancel: &CancellationToken) -> bool {
+        // It can wait for a sync of the whole tree.
+        let refreshed = tokio::select! {
+            () = cancel.cancelled() => return false,
+            r = self.engine.refresh() => r,
+        };
+        if let Err(e) = refreshed {
+            tracing::warn!(error = %e, "cannot read the newest policy: no connector starts");
+            return false;
+        }
+        self.engine.loaded().has_policy
+    }
+
     /// Start a turn for every allowed connector that does not have one.
     async fn start(
         self: &Arc<Self>,
         set: &mut JoinSet<Option<PollReport>>,
         cancel: &CancellationToken,
     ) {
-        let entries = self.engine.loaded().policy.connectors.connectors.clone();
-        if let Err(e) = self.forget_removed(&entries).await {
+        if !self.has_newest_policy(cancel).await {
+            return;
+        }
+        let entries = self.entries();
+        self.forget_code(&entries);
+        if let Err(e) = self.forget_removed(cancel).await {
             tracing::warn!(error = %e, "cannot tidy the connector state");
         }
         for entry in entries {
@@ -432,9 +517,8 @@ impl Runner {
         }
     }
 
-    /// Drop what belongs to connectors that left the allowlist. The cursor
-    /// stays: when the connector comes back, it goes on where it stopped.
-    async fn forget_removed(&self, entries: &[ConnectorEntry]) -> Result<()> {
+    /// Drop what is in memory about connectors that left the allowlist.
+    fn forget_code(&self, entries: &[ConnectorEntry]) {
         let names: BTreeSet<&str> = entries.iter().map(|e| e.name.as_str()).collect();
         lock(&self.slots).retain(|name, _| names.contains(name.as_str()));
         let hashes = entries
@@ -442,8 +526,23 @@ impl Runner {
             .map(|e| e.sha256.to_ascii_lowercase())
             .collect();
         self.sandbox.retain(&hashes);
+    }
+
+    /// Drop the state of connectors that left the allowlist. The cursor
+    /// stays: when the connector comes back, it goes on where it stopped.
+    async fn forget_removed(&self, cancel: &CancellationToken) -> Result<()> {
         for (name, row) in self.engine.store.kv_list(CONNECTOR_STATE).await? {
-            if !names.contains(name.as_str()) && row.get("type") == Some(&json!(WASM)) {
+            if self.allowed(&name).is_some() || row.get("type") != Some(&json!(WASM)) {
+                continue;
+            }
+            // All processes share the row. One that has the new policy can have
+            // written it after this one looked, and a process that cannot read
+            // the policy on the main branch does not know what it allows.
+            if !self.has_newest_policy(cancel).await || self.engine.loaded().policy_error.is_some()
+            {
+                break;
+            }
+            if self.allowed(&name).is_none() {
                 self.engine.store.kv_delete(CONNECTOR_STATE, &name).await?;
                 self.engine
                     .audit("system", "connector.removed", &name, json!({}))
@@ -469,6 +568,11 @@ impl Runner {
                 })
             })
             .clone()
+    }
+
+    /// The allowlist that this process has now.
+    fn entries(&self) -> Vec<ConnectorEntry> {
+        self.engine.loaded().policy.connectors.connectors.clone()
     }
 
     /// The entry that the allowlist has now for a name.
@@ -508,44 +612,68 @@ impl Runner {
 
     // -------------------------------------------------------------- loading
 
-    /// The checked and compiled package of an entry. The error is the reason
-    /// for the refusal, and whether this call found it.
+    /// The checked and compiled package of an entry, and whether this call
+    /// put the outcome on record. Only a process that `polls` does that. The
+    /// load goes on when the caller is gone: a service that waits only some
+    /// seconds for its webhook call must not start it from zero each time.
     async fn ready(
+        self: &Arc<Self>,
+        slot: &Arc<Slot>,
+        entry: &ConnectorEntry,
+        polls: bool,
+    ) -> Result<(Outcome, bool)> {
+        let (runner, slot, entry) = (self.clone(), slot.clone(), entry.clone());
+        tokio::spawn(async move { runner.load_into(&slot, &entry, polls).await })
+            .await
+            .map_err(|e| Error::internal(format!("the load of a connector stopped: {e}")))?
+    }
+
+    async fn load_into(
         &self,
         slot: &Slot,
         entry: &ConnectorEntry,
-    ) -> Result<std::result::Result<Arc<Ready>, (String, bool)>> {
+        polls: bool,
+    ) -> Result<(Outcome, bool)> {
         let print = fingerprint(entry)?;
-        let mut loaded = slot.loaded.lock().await;
-        let mut known = None;
-        if let Some((for_entry, outcome)) = loaded.as_ref()
-            && *for_entry == print
-        {
-            match outcome {
-                Ok(ready) => return Ok(Ok(ready.clone())),
-                Err(r) if !r.retry => return Ok(Err((r.reason.clone(), false))),
-                Err(r) => known = Some(r.reason.clone()),
-            }
-        }
-        let outcome = self.load(entry).await;
-        let result = match &outcome {
-            Ok(ready) => {
-                self.record_loaded(slot, entry, &print, ready).await?;
-                Ok(ready.clone())
-            }
-            Err(r) => {
-                let new = known.as_ref() != Some(&r.reason);
-                if new {
-                    self.record_refused(slot, entry, &print, &r.reason).await?;
+        let mut held = slot.loaded.lock().await;
+        let old = held.as_ref().filter(|l| l.entry == print);
+        let holds = |l: &&Loaded| match &l.outcome {
+            Ok(ready) => ready.is_some() || !polls,
+            Err(r) => !r.retry,
+        };
+        let (outcome, on_record) = match old.filter(holds) {
+            Some(l) => (l.outcome.clone(), l.on_record),
+            None => {
+                let outcome = self.load(entry, polls).await;
+                let same = old.filter(|l| match (&l.outcome, &outcome) {
+                    (Err(old), Err(new)) => old.reason == new.reason,
+                    _ => false,
+                });
+                if same.is_none() {
+                    log_loaded(entry, &outcome);
                 }
-                Err((r.reason.clone(), new))
+                (outcome, same.is_some_and(|l| l.on_record))
             }
         };
-        *loaded = Some((print, outcome));
-        Ok(result)
+        let news = polls && !on_record;
+        // In memory first: the work is not lost when the store does not answer.
+        let loaded = held.insert(Loaded {
+            entry: print.clone(),
+            outcome: outcome.clone(),
+            on_record,
+        });
+        if news {
+            match &outcome {
+                Ok(Some(ready)) => self.record_loaded(slot, entry, &print, ready).await?,
+                Ok(None) => {}
+                Err(r) => self.record_refused(slot, entry, &print, &r.reason).await?,
+            }
+            loaded.on_record = true;
+        }
+        Ok((outcome, news))
     }
 
-    async fn load(&self, entry: &ConnectorEntry) -> Outcome {
+    async fn load(&self, entry: &ConnectorEntry, polls: bool) -> Outcome {
         if self.config.other_sources.contains(&entry.name) {
             return Err(Refusal::final_(format!(
                 "an MCP source, webhook or drop folder in the deployment config has the source name {:?} too: rename one of them",
@@ -560,6 +688,9 @@ impl Runner {
             .await
             .map_err(Refusal::for_now)?
             .map_err(Refusal::final_)?;
+        if !polls && !verified.manifest.webhook {
+            return Ok(None);
+        }
         let compiled = self
             .sandbox
             .compile(&verified.sha256, &bytes)
@@ -571,13 +702,14 @@ impl Runner {
             secrets: entry.secrets.clone(),
             config: entry.config.clone(),
             data_types: verified.manifest.data_types.clone(),
+            allowed: entry.data_types.clone(),
         };
-        Ok(Arc::new(Ready {
+        Ok(Some(Arc::new(Ready {
             verified,
             compiled,
             grant,
             ingest,
-        }))
+        })))
     }
 
     /// Read the package file with this sha256.
@@ -607,10 +739,6 @@ impl Runner {
         ready: &Ready,
     ) -> Result<()> {
         let m = &ready.verified.manifest;
-        for warning in &ready.verified.warnings {
-            tracing::warn!(connector = %entry.name, "{warning}");
-        }
-        tracing::info!(connector = %entry.name, version = %entry.version, "connector loaded");
         let change = |s: &mut ConnectorState| {
             let refused = s.state == RunState::Refused;
             if s.entry != print {
@@ -646,7 +774,7 @@ impl Runner {
                     "tier": entry.tier,
                     "publisher": m.publisher,
                     "license": m.license,
-                    "data_types": m.data_types,
+                    "data_types": entry.data_types.as_ref().unwrap_or(&m.data_types),
                     "languages": m.languages,
                     "hosts": entry.hosts,
                     "secrets": entry.secrets,
@@ -667,7 +795,6 @@ impl Runner {
         print: &str,
         reason: &str,
     ) -> Result<()> {
-        tracing::error!(connector = %entry.name, reason, "connector refused");
         let now = self.engine.now();
         let change = |s: &mut ConnectorState| {
             let reason = Some(short(reason));
@@ -703,7 +830,11 @@ impl Runner {
     // -------------------------------------------------------------- polling
 
     /// One turn of one connector: load it when needed, poll it when it is due.
-    async fn turn(&self, entry: &ConnectorEntry, cancel: &CancellationToken) -> Option<PollReport> {
+    async fn turn(
+        self: &Arc<Self>,
+        entry: &ConnectorEntry,
+        cancel: &CancellationToken,
+    ) -> Option<PollReport> {
         let mut report = PollReport {
             connector: entry.name.clone(),
             ..Default::default()
@@ -722,16 +853,17 @@ impl Runner {
 
     /// True when the connector ran or was refused just now.
     async fn try_turn(
-        &self,
+        self: &Arc<Self>,
         entry: &ConnectorEntry,
         cancel: &CancellationToken,
         report: &mut PollReport,
     ) -> Result<bool> {
         let slot = self.slot(&entry.name);
-        let ready = match self.ready(&slot, entry).await? {
-            Ok(ready) => ready,
-            Err((reason, new)) => {
-                report.error = Some(reason);
+        let ready = match self.ready(&slot, entry, true).await? {
+            (Ok(Some(ready)), _) => ready,
+            (Ok(None), _) => return Ok(false),
+            (Err(refusal), new) => {
+                report.error = Some(refusal.reason);
                 return Ok(new);
             }
         };
@@ -745,7 +877,8 @@ impl Runner {
         let Ok(_permit) = self.parallel.acquire().await else {
             return Ok(false);
         };
-        if !self.lease(&entry.name).await? {
+        // It can have waited here for a long time.
+        if !self.still_allowed(entry, cancel).await || !self.lease(&entry.name).await? {
             return Ok(false);
         }
         // Another process may have polled while this one waited.
@@ -759,6 +892,11 @@ impl Runner {
         };
         self.give_back(&entry.name).await;
         ran
+    }
+
+    /// True while the newest allowlist has this entry.
+    async fn still_allowed(&self, entry: &ConnectorEntry, cancel: &CancellationToken) -> bool {
+        self.has_newest_policy(cancel).await && self.allowed(&entry.name).as_ref() == Some(entry)
     }
 
     async fn lease(&self, name: &str) -> Result<bool> {
@@ -808,6 +946,7 @@ impl Runner {
         let change = |s: &mut ConnectorState| {
             s.events += report.events as u64;
             s.refused_events += report.refused_events as u64;
+            s.left_out_events += report.left_out_events as u64;
             match (&result, &error) {
                 (Ok(Ended::Done), _) => {
                     s.state = RunState::Ok;
@@ -851,7 +990,7 @@ impl Runner {
         let store = &self.engine.store;
         for _ in 0..self.config.max_batches.max(1) {
             if cancel.is_cancelled()
-                || self.allowed(name).as_ref() != Some(entry)
+                || !self.still_allowed(entry, cancel).await
                 || self.engine.flag("stop.ingest").await?
             {
                 return Ok(Ended::Interrupted);
@@ -867,7 +1006,7 @@ impl Runner {
                 .sandbox
                 .poll(&ready.compiled, &ready.grant, cursor.as_deref())
                 .await?;
-            let mut submitted = match ready.ingest.submit(batch.events).await {
+            let mut submitted = match ready.ingest.submit_from(batch.events, &batch.secrets).await {
                 Ok(s) => s,
                 Err(Error::Unavailable(_))
                     if self.engine.flag("stop.ingest").await.unwrap_or(false) =>
@@ -876,11 +1015,12 @@ impl Runner {
                 }
                 Err(e) => return Err(e),
             };
-            submitted.refused.extend(batch.refused);
+            submitted.refuse(batch.refused);
             report.batches += 1;
             report.events += submitted.accepted;
-            report.refused_events += submitted.refused.len();
-            let bad = self.note_refused_events(name, &submitted, &batch.secrets);
+            report.refused_events += submitted.refused_count;
+            report.left_out_events += batch.left_out;
+            let bad = self.note_refused_events(name, &submitted);
             if let Some(text) = bad.await {
                 *last_error = Some(text);
             }
@@ -907,19 +1047,13 @@ impl Runner {
     }
 
     /// Put refused events on record: one line for each batch.
-    async fn note_refused_events(
-        &self,
-        name: &str,
-        submitted: &Submitted,
-        secrets: &Redactor,
-    ) -> Option<String> {
+    async fn note_refused_events(&self, name: &str, submitted: &Submitted) -> Option<String> {
         let (id, reason) = submitted.refused.first()?;
-        let (id, reason) = (secrets.clean(id), secrets.clean(reason));
         let text = short(&format!(
             "{} events are too large or have bad fields and were not submitted; the first is {id:?}: {reason}",
-            submitted.refused.len()
+            submitted.refused_count
         ));
-        self.note_error(name, "events", &Error::Invalid(text.clone()))
+        self.note_error(name, EVENTS, &Error::Invalid(text.clone()))
             .await;
         Some(text)
     }
@@ -939,25 +1073,23 @@ impl Runner {
 
     // ------------------------------------------------------------- webhooks
 
-    /// Check that a connector can take a webhook call now: it is allowed, it
-    /// serves webhooks, the emergency stop is off, and the rate limit has
-    /// room. The HTTP route calls this before it reads the request body.
-    pub async fn admit_webhook(&self, name: &str) -> std::result::Result<(), WebhookError> {
-        let entry = self.allowed(name).ok_or(WebhookError::NotFound)?;
+    /// Check that a connector can take a webhook call now: the newest policy
+    /// allows it, it serves webhooks, the emergency stop is off, and the rate
+    /// limit has room. The HTTP route calls this before it reads the request body.
+    pub async fn admit_webhook(
+        self: &Arc<Self>,
+        name: &str,
+    ) -> std::result::Result<(), WebhookError> {
+        self.allowed_hook(name)?;
         let slot = self.slot(name);
         let taken = lock(&slot.bucket).take(self.config.webhook_per_minute, Instant::now());
         taken.map_err(WebhookError::Busy)?;
-        let ready = match self.ready(&slot, &entry).await {
-            Ok(Ok(ready)) => ready,
-            Ok(Err(_)) => return Err(WebhookError::NotFound),
-            Err(e) => {
-                tracing::error!(connector = %name, error = %e, "cannot load the connector");
-                return Err(WebhookError::Unavailable);
-            }
-        };
-        if !ready.verified.manifest.webhook {
-            return Err(WebhookError::NotFound);
+        // A policy that cannot be read can have taken the connector away.
+        if !self.has_newest_policy(&CancellationToken::new()).await {
+            return Err(WebhookError::Unavailable);
         }
+        let entry = self.allowed_hook(name)?;
+        self.hook(&slot, &entry).await?;
         // Without an answer of the store the stop counts as set.
         if self.engine.flag("stop.ingest").await.unwrap_or(true) {
             return Err(WebhookError::Unavailable);
@@ -965,20 +1097,46 @@ impl Runner {
         Ok(())
     }
 
+    fn allowed_hook(&self, name: &str) -> std::result::Result<ConnectorEntry, WebhookError> {
+        self.allowed(name)
+            .ok_or_else(|| match self.engine.loaded().has_policy {
+                true => WebhookError::NotFound,
+                // Nobody knows yet what is allowed.
+                false => WebhookError::Unavailable,
+            })
+    }
+
+    /// The loaded connector for a webhook call.
+    async fn hook(
+        self: &Arc<Self>,
+        slot: &Arc<Slot>,
+        entry: &ConnectorEntry,
+    ) -> std::result::Result<Arc<Ready>, WebhookError> {
+        match self.ready(slot, entry, false).await {
+            Ok((Ok(Some(ready)), _)) if ready.verified.manifest.webhook => Ok(ready),
+            Ok((Err(refusal), _)) if refusal.retry => {
+                let e = Error::Unavailable(refusal.reason);
+                self.webhook_failed(slot, &entry.name, HOOK_LOAD, &e).await;
+                Err(WebhookError::Unavailable)
+            }
+            Ok(_) => Err(WebhookError::NotFound),
+            Err(e) => {
+                tracing::error!(connector = %entry.name, error = %e, "cannot load the connector");
+                Err(WebhookError::Unavailable)
+            }
+        }
+    }
+
     /// Give a webhook call to a connector and submit the events it returns.
     /// Call [`Runner::admit_webhook`] first.
     pub async fn webhook(
-        &self,
+        self: &Arc<Self>,
         name: &str,
         call: WebhookCall,
     ) -> std::result::Result<WebhookReply, WebhookError> {
-        let entry = self.allowed(name).ok_or(WebhookError::NotFound)?;
+        let entry = self.allowed_hook(name)?;
         let slot = self.slot(name);
-        let ready = match self.ready(&slot, &entry).await {
-            Ok(Ok(ready)) if ready.verified.manifest.webhook => ready,
-            Ok(_) => return Err(WebhookError::NotFound),
-            Err(_) => return Err(WebhookError::Unavailable),
-        };
+        let ready = self.hook(&slot, &entry).await?;
         let Ok(_permit) = slot.webhooks.try_acquire() else {
             return Err(WebhookError::Busy(Duration::from_secs(1)));
         };
@@ -992,10 +1150,10 @@ impl Runner {
             // it sends the call again when this fails.
             let mut submitted = ready
                 .ingest
-                .submit(std::mem::take(&mut reply.events))
+                .submit_from(std::mem::take(&mut reply.events), &reply.secrets)
                 .await
                 .map_err(|e| (WebhookError::Unavailable, e))?;
-            submitted.refused.append(&mut reply.refused);
+            submitted.refuse(std::mem::take(&mut reply.refused));
             Ok((reply, submitted))
         };
         let outcome = no_panic(outcome)
@@ -1003,30 +1161,42 @@ impl Runner {
             .unwrap_or_else(|e| Err((WebhookError::Failed, e)));
         match outcome {
             Ok((reply, submitted)) => {
-                let bad = self
-                    .note_refused_events(name, &submitted, &reply.secrets)
-                    .await;
+                let bad = self.note_refused_events(name, &submitted).await;
                 let now = self.engine.now();
+                // A refused call is not a call that worked. Anyone can send
+                // one, and the real ones look the same when a secret changed.
+                let worked = reply.status < 400;
                 let change = |s: &mut ConnectorState| {
                     s.events += submitted.accepted as u64;
-                    s.refused_events += submitted.refused.len() as u64;
+                    s.refused_events += submitted.refused_count as u64;
+                    s.left_out_events += reply.left_out as u64;
+                    if !worked {
+                        return News::Nothing;
+                    }
                     s.last_webhook = Some(now);
+                    s.last_webhook_error_in = bad.as_ref().map(|_| EVENTS.into());
                     s.last_webhook_error = bad;
                     News::works(&mut s.webhook_failing)
                 };
-                match self.change_state(&slot, name, change).await {
-                    Ok(news) => self.tell(news, ITS_WEBHOOK, name).await,
-                    Err(e) => {
-                        tracing::warn!(connector = %name, error = %e, "cannot save the connector state");
+                let counts = submitted.accepted + submitted.refused_count + reply.left_out;
+                if worked || counts > 0 {
+                    match self.change_state(&slot, name, change).await {
+                        Ok(news) => self.tell(news, ITS_WEBHOOK, name).await,
+                        Err(e) => {
+                            tracing::warn!(connector = %name, error = %e, "cannot save the connector state");
+                        }
                     }
+                }
+                if !worked {
+                    let e = Error::external(format!("the connector answered {}", reply.status));
+                    self.webhook_failed(&slot, name, HOOK_ANSWER, &e).await;
                 }
                 Ok(reply)
             }
             Err((kind, e)) => {
-                // Anyone can cause the first one, but not the second one.
                 let what = match kind {
-                    WebhookError::Unavailable => "webhook-submit",
-                    _ => "webhook",
+                    WebhookError::Unavailable => HOOK_SUBMIT,
+                    _ => HOOK_CALL,
                 };
                 self.webhook_failed(&slot, name, what, &e).await;
                 Err(kind)
@@ -1037,7 +1207,7 @@ impl Runner {
     /// Record a failed webhook call. It never changes the poll schedule:
     /// anyone who knows the address can send a bad call.
     async fn webhook_failed(&self, slot: &Slot, name: &str, what: &'static str, e: &Error) {
-        tracing::warn!(connector = %name, error = %e, "webhook call failed");
+        tracing::debug!(connector = %name, what, error = %e, "webhook call failed");
         let record = {
             let mut at = lock(&slot.webhook_error_at);
             let last = at.get(what);
@@ -1052,8 +1222,13 @@ impl Runner {
             let text = short(&e.to_string());
             let now = self.engine.now();
             let change = |s: &mut ConnectorState| {
-                s.last_webhook_error = Some(text.clone());
-                News::failed(&mut s.webhook_failing, now, &text)
+                let known = s.last_webhook_error_in.as_deref();
+                if is_ours(what) || !known.is_some_and(is_ours) {
+                    s.last_webhook_error = Some(text);
+                    s.last_webhook_error_in = Some(what.into());
+                }
+                let text = s.last_webhook_error.as_deref().unwrap_or_default();
+                News::failed(&mut s.webhook_failing, now, text)
             };
             if let Ok(news) = self.change_state(slot, name, change).await {
                 self.tell(news, ITS_WEBHOOK, name).await;
@@ -1111,7 +1286,21 @@ fn fingerprint(entry: &ConnectorEntry) -> Result<String> {
     Ok(sha256_hex(serde_json::to_vec(entry)?))
 }
 
-fn short(text: &str) -> String {
+fn log_loaded(entry: &ConnectorEntry, outcome: &Outcome) {
+    let (name, version) = (&entry.name, &entry.version);
+    match outcome {
+        Ok(Some(ready)) => {
+            for warning in &ready.verified.warnings {
+                tracing::warn!(connector = %name, "{warning}");
+            }
+            tracing::info!(connector = %name, %version, "connector loaded");
+        }
+        Ok(None) => {}
+        Err(r) => tracing::error!(connector = %name, reason = %r.reason, "connector refused"),
+    }
+}
+
+pub(crate) fn short(text: &str) -> String {
     crate::sandbox::cut(text, MAX_ERROR_BYTES)
 }
 

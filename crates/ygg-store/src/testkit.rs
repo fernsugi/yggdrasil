@@ -15,6 +15,7 @@ use ygg_core::ports::{
     Applied, AuditEntry, AuditQuery, Hit, Hold, HoldReason, PrKind, PrRecord, PrState, SearchScope,
     SourceDoc, SourceOutcome, Store,
 };
+use ygg_core::repo::Op;
 use ygg_core::tree::NodeMeta;
 
 /// A short random tag, so that runs against a shared database do not collide.
@@ -718,17 +719,98 @@ async fn holds(s: &dyn Store) {
         .map(|h| h.id)
         .collect();
     assert_eq!(mine, [format!("h-{t}-1"), format!("h-{t}-2")]);
-    assert_eq!(s.get_hold(&first.id).await.unwrap(), Some(first));
+    let ids = async |owners: Option<&[String]>| {
+        let mut ids = s.hold_ids(owners).await.unwrap();
+        ids.retain(|id| id.contains(&t));
+        ids
+    };
+    assert_eq!(ids(None).await, mine, "the oldest one is the first one");
+    assert_eq!(s.get_hold(&first.id).await.unwrap(), Some(first.clone()));
+
+    // Each one is found by its owner, its events, its cards, and by what gave
+    // something to these cards.
+    let event = Event {
+        source: "chat".into(),
+        kind: EventKind::Chat,
+        id: format!("e-{t}\0"),
+        time: now,
+        people: vec![],
+        lang: None,
+        team: Some("payments".into()),
+        title: None,
+        content: "held".into(),
+        links: vec![],
+        hints: None,
+        submitted_by: None,
+    };
+    let mut card = content(&format!("{t}-other"), "other", "other text");
+    card.links = vec![
+        Link::source(&format!("chat:s-{t}")),
+        Link::new("confirmed-by", format!("emp-{t}")),
+        Link::new("issue", format!("PAY-{t}")),
+    ];
+    let other = Hold {
+        id: format!("h-{t}-3"),
+        owner: format!("lead-{t}"),
+        event: Some(event.clone()),
+        sources: vec![format!("chat:q-{t}")],
+        cards: vec![card.clone()],
+        ..mk(3)
+    };
+    s.put_hold(other.clone()).await.unwrap();
+    // The ids of some owners only, and also these in the order of their age.
+    let [id1, id2, id3] = [1, 2, 3].map(|i| format!("h-{t}-{i}"));
+    let (team, lead) = ("payments-team".to_string(), other.owner.clone());
+    assert_eq!(ids(None).await, [&id1, &id2, &id3].map(String::clone));
+    assert_eq!(ids(Some(std::slice::from_ref(&lead))).await, [id3.clone()]);
+    assert_eq!(ids(Some(&[lead.clone(), team])).await, [id1, id2, id3]);
+    assert!(ids(Some(&[])).await.is_empty());
+    assert!(ids(Some(&[format!("nobody-{t}")])).await.is_empty());
+    let about = async |name: &str| s.holds_about(&[name.into(), "-".into()]).await.unwrap();
+    let names = [
+        other.owner.as_str(),
+        &event.key(),
+        &other.sources[0],
+        card.id.as_str(),
+        &format!("chat:s-{t}"),
+        &format!("emp-{t}"),
+    ];
+    for name in names {
+        assert_eq!(about(name).await, std::slice::from_ref(&other), "{name}");
+    }
+    assert!(about(&format!("PAY-{t}")).await.is_empty());
+    assert!(s.holds_about(&[]).await.unwrap().is_empty());
+    // The oldest first, each one once.
+    let both = [
+        other.owner.clone(),
+        other.sources[0].clone(),
+        first.cards[0].id.to_string(),
+    ];
+    let both = s.holds_about(&both).await.unwrap();
+    let both: Vec<&str> = both.iter().map(|h| h.id.as_str()).collect();
+    assert_eq!(both, [&format!("h-{t}-1"), &format!("h-{t}-2"), &other.id]);
+    // The names go with the item.
+    let changed = Hold {
+        owner: format!("board-{t}"),
+        cards: vec![],
+        ..other.clone()
+    };
+    s.put_hold(changed.clone()).await.unwrap();
+    assert!(about(card.id.as_str()).await.is_empty());
+    assert_eq!(about(&changed.owner).await, std::slice::from_ref(&changed));
+    s.remove_hold(&other.id).await.unwrap();
+    assert!(about(&changed.owner).await.is_empty());
+
     s.remove_hold(&format!("h-{t}-1")).await.unwrap();
     assert!(s.get_hold(&format!("h-{t}-1")).await.unwrap().is_none());
     s.remove_hold(&format!("h-{t}-2")).await.unwrap();
 }
 
-async fn pull_requests(s: &dyn Store) {
-    let t = tag();
-    let mut r = PrRecord {
-        id: format!("pr-{t}"),
-        branch: format!("ygg/batch-{t}"),
+/// The record of an open pull request.
+pub fn record(id: &str) -> PrRecord {
+    PrRecord {
+        id: id.into(),
+        branch: format!("ygg/batch-{id}"),
         kind: PrKind::Ingest,
         team: Some("payments".into()),
         author: None,
@@ -757,7 +839,12 @@ async fn pull_requests(s: &dyn Store) {
         head: "abc".into(),
         earlier_heads: vec!["aaa".into()],
         flags: ["unverified".to_string()].into(),
-    };
+    }
+}
+
+async fn pull_requests(s: &dyn Store) {
+    let t = tag();
+    let mut r = record(&format!("pr-{t}"));
     s.put_pr(&r).await.unwrap();
     assert_eq!(s.get_pr(&r.id).await.unwrap().unwrap(), r);
     let pending = |list: Vec<PrRecord>| list.iter().any(|x| x.id == r.id);
@@ -772,6 +859,71 @@ async fn pull_requests(s: &dyn Store) {
     s.put_pr(&r).await.unwrap();
     assert!(!pending(s.list_prs(true).await.unwrap()));
     assert!(pending(s.list_prs(false).await.unwrap()));
+
+    // The oldest first. The new one of a rebuild has the time of the old one.
+    let t = tag();
+    let earlier = r.created - ChronoDuration::minutes(5);
+    let ids = [format!("{t}11"), format!("{t}9"), format!("{t}10")];
+    for (id, created) in [
+        (&ids[2], r.created),
+        (&ids[1], r.created),
+        (&ids[0], earlier),
+    ] {
+        let id = id.clone();
+        s.put_pr(&PrRecord {
+            id,
+            created,
+            ..r.clone()
+        })
+        .await
+        .unwrap();
+    }
+    let all = s.list_prs(false).await.unwrap().into_iter().map(|r| r.id);
+    let mine: Vec<String> = all.filter(|id| ids.contains(id)).collect();
+    assert_eq!(mine, ids);
+
+    // A record is found by its events, by the cards that it writes, and by the
+    // cards that those name. Also when it is finished.
+    let card = |name: &str| content(&format!("{t}-{name}"), name, name).id;
+    let mut pointer = Pointer::new(
+        card("new"),
+        content(&t, "new", "new").hash(),
+        CardStatus::Active,
+    );
+    pointer.supersedes = vec![card("old")];
+    pointer.see_also = vec![card("near")];
+    pointer.conflicts_with = vec![card("against")];
+    pointer.superseded_by = Some(card("newer"));
+    let node = NodeId::parse("eng").unwrap();
+    r.id = format!("pr-{t}");
+    r.sources = vec![format!("chat:{t}")];
+    r.ops = vec![
+        Op::MoveCard {
+            card: card("moved"),
+            from: node.clone(),
+            to: node.clone(),
+        },
+        Op::PutCard { node, pointer },
+    ];
+    s.put_pr(&r).await.unwrap();
+    let about = async |name: &str| s.prs_about(&["-".into(), name.into()]).await.unwrap();
+    assert_eq!(about(&r.sources[0]).await, std::slice::from_ref(&r));
+    for name in ["new", "old", "near", "against", "newer"] {
+        assert_eq!(
+            about(card(name).as_str()).await,
+            std::slice::from_ref(&r),
+            "{name}"
+        );
+    }
+    assert!(about(card("moved").as_str()).await.is_empty());
+    assert!(s.prs_about(&[]).await.unwrap().is_empty());
+    r.ops.clear();
+    r.sources.push(format!("chat:later-{t}"));
+    s.put_pr(&r).await.unwrap();
+    assert!(about(card("new").as_str()).await.is_empty());
+    for key in &r.sources {
+        assert_eq!(about(key).await, std::slice::from_ref(&r), "{key}");
+    }
 }
 
 async fn audit(s: &dyn Store) {

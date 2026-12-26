@@ -119,7 +119,7 @@ impl History {
         };
         let w = World::with(setup.settings(&format!(
             "tree: {{ max_children: {MOST}, min_children: 1 }}\n\
-             limits: {{ reads_per_minute: 1000000, cards_per_day: 1000000 }}\n\
+             limits: {{ reads_per_minute: 1000000, writes_per_minute: 1000000, cards_per_day: 1000000 }}\n\
              proposed: {{ review_days: 5 }}\n"
         )))
         .await;
@@ -283,9 +283,8 @@ impl History {
             };
             let result = self.w.engine.release_quarantine(&admin, &card, "test");
             let result = result.await;
-            if result.is_ok() {
-                self.hidden.remove(&card);
-            }
+            // Without an answer it can be shown again too.
+            self.hidden.remove(&card);
             return format!("release {card}: {result:?}");
         }
         let Some(card) = self.a_card().await else {
@@ -403,8 +402,8 @@ impl History {
             }
             1 => {
                 // It can be closed by now.
-                let head = self.w.forge.get_pr(&pr).await.unwrap().head_commit;
-                let merged = self.w.forge.merge(&pr, &head, "by hand").await;
+                let seen = self.w.forge.get_pr(&pr).await.unwrap();
+                let merged = self.w.forge.merge(&seen, "by hand").await;
                 format!("merge {pr} by hand: {merged:?}")
             }
             vote => {
@@ -616,24 +615,22 @@ impl History {
             let pointer = serde_json::to_string(&card.pointer).unwrap();
             out.push_str(&format!("\n  {}: {pointer}", card.content.what));
         }
-        for record in self.w.store.list_prs(false).await.unwrap() {
-            let (id, kind, state) = (&record.id, record.kind, record.state);
-            let comments = self.w.forge.comments(id).join(" ");
-            out.push_str(&format!("\n  {id} {kind:?} {state:?}: {comments}"));
+        for line in done(&self.w).await {
+            out.push_str(&format!("\n  {line}"));
         }
         out
     }
 }
 
 /// `YGG_TEST_EXPLORE=300` tries 300 histories. `YGG_TEST_SEED=17` tries only
-/// this one.
+/// this one. Both together try 300 histories from 17 on.
 #[test]
 fn everything_fits_together_after_random_histories() {
     let var = |name: &str| std::env::var(name).ok().map(|v| v.parse::<u64>().unwrap());
-    let seeds: Vec<u64> = match var("YGG_TEST_SEED") {
-        Some(seed) => vec![seed],
-        None => (0..var("YGG_TEST_EXPLORE").unwrap_or(12)).collect(),
-    };
+    let (first, count) = (var("YGG_TEST_SEED"), var("YGG_TEST_EXPLORE"));
+    let count = count.unwrap_or(if first.is_some() { 1 } else { 12 });
+    let first = first.unwrap_or(0);
+    let seeds: Vec<u64> = (first..first + count).collect();
     let next = AtomicUsize::new(0);
     let wrong = Mutex::new(Vec::new());
     std::thread::scope(|s| {

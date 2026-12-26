@@ -3,6 +3,7 @@
 //! mapping.
 
 use serde::de::DeserializeOwned;
+use std::net::IpAddr;
 use std::sync::Once;
 use std::time::Duration;
 use tokio::time::Instant;
@@ -30,20 +31,51 @@ pub fn install_crypto() {
     });
 }
 
+/// True when a request to this address can cross a network in clear text. A
+/// loopback address does not count, and neither does a name without a dot: it
+/// is one of the same machine or of a container network.
+pub fn clear_text(url: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    let host = url.host_str().unwrap_or_default().trim_matches(['[', ']']);
+    let near = match host.parse::<IpAddr>() {
+        Ok(ip) => ip.is_loopback(),
+        Err(_) => !host.contains('.'),
+    };
+    url.scheme() == "http" && !near
+}
+
 /// A client with a total timeout for each request. It follows no redirects:
 /// a redirect would carry the request, its text and some of its keys to a
 /// place that is not in the configuration.
 ///
+/// It uses the proxy that the environment names (`HTTPS_PROXY` and so on).
+///
 /// On a system without certificate authorities, `https` fails and the log says
 /// why. Plain `http` to this machine still works.
 pub fn client(timeout: Duration) -> reqwest::Client {
+    build(timeout, |settings| settings)
+}
+
+/// Like [`client`], for a server inside the organization. It never uses a
+/// proxy: that one would read the text, and it can be somewhere else.
+pub fn direct_client(timeout: Duration) -> reqwest::Client {
+    build(timeout, reqwest::ClientBuilder::no_proxy)
+}
+
+fn build(
+    timeout: Duration,
+    more: impl Fn(reqwest::ClientBuilder) -> reqwest::ClientBuilder,
+) -> reqwest::Client {
     install_crypto();
     let settings = || {
-        reqwest::Client::builder()
+        let settings = reqwest::Client::builder()
             .timeout(timeout)
             .connect_timeout(timeout.min(Duration::from_secs(10)))
             .redirect(reqwest::redirect::Policy::none())
-            .user_agent(concat!("yggdrasil/", env!("CARGO_PKG_VERSION")))
+            .user_agent(concat!("yggdrasil/", env!("CARGO_PKG_VERSION")));
+        more(settings)
     };
     settings().build().unwrap_or_else(|e| {
         static ONCE: Once = Once::new();
@@ -67,7 +99,10 @@ pub enum Failure {
     Status(StatusCode, Vec<u8>),
     /// The server sends us to this address (without its query).
     Redirect(StatusCode, String),
-    /// No answer: no connection, or not in time. The text holds no address.
+    /// No connection to the server. The text holds no address.
+    NoConnection(String),
+    /// The server gave no full answer, or not in time. The text holds no
+    /// address.
     NoAnswer(String),
 }
 
@@ -76,7 +111,7 @@ impl Failure {
     fn short(&self) -> String {
         match self {
             Self::Status(status, _) | Self::Redirect(status, _) => format!("HTTP {status}"),
-            Self::NoAnswer(why) => why.clone(),
+            Self::NoConnection(why) | Self::NoAnswer(why) => why.clone(),
         }
     }
 }
@@ -118,8 +153,12 @@ async fn send_once(
     request: reqwest::RequestBuilder,
 ) -> std::result::Result<Vec<u8>, (Failure, bool, Duration)> {
     let no_answer = |e: reqwest::Error| {
+        let failure = match e.is_connect() {
+            true => Failure::NoConnection,
+            false => Failure::NoAnswer,
+        };
         let busy = e.is_connect() || !e.is_timeout();
-        (Failure::NoAnswer(reason(e)), busy, Duration::ZERO)
+        (failure(reason(e)), busy, Duration::ZERO)
     };
     let response = request.send().await.map_err(no_answer)?;
     let status = response.status();
@@ -184,7 +223,9 @@ pub async fn send_json<T: DeserializeOwned>(
 /// Like [`send_json`], for answers that are not JSON or not needed.
 pub async fn send(what: &str, build: impl Fn() -> reqwest::RequestBuilder) -> Result<Vec<u8>> {
     request(build).await.map_err(|failure| match failure {
-        Failure::NoAnswer(why) => Error::external(format!("{what}: {why}")),
+        Failure::NoConnection(why) | Failure::NoAnswer(why) => {
+            Error::external(format!("{what}: {why}"))
+        }
         Failure::Redirect(status, to) => Error::external(redirect_text(what, status, &to)),
         Failure::Status(status, body) => {
             let text = format!("{what}: HTTP {status}: {}", head(&body, 500));
