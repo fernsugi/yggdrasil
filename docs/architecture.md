@@ -158,7 +158,7 @@ the work already. These rules keep the memory right:
 - **A late write is repaired.** The next pass compares the store with every file of
   the main branch.
 
-The tests in `crates/ygg-engine/tests/crash/` play 16 stories. They stop, break or
+The tests in `crates/ygg-engine/tests/crash/` play short stories. They stop, break or
 delay one call to the store, the queue or the forge, then the next one, and look
 each time if the memory is right at the end.
 

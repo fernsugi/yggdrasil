@@ -478,6 +478,14 @@ impl Hold {
         (a.created, &a.id).cmp(&(b.created, &b.id))
     }
 
+    /// The events that gave something to the cards. A card that merges two
+    /// others names their events too.
+    pub fn events(&self) -> BTreeSet<String> {
+        let named = self.cards.iter().flat_map(CardContent::source_keys);
+        let named = named.map(str::to_string);
+        self.sources.iter().cloned().chain(named).collect()
+    }
+
     /// The names that [`Store::holds_about`] finds this item by: its owner, its
     /// events, its cards, and what gave something to these cards.
     pub fn names(&self) -> BTreeSet<String> {
@@ -555,6 +563,9 @@ pub struct PrRecord {
     pub level: String,
     /// Why it has this level.
     pub reasons: Vec<String>,
+    /// Why it moved up to this level, when that was not because of its content.
+    #[serde(default)]
+    pub raised: Option<String>,
     /// The logical operations.
     pub ops: Vec<Op>,
     /// Content versions staged for it.
@@ -686,6 +697,11 @@ pub trait Store: Send + Sync {
     /// Give a version its vector. Nothing happens when it has one already, or
     /// when it is gone.
     async fn set_vector(&self, hash: &ContentHash, vector: Vec<f32>) -> Result<()>;
+    /// How many versions have a vector of only zeros: the embedding model does
+    /// not read their text.
+    async fn count_zero_vectors(&self) -> Result<u64>;
+    /// Take the vectors of only zeros away.
+    async fn forget_zero_vectors(&self) -> Result<()>;
 
     // -- cards as merged in Git
     /// Make the store match a pointer from the main branch: activate its

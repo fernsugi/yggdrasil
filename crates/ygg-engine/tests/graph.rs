@@ -16,7 +16,8 @@ use ygg_core::card::CardStatus;
 use ygg_core::event::HintAction;
 use ygg_core::ids::NodeId;
 use ygg_core::ports::{Forge as _, PrKind, PrState, Relation, SourceOutcome, Store};
-use ygg_core::repo::Op;
+use ygg_core::repo::{CardsFile, FileChange, Op, node_bytes};
+use ygg_core::tree::{cards_file, node_file};
 use ygg_engine::{Actor, FindOptions};
 
 const TOPICS: &[&str] = &[
@@ -548,6 +549,242 @@ async fn a_card_cannot_be_in_two_nodes() {
     let pr = open_by_hand(&w, "copy", vec![copy]).await;
     assert_eq!(w.engine.run_review().await.unwrap().rejected, [pr]);
     assert_whole(&w).await;
+}
+
+/// Git sees no conflict here: both changes take the same line out of the same
+/// file.
+#[tokio::test]
+async fn a_card_cannot_move_to_two_nodes() {
+    let w = World::new().await;
+    let id = decide(&w, "t-1", "payments", &timeout("10s")).await;
+    let there = on_main(&w, &id).await;
+    let mut prs = Vec::new();
+    for node in ["finance", "people"] {
+        let to = nid(node);
+        let take = edit_cards(&w, &there.node, |file| {
+            file.take(&id);
+        });
+        let put = edit_cards(&w, &to, |file| file.put(there.pointer.clone()));
+        let changes = vec![take.await, put.await];
+        prs.push(open_by_hand(&w, node, changes).await);
+    }
+    w.settle().await;
+    assert_eq!(on_main(&w, &id).await.node, nid("finance"));
+    let mut states = Vec::new();
+    for pr in &prs {
+        states.push(w.store.get_pr(pr).await.unwrap().unwrap().state);
+    }
+    assert_eq!(states, [PrState::Merged, PrState::Closed]);
+    let why = w.forge.comments(&prs[1]).join("\n");
+    let gone = format!("card {id} is not in node {} any more", there.node);
+    assert!(why.contains(&gone), "{why}");
+    assert_whole(&w).await;
+}
+
+/// Where the main branch has this card, also when it is deleted.
+async fn node_in_git(w: &World, id: &CardId) -> NodeId {
+    let main = main_branch(w).await;
+    let mut cards = main.cards.into_iter();
+    cards.find(|(_, p)| p.id == *id).expect("it is there").0
+}
+
+/// An admin adds the second level of the tree when there are cards already.
+#[tokio::test]
+async fn cards_go_along_when_their_node_gets_child_nodes() {
+    let people = "approve: [ai:main, human:leads]";
+    let people = levels(&[("L1", people), ("L3", people)]);
+    let w = World::with(Setup::default().levels(&people)).await;
+    let yes = async |pr: &str| {
+        w.engine.run_review().await.unwrap();
+        let lead = lead();
+        let vote = w.engine.approve_change(&lead, pr, true, "fine");
+        vote.await.unwrap();
+        w.settle().await;
+    };
+    let storage = |i| topic_card(i, "database storage");
+    let browser = |i| topic_card(i, "frontend browser");
+    let mut cards = Vec::new();
+    for i in 0..3 {
+        let db = decide(&w, &format!("db-{i}"), "platform", &storage(i)).await;
+        cards.push((db, "eng-db"));
+        let fe = decide(&w, &format!("fe-{i}"), "platform", &browser(i + 3)).await;
+        cards.push((fe, "eng-web"));
+    }
+    let admin = World::admin();
+    let (gone, _) = cards.remove(1);
+    let delete = w.engine.request_deletion(&admin, &gone, "privacy").await;
+    yes(&delete.unwrap()).await;
+    for (id, _) in &cards {
+        assert_eq!(node_in_git(&w, id).await, nid("engineering"));
+    }
+
+    let children = vec![
+        node("eng-db", Some("engineering"), "Databases", &storage(0)),
+        node("eng-web", Some("engineering"), "Browsers", &browser(3)),
+    ];
+    let first = w
+        .engine
+        .propose_nodes(&admin, children, vec![], "two parts");
+    let first = first.await.unwrap();
+    // It waits for a person. One more card comes into the old node, and
+    // another one goes.
+    w.settle().await;
+    let late = decide(&w, "late", "platform", &browser(6)).await;
+    assert_eq!(node_in_git(&w, &late).await, nid("engineering"));
+    cards.push((late, "eng-web"));
+    let (gone_late, _) = cards.remove(1);
+    let delete = w.engine.request_deletion(&admin, &gone_late, "privacy");
+    yes(&delete.await.unwrap()).await;
+    let newest = async |mut pr: String| {
+        while let Some(next) = w.store.get_pr(&pr).await.unwrap().unwrap().replaced_by {
+            pr = next;
+        }
+        pr
+    };
+    yes(&newest(first.clone()).await).await;
+    let last = newest(first.clone()).await;
+    assert_ne!(last, first, "it was built again");
+
+    for (id, node) in &cards {
+        assert_eq!(node_in_git(&w, id).await, nid(node), "{id}");
+        assert_eq!(on_main(&w, id).await.node, nid(node), "{id}");
+    }
+    // Nobody can read the deleted cards. They are somewhere below.
+    assert_eq!(node_in_git(&w, &gone).await, nid("eng-db"));
+    let below = [nid("eng-db"), nid("eng-web")];
+    assert!(below.contains(&node_in_git(&w, &gone_late).await));
+    let record = w.store.get_pr(&last).await.unwrap().unwrap();
+    assert_eq!(record.state, PrState::Merged);
+    let moves = |op: &&Op| matches!(op, Op::MoveCard { .. });
+    assert_eq!(record.ops.iter().filter(moves).count(), 7);
+    assert_whole(&w).await;
+}
+
+/// Without any node there is no place for a card, and all work would wait.
+#[tokio::test]
+async fn the_tree_keeps_its_last_node() {
+    let people = levels(&[("L3", "approve: [ai:main, human:leads]")]);
+    let w = World::with(Setup::default().levels(&people)).await;
+    let admin = World::admin();
+    let remove = async |ids: &[&str]| {
+        let ids = ids.iter().map(|id| nid(id)).collect();
+        w.engine.propose_nodes(&admin, vec![], ids, "tidy up").await
+    };
+    let last = "the tree must keep at least one node";
+    let all = remove(&["engineering", "finance", "people"]).await;
+    let error = all.unwrap_err().to_string();
+    assert!(error.contains(last), "{error}");
+
+    // Each of these two is fine without the other one.
+    let mut prs = Vec::new();
+    for ids in [&["engineering", "finance"][..], &["people"]] {
+        prs.push(remove(ids).await.unwrap());
+    }
+    w.engine.run_review().await.unwrap();
+    for pr in &prs {
+        let lead = lead();
+        let yes = w.engine.approve_change(&lead, pr, true, "fine").await;
+        yes.unwrap();
+    }
+    w.settle().await;
+    // A person tries it in the forge.
+    let path = node_file(&nid("people"), &nid("people"));
+    let content = None;
+    prs.push(open_by_hand(&w, "last", vec![FileChange { path, content }]).await);
+    w.settle().await;
+    let mut states = Vec::new();
+    for pr in &prs {
+        states.push(w.store.get_pr(pr).await.unwrap().unwrap().state);
+    }
+    let closed = PrState::Closed;
+    assert_eq!(states, [PrState::Merged, closed, closed]);
+    for pr in &prs[1..] {
+        let why = w.forge.comments(pr).join("\n");
+        assert!(why.contains(last), "{why}");
+    }
+    let id = decide(&w, "t-1", "payments", &timeout("10s")).await;
+    assert_eq!(node_in_git(&w, &id).await, nid("people"));
+    assert_whole(&w).await;
+}
+
+/// A person changes the tree in the forge. The line of a deleted card counts
+/// too: in a node with child nodes nobody would find it.
+#[tokio::test]
+async fn a_change_by_hand_takes_deleted_cards_along() {
+    let w = World::new().await;
+    let id = decide(&w, "t-1", "payments", &timeout("10s")).await;
+    delete(&w, &id).await;
+    let (from, to) = (nid("engineering"), nid("eng-web"));
+    let child = node("eng-web", Some("engineering"), "Browsers", "Web pages.");
+    let add = FileChange {
+        path: node_file(&from, &to),
+        content: Some(node_bytes(&child)),
+    };
+    let first = open_by_hand(&w, "left-behind", vec![add.clone()]).await;
+    assert_eq!(w.engine.run_review().await.unwrap().rejected, [&*first]);
+    let why = w.forge.comments(&first).join("\n");
+    let left = format!("node engineering gets child nodes but still holds cards: {id}");
+    assert!(why.contains(&left), "{why}");
+
+    let mut line = None;
+    let take = edit_cards(&w, &from, |file| line = file.take(&id)).await;
+    let mut file = CardsFile::default();
+    file.put(line.unwrap());
+    let put = FileChange {
+        path: cards_file(&from, &to),
+        content: Some(file.to_bytes()),
+    };
+    let second = open_by_hand(&w, "taken-along", vec![add, take, put]).await;
+    assert_eq!(w.engine.run_review().await.unwrap().merged, [&*second]);
+    assert_eq!(node_in_git(&w, &id).await, to);
+    assert_whole(&w).await;
+}
+
+/// Nobody sees a deleted card. So a node with nothing else counts as empty.
+#[tokio::test]
+async fn a_node_can_go_when_its_last_card_is_deleted() {
+    let mut nodes = seed();
+    let apis = node("eng-apis", Some("engineering"), "APIs", "The payment API.");
+    let legal = node("legal", None, "Legal", "Contracts and licenses.");
+    nodes.extend([apis.clone(), legal.clone()]);
+    let w = World::with(Setup {
+        nodes: Some(nodes),
+        ..Setup::default()
+    })
+    .await;
+    let admin = World::admin();
+    let change = async |put: Vec<_>, remove: Vec<_>| {
+        let pr = w.engine.propose_nodes(&admin, put, remove, "tidy up");
+        let pr = pr.await?;
+        w.settle().await;
+        let record = w.store.get_pr(&pr).await?.unwrap();
+        assert_eq!(record.state, PrState::Merged, "{:?}", w.forge.comments(&pr));
+        assert_whole(&w).await;
+        Ok::<_, ygg_core::Error>(())
+    };
+    let api = decide(&w, "t-1", "payments", &timeout("10s")).await;
+    let text = "We decided to renew the contracts and licenses in March.";
+    let contract = decide(&w, "t-2", "legal", text).await;
+    assert_eq!(node_in_git(&w, &api).await, nid("eng-apis"));
+    assert_eq!(node_in_git(&w, &contract).await, nid("legal"));
+    for id in ["eng-apis", "legal"] {
+        let error = change(vec![], vec![nid(id)]).await.unwrap_err().to_string();
+        assert!(
+            error.contains(&format!("node {id} still holds cards")),
+            "{error}"
+        );
+    }
+
+    delete(&w, &api).await;
+    delete(&w, &contract).await;
+    // They go to another leaf. The parent is none as long as the node is there.
+    change(vec![], vec![nid("eng-apis")]).await.unwrap();
+    assert_eq!(node_in_git(&w, &api).await, nid("finance"));
+    let taxes = node("fin-taxes", Some("finance"), "Taxes", "Taxes and customs.");
+    change(vec![taxes], vec![]).await.unwrap();
+    assert_eq!(node_in_git(&w, &api).await, nid("fin-taxes"));
+    change(vec![], vec![nid("legal")]).await.unwrap();
+    assert_eq!(node_in_git(&w, &contract).await, nid("engineering"));
 }
 
 #[tokio::test]

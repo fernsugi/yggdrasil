@@ -66,13 +66,24 @@ impl Engine {
     /// Walk from the top level to leaves. Follows up to `beam` paths, so one
     /// wrong choice near the top does not lose the answer.
     pub async fn walk(&self, tree: &Tree, state: &str, beam: usize) -> Result<Vec<Reached>> {
+        self.walk_from(tree, None, state, beam).await
+    }
+
+    /// Like [`Engine::walk`], from this node (`None`: from above the top level).
+    async fn walk_from(
+        &self,
+        tree: &Tree,
+        start: Option<&NodeId>,
+        state: &str,
+        beam: usize,
+    ) -> Result<Vec<Reached>> {
         if tree.is_empty() {
             return Err(Error::invalid("the tree has no nodes"));
         }
         let state = truncate_chars(state, LONGEST_QUERY);
         let beam = beam.max(1);
         // A path: the node reached so far (None = above the top level).
-        let mut open: Vec<(Option<NodeId>, f32, usize)> = vec![(None, 1.0, 0)];
+        let mut open: Vec<(Option<NodeId>, f32, usize)> = vec![(start.cloned(), 1.0, 0)];
         let mut leaves: Vec<Reached> = Vec::new();
         while !open.is_empty() {
             // One question for each open path of this level, all at the same time.
@@ -164,6 +175,17 @@ impl Engine {
     /// The leaf where new information with this text belongs.
     pub async fn place(&self, tree: &Tree, text: &str) -> Result<NodeId> {
         Ok(self.walk(tree, text, 1).await?.remove(0).node)
+    }
+
+    /// The leaf below this node where a card with this text belongs.
+    pub(crate) async fn place_below(
+        &self,
+        tree: &Tree,
+        node: &NodeId,
+        text: &str,
+    ) -> Result<NodeId> {
+        let mut leaves = self.walk_from(tree, Some(node), text, 1).await?;
+        Ok(leaves.remove(0).node)
     }
 }
 

@@ -3,6 +3,7 @@
 
 use crate::actor::{Actor, Scope};
 use crate::engine::Engine;
+use crate::vectors;
 use crate::walk::LONGEST_QUERY;
 use chrono::{NaiveDate, Timelike};
 use serde::{Deserialize, Serialize};
@@ -480,11 +481,15 @@ impl Engine {
     }
 
     /// The vector of a query and the cards near it. `None` when the embedding
-    /// model does not answer.
+    /// model does not answer, or when the store has the vectors of another one.
     async fn by_meaning(&self, query: &str, k: usize) -> Result<Option<(Vec<f32>, Vec<CardId>)>> {
         let embedder = &self.models.embedder;
         let texts = [query.to_string()];
-        let Some(mut vectors) = self.in_time(MEANING, embedder.embed(&texts)).await else {
+        let vectors = async {
+            vectors::check_model(&*self.store, &**embedder).await?;
+            embedder.embed(&texts).await
+        };
+        let Some(mut vectors) = self.in_time(MEANING, vectors).await else {
             return Ok(None);
         };
         let vector = vectors.pop().unwrap_or_default();

@@ -177,7 +177,7 @@ impl Decider for LlmDecider {
             schema_name: "decide".into(),
             schema: decide_schema(),
         };
-        ask_json(self.chat.as_ref(), request, |v| {
+        ask_json(self.chat.as_ref(), request, |v, _| {
             check_answers(questions, &v)
         })
         .await

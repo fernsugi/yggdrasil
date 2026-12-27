@@ -232,8 +232,10 @@ async fn load_tree(
     }
     // The job for that asks the model first.
     if job != Some(Job::Reembed) {
-        // These two are for one person, who has just changed the config.
-        let take = matches!(mode, Mode::Dev | Mode::Stdio);
+        // These two are for one person, who has just changed the config. But
+        // others can use the same database.
+        let own = matches!(cfg.store, StoreConfig::Memory { .. });
+        let take = own && matches!(mode, Mode::Dev | Mode::Stdio);
         slots.engine.check_embedder(take).await?;
         if slots.engine.vectors_missing().await? {
             workers::pipeline_at_once(&slots.engine).await?;
@@ -1235,6 +1237,21 @@ mod tests {
     /// Nothing answers there.
     const OTHER: &str = "embedder: { kind: openai-compatible, base_url: 'http://127.0.0.1:9/v1', model: m, dim: 8 }";
 
+    /// A server for the model of [`OTHER`].
+    async fn other_model() -> String {
+        use axum::Json;
+        async fn embed(Json(body): Json<Value>) -> Json<Value> {
+            let n = body["input"].as_array().unwrap().len();
+            let one = |i| json!({ "index": i, "embedding": [1, 0, 0, 0, 0, 0, 0, 0] });
+            Json(json!({ "data": (0..n).map(one).collect::<Vec<_>>() }))
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let app = axum::Router::new().route("/v1/embeddings", axum::routing::post(embed));
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        OTHER.replace("127.0.0.1:9", &addr)
+    }
+
     /// Give the store a card without a pull request.
     async fn add_text(cfg: &Config) {
         let acme = WhenEmpty::Initialize {
@@ -1276,8 +1293,13 @@ mod tests {
                 assert!(error.contains(words), "{error}");
             }
         }
-        // The job takes no model that does not answer.
+        // Nobody takes a model that does not answer.
         assert!(job(&new, Job::Reembed, &no_env).await.is_err());
+        for mode in [Mode::Dev, Mode::Stdio] {
+            let started = prepare(&new, mode, &no_env, &refuse, None).await;
+            let error = started.err().unwrap().to_string();
+            assert!(error.contains("openai-compatible/m: error"), "{error}");
+        }
         let started = prepare(&old, Mode::Job, &no_env, &refuse, None);
         let (slots, lock) = started.await.unwrap();
         assert_eq!(missing(&slots).await, 0);
@@ -1285,6 +1307,7 @@ mod tests {
         slots.flush().await.unwrap();
         drop((slots, lock));
 
+        let new = with_embedder(dir.path(), &other_model().await);
         let started = prepare(&new, Mode::Dev, &no_env, &refuse, None);
         let (slots, lock) = started.await.unwrap();
         assert_eq!(missing(&slots).await, 1);

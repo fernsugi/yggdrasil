@@ -1666,13 +1666,7 @@ impl Engine {
             self.plan_link(plan, &cur, event).await?;
             return Ok(BTreeSet::new());
         }
-        let embedding = self
-            .models
-            .embedder
-            .embed(&[content.search_text()])
-            .await?
-            .pop()
-            .unwrap_or_default();
+        let embedding = self.vector_of(&content).await?;
         let proposed = draft.status == DraftStatus::Proposed;
         let said = Said {
             content: &content,
@@ -1880,6 +1874,7 @@ impl Engine {
         mut sources: Vec<String>,
         flags: BTreeSet<String>,
     ) -> Result<PrRecord> {
+        let ops = self.take_along(l, kind, ops).await?;
         let mut ws = Workspace::new(l.tree.clone());
         let mut before = BTreeMap::new();
         let needed = Workspace::needed_paths(&l.tree, &ops);
@@ -1938,6 +1933,7 @@ impl Engine {
             state: PrState::Open,
             level: l.policy.levels.lowest().to_string(),
             reasons: vec![],
+            raised: None,
             ops,
             staged,
             sources,

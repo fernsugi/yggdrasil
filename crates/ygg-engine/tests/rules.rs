@@ -789,6 +789,53 @@ async fn a_level_does_not_go_down() {
     assert_eq!(r.reasons, [before]);
 }
 
+/// Nobody answers, or the policy gets other levels. The people who decide next
+/// read that this is why they see the change.
+#[tokio::test]
+async fn a_change_says_why_it_moved_up() {
+    let people = "approve: [ai:main, human:leads]";
+    let slow = levels(&[("L0", people), ("L1", people), ("L3", "approve: ai")]);
+    let w = World::with(Setup::default().levels(&slow)).await;
+    w.say("slack", "t-1", "payments", TIMEOUT).await;
+    let pr = w.cycle().await.0.prs.remove(0);
+    let why = async |level: &str, reasons: &[&str]| {
+        let r = record(&w, &pr).await;
+        assert_eq!((r.state, r.level.as_str()), (PrState::Open, level));
+        assert_eq!(r.reasons, reasons);
+    };
+    why("L0", &[]).await;
+    w.clock.advance(chrono::Duration::hours(25));
+    // In the pass that moves it, and in the next ones.
+    for _ in 0..3 {
+        w.cycle().await;
+        why(
+            "L1",
+            &["it moved up from L0 to L1: no answer from human:leads"],
+        )
+        .await;
+    }
+
+    let other =
+        format!("order: [low, high]\nlevels:\n  low: {{ approve: ai }}\n  high: {{ {people} }}\n");
+    put_policy(&w, "levels", &other).await;
+    for _ in 0..3 {
+        w.settle().await;
+        why(
+            "high",
+            &["it moved up from L1 to high: the policy has no level L1 any more"],
+        )
+        .await;
+    }
+    // The waiting time starts again, and at the top it can only remind.
+    let reminded = w.notices.count("escalation");
+    w.clock.advance(chrono::Duration::hours(23));
+    w.cycle().await;
+    assert_eq!(w.notices.count("escalation"), reminded);
+    vote(&w, &pr, true).await.unwrap();
+    w.settle().await;
+    assert_eq!(record(&w, &pr).await.state, PrState::Merged);
+}
+
 // ------------------------------------------------------- changes by hand
 
 /// Each of these is closed, and nothing of it gets to the main branch.

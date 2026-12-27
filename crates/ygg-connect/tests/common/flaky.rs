@@ -120,6 +120,8 @@ store! {
     without_vector(limit: usize) -> Vec<(ContentHash, CardContent)>;
     count_without_vector() -> u64;
     set_vector(hash: &ContentHash, vector: Vec<f32>) -> ();
+    count_zero_vectors() -> u64;
+    forget_zero_vectors() -> ();
     apply_pointer(node: &NodeId, pointer: &Pointer) -> Applied;
     remove_card(id: &CardId, at: chrono::DateTime<chrono::Utc>) -> ();
     get_card(id: &CardId) -> Option<CardRecord>;

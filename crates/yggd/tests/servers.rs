@@ -776,7 +776,9 @@ async fn a_decision_lives_through_an_update_and_a_restart() {
         .await;
         let before = until("no work is left", || async {
             let h = server.health().await;
-            (h["queue_depth"] == 0 && h["open_prs"] == json!({})).then_some(h)
+            // The store gets the new cards first and the new head last.
+            let synced = h["head"] == w.gitea.head().await;
+            (synced && h["queue_depth"] == 0 && h["open_prs"] == json!({})).then_some(h)
         })
         .await;
         let found = server.find("payment API timeout").await;
@@ -1278,6 +1280,41 @@ async fn two_repositories_cannot_share_a_database() {
         // The first one works as before.
         let report = w.job("sync", &config).await;
         assert_eq!(report["missing"], json!([]), "{report}");
+    })
+    .await;
+}
+
+/// One person starts `yggd stdio` with the database of the organization, and has
+/// another embedding model in the config. All others keep their vectors.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_person_cannot_change_the_embedding_model_of_all() {
+    with_world(|w| async move {
+        let config = w.config("all", FAST);
+        w.init(&config).await;
+        let server = w.serve(&config).await;
+        server.log(&DECISIONS[0]).await;
+        server.settled(1).await;
+        let own = World {
+            models: "{ embedder: { kind: openai-compatible, base_url: 'http://127.0.0.1:9/v1', model: m, dim: 8 } }",
+            ..w.clone()
+        };
+        let own = own.config("own", FAST);
+        // `yggd stdio` has no sign-in.
+        let text = std::fs::read_to_string(&own).unwrap();
+        let (before, rest) = text.split_once("auth:").unwrap();
+        let (_, after) = rest.split_once("workers:").unwrap();
+        std::fs::write(&own, format!("{before}workers:{after}")).unwrap();
+        let (code, _, err) = w.run(&["stdio", "--as", "emp-1"], &own).await;
+        assert_eq!(code, Some(1), "{err}");
+        for words in ["openai-compatible/m (dim 8)", "yggd job reembed"] {
+            assert!(err.contains(words), "{err}");
+        }
+        server.log(&DECISIONS[1]).await;
+        server.settled(2).await;
+        server.stop().await;
+        let report = w.job("reembed", &config).await;
+        assert_eq!(report["made"], 0, "{report}");
+        assert_eq!(report["before"], report["model"]);
     })
     .await;
 }

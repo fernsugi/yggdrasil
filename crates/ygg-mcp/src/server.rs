@@ -332,11 +332,11 @@ fn tool_defs() -> Vec<ToolDef> {
             "propose_nodes",
             Scope::Admin,
             false,
-            "Propose changes to tree nodes, for example the fixed top levels. Becomes a pull request.",
+            "Propose changes to tree nodes, for example the fixed top levels. Becomes a pull request. Cards are only in nodes without child nodes: when a node with cards gets child nodes, the same pull request moves each card to the child that fits it best.",
             object(
                 json!({
                     "put": { "type": "array", "items": { "type": "object" }, "description": "Nodes to add or change: id, parent, title, summary, owner, fixed." },
-                    "remove": { "type": "array", "items": { "type": "string" }, "description": "Ids of empty nodes to remove." },
+                    "remove": { "type": "array", "items": { "type": "string" }, "description": "Ids of nodes to remove. A node must be empty by then. Deleted cards do not count." },
                     "reason": reason()
                 }),
                 &["reason"],

@@ -1779,6 +1779,62 @@ async fn the_text_of_an_event_goes_when_its_held_card_goes() {
     }
 }
 
+/// The sweep merges two cards, and a reviewer refuses the new text, which names
+/// the events of both. So it is held. Then one of the two cards is deleted.
+/// After that the owner says no to the held text, or nobody decides in time, or
+/// the owner says yes and a person closes the pull request.
+#[tokio::test]
+async fn a_held_merge_of_two_cards_does_not_keep_the_event_of_a_deleted_one() {
+    let people = "approve: [ai:main, human:leads]";
+    let people = levels(&[("L1", people), ("L2", people), ("L3", people)]);
+    for end in ["no", "too late", "yes and closed"] {
+        let main = SlowWriter::new(0);
+        let setup = Setup {
+            reviewers: Some(reviewers(main.clone())),
+            ..Setup::default()
+        };
+        let w = two_equal_cards(setup.levels(&people)).await;
+        let id = card_of(&w, "slack:t-9").await.content.id;
+        main.set("timeout", Trouble::Unsupported);
+        w.engine.run_upkeep().await.unwrap();
+        w.engine.run_review().await.unwrap();
+        main.trouble.lock().unwrap().clear();
+        let hold = w.store.list_holds().await.unwrap().remove(0);
+        let mut events: Vec<&str> = hold.cards[0].source_keys().collect();
+        events.sort_unstable();
+        assert_eq!(events, [KEY, "slack:t-9"]);
+
+        let admin = World::admin();
+        let gone = w.engine.request_deletion(&admin, &id, "privacy request");
+        gone.await.unwrap();
+        approve_all(&w).await;
+        assert!(card(&w, &id).await.is_none());
+        // The reviewers need it when the owner releases the card.
+        assert!(doc(&w, "slack:t-9").await.event.is_some());
+        if end == "too late" {
+            for hours in [168, 2] {
+                w.clock.advance(chrono::Duration::hours(hours));
+                w.engine.run_upkeep().await.unwrap();
+            }
+        } else {
+            let yes = end != "no";
+            let done = w.engine.resolve_hold(&admin, &hold.id, yes, "checked");
+            done.await.unwrap();
+        }
+        if end == "yes and closed" {
+            assert!(doc(&w, "slack:t-9").await.event.is_some());
+            let open = w.store.list_prs(true).await.unwrap().remove(0);
+            w.forge.close(&open.id).await.unwrap();
+            assert_eq!(w.engine.run_review().await.unwrap().rejected, [open.id]);
+        }
+        assert!(w.store.list_holds().await.unwrap().is_empty());
+        let left = doc(&w, "slack:t-9").await;
+        assert!(left.event.is_none(), "{end}: {left:?}");
+        assert!(matches!(left.outcome, SourceOutcome::Carded { .. }));
+        assert!(doc(&w, KEY).await.event.is_some(), "its card is there");
+    }
+}
+
 /// Two pull requests for the same node wait for a person. A reviewer said no
 /// to the canary card of the second one and quoted it. So the card is held.
 async fn a_quoted_card_is_held() -> (World, Vec<String>) {
@@ -2479,8 +2535,8 @@ struct History {
     faults: Faults,
     /// The events that are off the record, and how many notices were out then.
     gone: Arc<Mutex<BTreeMap<String, usize>>>,
-    /// A person asked to delete a card about these topics.
-    deleted: BTreeSet<usize>,
+    /// A person asked to delete these cards. By topic.
+    deleted: BTreeMap<usize, BTreeSet<CardId>>,
     /// Cards that a person deleted or refused. They do not come back when
     /// their event is read again.
     away: BTreeSet<CardId>,
@@ -2512,7 +2568,7 @@ impl History {
             writer,
             faults: Faults::default(),
             gone: Arc::default(),
-            deleted: BTreeSet::new(),
+            deleted: BTreeMap::new(),
             away: BTreeSet::new(),
             read: vec![],
             vague: false,
@@ -2731,7 +2787,7 @@ impl History {
         let who = Actor::member("emp-1");
         let pr = self.w.engine.request_deletion(&who, &id, "wrong").await;
         self.note(format!("delete {id}: {pr:?}"));
-        self.deleted.insert(about.topic);
+        self.deleted.entry(about.topic).or_default().insert(id);
     }
 
     async fn decide_holds(&mut self) {
@@ -3090,7 +3146,7 @@ impl History {
         let since = gone.get(name).copied();
         let is_deleted = |c: &CardId| cards.get(c).is_some_and(|c| c.deleted);
         let deleted = !own.is_empty() && own.iter().all(is_deleted);
-        let asked = self.deleted.contains(&told.topic);
+        let asked = self.deleted.contains_key(&told.topic);
         if told.unclear || told.refused || deleted || asked {
             unclear.insert(told.topic);
         }
@@ -3151,7 +3207,9 @@ impl History {
         let nothing_to_confirm = told.confirms && confirmed.any(|c| c.deleted);
         let mut found = told.refused && (two || own.is_empty());
         found |= nothing_to_confirm && own.is_empty();
-        found |= two && asked && own.iter().any(is_deleted);
+        // When the event is read again, it does not name the deleted card.
+        let mut asked_for = self.deleted.get(&told.topic).into_iter().flatten();
+        found |= two && asked_for.any(is_deleted);
         for id in own {
             // The newest card of a chain, or one before it, names the event.
             let mut at = card(&self.w, id).await;

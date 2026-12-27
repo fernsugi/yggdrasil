@@ -6,7 +6,7 @@ can change a slot without a change to the code, and mix vendors.
 | Slot | What it does | May run outside your organization |
 |---|---|---|
 | `confidential` | reads every new text first and says if it is confidential | **no**, always self-hosted |
-| `decider` | makes small choices: is this about work, which branch, same topic, how risky | yes |
+| `decider` | makes small choices: is this about work, which branch, same topic, does a change need a higher level | yes |
 | `writer` | writes cards from events, compares cards, writes summaries | yes |
 | `embedder` | turns text into vectors, for the search by meaning | yes |
 | `reviewers` | check each change before the merge: `main`, `judge`, `judge-2` | yes |
@@ -43,6 +43,7 @@ understand text. Use it to try Yggdrasil, not for real work:
 
 - two cards about the same thing in other words stay two cards
 - the confidential filter only knows your keywords and patterns
+- only the rules give a change its level: `for` in the policy does nothing
 
 The tool `health` shows a warning for each slot that still is a stand-in.
 
@@ -93,13 +94,14 @@ vLLM, SGLang and llama.cpp this does it for the Qwen3 models:
 extra_body: { chat_template_kwargs: { enable_thinking: false } }
 ```
 
-An `embedder` has these fields too:
+An `embedder` has `base_url`, `model`, `api_key_env` and `self_hosted` as above, and
+these fields:
 
 | Field | Default | Meaning |
 |---|---|---|
 | `dim` | | The vector length of the model. |
 | `batch_size` | 64 | Most texts in one call. |
-| `max_input_chars` | no limit | A longer text is cut. Set it when the model has a small input limit. |
+| `max_input_chars` | no limit | A longer text is cut. Set it when the model has a small input limit: the search finds a text that the model does not read by words only. |
 | `duplicate_threshold` | 0.6 | From this similarity on, two cards are compared. |
 | `relevance_floor` | 0.35 | Below this similarity, a card is not an answer. |
 | `send_dimensions` | `false` | Ask the model for shorter vectors of length `dim`. |

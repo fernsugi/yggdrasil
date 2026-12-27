@@ -169,6 +169,7 @@ store! {
     in_turn {
         forget_vectors();
         set_vector(hash: &ContentHash, vector: Vec<f32>);
+        forget_zero_vectors();
         set_version_pr(hash: &ContentHash, pr: Option<&str>);
         discard_version(hash: &ContentHash);
         drop_old_versions(id: &CardId);
@@ -188,6 +189,7 @@ store! {
         staged_before(before: DateTime<Utc>) -> Vec<(ContentHash, Option<String>)>;
         has_versions() -> bool;
         count_without_vector() -> u64;
+        count_zero_vectors() -> u64;
         card_count() -> u64;
         search_vector(query: &[f32], k: usize, scope: SearchScope) -> Vec<Hit>;
         search_nodes(query: &[f32], nodes: &[NodeId]) -> Vec<Hit>;

@@ -4,9 +4,9 @@ A working file for the AI or person that continues the implementation.
 Keep it current: update it each time you stop. Remove it (or move what is
 still useful into `docs/`) before the implementation pull request is merged.
 
-- Last update: 2026-12-27 (tenth session)
+- Last update: 2026-12-27 (eleventh session)
 - Branch: `feat/implementation`, made from `main` at `a52ad0e`
-- State of the branch: about 1,260 Rust tests and 138 Python tests pass, also
+- State of the branch: about 1,280 Rust tests and 138 Python tests pass, also
   against real PostgreSQL, NATS and Gitea servers. CI has eight jobs. One of them
   starts the whole compose stack and sends a decision through it.
 
@@ -68,10 +68,11 @@ are closed. Nearly every repair has a test that fails on the code before.
 - **Small open models.** The questions and prompts are being tried with a small
   chat model, an embedding model and a speech model on the machine of the session.
   What they showed is repaired and measured (`docs/models.md`, `ml/README.md`).
-  Still to do: a whole day of events from end to end, then the result goes into
+  Still to do: a whole day of events from end to end, `find` and
+  `yggd job reembed` with these models, then the result goes into
   `docs/status.md`.
-- **A last look at the newest changes** (`vectors.rs`, the question about the
-  level, the red team) by agents that did not write them.
+- **Long runs of random histories** (`CONTRIBUTING.md`) on the newest code. The last
+  ones found one gap in about 1,000 histories. Each one is repaired with a test.
 
 How a part is landed: a second agent reviews it as an attacker and fixes what
 it can prove. Then the lead brings the diff to `feat/implementation` as one

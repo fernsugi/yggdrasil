@@ -244,8 +244,9 @@ pub struct OpenAiEmbedConfig {
     pub batch_size: usize,
     /// Most characters of a text that are sent; the rest is cut off. Many
     /// servers refuse a text over the token limit of the model, and then the
-    /// card cannot be stored. Set it when that limit is small: a character
-    /// can be one token or more, depending on the script. No limit when unset.
+    /// search finds the card by words only. Set it when that limit is small: a
+    /// character can be one token or more, depending on the script. No limit
+    /// when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_input_chars: Option<usize>,
     /// Cosine similarity at or above which two cards are duplicate candidates.

@@ -19,7 +19,7 @@ levels:
   L2:                                                # cards disagree
     approve: ["ai:main", "ai:judge"]                 # two different models
   L3:                                                # this policy or a top level of the tree changes
-    for: "a rule for the whole organization or for several departments"
+    for: "a rule for the whole organization or for more than one department"
     approve: ["ai:main", "ai:judge", "ai:judge-2"]   # a panel of models
     require: all
 

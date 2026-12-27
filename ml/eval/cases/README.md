@@ -9,6 +9,8 @@ command writes the new questions into the files:
 
     YGG_UPDATE_CASES=1 cargo test -p ygg-engine starter_cases
 
+A new question also needs an answer. Write it into `expected` of each case first.
+
 | File | Task | "yes" means |
 |---|---|---|
 | `confidential.jsonl` | `filter.confidential` | confidential: the item is held |

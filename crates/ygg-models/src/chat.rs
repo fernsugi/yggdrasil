@@ -101,17 +101,18 @@ pub trait ChatModel: Send + Sync {
 ///
 /// The text that `check` gives goes to the model as an instruction and into
 /// errors and logs. So it names the place of a problem and never quotes the
-/// answer: the answer can hold text that the model copied from a source.
+/// answer: the answer can hold text that the model copied from a source. With
+/// `true` it checks the last answer: nobody asks again.
 pub(crate) async fn ask_json<T>(
     chat: &dyn ChatModel,
     mut request: ChatRequest,
-    check: impl Fn(Value) -> std::result::Result<T, String> + Send + Sync,
+    check: impl Fn(Value, bool) -> std::result::Result<T, String> + Send + Sync,
 ) -> Result<T> {
     let task = request.schema_name.clone();
     let mut problem = String::new();
     for attempt in 0..2 {
         let text = chat.chat(&request).await?;
-        match parse_json_answer(&text).and_then(&check) {
+        match parse_json_answer(&text).and_then(|v| check(v, attempt == 1)) {
             Ok(v) => return Ok(v),
             Err(why) => {
                 tracing::debug!(model = %chat.id(), task, attempt, why = %why, "invalid model answer");

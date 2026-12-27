@@ -5,12 +5,14 @@
 
 use crate::engine::{Engine, Loaded};
 use crate::review::{crossed, merge_pointer};
+use futures::StreamExt as _;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use ygg_core::card::{CardRecord, CardStatus, Pointer};
 use ygg_core::ids::{CardId, ContentHash, NodeId};
 use ygg_core::ports::PrKind;
 use ygg_core::repo::Op;
+use ygg_core::tree::Tree;
 use ygg_core::{Error, Result};
 
 /// A planned change, and what the main branch was like when the plan began.
@@ -39,7 +41,98 @@ pub(crate) fn is_told(card: &CardRecord) -> bool {
     !card.hidden && card.pointer.status != CardStatus::Quarantined
 }
 
+/// Without any node there is no place for a card.
+pub(crate) const LAST_NODE: &str = "the tree must keep at least one node";
+
 impl Engine {
+    /// Only leaves hold cards. So when a leaf gets child nodes, its cards go
+    /// along, each to the child that fits best. The upkeep plans that itself.
+    /// The pointers of deleted cards have no text, so nobody sees them and
+    /// nobody can move them. They always go along, also when their node goes.
+    pub(crate) async fn take_along(
+        &self,
+        l: &Loaded,
+        kind: PrKind,
+        mut ops: Vec<Op>,
+    ) -> Result<Vec<Op>> {
+        let mut after = l.tree.clone();
+        // With the new nodes, and still with those that go.
+        let mut both = l.tree.clone();
+        let mut nodes: BTreeSet<NodeId> = BTreeSet::new();
+        let mut taken: BTreeSet<CardId> = BTreeSet::new();
+        for op in &ops {
+            let applied = match op {
+                Op::PutNode { node } => {
+                    nodes.extend(node.parent.clone());
+                    let new = both.upsert(node.clone());
+                    new.and_then(|()| after.upsert(node.clone()))
+                }
+                Op::RemoveNode { id } => {
+                    nodes.insert(id.clone());
+                    after.remove(id).map(|_| ())
+                }
+                Op::MoveCard { card, .. } => {
+                    taken.insert(card.clone());
+                    Ok(())
+                }
+                _ => Ok(()),
+            };
+            if applied.is_err() {
+                // Whoever applies all of it says what is wrong.
+                return Ok(ops);
+            }
+        }
+        if after.is_empty() && !l.tree.is_empty() {
+            return Err(Error::invalid(LAST_NODE));
+        }
+        let is_leaf = |tree: &Tree, id: &NodeId| tree.get(id).is_some() && tree.is_leaf(id);
+        nodes.retain(|id| is_leaf(&l.tree, id) && !is_leaf(&after, id));
+        let mut moves = Vec::new();
+        for from in &nodes {
+            let mut deleted: Vec<CardId> = Vec::new();
+            let mut cards: Vec<CardId> = Vec::new();
+            for p in self.pointers_of(l, from).await?.iter() {
+                if !taken.contains(&p.id) {
+                    let list = if p.deleted { &mut deleted } else { &mut cards };
+                    list.push(p.id.clone());
+                }
+            }
+            // Close by, if possible. It must hold cards before the old node goes.
+            let above = both.path(from).into_iter().rev().map(|n| &n.id);
+            let near = above.chain(after.children(None));
+            let mut leaves = near.flat_map(|id| after.leaves_under(id));
+            let first = leaves.find(|id| after.get(id).is_some() && both.is_leaf(id));
+            let mut places: Vec<(CardId, NodeId)> = Vec::new();
+            if let Some(first) = first {
+                places.extend(deleted.into_iter().map(|id| (id, first.clone())));
+            }
+            if kind == PrKind::Admin && after.get(from).is_some() {
+                let after = &after;
+                let each = cards.into_iter().map(|id| async move {
+                    let card = self.unchecked.get_card(&id).await?;
+                    let text = card.map(|c| c.content.search_text()).unwrap_or_default();
+                    let to = self.place_below(after, from, &text).await?;
+                    Ok::<_, Error>((id, to))
+                });
+                let each: Vec<_> = each.collect();
+                let each = futures::stream::iter(each);
+                let mut each = each.buffered(l.policy.settings.batch.parallel);
+                while let Some(place) = each.next().await {
+                    places.push(place?);
+                }
+            }
+            moves.extend(places.into_iter().map(|(card, to)| Op::MoveCard {
+                card,
+                from: from.clone(),
+                to,
+            }));
+        }
+        let goes = |op: &Op| matches!(op, Op::RemoveNode { .. });
+        let at = ops.iter().position(goes).unwrap_or(ops.len());
+        ops.splice(at..at, moves);
+        Ok(ops)
+    }
+
     /// Fit a planned change to the newest main branch, card by card, as a
     /// rebuild does. An error when both changed the same thing: then it must be
     /// planned again.

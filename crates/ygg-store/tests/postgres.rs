@@ -127,8 +127,13 @@ async fn merge(s: &dyn Store, c: &CardContent, embedding: Vec<f32>) -> Pointer {
 /// Wait until the server counted a read from an index. It counts with a delay.
 /// PGroonga does not count its scans, only the rows it reads.
 async fn wait_for_index_use(db: &Db, index: &str) {
+    let used = is_used_within(db, index, Duration::from_secs(20)).await;
+    assert!(used, "{index} was never used");
+}
+
+async fn is_used_within(db: &Db, index: &str, time: Duration) -> bool {
     let mut c = db.sql().await;
-    let end = std::time::Instant::now() + Duration::from_secs(20);
+    let end = std::time::Instant::now() + time;
     loop {
         let read: i64 = sqlx::query_scalar(
             "select idx_tup_read from pg_stat_user_indexes \
@@ -139,12 +144,37 @@ async fn wait_for_index_use(db: &Db, index: &str) {
         .fetch_one(&mut c)
         .await
         .unwrap();
-        if read > 0 {
-            return;
+        if read > 0 || std::time::Instant::now() >= end {
+            return read > 0;
         }
-        assert!(std::time::Instant::now() < end, "{index} was never used");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+}
+
+/// The vector test of the store suite goes through the indexes. It makes them
+/// again, and the server leaves such an index alone as long as it has an older
+/// transaction, also one of another test. So give it some tries.
+async fn vectors_use_their_indexes(db: &Db, dim: usize) {
+    let indexes = ["meaning", "no_vector", "zero_vector"];
+    let mut unused = vec![];
+    for _ in 0..15 {
+        let clock = Arc::new(SystemClock);
+        let s = PgStore::connect(&db.url, &db.config, clock, dim)
+            .await
+            .unwrap();
+        testkit::vectors(&s, dim).await;
+        s.close().await;
+        unused.clear();
+        for index in indexes.map(|name| format!("ygg_card_versions_{name}")) {
+            if !is_used_within(db, &index, Duration::from_secs(1)).await {
+                unused.push(index);
+            }
+        }
+        if unused.is_empty() {
+            return;
+        }
+    }
+    panic!("never used: {unused:?}");
 }
 
 async fn has_extension(db: &Db, name: &str) -> bool {
@@ -189,14 +219,11 @@ async fn passes_the_store_suite_with_pg_trgm() {
 async fn passes_the_store_suite_through_the_indexes() {
     with_db(|mut db| async move {
         db.config.word_search = WordSearch::Trgm;
-        let s = db
-            .with_options("-c%20enable_seqscan%3Doff%20-c%20enable_sort%3Doff")
-            .open()
-            .await;
-        let s = Arc::new(s);
+        let db = db.with_options("-c%20enable_seqscan%3Doff%20-c%20enable_sort%3Doff");
+        let s = Arc::new(db.open().await);
         testkit::run_all(s.clone(), DIM).await;
         s.close().await;
-        wait_for_index_use(&db, "ygg_card_versions_meaning").await;
+        vectors_use_their_indexes(&db, DIM).await;
     })
     .await;
 }
@@ -443,14 +470,8 @@ async fn vectors_can_get_another_length() {
         }
         // Everything still works, and the index is in use.
         db.config.any_length = false;
-        let clock = Arc::new(SystemClock);
         let db = db.with_options("-c%20enable_seqscan%3Doff%20-c%20enable_sort%3Doff");
-        let open = PgStore::connect(&db.url, &db.config, clock, old);
-        let s = Arc::new(open.await.unwrap());
-        testkit::vectors(&*s, old).await;
-        s.close().await;
-        wait_for_index_use(&db, "ygg_card_versions_meaning").await;
-        wait_for_index_use(&db, "ygg_card_versions_no_vector").await;
+        vectors_use_their_indexes(&db, old).await;
     })
     .await;
 }
@@ -507,6 +528,7 @@ async fn an_older_schema_with_cards_learns_to_wait_for_vectors() {
         run(
             &mut sql,
             "drop index ygg_card_versions_no_vector; \
+             drop index ygg_card_versions_zero_vector; \
              alter table ygg_card_versions alter column embedding set not null; \
              delete from ygg_migrations where version > 8",
         )

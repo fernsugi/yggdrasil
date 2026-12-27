@@ -713,6 +713,21 @@ impl Store for PgStore {
         Ok(())
     }
 
+    async fn count_zero_vectors(&self) -> Result<u64> {
+        let sql = "select count(*) from ygg_card_versions where vector_norm(embedding) = 0";
+        let n: i64 = sqlx::query_scalar(sql)
+            .fetch_one(&self.pool)
+            .answer()
+            .await?;
+        Ok(n.unsigned_abs())
+    }
+
+    async fn forget_zero_vectors(&self) -> Result<()> {
+        let sql = "update ygg_card_versions set embedding = null where vector_norm(embedding) = 0";
+        sqlx::query(sql).execute(&self.pool).answer().await?;
+        Ok(())
+    }
+
     async fn apply_pointer(&self, node: &NodeId, pointer: &Pointer) -> Result<Applied> {
         let id = pointer.id.as_str();
         let mut tx = self.pool.begin().answer().await?;
@@ -894,7 +909,7 @@ impl Store for PgStore {
         // limited number of neighbours.
         let exact = k > HNSW_EF_SEARCH || query.iter().all(|x| *x == 0.0);
         let mut hits = self.nearest_active(query, k, scope.hidden, exact).await?;
-        if !exact && (hits.len() < k || hits.last().is_some_and(|h| h.score < 0.0)) {
+        if !exact && (hits.len() < k || hits.iter().any(|h| h.score < 0.0)) {
             // Hidden cards can take the places of others, and zero vectors
             // are not in the index: they count as 0, before the cards that
             // point the other way. Then only a full read gives the rest.

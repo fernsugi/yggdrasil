@@ -434,6 +434,41 @@ async fn a_split_does_not_tell_about_a_card_that_goes_in_the_meantime() {
     }
 }
 
+/// The split waits for a person, and its texts tell about a card that goes in
+/// the meantime. So it must not go on with these texts.
+#[tokio::test]
+async fn a_split_that_waits_does_not_go_on_when_its_card_is_deleted() {
+    let setup = people_decide().settings("tree: { summary_max_tokens: 2000 }");
+    let (w, _) = world(setup).await;
+    let cards = a_leaf_that_is_too_large(&w).await;
+    let yes = async |pr: &str| {
+        w.engine.run_review().await.unwrap();
+        let lead = lead();
+        let vote = w.engine.approve_change(&lead, pr, true, "fine").await;
+        vote.unwrap();
+        w.settle().await;
+    };
+    w.engine.run_upkeep().await.unwrap();
+    let split = open(&w, "Tree upkeep").await.remove(0);
+    let ops = serde_json::to_string(&split.ops).unwrap();
+    assert!(ops.contains(WORDS[0]), "{ops}");
+    let admin = World::admin();
+    let gone = w
+        .engine
+        .request_deletion(&admin, &cards[0], "privacy request");
+    yes(&gone.await.unwrap()).await;
+    yes(&split.id).await;
+    let split = w.store.get_pr(&split.id).await.unwrap().unwrap();
+    assert_eq!((split.state, split.replaced_by), (PrState::Closed, None));
+    hours(&w, 1).await;
+    w.engine.run_upkeep().await.unwrap();
+    yes(&open(&w, "Tree upkeep").await.remove(0).id).await;
+    let l = w.engine.loaded();
+    assert_eq!(l.tree.child_nodes(Some(&nid("engineering"))).len(), 2);
+    assert!(!tree_text(&w).contains(WORDS[0]), "{}", tree_text(&w));
+    assert_whole(&w).await;
+}
+
 // ---- a change that people refuse
 
 /// A no counts until there is something new.
@@ -552,6 +587,42 @@ async fn a_no_to_upkeep_counts_also_when_the_main_branch_moves() {
 }
 
 // ---- nodes of people
+
+/// The answer to the first split got lost, so nobody knew about it. One card
+/// later upkeep split the node again. Git can still merge the first one.
+#[tokio::test]
+async fn two_splits_of_one_node_do_not_both_merge() {
+    // After some days nobody knows any more that it is one of ours.
+    let cases = [
+        (0, PrKind::Upkeep, "node engineering gets child nodes"),
+        (200, PrKind::External, "is not in node engineering any more"),
+    ];
+    for (pause, kind, problem) in cases {
+        let (w, _) = world(Setup::default()).await;
+        a_leaf_that_is_too_large(&w).await;
+        let forge = &w.flaky_forge;
+        forge.lose_open_answers.store(1, Ordering::SeqCst);
+        w.engine.run_upkeep().await.unwrap_err();
+        hours(&w, pause).await;
+        w.say("slack", "late", "platform", "We decided to keep the logs.")
+            .await;
+        w.engine.run_pipeline().await.unwrap();
+        assert_eq!(w.engine.run_review().await.unwrap().merged.len(), 1);
+        assert_eq!(w.engine.run_upkeep().await.unwrap().prs.len(), 1);
+        hours(&w, 1).await;
+        w.settle().await;
+        let mut splits = w.store.list_prs(false).await.unwrap();
+        splits.retain(|r| r.title.starts_with("Tree upkeep"));
+        splits.sort_by_key(|r| r.id.parse::<u32>().unwrap());
+        let states: Vec<_> = splits.iter().map(|r| (r.kind, r.state)).collect();
+        let second = (PrKind::Upkeep, PrState::Merged);
+        assert_eq!(states, [(kind, PrState::Closed), second], "{pause}");
+        let why = w.forge.comments(&splits[0].id).join("\n");
+        assert!(why.contains(problem), "{why}");
+        assert_eq!(w.store.card_count().await.unwrap(), 19);
+        assert_whole(&w).await;
+    }
+}
 
 /// An admin adds a node at the top and does not mark it as fixed.
 #[tokio::test]

@@ -72,7 +72,9 @@ Backends:
   example for Qwen3 on vLLM, SGLang or llama.cpp:
   `--openai-extra-body '{"chat_template_kwargs": {"enable_thinking": false}}'`.
   The model server has 60 seconds for one question. A model on a slow machine can
-  need more: `--openai-timeout 600`.
+  need more: `--openai-timeout 600`. Whoever asks waits for all questions about a
+  text together. So also give `eval run` a longer `--timeout` (60), and the slot in
+  the config of `yggd` a longer `timeout_secs` (120).
 - `transformers`: loads a causal model (`--model-path`), optionally a LoRA
   adapter (`--adapter-path`). NOT RUN here. Needs torch, transformers, peft.
 

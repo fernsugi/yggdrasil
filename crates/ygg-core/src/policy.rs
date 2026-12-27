@@ -324,6 +324,10 @@ impl Levels {
     pub fn order(&self) -> &[String] {
         &self.order
     }
+    /// True when the file has this level.
+    pub fn knows(&self, level: &str) -> bool {
+        self.file.levels.contains_key(level)
+    }
     /// Position of a level in the order. Unknown names count as the top level.
     pub fn rank(&self, level: &str) -> usize {
         self.order
@@ -339,9 +343,9 @@ impl Levels {
     pub fn top(&self) -> &str {
         self.order.last().expect("checked: not empty")
     }
-    /// The higher of two levels.
-    pub fn max<'a>(&'a self, a: &'a str, b: &'a str) -> &'a str {
-        if self.rank(a) >= self.rank(b) { a } else { b }
+    /// The higher of two levels. Unknown names give the top level.
+    pub fn max(&self, a: &str, b: &str) -> &str {
+        &self.order[self.rank(a).max(self.rank(b))]
     }
     /// The level `steps` above `level`, capped at the top.
     pub fn raised(&self, level: &str, steps: usize) -> &str {

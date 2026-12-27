@@ -498,15 +498,20 @@ impl History {
         ))
     }
 
-    /// No node has too many cards or child nodes.
+    /// No node has too many cards or child nodes. One that people did not want
+    /// to split waits until its size changed by more than a quarter.
     async fn limits(&mut self) {
         let main = main_branch(&self.w).await;
+        let left = self.w.store.kv_list("left").await.unwrap();
+        let left: BTreeMap<String, _> = left.into_iter().collect();
         for id in main.nodes.keys() {
             let nodes = main.nodes.values();
             let nodes = nodes.filter(|n| n.parent.as_ref() == Some(id)).count();
             let cards = main.cards.iter();
             let cards = cards.filter(|(n, p)| n == id && !p.deleted).count();
-            if nodes > MOST || cards > MOST {
+            let then = left.get(&format!("node:{id}")).and_then(|v| v.as_u64());
+            let waits = |then: u64| nodes.max(cards).abs_diff(then as usize) * 4 <= then as usize;
+            if (nodes > MOST || cards > MOST) && !then.is_some_and(waits) {
                 self.wrong
                     .push(format!("{id} has {nodes} nodes and {cards} cards"));
             }

@@ -308,7 +308,8 @@ fn source_value(e: &Event) -> Value {
 
 /// A writer model over a chat model. Every answer is JSON, checked for shape
 /// and meaning. An invalid answer gets one retry that tells the model what
-/// was wrong; a second invalid answer is an error.
+/// was wrong; a second invalid answer is an error, unless a draft can do without
+/// the wrong part.
 ///
 /// All text from events, cards and sources goes into the prompt as data,
 /// wrapped by [`data_block`]; the system prompt says that such text is never
@@ -339,7 +340,7 @@ impl LlmWriter {
         task: &str,
         user: String,
         schema: Value,
-        check: impl Fn(Value) -> Check<T> + Send + Sync,
+        check: impl Fn(Value, bool) -> Check<T> + Send + Sync,
     ) -> Result<T> {
         let request = ChatRequest {
             system: format!("{role}\n\n{DATA_RULE}\n\n{task}"),
@@ -352,9 +353,20 @@ impl LlmWriter {
     }
 }
 
-/// Check one draft of an extract answer. The error names the field and
-/// never quotes its value (see [`ask_json`]).
-fn check_draft(v: &Value, event: &Event, owners: &BTreeSet<String>) -> Check<Draft> {
+/// A field is wrong that a draft can do without. The model hears it once. When
+/// the field is wrong again, the draft goes on without it: one wrong name must
+/// not cost all decisions of a meeting.
+fn without<T>(last: bool, problem: &str) -> Check<Option<T>> {
+    if last {
+        Ok(None)
+    } else {
+        Err(problem.to_string())
+    }
+}
+
+/// Check one draft of an extract answer, the `last` one or not. The error names
+/// the field and never quotes its value (see [`ask_json`]).
+fn check_draft(v: &Value, event: &Event, owners: &BTreeSet<String>, last: bool) -> Check<Draft> {
     let kind: CardKind = serde_json::from_value(v.get("kind").cloned().unwrap_or_default())
         .map_err(|_| "kind must be decision, change or info".to_string())?;
     let status: DraftStatus = serde_json::from_value(v.get("status").cloned().unwrap_or_default())
@@ -369,24 +381,23 @@ fn check_draft(v: &Value, event: &Event, owners: &BTreeSet<String>) -> Check<Dra
         // Nobody has decided a proposal yet.
         _ if status == DraftStatus::Proposed => None,
         None => None,
-        Some(d) => Some(
-            NaiveDate::parse_from_str(&d, "%Y-%m-%d")
-                .map_err(|_| "decided is not a date in the form YYYY-MM-DD".to_string())?,
-        ),
+        Some(d) => match NaiveDate::parse_from_str(&d, "%Y-%m-%d") {
+            Ok(day) => Some(day),
+            Err(_) => without(last, "decided is not a date in the form YYYY-MM-DD")?,
+        },
     };
     let context = opt_str_field(v, "context")?.or_else(|| given(&event.title));
-    let owner = opt_str_field(v, "owner")?;
-    if let Some(o) = &owner
-        && !owners.contains(o)
-    {
-        return Err("owner is not one of known-owner-ids; use null or one of those ids".into());
-    }
-    let lang = opt_str_field(v, "lang")?;
-    if let Some(l) = &lang
-        && !is_lang_tag(l)
-    {
-        return Err("lang is not a language code such as \"en\"".into());
-    }
+    let owner = match opt_str_field(v, "owner")? {
+        Some(o) if !owners.contains(&o) => without(
+            last,
+            "owner is not one of known-owner-ids; use null or one of those ids",
+        )?,
+        owner => owner,
+    };
+    let lang = match opt_str_field(v, "lang")? {
+        Some(l) if !is_lang_tag(&l) => without(last, "lang is not a language code such as \"en\"")?,
+        lang => lang,
+    };
     let draft = Draft {
         kind,
         title,
@@ -464,7 +475,7 @@ impl Writer for LlmWriter {
             &task,
             user,
             extract_schema(),
-            |v| {
+            |v, last| {
                 let list = v
                     .get("drafts")
                     .and_then(Value::as_array)
@@ -472,14 +483,25 @@ impl Writer for LlmWriter {
                 if list.len() > MAX_DRAFTS {
                     return Err(format!("give at most {MAX_DRAFTS} drafts"));
                 }
-                let mut drafts = Vec::with_capacity(list.len());
-                // The engine makes the card id from the event and the title. Two
-                // drafts with one title would become one card and lose a decision.
-                let mut titles = BTreeSet::new();
+                let same = |a: &str, b: &str| {
+                    normalize_ws(a).to_lowercase() == normalize_ws(b).to_lowercase()
+                };
+                let mut drafts: Vec<Draft> = Vec::with_capacity(list.len());
                 for (i, d) in list.iter().enumerate() {
-                    let draft =
-                        check_draft(d, event, &owners).map_err(|e| format!("draft {i}: {e}"))?;
-                    if !titles.insert(normalize_ws(&draft.title).to_lowercase()) {
+                    let draft = check_draft(d, event, &owners, last)
+                        .map_err(|e| format!("draft {i}: {e}"))?;
+                    // The same decision twice, maybe once as the proposal that it
+                    // was before.
+                    if let Some(earlier) = drafts.iter_mut().find(|d| same(&d.what, &draft.what)) {
+                        if earlier.status == DraftStatus::Proposed {
+                            *earlier = draft;
+                        }
+                        continue;
+                    }
+                    // Nobody can tell two cards with one title apart. The engine
+                    // can, so it takes them when the model gives no better titles.
+                    let new = !drafts.iter().any(|d| same(&d.title, &draft.title));
+                    if !new && !last {
                         return Err(format!(
                             "draft {i}: an earlier draft has the same title; \
                          give each draft its own title or join them"
@@ -505,7 +527,7 @@ impl Writer for LlmWriter {
             COMPARE_TASK,
             user,
             compare_schema(),
-            |v| {
+            |v, _| {
                 let relation: Relation =
                     serde_json::from_value(v.get("relation").cloned().unwrap_or_default())
                         .map_err(|_| {
@@ -542,7 +564,7 @@ impl Writer for LlmWriter {
             VERIFY_TASK,
             user,
             verdict_schema(),
-            check_verdict,
+            |v, _| check_verdict(v),
         )
         .await
     }
@@ -563,7 +585,7 @@ impl Writer for LlmWriter {
             LINK_TASK,
             user,
             verdict_schema(),
-            check_verdict,
+            |v, _| check_verdict(v),
         )
         .await
     }
@@ -585,7 +607,7 @@ impl Writer for LlmWriter {
             data_block("current-title", &json!(current_title)),
             data_block("children", &serde_json::to_value(children)?)
         );
-        self.ask(WRITER_SYSTEM, "summarize", &task, user, brief_schema(), |v| {
+        self.ask(WRITER_SYSTEM, "summarize", &task, user, brief_schema(), |v, _| {
             let title = str_field(&v, "title")?.trim().to_string();
             let summary = str_field(&v, "summary")?.trim().to_string();
             if title.is_empty() {
@@ -622,7 +644,7 @@ impl Writer for LlmWriter {
             REVIEW_TASK,
             user,
             verdict_schema(),
-            check_verdict,
+            |v, _| check_verdict(v),
         )
         .await
     }

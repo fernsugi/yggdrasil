@@ -7,6 +7,7 @@ use crate::asked::{Asked, Check, NoReview, UNREADABLE};
 use crate::checked::is_changed;
 use crate::describe::{code, parts, source_only};
 use crate::engine::{Engine, Loaded, Reviewer, ns};
+use crate::fit::LAST_NODE;
 use crate::keep::Lease;
 use crate::off_record::{MERGED_DUPLICATE, brought, cards_of, mark_of};
 use crate::pipeline::{COMPARED_WITH, OUR_BRANCHES, Plan, contained};
@@ -166,6 +167,15 @@ pub(crate) fn refused(levels: &Levels, record: &PrRecord) -> Option<String> {
 /// Are the reviews so far enough for the level of this change?
 pub(crate) fn state_of(levels: &Levels, record: &PrRecord) -> ApprovalState {
     levels.state(&record.level, refused_before(record), &record.reviews)
+}
+
+/// Give a change a higher level, for a reason that is not in its content.
+fn raise(record: &mut PrRecord, level: &str, why: &str, now: DateTime<Utc>) {
+    let why = format!("it moved up from {} to {level}: {why}", record.level);
+    record.level = level.to_string();
+    record.reasons.push(why.clone());
+    record.raised = Some(why);
+    record.waiting_since = now;
 }
 
 /// Do these operations change the same? The order does not matter.
@@ -606,6 +616,7 @@ impl Engine {
             state: PrState::Open,
             level: l.policy.levels.lowest().to_string(),
             reasons: vec![],
+            raised: None,
             ops: vec![],
             staged: vec![],
             sources: vec![],
@@ -888,6 +899,10 @@ impl Engine {
 
         // 2. Level: the highest of the rules, the AI and the level so far.
         let levels = &l.policy.levels;
+        if !levels.knows(&record.level) {
+            let why = format!("the policy has no level {} any more", record.level);
+            raise(&mut record, levels.top(), &why, self.now());
+        }
         let mut asked = self.asked(&record.id).await?;
         let assessed = if asked.is_silent(DECIDER, &record.head, self.now()) {
             None
@@ -933,11 +948,13 @@ impl Engine {
         }
         if levels.rank(&record.level) > levels.rank(&level) {
             level.clone_from(&record.level);
-            let why = format!("it had the level {level} before, and a level never goes down");
-            reasons.push(why);
+            reasons.push(record.raised.clone().unwrap_or_else(|| {
+                format!("it had the level {level} before, and a level never goes down")
+            }));
         }
         if level != record.level {
             record.level = level;
+            record.raised = None;
             record.waiting_since = self.now();
         }
         record.reasons = reasons;
@@ -1129,10 +1146,10 @@ impl Engine {
         why: &str,
     ) {
         let moved = next.is_some();
-        if let Some(next) = next {
-            record.level = next.to_string();
+        match next {
+            Some(next) => raise(record, next, why, self.now()),
+            None => record.waiting_since = self.now(),
         }
-        record.waiting_since = self.now();
         self.audit(
             "merge-bot",
             "pr.escalate",
@@ -1229,6 +1246,9 @@ impl Engine {
                 _ => {}
             }
         }
+        if tree.is_empty() && !l.tree.is_empty() {
+            bad.push(LAST_NODE.into());
+        }
         // The folder of a file must be the one of its node: in another one it
         // would be a second file for the same node.
         for (top, node) in &diff.folders {
@@ -1247,41 +1267,40 @@ impl Engine {
                 bad.push(format!("card {} is in node {} already", p.id, main.node));
             }
         }
-        let moved_out: BTreeSet<&CardId> = diff.cards_moved.iter().map(|(c, ..)| c).collect();
         let in_pr: BTreeSet<&CardId> = diff.pointers_after().map(|(_, p)| &p.id).collect();
-        // A node that gets child nodes must not keep cards.
-        for node in diff
-            .nodes_added
-            .iter()
-            .chain(diff.nodes_changed.iter().map(|(_, n)| n))
-        {
-            let Some(parent) = &node.parent else { continue };
-            if l.tree.get(parent).is_some() && l.tree.is_leaf(parent) {
-                let left: Vec<String> = self
-                    .unchecked
-                    .cards_in_node(parent)
-                    .await?
-                    .into_iter()
-                    .filter(|c| !moved_out.contains(&c.pointer.id))
-                    .map(|c| c.pointer.id.to_string())
-                    .collect();
+        // Git sees no conflict when two changes move a card to two nodes: both
+        // take the same line away. The card would be there twice.
+        let mut files: BTreeMap<&NodeId, CardsFile> = BTreeMap::new();
+        for (card, from, ..) in &diff.cards_moved {
+            if !files.contains_key(from) {
+                files.insert(from, self.pointers_of(l, from).await?);
+            }
+            if files[from].get(card).is_none() {
+                bad.push(format!("card {card} is not in node {from} any more"));
+            }
+        }
+        // A node that gets child nodes, or goes, must not keep cards. Also not
+        // the pointer of a deleted card: nobody would find it there.
+        let changed = diff.nodes_changed.iter().map(|(_, n)| n);
+        let parents = diff.nodes_added.iter().chain(changed);
+        let parents: BTreeSet<&NodeId> = parents.filter_map(|n| n.parent.as_ref()).collect();
+        for node in parents {
+            if l.tree.get(node).is_some() && l.tree.is_leaf(node) {
+                let left = self.stay_in(l, node, diff).await?;
                 if !left.is_empty() {
                     bad.push(format!(
-                        "node {parent} gets child nodes but still holds cards: {}",
-                        left.join(", ")
+                        "node {node} gets child nodes but still holds cards: {left}"
                     ));
                 }
             }
         }
         for node in &diff.nodes_removed {
-            if !self
-                .unchecked
-                .cards_in_node(&node.id)
-                .await?
-                .iter()
-                .all(|c| moved_out.contains(&c.pointer.id))
-            {
-                bad.push(format!("node {} is removed but still holds cards", node.id));
+            let left = self.stay_in(l, &node.id, diff).await?;
+            if !left.is_empty() {
+                bad.push(format!(
+                    "node {} is removed but still holds cards: {left}",
+                    node.id
+                ));
             }
         }
         let goes = diff.cards_changed.iter().filter(|c| c.after.deleted);
@@ -1352,6 +1371,14 @@ impl Engine {
             }
         }
         Ok(bad)
+    }
+
+    /// The pointers of a node that this change does not move somewhere else.
+    async fn stay_in(&self, l: &Loaded, node: &NodeId, diff: &PrDiff) -> Result<String> {
+        let moves = |id: &CardId| diff.cards_moved.iter().any(|(card, ..)| card == id);
+        let file = self.pointers_of(l, node).await?;
+        let left = file.iter().filter(|p| !moves(&p.id));
+        Ok(left.map(|p| p.id.as_str()).collect::<Vec<_>>().join(", "))
     }
 
     /// A card whose new text is not in the content store any more, because
@@ -2087,6 +2114,7 @@ impl Engine {
                 };
                 new.level = record.level.clone();
                 new.reasons = record.reasons.clone();
+                new.raised = record.raised.clone();
                 new.created = record.created;
                 new.rebuilds = record.rebuilds + 1;
                 let mut asked = self.asked(&new.id).await?;
@@ -2208,6 +2236,17 @@ impl Engine {
                     }
                 }
                 Some(m) if &m.node == to => {}
+                // The pointer of a deleted card. When it is deleted only since
+                // then, the texts of the upkeep can still tell about it.
+                None if (after.deleted || record.kind != PrKind::Upkeep)
+                    && self.pointers_of(&l, from).await?.get(card).is_some() =>
+                {
+                    ops.push(Op::MoveCard {
+                        card: card.clone(),
+                        from: from.clone(),
+                        to: to.clone(),
+                    });
+                }
                 _ => clash = Some(format!("card {card} moved on the main branch too")),
             }
         }
@@ -2398,7 +2437,8 @@ impl Engine {
             self.wipe(record, DELETED).await?;
             forget_reasons(record);
         }
-        self.forget_events(&record.sources, &record.id, &brought_by(record))
+        let events = record.sources.iter().cloned().collect();
+        self.forget_events(&events, &record.id, &brought_by(record))
             .await?;
         forget_nodes(record);
         self.forget_asked(&record.id).await?;
@@ -2593,7 +2633,7 @@ impl Engine {
     /// A pull request or a hold, `ended`, is done. The text of its events goes
     /// when nothing needs it any more. A held card needs it, an open pull
     /// request, and a card on the main branch.
-    pub(crate) async fn forget_unused(&self, events: &[String], ended: &str) -> Result<()> {
+    pub(crate) async fn forget_unused(&self, events: &BTreeSet<String>, ended: &str) -> Result<()> {
         self.forget_events(events, ended, &BTreeSet::new()).await
     }
 
@@ -2601,7 +2641,7 @@ impl Engine {
     /// can be deleted already: that is no refusal.
     async fn forget_events(
         &self,
-        events: &[String],
+        events: &BTreeSet<String>,
         ended: &str,
         brought: &BTreeSet<CardId>,
     ) -> Result<()> {
@@ -2617,7 +2657,7 @@ impl Engine {
         if records.is_empty() {
             return Ok(());
         }
-        let was_held = self.store.get_hold(ended).await?.is_some();
+        let held = self.store.get_hold(ended).await?;
         // In this order: a released card moves the same way while this looks.
         let marks: Vec<String> = records.iter().map(|(m, _)| m.target.clone()).collect();
         let holds = self.store.holds_about(&marks).await?;
@@ -2633,9 +2673,11 @@ impl Engine {
             let SourceOutcome::Carded { cards, pr } = &doc.outcome else {
                 continue;
             };
-            // A deletion did not bring the events of its cards.
-            let its = pr.as_deref().is_some_and(|pr| pr == ended || replaced(pr));
-            let rejected = (its || was_held) && !cards.iter().any(|c| brought.contains(c));
+            // A deletion did not bring the events of its cards. And a hold can
+            // name the events of cards that were merged before.
+            let its = pr.as_deref().is_some_and(|pr| pr == ended || replaced(pr))
+                || held.as_ref().is_some_and(|h| h.sources.contains(&doc.key));
+            let rejected = its && !cards.iter().any(|c| brought.contains(c));
             let has_it = |c: &CardContent| c.links.contains(&mark);
             let mut needed = (holds.iter()).any(|h| h.id != ended && h.cards.iter().any(has_it));
             for id in cards {
@@ -2744,8 +2786,16 @@ impl Engine {
         why: &str,
         refused: bool,
     ) -> Result<()> {
+        // Its cards can name events that did not come with it.
+        let mut events: BTreeSet<String> = record.sources.iter().cloned().collect();
+        for hash in &record.staged {
+            if let Some(version) = self.unchecked.get_version(hash).await? {
+                let named = version.content.source_keys();
+                events.extend(named.map(str::to_string));
+            }
+        }
+        self.forget_unused(&events, &record.id).await?;
         self.discard(&record.staged, Some(&record.id)).await?;
-        self.forget_unused(&record.sources, &record.id).await?;
         forget_nodes(record);
         if !refused {
             forget_reasons(record);

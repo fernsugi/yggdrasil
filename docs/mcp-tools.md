@@ -236,13 +236,13 @@ Propose new text for a policy file. It replaces the whole file: a list that you 
 
 ### `propose_nodes`
 
-Propose changes to tree nodes, for example the fixed top levels. Becomes a pull request.
+Propose changes to tree nodes, for example the fixed top levels. Becomes a pull request. Cards are only in nodes without child nodes: when a node with cards gets child nodes, the same pull request moves each card to the child that fits it best.
 
 | Argument | Type | Meaning |
 |---|---|---|
 | `reason` (required) | string | Why. Goes into the audit log and the pull request, so no credentials and nothing confidential. |
 | `put` | list of objects | Nodes to add or change: id, parent, title, summary, owner, fixed. |
-| `remove` | list of strings | Ids of empty nodes to remove. |
+| `remove` | list of strings | Ids of nodes to remove. A node must be empty by then. Deleted cards do not count. |
 
 ### `quarantine`
 

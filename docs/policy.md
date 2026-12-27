@@ -37,20 +37,20 @@ A level says who must approve a change. Levels go from low risk to high risk.
 
 ```yaml
 order: [L0, L1, L2, L3]
-default: L0
+default: L0                                   # when no rule fits
 levels:
   L0: { approve: ai }                         # a new card, or one more source
   L1: { approve: ai, notify: owner }          # a card changes or replaces an older one
   L2: { approve: ["ai:main", "ai:judge"] }    # cards disagree
   L3:                                         # this policy changes
-    for: "a rule for the whole organization or for several departments"
+    for: "a rule for the whole organization or for more than one department"
     approve: ["ai:main", "ai:judge", "ai:judge-2"]
     require: all
 ```
 
 | Field | Meaning |
 |---|---|
-| `for` | What else belongs here, in plain words. The [rules](#rules) know when a card changes, but they cannot read. So the decision model gets a question about each change: "Is this change, or a part of it, …?", with your words at the end. A yes gives the change this level. Write what is risky in your organization, for example `a price or a contract with a customer`. Without `for`, only the rules give this level. The lowest level needs none. |
+| `for` | What else belongs here, in plain words. The [rules](#rules) know when a card changes, but they cannot read. So the decision model gets a question about each change: "Is this change, or a part of it, …?", with your words at the end. A yes gives the change this level. Write what is risky in your organization, for example `a price or a contract with a customer`. Without `for`, only the rules give this level. The lowest level needs none. The built-in stand-in cannot read, so there `for` does nothing. |
 | `approve` | One name or a list. `ai` means `ai:main`. `ai:<name>` is an AI reviewer from the program's config. `human:<group>` is any person in that group. |
 | `require` | `all` (the default), `any`, or a number of approvals. |
 | `notify` | Who gets a notice after a merge at this level or a higher one: `owner`, or another name. `owner` is the team of the change and the owner of each card that it touches, also of a card that it replaces or deletes. |
@@ -119,10 +119,15 @@ the changes that a level is `for`. It can raise a level. It can never lower one.
 ```yaml
 rules:
   - { if: "config_changed || top_level_changed", then: L3 }
+  - { if: "conflicts > 0 || injection_suspected || quarantines > 0 || unverified", then: L2 }
   - { if: "cards_changed > 20 || nodes_changed > 8", then: L2 }
-  - { if: 'branch == "finance"', then: L2 }
+  - { if: "updates > 0 || status_changes > 0 || deletions > 0 || cards_moved > 0", then: L1 }
+  - { if: 'branch == "finance"', then: L2 }   # a rule of your own
   - { if: "strict", raise: 1 }
 ```
+
+A change that no rule names gets the `default` level. So keep the rules of the
+default file when you write your own.
 
 `then` sets the lowest level for the change. `raise` adds levels. A condition can use
 `&&` (or `and`), `||` (`or`), `!` (`not`), `==`, `!=`, `<`, `<=`, `>`, `>=`, brackets, numbers, `true`,
@@ -339,6 +344,13 @@ their summaries. By default a pull request that changes them is reviewed at the
 highest level. Use the tool `propose_nodes`. Below them the tree keeps itself in
 shape. A node with `fixed: true` stays as it is too. Do not copy your organization
 chart into the tree: teams change more often than topics.
+
+Cards are only in nodes without child nodes. When you give child nodes to a node
+that holds cards, the same pull request moves each card to the child that fits it
+best. A node that you remove must be empty. Deleted cards do not count: what is
+left of them goes to another node. The last node of the tree must stay. To move a
+card yourself, open a pull request in your forge that moves its line to the
+`cards.jsonl` of the other node.
 
 The upkeep makes its changes with pull requests. When people or reviewers refuse
 one, it does not make the same one again:

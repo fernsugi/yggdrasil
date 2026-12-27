@@ -39,14 +39,36 @@ pub(crate) const VECTORS: &str = "vectors";
 /// saved yet is done again.
 const BATCH: usize = 64;
 
-/// A text that every model can read.
-const PLAIN: &str = "decision";
+/// The place of a second note: a batch did not work, and nobody knows why.
+const ALONE: &str = "embedder.alone";
+
+/// A text as long as that of a normal card. A server that does not read it now
+/// says nothing about any other text. One word is not enough for that: a server
+/// that is busy, or short of memory, can still read a word.
+const SAMPLE: &str = "\
+We keep the old report for one more year. The new report shows the same numbers, \
+but some teams still read the old one each Monday, and they need time to change \
+their own lists. From the first of March, new lists use only the new report. The \
+team that owns the old report answers questions about it and repairs mistakes, but \
+adds nothing. We talked about a shorter time. Two teams said that they cannot \
+change before the end of the year, because one of their people is away until June. \
+After that year the old report goes away, and a link on its page leads to the new \
+one. Nobody needs to do anything today.";
 
 /// So often the model server can fail with one text while it works with others.
 /// Then the text gets no vector. The pipeline tries about once a minute.
 const TRIES: u64 = 30;
-/// The store forgets the failed tries after this time.
-const TRIES_TTL: Duration = Duration::from_secs(86_400);
+/// The store forgets the failed tries after this time. Many texts that are too
+/// long for a slow server need days for their tries.
+const TRIES_TTL: Duration = Duration::from_secs(30 * 86_400);
+
+/// So often a server says of one text that it cannot read it, or fails with a
+/// new one. Each time it reads the sample after that.
+const REFUSALS: usize = 3;
+
+/// The work ends for now after so many texts that failed. Each can cost a
+/// minute, and the admins hear of it at the end.
+const MOST_FAILED: usize = 10;
 
 /// Texts that did not work this time, with the card and the reason.
 type Failed = BTreeMap<ContentHash, String>;
@@ -61,7 +83,8 @@ pub struct ReembedReport {
     /// Texts that got a vector.
     pub made: usize,
     /// Texts that the model cannot read, or that somebody changed in the
-    /// database. The search by meaning never finds them.
+    /// database. The search by meaning does not find them. The next call tries
+    /// them again.
     pub refused: usize,
     /// Texts that have no vector yet.
     pub left: u64,
@@ -94,8 +117,9 @@ pub(crate) async fn check_model(store: &dyn Store, embedder: &dyn Embedder) -> R
 impl Engine {
     /// Call this at the start, before any work. When another embedding model
     /// made the search vectors, `take` says whether this process takes them all
-    /// away, so that its model makes new ones. Else that is an error. A store
-    /// without texts has nothing to lose, and nobody is asked.
+    /// away, so that its model makes new ones. For that, the model must answer.
+    /// Else that is an error. A store without texts has nothing to lose, and
+    /// nobody is asked.
     pub async fn check_embedder(&self, take: bool) -> Result<()> {
         let ours = name_of(&*self.models.embedder);
         let model = match noted(&*self.store).await? {
@@ -106,7 +130,11 @@ impl Engine {
             }
             None => UNKNOWN.into(),
         };
-        if take || !self.store.has_versions().await? {
+        let empty = !self.store.has_versions().await?;
+        if take && !empty {
+            self.server_works().await?;
+        }
+        if take || empty {
             return self.on_vectors(async || self.take_model().await).await;
         }
         let back = match model.ends_with(UNFINISHED) {
@@ -129,11 +157,10 @@ impl Engine {
     }
 
     /// Change the search vectors to the embedding model of this process, and
-    /// make all that are missing. It can stop at any time, and the next call
-    /// goes on.
+    /// make all that are missing, also those of texts that the model did not
+    /// read before. It can stop at any time, and the next call goes on.
     pub async fn reembed(&self) -> Result<ReembedReport> {
-        // A wrong key or address must not cost the old vectors.
-        self.embed(&[PLAIN.into()]).await?;
+        self.server_works().await?;
         let mut report = ReembedReport {
             model: name_of(&*self.models.embedder),
             before: noted(&*self.store).await?,
@@ -144,6 +171,7 @@ impl Engine {
         }
         self.on_vectors(async || {
             self.take_model().await?;
+            self.store.forget_zero_vectors().await?;
             self.make_vectors(&mut report).await
         })
         .await?;
@@ -218,6 +246,7 @@ impl Engine {
         let unfinished = json!(format!("{before}{UNFINISHED}"));
         self.store.kv_put(NS, KEY, unfinished).await?;
         self.store.forget_vectors().await?;
+        self.store.kv_delete(NS, ALONE).await?;
         self.store.kv_put(NS, KEY, json!(ours)).await?;
         tracing::warn!(
             before,
@@ -232,7 +261,8 @@ impl Engine {
         // Another process can have changed the model right before.
         check_model(&*self.store, &*self.models.embedder).await?;
         let mut failed = Failed::new();
-        while !self.stopping.load(Ordering::Relaxed) {
+        let mut alone = self.store.kv_get(NS, ALONE).await?.is_some();
+        while failed.len() < MOST_FAILED && !self.stopping.load(Ordering::Relaxed) {
             let mut batch = self.store.without_vector(BATCH + failed.len()).await?;
             batch.retain(|(hash, _)| !failed.contains_key(hash));
             if batch.is_empty() {
@@ -242,17 +272,16 @@ impl Engine {
             for (hash, _) in batch.extract_if(.., |(hash, text)| text.hash() != *hash) {
                 self.refuse(&hash, report).await?;
             }
-            let texts: Vec<String> = batch.iter().map(|(_, c)| c.search_text()).collect();
-            match self.embed(&texts).await {
-                Ok(vectors) => {
-                    for ((hash, _), vector) in batch.iter().zip(vectors) {
-                        self.store.set_vector(hash, vector).await?;
-                        report.made += 1;
-                    }
-                }
+            if !alone && !self.all_at_once(&batch, report).await? {
                 // One text is enough for that. Or a slow model needs too long
-                // for all of them.
-                Err(_) => self.one_by_one(&batch, report, &mut failed).await?,
+                // for all of them. When one of them takes the server down, this
+                // pass ends without an answer. So the next one must know that
+                // they go one by one.
+                self.store.kv_put(NS, ALONE, json!(true)).await?;
+                alone = true;
+            }
+            if std::mem::take(&mut alone) {
+                self.one_by_one(&batch, report, &mut failed).await?;
             }
             tracing::info!(
                 made = report.made,
@@ -261,59 +290,123 @@ impl Engine {
             );
         }
         if failed.is_empty() {
-            return Ok(());
+            return self.store.kv_delete(NS, ALONE).await;
         }
         let n = failed.len();
         let some: Vec<String> = failed.into_values().take(3).collect();
         Err(Error::external(format!(
-            "the embedding model works, but not with {n} of the texts: {}",
+            "the embedding model works, but not with {n} of the texts. They get more tries. Perhaps they are too long for it: see max_input_chars and timeout_secs of the embedder in the config. {}",
             some.join("; ")
         )))
     }
 
-    /// The model did not read a batch. Find out which text is the reason. When
-    /// the model refuses it, it gets a vector that is never a hit, so that it
-    /// does not stop all others.
+    /// False when the model did not read these texts.
+    async fn all_at_once(
+        &self,
+        batch: &[(ContentHash, CardContent)],
+        report: &mut ReembedReport,
+    ) -> Result<bool> {
+        let texts: Vec<String> = batch.iter().map(|(_, c)| c.search_text()).collect();
+        let Ok(vectors) = self.embed(&texts).await else {
+            return Ok(false);
+        };
+        for ((hash, _), vector) in batch.iter().zip(vectors) {
+            self.store.set_vector(hash, vector).await?;
+            report.made += 1;
+        }
+        Ok(true)
+    }
+
+    /// Find out which text of a batch is the reason that it did not work. When
+    /// the model never reads it, it gets a vector that is never a hit, so that
+    /// it does not stop all others.
     async fn one_by_one(
         &self,
         batch: &[(ContentHash, CardContent)],
         report: &mut ReembedReport,
         failed: &mut Failed,
     ) -> Result<()> {
-        // When the model does not read anything, the texts are fine.
-        self.embed(&[PLAIN.into()]).await?;
+        // When the server is away, the texts are fine.
+        self.server_works().await?;
         for (hash, content) in batch {
-            if self.stopping.load(Ordering::Relaxed) {
+            if failed.len() == MOST_FAILED || self.stopping.load(Ordering::Relaxed) {
                 break;
             }
-            let e = match self.embed(&[content.search_text()]).await {
-                Ok(vectors) => {
-                    let vector = vectors.into_iter().next().unwrap_or_default();
+            let mut read = self.alone(content, 1).await;
+            let mut tries = 0;
+            if !matches!(read, Ok(Ok(_))) {
+                // Also when the server does not answer at all now: this text can
+                // be the reason.
+                let key = format!("embed:{}:{hash}", self.models.embedder.id());
+                tries = self.store.incr(&key, 1, TRIES_TTL).await?;
+            }
+            if matches!(&read, Ok(Err(e)) if !e.is_retryable()) {
+                read = self.alone(content, REFUSALS - 1).await;
+            }
+            let why = match read {
+                Ok(Ok(vector)) => {
                     self.store.set_vector(hash, vector).await?;
                     report.made += 1;
                     continue;
                 }
-                Err(e) => e,
-            };
-            // Some servers fail with a text that they can never read, and it
-            // looks like any other trouble.
-            if e.is_retryable() {
-                self.embed(&[PLAIN.into()]).await?;
-                let tries = format!("embed:{hash}");
-                if self.store.incr(&tries, 1, TRIES_TTL).await? < TRIES {
+                // Some servers fail with a text that they can never read, and it
+                // looks like any other trouble.
+                Ok(Err(e)) if tries < TRIES && e.is_retryable() => {
                     failed.insert(hash.clone(), format!("card {}: {e}", content.id));
                     continue;
                 }
-            }
-            self.note_error("embed", content.id.as_str(), &e).await;
+                Err(e) if tries < TRIES => return Err(e),
+                Ok(Err(e)) | Err(e) => e,
+            };
+            self.note_error("embed", content.id.as_str(), &why).await;
             self.refuse(hash, report).await?;
         }
         Ok(())
     }
 
+    /// The vector of a new text. When the model reads others but not this one,
+    /// it gets the vector that is never a hit: a decision does not wait for
+    /// that.
+    pub(crate) async fn vector_of(&self, content: &CardContent) -> Result<Vec<f32>> {
+        match self.alone(content, REFUSALS).await? {
+            Ok(vector) => Ok(vector),
+            Err(e) => {
+                self.note_error("embed", content.id.as_str(), &e).await;
+                Ok(self.nothing())
+            }
+        }
+    }
+
+    /// Ask for the vector of one text, up to so many times. The inner error says
+    /// that the model did not read it, and each time read the sample after it.
+    async fn alone(&self, content: &CardContent, times: usize) -> Result<Result<Vec<f32>>> {
+        let text = [content.search_text()];
+        let mut tries = 0;
+        loop {
+            let e = match self.embed(&text).await {
+                Ok(vectors) => return Ok(Ok(vectors.concat())),
+                Err(e) => e,
+            };
+            self.server_works().await?;
+            tries += 1;
+            if tries >= times {
+                return Ok(Err(e));
+            }
+        }
+    }
+
+    /// An error when the model does not even read a normal text.
+    async fn server_works(&self) -> Result<()> {
+        self.embed(&[SAMPLE.into()]).await.map(drop)
+    }
+
+    /// The vector of a text that has none.
+    fn nothing(&self) -> Vec<f32> {
+        vec![0.0; self.models.embedder.dim()]
+    }
+
     async fn refuse(&self, hash: &ContentHash, report: &mut ReembedReport) -> Result<()> {
-        let nothing = vec![0.0; self.models.embedder.dim()];
-        self.store.set_vector(hash, nothing).await?;
+        self.store.set_vector(hash, self.nothing()).await?;
         report.refused += 1;
         Ok(())
     }

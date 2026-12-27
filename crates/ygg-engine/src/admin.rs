@@ -408,13 +408,7 @@ impl Engine {
                         content.people.extend(merged.content.people.clone());
                         content = content.normalized()?;
                     }
-                    let embedding = self
-                        .models
-                        .embedder
-                        .embed(&[content.search_text()])
-                        .await?
-                        .pop()
-                        .unwrap_or_default();
+                    let embedding = self.vector_of(&content).await?;
                     let version = CardVersion::staged(content, embedding, self.now());
                     let hash = version.hash.clone();
                     let (node, pointer) = match merged {
@@ -470,7 +464,7 @@ impl Engine {
             }
             (None, false) => {
                 self.note_refused(&hold.cards).await?;
-                self.forget_unused(&hold.sources, id).await?;
+                self.forget_unused(&hold.events(), id).await?;
             }
         }
         self.store.remove_hold(id).await?;
@@ -1169,6 +1163,10 @@ impl Engine {
         let without = self.store.count_without_vector().await?;
         if without > 0 {
             warnings.push(format!("texts without a search vector: {without}. The pipeline makes the vectors before it reads new events. Until then, the search finds these texts by words only, and pull requests with new cards wait"));
+        }
+        let unread = self.store.count_zero_vectors().await?;
+        if unread > 0 {
+            warnings.push(format!("texts that the embedding model does not read, or that somebody changed in the database: {unread}. No search by meaning finds them. The entries error.embed and error.changed_content in the audit log say why. Often a text is too long: set max_input_chars or timeout_secs of the embedder in the config, and run yggd job reembed"));
         }
         let changed = self.changed_cards().await?;
         if !changed.is_empty() {

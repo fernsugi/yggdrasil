@@ -708,7 +708,7 @@ impl Engine {
     /// by hand.
     async fn forget_freed(&self) -> Result<()> {
         let freed = self.store.kv_list(ns::FREED).await?;
-        let events: Vec<String> = freed.into_iter().map(|(key, _)| key).collect();
+        let events: BTreeSet<String> = freed.into_iter().map(|(key, _)| key).collect();
         self.forget_unused(&events, "").await?;
         for key in &events {
             self.store.kv_delete(ns::FREED, key).await?;

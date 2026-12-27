@@ -529,11 +529,18 @@ async fn indexes(conn: &mut PgConnection, words: WordSearch, dim: usize) -> Resu
     .await
     .map_err(db_err)?;
     // Name, method with its column, and the options that the search needs.
-    let mut want: Vec<(&str, &str, &[(&str, &str)])> = vec![(
-        "ygg_card_versions_no_vector",
-        "btree (hash) where embedding is null",
-        &[],
-    )];
+    let mut want: Vec<(&str, &str, &[(&str, &str)])> = vec![
+        (
+            "ygg_card_versions_no_vector",
+            "btree (hash) where embedding is null",
+            &[],
+        ),
+        (
+            "ygg_card_versions_zero_vector",
+            "btree (hash) where vector_norm(embedding) = 0",
+            &[],
+        ),
+    ];
     if dim <= MAX_INDEXED_DIM {
         want.push((
             "ygg_card_versions_meaning",

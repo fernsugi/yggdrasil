@@ -194,6 +194,8 @@ faulty!(Store for MemoryStore {
     get without_vector(limit: usize) -> Vec<(ContentHash, CardContent)>;
     get count_without_vector() -> u64;
     put set_vector(hash: &ContentHash, vector: Vec<f32>) -> ();
+    get count_zero_vectors() -> u64;
+    put forget_zero_vectors() -> ();
     put apply_pointer(node: &NodeId, pointer: &Pointer) -> Applied;
     get get_card(id: &CardId) -> Option<CardRecord>;
     get replaced_by(id: &CardId) -> Vec<CardRecord>;

@@ -250,6 +250,10 @@ fn top_k(mut hits: Vec<Hit>, k: usize) -> Vec<Hit> {
     hits
 }
 
+fn only_zeros(v: &CardVersion) -> bool {
+    !v.embedding.is_empty() && v.embedding.iter().all(|x| *x == 0.0)
+}
+
 #[async_trait]
 impl Store for MemoryStore {
     async fn put_version(&self, v: CardVersion) -> Result<()> {
@@ -359,6 +363,20 @@ impl Store for MemoryStore {
         Ok(())
     }
 
+    async fn count_zero_vectors(&self) -> Result<u64> {
+        let s = self.lock();
+        Ok(s.versions.values().filter(|v| only_zeros(v)).count() as u64)
+    }
+
+    async fn forget_zero_vectors(&self) -> Result<()> {
+        for v in self.write().versions.values_mut() {
+            if only_zeros(v) {
+                v.embedding = Vec::new();
+            }
+        }
+        Ok(())
+    }
+
     async fn apply_pointer(&self, node: &NodeId, pointer: &Pointer) -> Result<Applied> {
         let mut s = self.write();
         let hidden = s.cards.get(&pointer.id).is_some_and(|p| p.hidden);
@@ -395,6 +413,8 @@ impl Store for MemoryStore {
         if let Some(prev) = s.cards.get(&pointer.id).map(|p| p.pointer.hash.clone())
             && prev != pointer.hash
             && let Some(old) = s.versions.get_mut(&prev)
+            // A text of a deleted card can wait for its review again.
+            && old.state == VersionState::Active
         {
             old.state = VersionState::Retired;
         }

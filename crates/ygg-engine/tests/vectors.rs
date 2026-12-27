@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 use ygg_core::card::CardVersion;
 use ygg_core::ids::ContentHash;
-use ygg_core::ports::{AuditQuery, Embedder, Queue, Store};
+use ygg_core::ports::{AuditQuery, Clock, Embedder, Queue, Store};
 use ygg_core::{Error, Result};
 use ygg_engine::{Engine, FindOptions, ReembedReport};
 use ygg_models::HashEmbedder;
@@ -21,6 +21,7 @@ type Rule = Box<dyn FnMut(&[String]) -> Result<()> + Send>;
 
 /// The new model, with trouble that a test sets.
 struct Model {
+    name: String,
     rule: Mutex<Rule>,
     /// The texts of each call.
     calls: Mutex<Vec<Vec<String>>>,
@@ -28,7 +29,12 @@ struct Model {
 
 impl Model {
     fn new() -> Arc<Self> {
+        Self::named(&NewModel.id())
+    }
+
+    fn named(name: &str) -> Arc<Self> {
         Arc::new(Self {
+            name: name.into(),
             rule: Mutex::new(Box::new(|_| Ok(()))),
             calls: Mutex::default(),
         })
@@ -46,7 +52,7 @@ impl Model {
 #[async_trait]
 impl Embedder for Model {
     fn id(&self) -> String {
-        NewModel.id()
+        self.name.clone()
     }
     fn dim(&self) -> usize {
         NewModel.dim()
@@ -121,6 +127,45 @@ async fn warning(e: &Engine) -> String {
 }
 
 const DOWN: fn(&[String]) -> Result<()> = |_| Err(Error::external("the model is away"));
+
+/// The model does not read texts with this word.
+fn not(word: &'static str, error: fn() -> Error) -> impl FnMut(&[String]) -> Result<()> + Send {
+    move |texts| match texts.iter().any(|t| t.contains(word)) {
+        true => Err(error()),
+        false => Ok(()),
+    }
+}
+
+fn too_long() -> Error {
+    Error::invalid("HTTP 400: the text is too long")
+}
+
+fn broken() -> Error {
+    Error::external("HTTP 500: input is too large to process")
+}
+
+/// Texts that have a vector of only zeros.
+async fn refused(w: &World) -> usize {
+    let mut n = 0;
+    for (hash, _) in w.staged().await {
+        let vector = vector(w, &hash).await;
+        n += usize::from(!vector.is_empty() && vector.iter().all(|x| *x == 0.0));
+    }
+    n
+}
+
+/// One pass of the pipeline each minute.
+async fn minutes(w: &World, engine: &Engine, n: usize) -> usize {
+    let mut events = 0;
+    for _ in 0..n {
+        w.clock.advance(chrono::Duration::minutes(1));
+        events += engine
+            .run_pipeline()
+            .await
+            .map_or(0, |report| report.events);
+    }
+    events
+}
 
 /// `AGAIN` says the same as `TIMEOUT`, and only the vectors show it.
 #[tokio::test]
@@ -212,19 +257,22 @@ async fn the_work_goes_on_where_it_stopped() {
     assert!(error.to_string().contains("away"), "{error}");
     assert_eq!(w.store.count_without_vector().await.unwrap(), 200 - 64);
 
+    // After a failure the first ones go one by one, and then all at once again.
     let stop = new.clone();
-    model.set(move |_| {
-        stop.stop_soon();
+    model.set(move |texts| {
+        if texts.len() > 1 {
+            stop.stop_soon();
+        }
         Ok(())
     });
     let report = new.run_pipeline().await.unwrap();
     assert!(report.waits && report.events == 0, "{report:?}");
-    assert_eq!(w.store.count_without_vector().await.unwrap(), 200 - 128);
+    assert_eq!(w.store.count_without_vector().await.unwrap(), 200 - 192);
 
     model.set(|_| Ok(()));
     let next = process(&w, &model).await;
     let report = next.reembed().await.unwrap();
-    assert_eq!((report.made, report.left), (200 - 128, 0));
+    assert_eq!((report.made, report.left), (200 - 192, 0));
     let texts = model.texts();
     let old = texts.iter().filter(|t| t.contains("Some words"));
     assert_eq!(old.count(), 200);
@@ -236,10 +284,7 @@ async fn the_work_goes_on_where_it_stopped() {
 async fn a_text_that_the_model_refuses_gets_an_empty_place() {
     let w = world(80).await;
     let model = Model::new();
-    model.set(|texts| match texts.iter().any(|t| t.contains("Text 041")) {
-        true => Err(Error::invalid("too long")),
-        false => Ok(()),
-    });
+    model.set(not("Text 041", too_long));
     let new = process(&w, &model).await;
     let report = new.reembed().await.unwrap();
     let expected = ReembedReport {
@@ -257,9 +302,9 @@ async fn a_text_that_the_model_refuses_gets_an_empty_place() {
     let refused = text(&w, "041").await;
     assert_eq!(vector(&w, &refused).await, vec![0.0; model.dim()]);
     assert_eq!(errors(&w, "error.embed").await, 1);
-    // The next run finds nothing to do, and the model is still the same.
+    // The next run has nothing else to do, and the model is still the same.
     let again = new.reembed().await.unwrap();
-    assert_eq!((again.made, again.refused), (0, 0));
+    assert_eq!((again.made, again.refused), (0, 1));
     assert_eq!(again.before, Some(again.model));
     assert_eq!(errors(&w, "admin.embedder").await, 1);
 }
@@ -329,8 +374,9 @@ async fn a_model_that_refuses_everything_costs_no_vector() {
     // The old one can still go on.
     w.engine.check_embedder(false).await.unwrap();
 
-    model.set(refuse);
+    model.set(|_| Ok(()));
     new.check_embedder(true).await.unwrap();
+    model.set(refuse);
     assert!(new.run_pipeline().await.is_err());
     assert_eq!(w.store.count_without_vector().await.unwrap(), 3);
     assert_eq!(errors(&w, "error.embed").await, 0);
@@ -351,7 +397,8 @@ async fn a_text_that_somebody_changed_goes_to_no_model() {
     assert_eq!((report.made, report.refused, report.left), (2, 1, 0));
     assert!(model.texts().iter().all(|t| !t.contains("Other")));
     assert_eq!(errors(&w, "error.changed_content").await, 1);
-    assert_eq!(new.reembed().await.unwrap().refused, 0);
+    let again = new.reembed().await.unwrap();
+    assert_eq!((again.made, again.refused, again.left), (0, 1, 0));
 }
 
 #[tokio::test]
@@ -368,7 +415,9 @@ async fn two_processes_make_each_vector_once() {
         b.unwrap();
     }
     assert_eq!(w.store.count_without_vector().await.unwrap(), 0);
-    assert_eq!(model.texts().len(), 150);
+    let texts = model.texts();
+    let ours = texts.iter().filter(|t| t.contains("Some words"));
+    assert_eq!(ours.count(), 150);
 }
 
 /// Somebody forgot to stop a process. It gives the store no vector of the old
@@ -427,4 +476,300 @@ async fn an_empty_store_takes_any_model() {
     new.check_embedder(false).await.unwrap();
     assert!(w.engine.run_pipeline().await.is_err());
     assert_eq!(new.run_pipeline().await.unwrap().events, 0);
+}
+
+/// The server goes down when it reads one of the texts, and is back soon. In
+/// between it answers nothing, so nobody sees at once which text it is.
+#[tokio::test]
+async fn a_text_that_takes_the_server_down_does_not_stop_the_work() {
+    let w = world(80).await;
+    let model = Model::new();
+    let new = process(&w, &model).await;
+    new.check_embedder(true).await.unwrap();
+    w.say("slack", "t-1", "payments", TIMEOUT).await;
+    let clock = w.clock.clone();
+    let mut back = clock.now();
+    model.set(move |texts| {
+        if clock.now() < back {
+            return Err(Error::external("connection refused"));
+        }
+        if texts.iter().any(|t| t.contains("Text 041")) {
+            back = clock.now() + chrono::Duration::seconds(20);
+            return Err(Error::external("the connection was closed"));
+        }
+        Ok(())
+    });
+    assert_eq!(minutes(&w, &new, 35).await, 1);
+    assert_eq!(w.store.count_without_vector().await.unwrap(), 0);
+    assert_eq!(refused(&w).await, 1);
+    assert_eq!(errors(&w, "error.embed").await, 1);
+}
+
+/// A server can be too busy for the text of a card, but not for one word. That
+/// is no reason to give up the texts.
+#[tokio::test]
+async fn a_busy_server_costs_no_vector() {
+    for error in [broken, too_long] {
+        let w = world(3).await;
+        let model = Model::new();
+        let new = process(&w, &model).await;
+        new.check_embedder(true).await.unwrap();
+        w.say("slack", "t-1", "payments", TIMEOUT).await;
+        model.set(move |texts| match texts.iter().any(|t| t.len() > 20) {
+            true => Err(error()),
+            false => Ok(()),
+        });
+        assert_eq!(minutes(&w, &new, 40).await, 0);
+        assert_eq!(w.store.count_without_vector().await.unwrap(), 3);
+        model.set(|_| Ok(()));
+        assert_eq!(minutes(&w, &new, 1).await, 1);
+        assert_eq!(refused(&w).await, 0);
+    }
+}
+
+/// The admin takes another model, because the first one cannot read a text. Its
+/// tries say nothing about the new one.
+#[tokio::test]
+async fn each_model_has_its_own_tries() {
+    let w = world(3).await;
+    let first = Model::new();
+    first.set(not("Text 001", broken));
+    let one = process(&w, &first).await;
+    one.check_embedder(true).await.unwrap();
+    minutes(&w, &one, 29).await;
+    assert_eq!(w.store.count_without_vector().await.unwrap(), 1);
+    one.release_leases().await;
+
+    let second = Model::named("test/second");
+    let mut failures = 2;
+    second.set(move |texts| {
+        if failures > 0 && texts.iter().any(|t| t.contains("Text 001")) {
+            failures -= 1;
+            return Err(broken());
+        }
+        Ok(())
+    });
+    let two = process(&w, &second).await;
+    assert!(two.reembed().await.is_err());
+    assert_eq!(two.reembed().await.unwrap().made, 1);
+    assert_eq!(refused(&w).await, 0);
+}
+
+/// Two servers can be behind one address, and one of them is not right. Or a
+/// server forgets its model in the middle of the work.
+#[tokio::test]
+async fn one_wrong_answer_costs_no_vector() {
+    let w = world(80).await;
+    let model = Model::new();
+    let new = process(&w, &model).await;
+    let mut calls = 0;
+    model.set(move |texts| {
+        calls += usize::from(texts[0].contains("Some words"));
+        match calls % 2 {
+            1 => Err(Error::invalid("the vector has another length")),
+            _ => Ok(()),
+        }
+    });
+    let report = new.reembed().await;
+    assert_eq!(refused(&w).await, 0, "{report:?}");
+    new.release_leases().await;
+
+    let w = world(80).await;
+    let new = process(&w, &model).await;
+    let mut alone = 0;
+    model.set(move |texts| {
+        alone += usize::from(texts.len() == 1 && texts[0].contains("Some words"));
+        if alone > 10 {
+            return Err(Error::invalid("HTTP 400: no model is loaded"));
+        }
+        not("Text 041", too_long)(texts)
+    });
+    assert!(new.reembed().await.is_err());
+    model.set(not("Text 041", too_long));
+    new.reembed().await.unwrap();
+    assert_eq!(refused(&w).await, 1);
+}
+
+/// Many texts are too long for a slow server, and each costs a minute. The
+/// admins hear of it soon, and it ends.
+#[tokio::test]
+async fn many_slow_texts_do_not_stop_the_work_for_ever() {
+    let w = world(80).await;
+    let model = Model::new();
+    let new = process(&w, &model).await;
+    new.check_embedder(true).await.unwrap();
+    w.say("slack", "t-1", "payments", TIMEOUT).await;
+    let clock = w.clock.clone();
+    model.set(move |texts| {
+        let slow = |t: &String| ["Text 0", "Text 1", "Text 2"].iter().any(|s| t.contains(s));
+        let slow = |t: &String| slow(t) && !t.contains("Text 07");
+        if texts.iter().any(slow) {
+            clock.advance(chrono::Duration::minutes(1));
+            return Err(Error::external("timed out"));
+        }
+        Ok(())
+    });
+    let start = w.clock.now();
+    let error = new.run_pipeline().await.unwrap_err().to_string();
+    for words in [
+        "10 of the texts",
+        "timed out",
+        "max_input_chars",
+        "timeout_secs",
+    ] {
+        assert!(error.contains(words), "{error}");
+    }
+    let spent = w.clock.now() - start;
+    assert!(spent < chrono::Duration::minutes(15), "{spent}");
+
+    let mut events = 0;
+    while events == 0 {
+        events = minutes(&w, &new, 1).await;
+        let spent = w.clock.now() - start;
+        assert!(spent < chrono::Duration::days(3), "{spent}");
+    }
+    assert_eq!(refused(&w).await, 70);
+}
+
+/// The admins see how many texts the model did not read. After a repair, the
+/// job tries them again.
+#[tokio::test]
+async fn the_job_tries_refused_texts_again() {
+    let w = world(3).await;
+    let model = Model::new();
+    let new = process(&w, &model).await;
+    model.set(not("Text 001", too_long));
+    for refused in [1, 1] {
+        let report = new.reembed().await.unwrap();
+        assert_eq!((report.refused, report.left), (refused, 0));
+        let health = new.health(&World::admin()).await.unwrap();
+        let warnings = health.warnings.join("\n");
+        assert!(warnings.contains("in the database: 1."), "{warnings}");
+    }
+    model.set(|_| Ok(()));
+    let report = new.reembed().await.unwrap();
+    assert_eq!((report.made, report.refused, report.left), (1, 0, 0));
+    let health = new.health(&World::admin()).await.unwrap();
+    let warnings = health.warnings.join("\n");
+    assert!(!warnings.contains("does not read"), "{warnings}");
+}
+
+/// It shares words with `TIMEOUT` and is about something else.
+const SIGN: &str = "We decided to print the timeout of the parking lot on a big unrelated-topic sign at the gate because guests asked for it.";
+
+/// A word of `TIMEOUT` that is not in `SIGN`.
+const ONLY_THERE: &str = "slow calls blocked the queue";
+
+/// The model does not read the text of a merged card. What comes later is still
+/// compared with it.
+#[tokio::test]
+async fn a_refused_text_does_not_stop_later_events() {
+    for error in [too_long, broken] {
+        let mut w = World::with(Setup {
+            semantic: true,
+            ..Setup::default()
+        })
+        .await;
+        w.engine.check_embedder(false).await.unwrap();
+        w.say("slack", "t-1", "payments", TIMEOUT).await;
+        w.settle().await;
+        let model = Model::new();
+        let new = process(&w, &model).await;
+        new.check_embedder(true).await.unwrap();
+        w.engine.release_leases().await;
+        w.engine = new;
+        model.set(not(ONLY_THERE, error));
+        minutes(&w, &w.engine, 31).await;
+        w.say("slack", "t-2", "support", SIGN).await;
+        let report = w.engine.run_pipeline().await.unwrap();
+        assert_eq!((report.failed, report.carded), (0, 1), "{report:?}");
+        w.settle().await;
+        assert_eq!(w.store.card_count().await.unwrap(), 2);
+    }
+}
+
+/// The same for a pull request that is open when the model changes.
+#[tokio::test]
+async fn a_refused_text_does_not_stop_the_merge_bot() {
+    let mut w = World::with(Setup {
+        semantic: true,
+        ..Setup::default()
+    })
+    .await;
+    w.engine.check_embedder(false).await.unwrap();
+    for (id, team, text) in [("t-1", "payments", TIMEOUT), ("t-2", "support", SIGN)] {
+        w.say("slack", id, team, text).await;
+        w.engine.run_pipeline().await.unwrap();
+    }
+    let model = Model::new();
+    let new = process(&w, &model).await;
+    new.check_embedder(true).await.unwrap();
+    w.engine.release_leases().await;
+    w.engine = new;
+    model.set(not(ONLY_THERE, too_long));
+    w.settle().await;
+    assert_eq!(w.store.card_count().await.unwrap(), 2);
+    assert_eq!(errors(&w, "error.review").await, 0);
+}
+
+/// A decision does not wait for a person only because its text is too long for
+/// the search by meaning.
+#[tokio::test]
+async fn a_new_text_that_the_model_does_not_read_becomes_a_card() {
+    for error in [too_long, broken] {
+        let w = world(0).await;
+        let model = Model::new();
+        let new = process(&w, &model).await;
+        new.check_embedder(true).await.unwrap();
+        w.say("slack", "t-1", "payments", TIMEOUT).await;
+        // It is the server, not the text.
+        model.set(DOWN);
+        assert_eq!(new.run_pipeline().await.unwrap().failed, 1);
+        assert_eq!(errors(&w, "error.embed").await, 0);
+        model.set(not(ONLY_THERE, error));
+        w.redeliver().await;
+        let report = new.run_pipeline().await.unwrap();
+        assert_eq!((report.carded, report.held), (1, 0), "{report:?}");
+        assert_eq!(refused(&w).await, 1);
+        assert_eq!(errors(&w, "error.embed").await, 1);
+    }
+}
+
+/// `yggd dev` starts with a new model in its config. A wrong address or key
+/// must not cost the old vectors.
+#[tokio::test]
+async fn a_start_asks_the_new_model_first() {
+    let w = world(3).await;
+    let model = Model::new();
+    let new = process(&w, &model).await;
+    model.set(DOWN);
+    let error = new.check_embedder(true).await.unwrap_err();
+    assert!(error.to_string().contains("away"), "{error}");
+    assert_eq!(w.store.count_without_vector().await.unwrap(), 0);
+    w.engine.check_embedder(false).await.unwrap();
+    model.set(|_| Ok(()));
+    new.check_embedder(true).await.unwrap();
+    assert_eq!(w.store.count_without_vector().await.unwrap(), 3);
+}
+
+/// Somebody forgot to stop a process. The vectors of the new model would give
+/// it wrong cards, or an error when they have another length.
+#[tokio::test]
+async fn a_process_with_the_old_model_searches_by_words() {
+    let w = world(0).await;
+    w.say("slack", "t-1", "payments", TIMEOUT).await;
+    w.settle().await;
+    let new = process(&w, &Model::new()).await;
+    new.reembed().await.unwrap();
+    let (who, options) = (reader(), FindOptions::default());
+    let old = &w.engine;
+    for (engine, away) in [(old, true), (&new, false)] {
+        let find = engine.find(&who, "payment API timeout", &options);
+        let search = engine.search(&who, "payment API timeout", &options);
+        for found in [find.await.unwrap(), search.await.unwrap()] {
+            assert_eq!(found.results.len(), 1);
+            let meaning = found.unavailable.contains(&"search by meaning".to_string());
+            assert_eq!(meaning, away, "{:?}", found.unavailable);
+        }
+    }
 }

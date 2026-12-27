@@ -28,8 +28,10 @@ What is built, how it is tested, and what is missing. The
   them: [`ml/README.md`](../ml/README.md).
 - **GitHub.** The GitHub forge and the example connector for GitHub are tested
   against a copy of the GitHub API only.
-- **Speech to text.** The client is tested against a copy of the API, not with a
-  real speech model.
+- **Speech to text.** Tried by hand with a small open model (Whisper base on
+  whisper.cpp): a recording in a drop folder became a merged card. A human voice in
+  English was nearly perfect. Computer voices in German and Spanish had several
+  wrong words. The text does not say who speaks.
 - **Size.** The largest test had 30,000 cards. Only the word search was measured
   with 300,000 ([how fast](operations.md#how-big-how-fast)). The design wants a
   million.
@@ -85,4 +87,5 @@ Everything that the design wants and the code does not do.
 |---|---|
 | Two fixed levels | The default tree has one. Your own seed file can fix more. |
 | 4 to 16 children everywhere | More than 16 top-level nodes are never grouped. A node with fewer than 4 child nodes stays. |
+| Change the top levels later | An admin can add, rename and divide nodes, and the cards go along. A node with cards cannot be removed with a tool: first move its cards with a pull request by hand. |
 | Links to related cards in other branches (`see_also`) | A new card names up to 3 cards about the same topic that are merged by then. An older card does not get a link to a newer one. |

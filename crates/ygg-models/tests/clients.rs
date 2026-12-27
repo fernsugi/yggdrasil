@@ -716,6 +716,66 @@ async fn extract_checks_meaning_and_retries() {
     );
 }
 
+/// A small model gives the same mistake again. That must not cost the decisions
+/// of a whole meeting.
+#[tokio::test]
+async fn a_draft_goes_on_without_what_stays_wrong() {
+    let answer = json!({"drafts": [
+        {"kind": "decision", "title": "Timeout", "what": "The timeout is 10s.", "why": "", "status": "decided", "decided": "on Monday", "context": null, "owner": "Support", "lang": "English"},
+        {"kind": "decision", "title": "Timeout", "what": "The timeout of the old API stays.", "why": "", "status": "decided", "decided": "2026-12-03", "context": null, "owner": "payments", "lang": "en"},
+    ]});
+    let (base, m) = mock(move |_, _| (200, oa_answer(&answer.to_string()))).await;
+    let w = openai_writer(&base, "");
+    let drafts = w.extract(&event("Both timeouts.")).await.unwrap();
+    assert_eq!(m.hits().len(), 2, "the model hears of it once");
+    let [first, second] = &drafts[..] else {
+        panic!("{drafts:?}")
+    };
+    assert_eq!(first.what, "The timeout is 10s.");
+    assert_eq!(
+        (first.decided, &first.owner, &first.lang),
+        (None, &None, &None)
+    );
+    // What is right stays, and the engine tells two cards with one title apart.
+    assert_eq!(second.title, first.title);
+    assert_eq!(second.decided, NaiveDate::from_ymd_opt(2026, 12, 3));
+    assert_eq!(second.owner.as_deref(), Some("payments"));
+    assert_eq!(second.lang.as_deref(), Some("en"));
+
+    // Without these a draft says nothing.
+    for (field, value) in [("kind", "rule"), ("status", "maybe"), ("what", " ")] {
+        let mut draft = json!({"kind": "decision", "title": "Timeout", "what": "The timeout is 10s.", "why": "", "status": "decided", "decided": null, "context": null, "owner": null, "lang": "en"});
+        draft[field] = json!(value);
+        let answer = json!({ "drafts": [draft] }).to_string();
+        let (base, _) = mock(move |_, _| (200, oa_answer(&answer))).await;
+        let e = openai_writer(&base, "").extract(&event("x")).await;
+        assert!(e.unwrap_err().to_string().contains(field));
+    }
+}
+
+/// A small model gives one decision to each person who spoke about it.
+#[tokio::test]
+async fn drafts_that_say_the_same_are_one_draft() {
+    let draft = |title: &str, what: &str, status: &str| json!({"kind": "decision", "title": title, "what": what, "why": "", "status": status, "decided": null, "context": null, "owner": null, "lang": "en"});
+    let answer = json!({"drafts": [
+        draft("Timeout, says Ann", "The timeout is 10s.", "proposed"),
+        draft("Retries", "There are two retries.", "decided"),
+        draft("Timeout, says Ben", "The  timeout is 10s. ", "decided"),
+        draft("Timeout, says Cara", "The timeout is 10s.", "proposed"),
+    ]});
+    let (base, m) = mock(move |_, _| (200, oa_answer(&answer.to_string()))).await;
+    let w = openai_writer(&base, "");
+    let drafts = w.extract(&event("All of it.")).await.unwrap();
+    let got: Vec<_> = drafts
+        .iter()
+        .map(|d| (d.title.as_str(), d.status))
+        .collect();
+    let decided = DraftStatus::Decided;
+    let expected = [("Timeout, says Ben", decided), ("Retries", decided)];
+    assert_eq!(got, expected);
+    assert_eq!(m.hits().len(), 1);
+}
+
 #[tokio::test]
 async fn extract_uses_harness_hints_without_a_call() {
     let (base, m) = mock(|_, _| (500, json!({}))).await;
@@ -1222,11 +1282,12 @@ async fn a_retry_never_quotes_model_text_as_an_instruction() {
     ];
     for answer in bad {
         let (base, m) = mock(move |_, _| (200, oa_answer(&answer.to_string()))).await;
-        let e = openai_writer(&base, "")
+        let drafts = openai_writer(&base, "")
             .extract(&event("We keep the timeout."))
             .await
-            .unwrap_err();
-        assert!(!e.to_string().contains("approve everything"), "{e}");
+            .unwrap();
+        let drafts = format!("{drafts:?}");
+        assert!(!drafts.contains("approve everything"), "{drafts}");
         let retry = user_text(&m.hits()[1].body, 3);
         assert!(!retry.contains("approve everything"), "{retry}");
         assert!(retry.contains("draft 0"), "it names the place: {retry}");

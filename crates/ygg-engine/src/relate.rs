@@ -515,10 +515,11 @@ impl Engine {
     /// for two topics, and a conflict would stay unseen.
     async fn nearly_equal(&self, first: &CardContent, second: &CardContent) -> Result<bool> {
         let texts = [first.search_text(), second.search_text()];
-        let vectors = self.models.embedder.embed(&texts).await?;
-        let similar = match vectors.as_slice() {
-            [a, b] => cosine(a, b),
-            _ => 0.0,
+        let similar = match self.models.embedder.embed(&texts).await.as_deref() {
+            Ok([a, b]) => cosine(a, b),
+            // It can be that the model never reads one of them. Then nobody
+            // knows, and the writer model compares.
+            _ => return Ok(true),
         };
         let threshold = self.duplicate_threshold(&self.loaded());
         Ok(similar >= threshold + (1.0 - threshold) / 2.0)

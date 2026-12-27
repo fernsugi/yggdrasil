@@ -339,6 +339,23 @@ async fn deletion_and_hiding(s: &dyn Store, dim: usize) {
     ));
     assert_eq!(s.card_count().await.unwrap(), before - 1);
     assert!(s.cards_in_node(&n).await.unwrap().is_empty());
+
+    // It comes back with another text. The first text waits for its review, so
+    // it is no old text of the card.
+    let mut other = c.clone();
+    other.what = format!("Another plan {t}");
+    let other = CardVersion::staged(other, axis(dim, 5), Utc::now());
+    s.put_version(v.clone()).await.unwrap();
+    s.put_version(other.clone()).await.unwrap();
+    let back = Pointer::new(c.id.clone(), other.hash.clone(), CardStatus::Active);
+    assert_eq!(s.apply_pointer(&n, &back).await.unwrap(), Applied::Done);
+    for (hash, state) in [
+        (&v.hash, VersionState::Staged),
+        (&other.hash, VersionState::Active),
+    ] {
+        let version = s.get_version(hash).await.unwrap().unwrap();
+        assert_eq!(version.state, state);
+    }
 }
 
 /// A version can wait for its vector, and all can lose theirs. Afterwards the
@@ -422,14 +439,37 @@ pub async fn vectors(s: &dyn Store, dim: usize) {
     assert_eq!(s.count_without_vector().await.unwrap(), count - 3);
 
     // A new version can come without one. A zero vector is one.
-    let new = content(&t, "New", &format!("New {t}"));
-    let new = CardVersion::staged(new, Vec::new(), Utc::now());
-    s.put_version(new.clone()).await.unwrap();
-    assert!(vector_of(&new).await.is_empty());
-    assert!(!has(&near(20).await, &new));
-    s.set_vector(&new.hash, vec![0.0; dim]).await.unwrap();
-    assert_eq!(vector_of(&new).await, vec![0.0; dim]);
+    let zeros = s.count_zero_vectors().await.unwrap();
+    let mut new = Vec::new();
+    for name in ["New", "Newer"] {
+        let content = content(&t, name, &format!("{name} {t}"));
+        let version = CardVersion::staged(content, Vec::new(), Utc::now());
+        s.put_version(version.clone()).await.unwrap();
+        assert!(vector_of(&version).await.is_empty());
+        assert!(!has(&near(20).await, &version));
+        s.set_vector(&version.hash, vec![0.0; dim]).await.unwrap();
+        assert_eq!(vector_of(&version).await, vec![0.0; dim]);
+        s.apply_pointer(&n, &pointer(&version)).await.unwrap();
+        new.push(version);
+    }
     assert_eq!(s.count_without_vector().await.unwrap(), count - 3);
+    assert_eq!(s.count_zero_vectors().await.unwrap(), zeros + 2);
+    // It has no direction. A card that points the other way comes after it.
+    let mut away = axis(dim, 21);
+    away[21 % dim] = -1.0;
+    let merged_only = SearchScope::default();
+    let hits = s.search_vector(&away, 2, merged_only).await.unwrap();
+    let scores: Vec<f32> = hits.iter().map(|h| h.score).collect();
+    assert_eq!(scores, [0.0, 0.0], "{hits:?}");
+    // The other vectors stay when the zeros go.
+    s.forget_zero_vectors().await.unwrap();
+    assert_eq!(s.count_zero_vectors().await.unwrap(), 0);
+    assert_eq!(vector_of(merged).await, axis(dim, 21));
+    for (version, i) in new.iter().zip([23, 24]) {
+        assert!(vector_of(version).await.is_empty());
+        s.set_vector(&version.hash, axis(dim, i)).await.unwrap();
+        assert!(has(&near(i).await, version));
+    }
     // An empty query finds nothing.
     assert!(s.search_vector(&[], 5, scope).await.unwrap().is_empty());
     assert!(s.search_nodes(&[], &[n]).await.unwrap().is_empty());
@@ -917,6 +957,7 @@ pub fn record(id: &str) -> PrRecord {
         state: PrState::Open,
         level: "L0".into(),
         reasons: vec![],
+        raised: None,
         ops: vec![],
         staged: vec![],
         sources: vec!["slack:1".into()],

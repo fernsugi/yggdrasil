@@ -433,15 +433,20 @@ store. In the end it prints a report:
 }
 ```
 
-`refused` counts texts that the model cannot read, or that somebody changed in the
-database. The search finds them by words only. The audit log has an entry for each:
-`error.embed` or `error.changed_content`.
+`refused` counts texts that the model cannot read. The search finds them by words
+only. It also counts texts that somebody changed in the database: nobody gets those
+until you repair them. The audit log has an entry for each text: `error.embed` or
+`error.changed_content`.
 
-Some model servers fail with one text and work with all others. Then the job makes
-the other vectors, and ends with an error that names the card. Often the text is too
-long for the server: set `max_input_chars` in the config and run the job again.
-`yggd serve` tries such a text 30 times, about once a minute. After that the text
-counts as refused, and the events go on.
+Often such a text is too long for the server, or the server needs more time for it.
+Set `max_input_chars` or a longer `timeout_secs` in the config, and run the job
+again. Each run tries the refused texts again.
+
+Some model servers do not say that a text is too long. They fail with it, and work
+with all others. Then the job makes the other vectors, and ends with an error that
+names the card. `yggd serve` tries such a text 30 times, about once a minute. After
+that the text counts as refused, and the events go on. A new decision does not wait
+that long: after three tries it becomes a card that the search finds by words.
 
 **How long it takes.** The switch itself takes seconds. Then the job sends 64 texts
 at a time to the model. So 10,000 cards are about 160 requests. How long one takes
@@ -463,11 +468,13 @@ its pipeline makes the missing vectors before it reads events.
 
 - A process does not start when its config names another model than the store: the new
   one before the job has run, or the old one after it. The error names both. When the
-  store has no cards yet, it takes the model of the config at once. So do `yggd dev`
-  and `yggd stdio`.
+  store has no cards yet, it takes the model of the config at once.
+- `yggd dev` and `yggd stdio` with local files need no job. They ask the new model for
+  one vector. When it answers, they forget the old vectors and make new ones. With
+  PostgreSQL they do not start, as `yggd serve`: other people use the same store.
 - A process that still runs with the old model puts no vectors into the store. Its
   pipeline stops with an error that tells you to restart it, and the events stay in
-  the queue. But its search is wrong until then.
+  the queue. Until then it searches by words only.
 
 To go back to the old model, do the same steps again. The same model on another
 server is no change, when its name in the config stays the same.
@@ -493,7 +500,8 @@ again to get new vectors:
 | A connector is `refused` | its `last_error` in `health` says why |
 | The store and the main branch do not match | `yggd job sync`. It compares the store with every file of the main branch. |
 | `health` names files in the wrong folder | Move them in the forge to the place that it names. Until then their cards can be read, and new cards come in, but changes of their cards wait. |
-| `health` says that texts have no search vector | The embedding model has changed, and the pipeline makes the vectors. When the number does not go down, look for errors of the `embedder` in the log, and look if `emergency_stop` holds `ingest`. When the server says that a text is too large, set `max_input_chars`: see [Models](models.md#openai-compatible). |
+| `health` says that texts have no search vector | The embedding model has changed, and the pipeline makes the vectors. When the number does not go down, look for errors of the `embedder` in the log, and look if `emergency_stop` holds `ingest`. |
+| `health` says that the embedding model does not read some texts | Set `max_input_chars` or a longer `timeout_secs` for the `embedder`: see [Models](models.md#openai-compatible). Then run `yggd job reembed`. It tries them again. |
 | `health` names cards whose text does not fit its hash | Somebody changed the database by hand. Find out who. Restore the rows of these cards in `ygg_card_versions` from a backup, with null as `embedding`, so that they get new search vectors. Or delete the cards with `request_deletion`. |
 
 ## How big, how fast
