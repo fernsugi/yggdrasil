@@ -1166,6 +1166,10 @@ impl Engine {
         if failing > 0 {
             warnings.push(format!("events that failed and wait for another try: {failing}. See the entries error.pipeline.event in the audit log"));
         }
+        let without = self.store.count_without_vector().await?;
+        if without > 0 {
+            warnings.push(format!("texts without a search vector: {without}. The pipeline makes the vectors before it reads new events. Until then, the search finds these texts by words only, and pull requests with new cards wait"));
+        }
         let changed = self.changed_cards().await?;
         if !changed.is_empty() {
             let cards: Vec<&str> = changed.iter().map(CardId::as_str).collect();

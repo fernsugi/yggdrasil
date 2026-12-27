@@ -15,6 +15,7 @@ use std::time::Duration;
 use ygg_core::Result;
 use ygg_core::card::{CardStatus, Pointer};
 use ygg_core::ids::{CardId, NodeId};
+use ygg_core::policy::LevelDecision;
 use ygg_core::ports::{PrKind, PrRecord, SourceOutcome};
 use ygg_core::repo::{Op, PrDiff};
 use ygg_core::rules::{Facts, Value, known_facts};
@@ -95,32 +96,53 @@ fn touched(diff: &PrDiff) -> Vec<Touched<'_>> {
 }
 
 impl Engine {
-    /// Everything that sets the level: the facts for the rules, notes for
-    /// people, and the level that the decision model picks when it is sure.
+    /// The level that a change needs, and why: the highest one that a rule or
+    /// the decision model gives.
     pub(crate) async fn assess(
         &self,
         l: &Loaded,
         record: &PrRecord,
         diff: &PrDiff,
         asked: &mut Asked,
-    ) -> std::result::Result<(Vec<Facts>, Vec<String>, Option<String>), NoReview> {
+    ) -> std::result::Result<LevelDecision, NoReview> {
         let look = self.look_at(l, record, diff).await?;
         let notes = self.instructions(l, &look.texts, asked).await?;
         let facts = self.facts(record, diff, &look, &notes).await?;
-        let mut level = None;
-        if self.models.decider.semantic() {
-            let order = l.policy.levels.order();
-            let question = ask::risk(&l.policy.levels);
-            let sections = self.sections(&l.tree, diff).await?;
-            let mut highest = None;
-            for part in parts(&sections, LEVEL_CHARS) {
-                let answer = self.decide_once(asked, &part, &question).await?;
-                let (step, p) = answer.best();
-                highest = highest.max((p >= ask::RISK_MIN).then_some(step));
-            }
-            level = highest.and_then(|step| order.get(step)).cloned();
+        let mut decision = l.policy.levels.evaluate(&facts)?;
+        decision.reasons.extend(notes);
+        if let Some(level) = self.raised(l, diff, &decision.level, asked).await? {
+            let why = format!("the decision model raised the level to {level}");
+            decision.reasons.push(why);
+            decision.level = level;
         }
-        Ok((facts, notes, level))
+        Ok(decision)
+    }
+
+    /// The level above `level` that the decision model gives a change.
+    async fn raised(
+        &self,
+        l: &Loaded,
+        diff: &PrDiff,
+        level: &str,
+        asked: &mut Asked,
+    ) -> std::result::Result<Option<String>, NoReview> {
+        let higher = ask::higher(&l.policy.levels, level).into_iter();
+        let (names, questions): (Vec<_>, Vec<_>) = higher.unzip();
+        if questions.is_empty() || !self.models.decider.semantic() {
+            return Ok(None);
+        }
+        let mut open = 0;
+        for part in parts(&self.sections(&l.tree, diff).await?, LEVEL_CHARS) {
+            // After a yes, only the levels above it can still change something.
+            let questions = &questions[open..];
+            let answers = self.decide_once(asked, &part, questions).await?;
+            let yes = answers.iter().rposition(|a| a.yes() >= ask::RISK_MIN);
+            open += yes.map_or(0, |i| i + 1);
+            if open == questions.len() {
+                break;
+            }
+        }
+        Ok(open.checked_sub(1).map(|i| names[i].clone()))
     }
 
     /// Look at each card and node of a change.
@@ -236,6 +258,7 @@ impl Engine {
         texts: &[(String, String)],
         asked: &mut Asked,
     ) -> std::result::Result<Vec<String>, NoReview> {
+        let question = [ask::injection()];
         let mut notes = Vec::new();
         for (what, text) in texts {
             if !l.scanner.injection_hits(text).is_empty() {
@@ -248,8 +271,8 @@ impl Engine {
                 continue;
             }
             for part in chunks(text, LEVEL_CHARS) {
-                let answer = self.decide_once(asked, &part, &ask::injection()).await?;
-                if answer.yes() >= ask::INJECTION_MIN {
+                let answers = self.decide_once(asked, &part, &question).await?;
+                if answers.iter().any(|a| a.yes() >= ask::INJECTION_MIN) {
                     notes.push(format!(
                         "the decision model marked {what} as a possible instruction to an AI system"
                     ));

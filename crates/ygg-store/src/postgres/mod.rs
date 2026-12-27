@@ -14,7 +14,7 @@
 //! What differs from the memory store:
 //!
 //! * Times in columns (staging time, audit time) are kept to the microsecond.
-//! * All vectors must have the length that the store was made for.
+//! * All vectors must have the length that the store was opened for.
 //! * The HNSW index is approximate: a very close neighbour can be missed.
 //! * Word search in a large store looks only at the texts that can be among the
 //!   best. See `search.rs` for what it can miss.
@@ -102,6 +102,11 @@ pub struct PgConfig {
     /// Which backend finds cards by words.
     #[serde(default)]
     pub word_search: WordSearch,
+    /// Open the store also when it holds vectors of another length. The caller
+    /// must see to that: no vector fits before [`Store::forget_vectors`]. Not in
+    /// the config, where it would only hide a mistake.
+    #[serde(skip)]
+    pub any_length: bool,
 }
 
 fn default_max_connections() -> u32 {
@@ -116,6 +121,7 @@ impl PgConfig {
             max_connections: default_max_connections(),
             schema: None,
             word_search: WordSearch::Auto,
+            any_length: false,
         }
     }
 
@@ -211,8 +217,9 @@ pub struct PgStore {
 
 impl PgStore {
     /// Connect to `url`, bring the tables up to date and open the store.
-    /// `dim` is the vector length of the embedding model. It is fixed when
-    /// the tables are made; another length is an error.
+    /// `dim` is the vector length of the embedding model. When the store holds
+    /// vectors of another length, that is an error, unless
+    /// [`PgConfig::any_length`] is set.
     pub async fn connect(
         url: &str,
         config: &PgConfig,
@@ -225,8 +232,7 @@ impl PgStore {
             .await
             .map_err(|_| Error::external("PostgreSQL does not answer"))?
             .map_err(connect_err)?;
-        let prepared =
-            schema::prepare(&mut conn, config.schema.as_deref(), config.word_search, dim).await;
+        let prepared = schema::prepare(&mut conn, config, dim).await;
         // The work is committed or rolled back by now.
         let _ = conn.close().await;
         let Prepared { search_path, words } = prepared?;
@@ -313,13 +319,14 @@ impl PgStore {
         let sql = if exact {
             "select v.card_id, v.hash, c.status, v.embedding <=> $1::real[]::vector as distance \
              from ygg_card_versions v join ygg_cards c on c.id = v.card_id and c.hash = v.hash \
-             where v.state = 'active' and not c.deleted and (not c.hidden or $2) \
+             where v.state = 'active' and v.embedding is not null \
+               and not c.deleted and (not c.hidden or $2) \
              order by coalesce(nullif(v.embedding <=> $1::real[]::vector, 'NaN'), 1), v.card_id \
              limit $3"
         } else {
             "with near as materialized ( \
                select card_id, hash, embedding <=> $1::real[]::vector as distance \
-               from ygg_card_versions where state = 'active' \
+               from ygg_card_versions where state = 'active' and embedding is not null \
                order by embedding <=> $1::real[]::vector limit 200) \
              select near.card_id, near.hash, c.status, near.distance \
              from near join ygg_cards c on c.id = near.card_id and c.hash = near.hash \
@@ -553,20 +560,26 @@ impl Store for PgStore {
         if v.hash != v.content.hash() {
             return Err(Error::invalid("version hash does not match its content"));
         }
-        self.check_vector(&v.embedding)?;
+        let vector = Some(&v.embedding).filter(|e| !e.is_empty());
+        if let Some(vector) = vector {
+            self.check_vector(vector)?;
+        }
+        // A vector can be of the wrong text, when somebody changed that by hand.
         sqlx::query(
             "insert into ygg_card_versions \
              (hash, card_id, content, search_text, embedding, state, pr, staged_at) \
              values ($1, $2, $3::json, $4, $5::real[]::vector, $6, $7, $8) \
              on conflict (hash) do update set \
-             content = excluded.content, search_text = excluded.search_text \
-             where ygg_card_versions.content::text <> excluded.content::text",
+             content = excluded.content, search_text = excluded.search_text, \
+             embedding = excluded.embedding \
+             where ygg_card_versions.content::text <> excluded.content::text \
+               or (ygg_card_versions.embedding is null and excluded.embedding is not null)",
         )
         .bind(v.hash.as_str())
         .bind(v.content.id.as_str())
         .bind(to_json(&v.content)?)
         .bind(words::searchable(&v.content.search_text()))
-        .bind(&v.embedding)
+        .bind(vector)
         .bind(state_name(v.state))
         .bind(&v.pr)
         .bind(v.staged_at)
@@ -580,7 +593,7 @@ impl Store for PgStore {
         type Row = (
             String,
             String,
-            Vec<f32>,
+            Option<Vec<f32>>,
             String,
             Option<String>,
             DateTime<Utc>,
@@ -597,7 +610,7 @@ impl Store for PgStore {
             Ok(CardVersion {
                 hash: hash.clone(),
                 content: card_text(Some(&content), &CardId::parse(&card)?),
-                embedding,
+                embedding: embedding.unwrap_or_default(),
                 state: from_name(state)?,
                 pr,
                 staged_at,
@@ -647,6 +660,57 @@ impl Store for PgStore {
         rows.into_iter()
             .map(|(hash, pr)| Ok((ContentHash::parse(&hash)?, pr)))
             .collect()
+    }
+
+    async fn has_versions(&self) -> Result<bool> {
+        sqlx::query_scalar(schema::HAS_VERSIONS)
+            .fetch_one(&self.pool)
+            .answer()
+            .await
+    }
+
+    async fn forget_vectors(&self) -> Result<()> {
+        schema::forget_vectors(&self.pool, self.words, self.dim).await
+    }
+
+    async fn without_vector(&self, limit: usize) -> Result<Vec<(ContentHash, CardContent)>> {
+        let rows: Vec<(String, String, String)> = sqlx::query_as(
+            "select hash, card_id, content::text from ygg_card_versions \
+             where embedding is null order by hash limit $1",
+        )
+        .bind(self::limit(limit))
+        .fetch_all(&self.pool)
+        .answer()
+        .await?;
+        rows.into_iter()
+            .map(|(hash, card, content)| {
+                let text = card_text(Some(&content), &CardId::parse(&card)?);
+                Ok((ContentHash::parse(&hash)?, text))
+            })
+            .collect()
+    }
+
+    async fn count_without_vector(&self) -> Result<u64> {
+        let n: i64 =
+            sqlx::query_scalar("select count(*) from ygg_card_versions where embedding is null")
+                .fetch_one(&self.pool)
+                .answer()
+                .await?;
+        Ok(n.unsigned_abs())
+    }
+
+    async fn set_vector(&self, hash: &ContentHash, vector: Vec<f32>) -> Result<()> {
+        self.check_vector(&vector)?;
+        sqlx::query(
+            "update ygg_card_versions set embedding = $2::real[]::vector \
+             where hash = $1 and embedding is null",
+        )
+        .bind(hash.as_str())
+        .bind(vector)
+        .execute(&self.pool)
+        .answer()
+        .await?;
+        Ok(())
     }
 
     async fn apply_pointer(&self, node: &NodeId, pointer: &Pointer) -> Result<Applied> {
@@ -822,10 +886,10 @@ impl Store for PgStore {
     }
 
     async fn search_vector(&self, query: &[f32], k: usize, scope: SearchScope) -> Result<Vec<Hit>> {
-        self.check_vector(query)?;
-        if k == 0 {
+        if k == 0 || query.is_empty() {
             return Ok(vec![]);
         }
+        self.check_vector(query)?;
         // The index cannot answer a query without a direction, and it gives a
         // limited number of neighbours.
         let exact = k > HNSW_EF_SEARCH || query.iter().all(|x| *x == 0.0);
@@ -840,7 +904,7 @@ impl Store for PgStore {
             let rows: Vec<(String, String, f64)> = sqlx::query_as(
                 "select card_id, hash, \
                    coalesce(nullif(embedding <=> $1::real[]::vector, 'NaN'), 1) as distance \
-                 from ygg_card_versions where state = 'staged' \
+                 from ygg_card_versions where state = 'staged' and embedding is not null \
                  order by distance, card_id, hash limit $2",
             )
             .bind(query)
@@ -863,6 +927,9 @@ impl Store for PgStore {
     }
 
     async fn search_nodes(&self, query: &[f32], nodes: &[NodeId]) -> Result<Vec<Hit>> {
+        if query.is_empty() {
+            return Ok(vec![]);
+        }
         self.check_vector(query)?;
         let nodes: Vec<&str> = nodes.iter().map(NodeId::as_str).collect();
         // Few cards are in a node, so no index of vectors is needed.
@@ -871,6 +938,7 @@ impl Store for PgStore {
                coalesce(nullif(v.embedding <=> $1::real[]::vector, 'NaN'), 1) as distance \
              from ygg_cards c join ygg_card_versions v on v.hash = c.hash and v.card_id = c.id \
              where c.node = any($2) and not c.deleted and not c.hidden and v.state = 'active' \
+               and v.embedding is not null \
              order by distance, v.card_id",
         )
         .bind(query)

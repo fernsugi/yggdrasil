@@ -12,6 +12,7 @@ What is built, how it is tested, and what is missing. The
 | Engine: filters, extraction, four duplicate checks, conflicts, placement, merge bot with levels, votes, audit samples, quarantine, trust, "off the record", deletion, upkeep of the tree, red team | several hundred tests, with slots that fail on purpose and processes that stop in the middle |
 | MCP gateway: 30 tools, tokens, OpenID Connect, limits, audit, metrics | an MCP client in Rust, the official Python client by hand |
 | Content store: memory, PostgreSQL with pgvector, PGroonga or pg_trgm | real server (PostgreSQL 17; version 16 by hand) |
+| Change of the embedding model (`yggd job reembed`) | real PostgreSQL, processes that stop at every step, models that fail on purpose; not with a real model |
 | Queue: file, NATS JetStream | real server |
 | Forge: local Git, Gitea, Forgejo | real server |
 | Connectors: WASM sandbox, signed packages, signed webhooks, drop folders | real components in Rust and Python |
@@ -77,7 +78,6 @@ Everything that the design wants and the code does not do.
 | Batch API of the model providers | Every call is a single call. The shared start of a request can come from the prompt cache. |
 | Jev as the decision model | No adapter. Put a small bridge with the [`http-decide`](models.md) contract before it. |
 | Audit samples as training data | Write the cases by hand. |
-| Every model can be changed | Not the `embedder` of a memory with cards: no job makes the search vectors again. See [Operations](operations.md#change-the-embedding-model). |
 
 **Tree**
 

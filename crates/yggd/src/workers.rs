@@ -158,6 +158,11 @@ pub async fn last_start(engine: &Engine, job: &str) -> Result<Option<DateTime<Ut
     Ok(v.and_then(|v| serde_json::from_value(v.get("started")?.clone()).ok()))
 }
 
+/// Forget when the pipeline last ran, so that it does not wait for its window.
+pub async fn pipeline_at_once(engine: &Engine) -> Result<()> {
+    engine.store.kv_delete(KV_NS, "pipeline").await
+}
+
 /// Record the start of a job in the store, so that a restart does not run it
 /// again too early.
 pub async fn record_start(engine: &Engine, job: &str) {
@@ -361,6 +366,11 @@ pub fn spawn(slots: &Slots, cfg: &WorkersConfig, cancel: &CancellationToken) -> 
         starts: engine.clone(),
         cancel: cancel.clone(),
     };
+    let (e, stop) = (engine.clone(), cancel.clone());
+    set.spawn(async move {
+        stop.cancelled().await;
+        e.stop_soon();
+    });
     if cfg.pipeline_seconds != Some(0) {
         let settings = {
             let e = engine.clone();
@@ -372,7 +382,9 @@ pub fn spawn(slots: &Slots, cfg: &WorkersConfig, cancel: &CancellationToken) -> 
             async move { e.run_pipeline().await }
         });
         set.spawn(pipeline(plan.clone(), cfg.clone(), settings, move || {
-            pass().map(|report| Some(report?.events))
+            // A pass that took nothing because texts wait for their vectors
+            // counts as failed: the next one comes soon.
+            pass().map(|report| report.filter(|r| !r.waits).map(|r| r.events))
         }));
     }
     if cfg.review_seconds > 0 {

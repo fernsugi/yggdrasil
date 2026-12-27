@@ -85,7 +85,8 @@ pub fn lead() -> Actor {
     Actor::member("emp-5").with_groups(["leads"])
 }
 
-/// The default levels, with other settings for some of them.
+/// The default levels, with other settings for some of them. Without a new
+/// `for`, they keep the old one.
 pub fn levels(changes: &[(&str, &str)]) -> String {
     set_levels(policy::default_file("levels").unwrap(), changes)
 }
@@ -97,7 +98,7 @@ pub fn set_levels(file: &str, changes: &[(&str, &str)]) -> String {
         let level = file.levels.get_mut(*name).unwrap();
         let new: LevelSpec = serde_yaml_ng::from_str(settings).unwrap();
         *level = LevelSpec {
-            meant_for: level.meant_for.take(),
+            meant_for: new.meant_for.or(level.meant_for.take()),
             ..new
         };
     }
@@ -382,16 +383,7 @@ impl Decider for MarkerDecider {
                 "irrelevant" => yes(state.contains("weekend plans")),
                 "injection" => yes(state.contains("dear reviewer")),
                 "same_topic" => yes(!state.contains("unrelated-topic")),
-                "level" => {
-                    let mut p = vec![0.0; q.options.len()];
-                    let idx = if state.contains("RISKY") {
-                        q.options.len() - 1
-                    } else {
-                        0
-                    };
-                    p[idx] = 0.9;
-                    p
-                }
+                id if id.starts_with("level:") => yes(state.contains("RISKY")),
                 _ => yes(state.contains("codename falcon")),
             };
             out.push(Answer {
@@ -400,6 +392,30 @@ impl Decider for MarkerDecider {
             });
         }
         Ok(out)
+    }
+}
+
+/// The embedding model that comes after the usual one: its vectors are other
+/// ones, and they are longer.
+pub struct NewModel;
+
+#[async_trait]
+impl Embedder for NewModel {
+    fn id(&self) -> String {
+        "test/new-model".into()
+    }
+    fn dim(&self) -> usize {
+        HashEmbedder.dim() + 8
+    }
+    fn duplicate_threshold(&self) -> f32 {
+        HashEmbedder.duplicate_threshold()
+    }
+    async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+        let mut vectors = HashEmbedder.embed(texts).await?;
+        for vector in &mut vectors {
+            vector.splice(0..0, [0.0; 8]);
+        }
+        Ok(vectors)
     }
 }
 

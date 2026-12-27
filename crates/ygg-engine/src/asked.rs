@@ -94,34 +94,33 @@ impl Engine {
         self.store.kv_delete(ns::ASKED, pr).await
     }
 
-    /// Ask the decision model, or give its earlier answer.
+    /// Ask the decision model about one text. An earlier answer still counts,
+    /// so only the other questions go to the model, in one request.
     pub(crate) async fn decide_once(
         &self,
         asked: &mut Asked,
         state: &str,
-        question: &Question,
-    ) -> std::result::Result<Answer, NoReview> {
+        questions: &[Question],
+    ) -> std::result::Result<Vec<Answer>, NoReview> {
         let decider = &self.models.decider;
-        let key = key(&(decider.id(), question, state))?;
-        let probs = match asked.choices.get(&key) {
-            Some(probs) => probs.clone(),
-            None => {
-                let answer = decider
-                    .decide(state, std::slice::from_ref(question))
-                    .await
-                    .map_err(NoReview::Silent)?
-                    .into_iter()
-                    .next();
-                let probs = answer.map(|a| a.probs).unwrap_or_default();
-                asked.choices.insert(key, probs.clone());
-                asked.changed = true;
-                probs
-            }
+        let id = decider.id();
+        let keys = questions.iter().map(|q| key(&(&id, q, state)));
+        let keys = keys.collect::<Result<Vec<_>>>()?;
+        let new = keys.iter().zip(questions);
+        let new = new.filter(|(key, _)| !asked.choices.contains_key(*key));
+        let (new_keys, new): (Vec<_>, Vec<_>) = new.map(|(k, q)| (k.clone(), q.clone())).unzip();
+        if !new.is_empty() {
+            let answers = decider.decide(state, &new).await;
+            let answers = answers.map_err(NoReview::Silent)?;
+            let probs = answers.into_iter().map(|a| a.probs);
+            asked.choices.extend(new_keys.into_iter().zip(probs));
+            asked.changed = true;
+        }
+        let answer = |(key, q): (&String, &Question)| Answer {
+            id: q.id.clone(),
+            probs: asked.choices.get(key).cloned().unwrap_or_default(),
         };
-        Ok(Answer {
-            id: question.id.clone(),
-            probs,
-        })
+        Ok(keys.iter().zip(questions).map(answer).collect())
     }
 
     /// Let a reviewer read one part of a change, or give its earlier verdict.

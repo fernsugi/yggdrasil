@@ -433,7 +433,7 @@ async fn a_change_that_waits_for_a_person_is_read_once() {
     let calls = || w.decider.as_ref().unwrap().calls.lock().unwrap().clone();
     assert_eq!(w.engine.run_review().await.unwrap().waiting, [pr.clone()]);
     let first = calls();
-    assert!(first["level"] >= 1 && first["injection"] >= 1);
+    assert!(first["level:L3"] >= 1 && first["injection"] >= 1);
     for _ in 0..3 {
         assert_eq!(w.engine.run_review().await.unwrap().waiting, [pr.clone()]);
     }

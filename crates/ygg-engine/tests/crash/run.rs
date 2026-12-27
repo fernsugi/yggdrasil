@@ -36,7 +36,8 @@ pub struct Run {
     /// What the writer and the first reviewer say.
     pub writer: Arc<Script>,
     pub reviewer: Arc<SlowWriter>,
-    processes: [Arc<Engine>; 2],
+    /// The last two have another embedding model.
+    processes: [Arc<Engine>; 4],
     /// The process that works now.
     now: usize,
     /// Something went wrong, and time has not gone on since.
@@ -95,19 +96,26 @@ impl Run {
             reviewers: reviewers.map(|(n, w)| (n.clone(), with(&n, w))).collect(),
             auditor: setup.auditor.map(|w| with("auditor", w)),
         };
-        let processes = [0, 1].map(|n| {
+        let processes = [0, 1, 2, 3].map(|n| {
+            let mut models = models.clone();
+            if n > 1 {
+                models.embedder = Arc::new(NewModel);
+            }
             Arc::new(Engine::new(
                 store.of(n),
                 queue.of(n),
                 forge.of(n),
-                models.clone(),
+                models,
                 notices.clone(),
                 clock.clone(),
             ))
         });
         let init = processes[0].init_repo_with("Test Org", seed(), &setup.policy);
         init.await.unwrap();
-        processes[1].start().await.unwrap();
+        for other in &processes[1..] {
+            other.start().await.unwrap();
+        }
+        processes[0].check_embedder(false).await.unwrap();
         Self {
             store,
             queue,
@@ -267,9 +275,27 @@ impl Run {
         sent.await.unwrap();
     }
 
-    /// One pass of the pipeline. After an error the next pass goes on.
+    /// All processes stop. They start again with another embedding model, and a
+    /// person runs the job for it.
+    pub async fn new_model(&mut self) {
+        self.now = 2;
+        // The leases of the old ones run out.
+        self.wait(301).await;
+        let done = self.ask(async |e| e.reembed().await).await;
+        done.unwrap();
+    }
+
+    /// One pass of the pipeline. After an error the next pass goes on. When the
+    /// change to another embedding model did not end, a person runs the job.
     async fn pipeline(&mut self) -> PipelineReport {
-        let done = self.work(async |e| e.run_pipeline().await).await;
+        let pass = async |e: &Engine| match e.run_pipeline().await {
+            Err(Error::Unavailable(_)) => {
+                e.reembed().await?;
+                e.run_pipeline().await
+            }
+            done => done,
+        };
+        let done = self.work(pass).await;
         done.and_then(Result::ok).unwrap_or_default()
     }
 
@@ -537,6 +563,14 @@ impl Run {
         for ns in ["again", "votes", "asked", "otr.todo", "failures"] {
             for (key, value) in store.kv_list(ns).await.unwrap() {
                 bad.push(format!("a note is left: {ns} {key:?} {value}"));
+            }
+        }
+        let dim = self.processes[self.now].models.embedder.dim();
+        let all: Value = serde_json::from_str(&self.stored()).unwrap();
+        for (hash, version) in all["versions"].as_object().unwrap() {
+            let length = version["embedding"].as_array().unwrap().len();
+            if length != dim {
+                bad.push(format!("a vector of length {length}: {hash}"));
             }
         }
         let later = self.clock.now() + ChronoDuration::days(1);

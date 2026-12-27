@@ -75,6 +75,9 @@ pub async fn gives_the_pointers_of_changed_cards(
         s.put_version(again).await.unwrap();
         let card = s.get_card(&pointer.id).await.unwrap().unwrap();
         assert_eq!(&card.content, right);
+        // The old vector can be the one of the wrong text.
+        let version = s.get_version(&pointer.hash).await.unwrap().unwrap();
+        assert_eq!(version.embedding, axis(32, 1));
     }
 }
 
@@ -103,6 +106,8 @@ pub async fn run_all(store: Arc<dyn Store>, dim: usize) {
     pull_requests(&*store).await;
     audit(&*store).await;
     kv_counters_leases(&*store).await;
+    // The last one: it takes the vectors of all versions away.
+    vectors(&*store, dim).await;
 }
 
 async fn versions_and_cards(s: &dyn Store, dim: usize) {
@@ -334,6 +339,100 @@ async fn deletion_and_hiding(s: &dyn Store, dim: usize) {
     ));
     assert_eq!(s.card_count().await.unwrap(), before - 1);
     assert!(s.cards_in_node(&n).await.unwrap().is_empty());
+}
+
+/// A version can wait for its vector, and all can lose theirs. Afterwards the
+/// other versions of the store have none.
+pub async fn vectors(s: &dyn Store, dim: usize) {
+    let t = tag();
+    let n = NodeId::parse(&format!("n-{t}")).unwrap();
+    let mut all = Vec::new();
+    for (i, name) in ["merged", "staged", "gone"].into_iter().enumerate() {
+        let content = content(&t, name, &format!("{name} {t}"));
+        let version = CardVersion::staged(content, axis(dim, 20 + i), Utc::now());
+        s.put_version(version.clone()).await.unwrap();
+        all.push(version);
+    }
+    let [merged, staged, gone] = &all[..] else {
+        unreachable!()
+    };
+    let pointer =
+        |v: &CardVersion| Pointer::new(v.content.id.clone(), v.hash.clone(), CardStatus::Active);
+    s.apply_pointer(&n, &pointer(merged)).await.unwrap();
+
+    s.forget_vectors().await.unwrap();
+    assert!(s.has_versions().await.unwrap());
+    let vector_of = async |v: &CardVersion| {
+        let v = s.get_version(&v.hash).await.unwrap().unwrap();
+        assert_eq!(v.content.hash(), v.hash);
+        v.embedding
+    };
+    for v in &all {
+        assert!(vector_of(v).await.is_empty());
+    }
+    let count = s.count_without_vector().await.unwrap();
+    let without = s.without_vector(usize::MAX).await.unwrap();
+    assert_eq!(without.len() as u64, count);
+    assert!(without.windows(2).all(|w| w[0].0 < w[1].0));
+    for v in &all {
+        assert!(without.contains(&(v.hash.clone(), v.content.clone())));
+    }
+    assert_eq!(s.without_vector(2).await.unwrap(), without[..2]);
+    assert!(s.without_vector(0).await.unwrap().is_empty());
+
+    // Only the words find it. It is there for all other reads.
+    let scope = SearchScope {
+        staged: true,
+        hidden: true,
+    };
+    let near = async |i| s.search_vector(&axis(dim, i), 50, scope).await.unwrap();
+    let in_node = async |i| {
+        let nodes = [n.clone()];
+        s.search_nodes(&axis(dim, i), &nodes).await.unwrap()
+    };
+    let has = |hits: &[Hit], v: &CardVersion| hits.iter().any(|h| h.hash == v.hash);
+    assert!(near(20).await.is_empty() && in_node(20).await.is_empty());
+    let words = s.search_text(&format!("merged {t}"), 50, scope).await;
+    assert!(has(&words.unwrap(), merged));
+    let card = s.get_card(&merged.content.id).await.unwrap().unwrap();
+    assert_eq!(card.content, merged.content);
+    assert_eq!(s.cards_in_node(&n).await.unwrap(), [card]);
+
+    // Each gets one vector, and the first one stays.
+    for i in [21, 22] {
+        s.set_vector(&merged.hash, axis(dim, i)).await.unwrap();
+        assert_eq!(vector_of(merged).await, axis(dim, 21));
+    }
+    assert_eq!(s.count_without_vector().await.unwrap(), count - 1);
+    assert!(has(&near(21).await, merged) && has(&in_node(21).await, merged));
+    // Those that still wait take no place.
+    assert_eq!(near(21).await.len(), 1);
+    // So does the same version when somebody puts it again.
+    let mut again = staged.clone();
+    again.embedding = axis(dim, 22);
+    s.put_version(again.clone()).await.unwrap();
+    assert_eq!(vector_of(staged).await, axis(dim, 22));
+    again.embedding = Vec::new();
+    s.put_version(again).await.unwrap();
+    assert_eq!(vector_of(staged).await, axis(dim, 22));
+    // Nothing comes back for one that is gone.
+    s.discard_version(&gone.hash).await.unwrap();
+    s.set_vector(&gone.hash, axis(dim, 1)).await.unwrap();
+    assert!(s.get_version(&gone.hash).await.unwrap().is_none());
+    assert_eq!(s.count_without_vector().await.unwrap(), count - 3);
+
+    // A new version can come without one. A zero vector is one.
+    let new = content(&t, "New", &format!("New {t}"));
+    let new = CardVersion::staged(new, Vec::new(), Utc::now());
+    s.put_version(new.clone()).await.unwrap();
+    assert!(vector_of(&new).await.is_empty());
+    assert!(!has(&near(20).await, &new));
+    s.set_vector(&new.hash, vec![0.0; dim]).await.unwrap();
+    assert_eq!(vector_of(&new).await, vec![0.0; dim]);
+    assert_eq!(s.count_without_vector().await.unwrap(), count - 3);
+    // An empty query finds nothing.
+    assert!(s.search_vector(&[], 5, scope).await.unwrap().is_empty());
+    assert!(s.search_nodes(&[], &[n]).await.unwrap().is_empty());
 }
 
 /// Read and compare several cards with one call.

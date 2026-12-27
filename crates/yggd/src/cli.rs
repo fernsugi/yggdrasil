@@ -139,6 +139,10 @@ pub enum JobArg {
     /// One look at the sources: poll the connectors and MCP servers, read the
     /// drop folders.
     Connect,
+    /// Change to the embedding model of the config: every card gets a new search
+    /// vector. Stop all other yggd processes first. A second run goes on where
+    /// this one stopped.
+    Reembed,
 }
 
 impl JobArg {
@@ -153,6 +157,7 @@ impl JobArg {
             JobArg::Redteam => Job::Redteam,
             JobArg::Sync => Job::Sync { take_over },
             JobArg::Connect => Job::Connect,
+            JobArg::Reembed => Job::Reembed,
         })
     }
 }

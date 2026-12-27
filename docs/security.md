@@ -246,7 +246,8 @@ person who asked and the admins get a notice.
   with `cargo deny`.
 - TLS uses `rustls` with `ring`.
 - A red-team job runs known attack texts against the injection checks and
-  reports what gets through. See `health`.
+  reports what gets through. See `health`. Texts that no rule knows measure your
+  decision model. The stand-in without a model does not get them.
 
 ## What is not solved
 

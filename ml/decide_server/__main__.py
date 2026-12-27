@@ -29,7 +29,11 @@ def build_scorer(args: argparse.Namespace) -> Scorer:
                 raise SystemExit(f"environment variable {args.openai_key_env} is empty or unset")
         try:
             return OpenAILogprobsScorer(
-                args.openai_base_url, args.openai_model, key, extra_body=args.openai_extra_body
+                args.openai_base_url,
+                args.openai_model,
+                key,
+                timeout=args.openai_timeout,
+                extra_body=args.openai_extra_body,
             )
         except ValueError as e:
             raise SystemExit(f"--openai-extra-body: {e}") from None
@@ -51,6 +55,16 @@ def json_object(text: str) -> dict:
         value = None
     if not isinstance(value, dict):
         raise argparse.ArgumentTypeError("must be a JSON object")
+    return value
+
+
+def seconds(text: str) -> float:
+    try:
+        value = float(text)
+    except ValueError:
+        value = 0.0
+    if not 0 < value <= 86_400:
+        raise argparse.ArgumentTypeError("must be a number of seconds, up to one day")
     return value
 
 
@@ -76,6 +90,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--openai-extra-body", type=json_object, metavar="JSON",
                    help="more fields for each request, for example "
                         '{"chat_template_kwargs": {"enable_thinking": false}}')
+    p.add_argument("--openai-timeout", type=seconds, default=60.0, metavar="SECONDS",
+                   help="how long the model server has for one question (default: 60)")
     p.add_argument("--model-path", help="transformers: model folder or hub id")
     p.add_argument("--adapter-path", help="transformers: LoRA adapter folder")
     p.add_argument("--device", default="auto")

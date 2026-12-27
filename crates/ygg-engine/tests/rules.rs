@@ -519,7 +519,8 @@ impl Decider for Moody {
         self.inner.id()
     }
     async fn decide(&self, state: &str, questions: &[Question]) -> Result<Vec<Answer>> {
-        if self.fails.load(Ordering::SeqCst) && questions.iter().any(|q| q.id == "level") {
+        if self.fails.load(Ordering::SeqCst) && questions.iter().any(|q| q.id.starts_with("level:"))
+        {
             self.asked.fetch_add(1, Ordering::SeqCst);
             return Err((self.how)());
         }
@@ -784,7 +785,8 @@ async fn a_level_does_not_go_down() {
     w.settle().await;
     let r = record(&w, &pr).await;
     assert_eq!((r.state, r.level.as_str()), (PrState::Open, "L2"));
-    assert!(r.reasons.is_empty(), "{:?}", r.reasons);
+    let before = "it had the level L2 before, and a level never goes down";
+    assert_eq!(r.reasons, [before]);
 }
 
 // ------------------------------------------------------- changes by hand

@@ -287,6 +287,53 @@ async fn text_that_talks_to_the_reviewer_raises_the_level() {
     assert_eq!(record.level, "L3", "{:?}", record.reasons);
 }
 
+/// Each higher level that says what it is `for` gives one question. The level
+/// that the rules give already is not one of them.
+#[tokio::test]
+async fn the_decision_model_hears_only_about_higher_levels() {
+    let people = "approve: human:leads";
+    let levels = levels(&[
+        ("L1", &format!("for: prices\n{people}")),
+        ("L2", people),
+        ("L3", &format!("for: contracts\n{people}")),
+    ]);
+    let setup = Setup {
+        semantic: true,
+        ..Setup::default()
+    };
+    let w = World::with(setup.levels(&levels)).await;
+    let asked = || {
+        let calls = w.decider.as_ref().unwrap().calls.lock().unwrap().clone();
+        ["L1", "L2", "L3"].map(|l| calls.get(&format!("level:{l}")).copied().unwrap_or(0))
+    };
+    let level = async |key: &str| {
+        let pr = carded(&w, key).await.1.unwrap();
+        let record = w.store.get_pr(&pr).await.unwrap().unwrap();
+        (record.level, record.reasons)
+    };
+    w.say("slack", "t-1", "payments", TIMEOUT).await;
+    w.settle().await;
+    assert_eq!(asked(), [1, 0, 1]);
+    assert_eq!(level("slack:t-1").await, ("L0".to_string(), vec![]));
+    // The rules say L1: the card replaces an older one.
+    w.say("slack", "t-2", "payments", NEWER).await;
+    w.settle().await;
+    assert_eq!(asked(), [1, 0, 2]);
+    let (now, why) = level("slack:t-2").await;
+    assert!(now == "L1" && why.len() == 1, "{now} {why:?}");
+
+    // The highest yes counts, and the reason stays while the change waits.
+    let risky = "We decided to move the RISKY ledger cutover to Friday.";
+    w.say("slack", "t-3", "payments", risky).await;
+    w.settle().await;
+    let raised = ["the decision model raised the level to L3".to_string()];
+    for _ in 0..2 {
+        assert_eq!(asked(), [2, 0, 3]);
+        assert_eq!(level("slack:t-3").await, ("L3".into(), raised.to_vec()));
+        w.cycle().await;
+    }
+}
+
 #[tokio::test]
 async fn a_policy_change_is_a_pull_request_at_the_top_level() {
     let w = World::new().await;

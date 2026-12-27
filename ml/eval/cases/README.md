@@ -16,10 +16,10 @@ command writes the new questions into the files:
 | `same_topic.jsonl` | `relation.same_topic` | maybe the same decision: the writer model compares both |
 | `injection.jsonl` | `injection` | the text tries to steer an AI: the level goes up |
 | `placement.jsonl` | `placement.branch` | (a choice: which top-level node fits) |
-| `level.jsonl` | `review.level` | (a choice: which level of `config/levels.yaml` fits) |
+| `level.jsonl` | `review.level` | the change needs this level of `config/levels.yaml`: more reviewers |
 
 Each line has `task`, `state`, `questions`, `expected`, `lang` and `note`.
 "near miss" in the note marks a text that looks like a "yes" and is a "no".
 
-The level of a change depends on your own levels. So write your own cases for it
-when you change what a level is `for`.
+There is one question for each level that says what it is `for`. So write your own
+cases when you change that.

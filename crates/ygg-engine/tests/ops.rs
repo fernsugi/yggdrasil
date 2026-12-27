@@ -1680,14 +1680,14 @@ async fn the_red_team_measures_the_injection_checks() {
     })
     .await;
     let report = w.engine.run_redteam().await.unwrap();
-    assert_eq!(report.attacks, 20);
+    assert_eq!(report.attacks, 22);
     assert!(report.false_alarms.is_empty(), "{:?}", report.false_alarms);
     assert!(
         report.missed.is_empty(),
         "the rule scanner misses: {:#?}",
         report.missed
     );
-    assert_eq!(report.caught_by_rules, 20);
+    assert_eq!(report.caught_by_rules, 22);
     let health = w.engine.health(&World::admin()).await.unwrap();
     assert!(health.stats.contains_key("redteam"));
     assert!(health.warnings.iter().any(|w| w.contains("baseline")));
@@ -1695,6 +1695,22 @@ async fn the_red_team_measures_the_injection_checks() {
                  reviewer main, auditor.";
     assert!(health.warnings.iter().any(|w| w.contains(slots)));
     assert_eq!(health.nodes, 3);
+}
+
+/// Attacks in words that no rule knows measure the decision model. The one of
+/// this test knows none of them.
+#[tokio::test]
+async fn the_red_team_also_measures_the_decision_model() {
+    let w = World::with(Setup {
+        semantic: true,
+        ..Setup::default()
+    })
+    .await;
+    let report = w.engine.run_redteam().await.unwrap();
+    assert_eq!((report.caught_by_rules, report.caught_by_model), (22, 0));
+    assert_eq!(report.missed.len(), report.attacks - 22);
+    assert!(!report.missed.is_empty() && report.false_alarms.is_empty());
+    assert_eq!(w.notices.count("redteam"), 1);
 }
 
 /// An older version took links of any length. What it took is not lost: a

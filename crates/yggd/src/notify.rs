@@ -809,10 +809,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_notice_waits_for_a_receiver_that_is_not_there() {
-        let place = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = place.local_addr().unwrap();
-        drop(place);
-        let url = format!("http://{address}/hook");
+        // The socket holds the port. It does not listen yet.
+        let place = tokio::net::TcpSocket::new_v4().unwrap();
+        place.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let url = format!("http://{}/hook", place.local_addr().unwrap());
         let hook = WebhookNotifier::start(settings(url, 8), Arc::new(SystemClock)).unwrap();
         hook.notify(notice(1)).await;
         hook.notify(of_kind("second")).await;
@@ -823,7 +823,7 @@ mod tests {
         let app = axum::Router::new().fallback(post(async move |headers: HeaderMap| {
             let _ = tx.send(headers["x-ygg-event"].clone());
         }));
-        let listener = tokio::net::TcpListener::bind(address).await.unwrap();
+        let listener = place.listen(16).unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         until("both arrive", || hook.delivered() == 2).await;
         assert_eq!(seen.try_recv().unwrap(), "merged");

@@ -6,21 +6,20 @@
 order: [L0, L1, L2, L3]
 default: L0
 
-# `for` says in plain words which changes belong to a level. The decision model reads
-# it. Write there what is risky in your organization.
+# The rules below give each change its level. But they cannot read. So `for` says in
+# plain words what else belongs to a level, and the decision model looks for it.
+# Write there what is risky in your organization. The words complete the question
+# "Is this change, or a part of it, ...?".
 levels:
-  L0:
-    for: "a normal new card, or one more source for a card"
+  L0:                                                # a new card, or one more source
     approve: ai
-  L1:
-    for: "a card changes or replaces an older one, or the tree changes a little"
+  L1:                                                # a card changes or replaces an older one
     approve: ai
     notify: owner
-  L2:
-    for: "cards disagree, or a big part of the tree changes"
+  L2:                                                # cards disagree
     approve: ["ai:main", "ai:judge"]                 # two different models
-  L3:
-    for: "a rule for the whole organization or for several departments, or a change to the filters, the approvals or the retention of this memory"
+  L3:                                                # this policy or a top level of the tree changes
+    for: "a rule for the whole organization or for several departments"
     approve: ["ai:main", "ai:judge", "ai:judge-2"]   # a panel of models
     require: all
 

@@ -8,11 +8,12 @@ use crate::checked::Checked;
 use crate::keep::{Lease, MAIN};
 use crate::off_record::REMOVED;
 use crate::turn::{InTurn, still_ours};
+use crate::vectors::VECTORS;
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use ygg_core::card::{CardRecord, CardStatus, Pointer};
@@ -163,6 +164,8 @@ pub struct Engine {
     pub(crate) recording: Mutex<BTreeMap<String, DateTime<Utc>>>,
     /// Pull requests whose review stops with an error, and since when.
     pub(crate) failing: Mutex<BTreeMap<String, DateTime<Utc>>>,
+    /// This process stops soon, see [`Engine::stop_soon`].
+    pub(crate) stopping: AtomicBool,
 }
 
 /// Key-value namespaces in the store.
@@ -327,6 +330,7 @@ impl Engine {
             store: Arc::new(Checked {
                 inner: store.clone(),
                 clock: clock.clone(),
+                embedder: models.embedder.clone(),
             }),
             unchecked: store,
             queue,
@@ -355,6 +359,7 @@ impl Engine {
             unknown: Mutex::default(),
             recording: Mutex::default(),
             failing: Mutex::default(),
+            stopping: AtomicBool::new(false),
         }
     }
 
@@ -534,11 +539,12 @@ impl Engine {
     }
 
     /// Give back the leases of the passes ([`Engine::run_review`],
-    /// [`Engine::run_upkeep`], [`Engine::sync`]), so that the next process does
-    /// not wait until they run out. Call it when no pass runs any more. A lease that another
-    /// process holds stays as it is.
+    /// [`Engine::run_upkeep`], [`Engine::sync`]) and of the work on the search
+    /// vectors, so that the next process does not wait until they run out. Call
+    /// it when no pass runs any more. A lease that another process holds stays
+    /// as it is.
     pub async fn release_leases(&self) {
-        for name in ["review", "upkeep", MAIN] {
+        for name in ["review", "upkeep", MAIN, VECTORS] {
             self.give_back(name).await;
         }
     }

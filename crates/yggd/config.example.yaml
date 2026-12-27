@@ -132,9 +132,8 @@ models:
   # The confidential filter reads raw text first. It must be self-hosted.
   confidential: { kind: baseline }
   writer: { kind: baseline }
-  # Choose the embedder before the first real card. Vectors of two models do
-  # not fit together: after a change, old cards are found by words only. A
-  # PostgreSQL store refuses a model with another vector length.
+  # Vectors of two models do not fit together. After a change of the embedder,
+  # stop all yggd processes and run "yggd job reembed" once.
   embedder: { kind: baseline }
   # AI reviewers by the names that config/levels.yaml uses.
   reviewers:
@@ -204,7 +203,8 @@ models:
 #   auditor:
 #     vendor: team-b
 #     writer: { kind: openai-compatible, base_url: "http://judge.internal:8000/v1", model: example-judge, self_hosted: true }
-#   # A Whisper model behind /audio/transcriptions: vLLM, LocalAI, whisper.cpp.
+#   # A Whisper model behind /audio/transcriptions: vLLM, LocalAI, whisper.cpp
+#   # (docs/models.md says how to start whisper.cpp for every language).
 #   # It hears raw speech before any filter, so it must be self-hosted too.
 #   transcriber:
 #     kind: openai-compatible

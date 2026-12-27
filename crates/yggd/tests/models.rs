@@ -7,13 +7,16 @@ use axum::extract::State;
 use axum::http::HeaderMap;
 use axum::routing::post;
 use axum::{Json, Router};
+use futures::FutureExt as _;
 use rmcp::ServiceExt;
 use rmcp::model::{CallToolRequestParams, ClientConfig};
 use rmcp::service::{RoleClient, RunningService};
 use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use serde_json::{Value, json};
+use sqlx::Connection;
 use std::collections::BTreeMap;
+use std::panic::AssertUnwindSafe;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
@@ -109,7 +112,10 @@ async fn embeddings(State(mock): State<Arc<Mock>>, Json(body): Json<Value>) -> J
     mock.count("embeddings");
     mock.think().await;
     let texts: Vec<String> = serde_json::from_value(body["input"].clone()).unwrap();
-    let vectors = ygg_models::HashEmbedder.embed(&texts).await.unwrap();
+    let mut vectors = ygg_models::HashEmbedder.embed(&texts).await.unwrap();
+    if body["model"] == "longer-embedder" {
+        vectors.iter_mut().for_each(|v| v.insert(0, 0.0));
+    }
     let data: Vec<Value> = vectors
         .iter()
         .enumerate()
@@ -342,6 +348,83 @@ async fn model_servers_turn_events_into_cards() {
     );
     let note = cost["notes"][0].as_str().unwrap();
     assert!(note.contains("openai-compatible/mock-embedder"), "{note}");
+    client.cancel().await.unwrap();
+    running.shutdown().await.unwrap();
+}
+
+/// The store is a real PostgreSQL. Without `YGG_TEST_POSTGRES_URL` the test is
+/// skipped, but not with `YGG_REQUIRE_INTEGRATION=1`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_job_changes_the_embedding_model() {
+    let Ok(url) = std::env::var("YGG_TEST_POSTGRES_URL") else {
+        assert!(std::env::var("YGG_REQUIRE_INTEGRATION").is_err());
+        return println!("skipped: YGG_TEST_POSTGRES_URL is not set");
+    };
+    let schema = format!("ygg_models_{}", uuid::Uuid::new_v4().simple());
+    let test = change_the_model(url.clone(), schema.clone());
+    let result = AssertUnwindSafe(test).catch_unwind().await;
+    let mut sql = sqlx::PgConnection::connect(&url).await.unwrap();
+    let drop = format!("drop schema if exists \"{schema}\" cascade");
+    let dropped = sqlx::raw_sql(sqlx::AssertSqlSafe(drop)).execute(&mut sql);
+    dropped.await.unwrap();
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+async fn change_the_model(url: String, schema: String) {
+    let (_mock, api, decider) = mock_servers().await;
+    let dir = tempfile::tempdir().unwrap();
+    let env = |name: &str| match name {
+        "YGG_POSTGRES_URL" => Some(url.clone()),
+        name => env(name),
+    };
+    let mut old = config(dir.path(), &api, &decider);
+    let store = format!("store: {{ kind: postgres, url_env: YGG_POSTGRES_URL, schema: {schema} }}");
+    old.store = Config::parse(&store, dir.path()).unwrap().store;
+    let mut new = old.clone();
+    let dim = ygg_models::HashEmbedder.dim() + 1;
+    let longer = format!(
+        "models: {{ embedder: {{ kind: openai-compatible, base_url: '{api}/v1', model: longer-embedder, dim: {dim}, duplicate_threshold: 0.45, relevance_floor: 0.05 }} }}"
+    );
+    new.models.embedder = Config::parse(&longer, dir.path()).unwrap().models.embedder;
+
+    let acme = WhenEmpty::Initialize {
+        organization: "Acme".into(),
+    };
+    let start = async |cfg: &Config| yggd::run::start(cfg, Mode::Serve, &env, &acme).await;
+    let running = start(&old).await.unwrap();
+    let client = connect(&running).await;
+    call(&client, "submit_event", meeting()).await;
+    find_when(&client, 1, query()).await;
+    client.cancel().await.unwrap();
+    running.shutdown().await.unwrap();
+
+    let error = start(&new).await.err().unwrap().to_string();
+    for words in ["mock-embedder", "longer-embedder", "yggd job reembed"] {
+        assert!(error.contains(words), "{error}");
+    }
+    // Without the note of the first model, the length still tells.
+    let mut sql = sqlx::PgConnection::connect(&url).await.unwrap();
+    let forget = format!("delete from \"{schema}\".ygg_kv where key = 'embedder'");
+    let forgotten = sqlx::raw_sql(sqlx::AssertSqlSafe(forget)).execute(&mut sql);
+    assert_eq!(forgotten.await.unwrap().rows_affected(), 1);
+    let error = start(&new).await.err().unwrap().to_string();
+    assert!(error.contains("yggd job reembed"), "{error}");
+    let report = yggd::run::job(&new, yggd::run::Job::Reembed, &env).await;
+    let report = report.unwrap();
+    assert_eq!((&report["made"], &report["left"]), (&json!(1), &json!(0)));
+
+    let running = start(&new).await.unwrap();
+    let client = connect(&running).await;
+    find_when(&client, 1, query()).await;
+    // Another meeting with the same decision gives no second card.
+    let mut again = meeting();
+    again["event"]["id"] = json!("standup-2");
+    call(&client, "submit_event", again).await;
+    let merged = |h: &Value| h["stats"]["merged"] == 2;
+    let health = health_when(&client, "the event did not come", merged).await;
+    assert_eq!(health["cards"], 1);
     client.cancel().await.unwrap();
     running.shutdown().await.unwrap();
 }

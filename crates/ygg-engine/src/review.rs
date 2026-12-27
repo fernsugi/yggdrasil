@@ -905,17 +905,12 @@ impl Engine {
         };
         let unreadable = asked.cannot_read(DECIDER, &record.head);
         let at_top = levels.rank(&record.level) == levels.rank(levels.top());
-        let (mut level, mut reasons, ai_level) = match assessed {
-            Some((facts, notes, ai_level)) => {
-                let mut decision = levels.evaluate(&facts)?;
-                decision.reasons.extend(notes);
-                let level = levels.max(&record.level, &decision.level);
-                (level.to_string(), decision.reasons, ai_level)
-            }
+        let (mut level, mut reasons) = match assessed {
+            Some(decision) => (decision.level, decision.reasons),
             // No answer can move it higher.
             None if unreadable && at_top => {
                 let why = format!("{DECIDER} cannot read it, so it has the highest level");
-                (record.level.clone(), vec![why], None)
+                (record.level.clone(), vec![why])
             }
             // Nobody knows who must approve. So the level stays, unless the
             // model is there all the time and only cannot read this change.
@@ -936,11 +931,10 @@ impl Engine {
             level = levels.max(&level, before).to_string();
             reasons.push(format!("people refused it at {before} before"));
         }
-        if let Some(ai) = ai_level
-            && levels.rank(&ai) > levels.rank(&level)
-        {
-            reasons.push(format!("the decision model raised the level to {ai}"));
-            level = ai;
+        if levels.rank(&record.level) > levels.rank(&level) {
+            level.clone_from(&record.level);
+            let why = format!("it had the level {level} before, and a level never goes down");
+            reasons.push(why);
         }
         if level != record.level {
             record.level = level;
@@ -1899,6 +1893,13 @@ impl Engine {
             return Ok(());
         }
         if record.kind == PrKind::Ingest {
+            let compared = record.flags.contains(&format!("{COMPARED_WITH}{}", l.head));
+            if !compared && self.vectors_missing().await? {
+                // The comparison would miss cards.
+                self.store.put_pr(&record).await?;
+                report.waiting.push(record.id);
+                return Ok(());
+            }
             let related = self.recheck(&l, &record, &files.diff).await?;
             if !related.is_empty() {
                 let cards: Vec<(CardId, String)> = related

@@ -396,9 +396,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_server_that_is_not_there_gives_the_cause_without_the_address() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        drop(listener);
+        // It holds the port and does not listen. So nobody else gets the port.
+        let place = tokio::net::TcpSocket::new_v4().unwrap();
+        place.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = place.local_addr().unwrap();
         let c = client(Duration::from_secs(5));
         let start = Instant::now();
         let e = send("model", || c.get(format!("http://{addr}/hook/t0ken")))

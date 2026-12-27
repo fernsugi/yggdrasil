@@ -4,11 +4,11 @@ A working file for the AI or person that continues the implementation.
 Keep it current: update it each time you stop. Remove it (or move what is
 still useful into `docs/`) before the implementation pull request is merged.
 
-- Last update: 2026-12-25 (ninth session)
+- Last update: 2026-12-27 (tenth session)
 - Branch: `feat/implementation`, made from `main` at `a52ad0e`
-- State of the branch: all eight CI jobs are green. One of them starts the whole
-  compose stack and sends a decision through it. About 1,100 Rust tests and
-  111 Python tests pass, and the adapter tests pass against real servers.
+- State of the branch: about 1,260 Rust tests and 138 Python tests pass, also
+  against real PostgreSQL, NATS and Gitea servers. CI has eight jobs. One of them
+  starts the whole compose stack and sends a decision through it.
 
 ## 1. The job
 
@@ -60,12 +60,18 @@ How this is read (the owner agreed):
 | ML tools | `ml/` | done |
 | Deploy files, CI, docs | `deploy/`, `.github/`, `docs/` | done; the docs need a last check against the code |
 
-Four reviews with fresh eyes found about 170 gaps in all parts. All of them are
-closed. Nearly every repair has a test that fails on the code before.
+Five reviews with fresh eyes found more than 200 gaps in all parts. All of them
+are closed. Nearly every repair has a test that fails on the code before.
 
 ### Work in progress
 
-Nothing. All parts are on `feat/implementation`.
+- **Small open models.** The questions and prompts are being tried with a small
+  chat model, an embedding model and a speech model on the machine of the session.
+  What they showed is repaired and measured (`docs/models.md`, `ml/README.md`).
+  Still to do: a whole day of events from end to end, then the result goes into
+  `docs/status.md`.
+- **A last look at the newest changes** (`vectors.rs`, the question about the
+  level, the red team) by agents that did not write them.
 
 How a part is landed: a second agent reviews it as an attacker and fixes what
 it can prove. Then the lead brings the diff to `feat/implementation` as one
@@ -109,11 +115,10 @@ step small, commit often, push after each finished part.
 
 ## 5. Next steps, in order
 
-1. A review with fresh eyes of the repairs that the fourth review asked for, and
-   of the docs against the final code. What is not built must be in
+1. Finish "Work in progress" (section 3). What is not built must be in
    `docs/status.md`, all of it.
-2. Run the long tests on the result (see `CONTRIBUTING.md`) and close what they
-   find.
+2. Run the long tests on the final code (see `CONTRIBUTING.md`) and close what
+   they find.
 3. Verify everything once more: all tests with real servers, clippy, fmt,
    `cargo deny check`, the official Python MCP client, answer time and size
    (target: less than 1 s, less than 2,000 tokens), the audit of section 9.
@@ -127,8 +132,9 @@ step small, commit often, push after each finished part.
   judgments that need meaning (`Decider::semantic() == false`) and `health` warns.
 - The default top-level summaries (`default_seed`) are long word lists, so the
   baseline can place cards. Real embedders do not need that.
-- Not proven: real model APIs, real GitHub, more than 30,000 cards, LoRA
-  training, the transformers backend, tuned thresholds. See `docs/status.md`.
+- Not proven: hosted model APIs, real GitHub, more than 30,000 cards, LoRA
+  training, the transformers backend. The thresholds were measured with one
+  embedding model on a handful of cards. See `docs/status.md`.
 - Not built: Kafka, Qdrant, Milvus, GitLab, S3 for files, SCIM, one repository
   per top-level branch. The slots are there. Pull request ids are strings, so
   sharding stays possible.

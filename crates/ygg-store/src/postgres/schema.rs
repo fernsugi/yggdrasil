@@ -4,7 +4,8 @@
 //! transaction that holds an advisory lock, so processes that start at the
 //! same time wait for each other, and a failure leaves nothing half done.
 
-use super::{WordSearch, db_err};
+use super::{PgConfig, WordSearch, db_err};
+use sqlx::postgres::PgPool;
 use sqlx::{AssertSqlSafe, Connection, PgConnection};
 use std::time::{Duration, Instant};
 use ygg_core::{Error, Result};
@@ -212,7 +213,17 @@ alter table ygg_holds
     add column created timestamptz;
 "#,
     },
+    Migration {
+        version: 9,
+        name: "a text can wait for its vector",
+        sql: r#"
+alter table ygg_card_versions alter column embedding drop not null;
+"#,
+    },
 ];
+
+/// Is there a text?
+pub(super) const HAS_VERSIONS: &str = "select exists (select 1 from ygg_card_versions)";
 
 /// What the reader role may see: the text of merged cards that are not
 /// hidden, not deleted and not quarantined. The policy on the versions reads
@@ -251,8 +262,7 @@ pub fn check_vector_length(dim: usize) -> Result<()> {
 /// Bring the schema up to date and check that this store fits to it.
 pub(super) async fn prepare(
     conn: &mut PgConnection,
-    schema: Option<&str>,
-    words: WordSearch,
+    config: &PgConfig,
     dim: usize,
 ) -> Result<Prepared> {
     check_vector_length(dim)?;
@@ -297,9 +307,9 @@ pub(super) async fn prepare(
             e,
         )
     })?;
-    let words = choose_words(&mut tx, words).await?;
+    let words = choose_words(&mut tx, config.word_search).await?;
 
-    let schema = match schema {
+    let schema = match config.schema.as_deref() {
         Some(name) => {
             let quoted: String = sqlx::query_scalar("select quote_ident($1)")
                 .bind(name)
@@ -345,7 +355,7 @@ pub(super) async fn prepare(
         .map_err(db_err)?;
 
     migrate(&mut tx, &schema, dim).await?;
-    check_dim(&mut tx, &schema, dim).await?;
+    let dim = check_dim(&mut tx, &schema, dim, config.any_length).await?;
     // Without the owner role every read would be empty without an error.
     if scalar::<bool>(&mut tx, "select row_security_active('ygg_card_versions')").await? {
         return Err(Error::invalid(format!(
@@ -400,22 +410,65 @@ async fn migrate(conn: &mut PgConnection, schema: &str, dim: usize) -> Result<()
 }
 
 /// Record the vector length on the first start and compare it on every other.
-async fn check_dim(conn: &mut PgConnection, schema: &str, dim: usize) -> Result<()> {
+/// Gives the length that the store has. While there is no text, that is `dim`.
+async fn check_dim(
+    conn: &mut PgConnection,
+    schema: &str,
+    dim: usize,
+    any_length: bool,
+) -> Result<usize> {
     sqlx::query("insert into ygg_meta (key, value) values ('dim', $1) on conflict do nothing")
         .bind(dim.to_string())
         .execute(&mut *conn)
         .await
         .map_err(db_err)?;
     let stored: String = scalar(conn, "select value from ygg_meta where key = 'dim'").await?;
-    if stored != dim.to_string() {
-        return Err(Error::invalid(format!(
-            "the store in schema {schema} was made for vectors of length {stored}, but the \
-             embedding model gives vectors of length {dim}. Use the embedding model that the store \
-             was made with. An empty schema would work with the new model, but it does not hold \
-             the text of the old cards"
-        )));
+    if stored == dim.to_string() {
+        return Ok(dim);
     }
-    Ok(())
+    if !scalar::<bool>(conn, HAS_VERSIONS).await? {
+        new_column(conn, dim).await?;
+        return Ok(dim);
+    }
+    if any_length {
+        return stored.parse().map_err(Error::internal);
+    }
+    Err(Error::invalid(format!(
+        "the store in schema {schema} holds vectors of length {stored}, but the embedding model \
+         gives vectors of length {dim}. Use the embedding model that made them, or forget them"
+    )))
+}
+
+/// Take all vectors away, and make place for vectors of this length.
+///
+/// The new column is empty without a write to any row, so this is quick also in
+/// a large store. The indexes of the old one go with it.
+async fn new_column(conn: &mut PgConnection, dim: usize) -> Result<()> {
+    let sql = format!(
+        "alter table ygg_card_versions drop column embedding; \
+         alter table ygg_card_versions add column embedding vector({dim}); \
+         update ygg_meta set value = '{dim}' where key = 'dim'"
+    );
+    run(conn, sql)
+        .await
+        .map_err(|e| step_err("make a new column for the vectors", e))
+}
+
+/// Take all vectors away. From now on they have this length.
+pub(super) async fn forget_vectors(pool: &PgPool, words: WordSearch, dim: usize) -> Result<()> {
+    let mut tx = pool.begin().await.map_err(db_err)?;
+    // An index of many texts can take longer than a normal statement may.
+    run(&mut tx, "set local statement_timeout = 0")
+        .await
+        .map_err(db_err)?;
+    sqlx::query("select pg_advisory_xact_lock($1)")
+        .bind(SCHEMA_LOCK)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+    new_column(&mut tx, dim).await?;
+    indexes(&mut tx, words, dim).await?;
+    tx.commit().await.map_err(db_err)
 }
 
 /// Keep the text in the PGroonga index private. PGroonga has its own copy of
@@ -476,7 +529,11 @@ async fn indexes(conn: &mut PgConnection, words: WordSearch, dim: usize) -> Resu
     .await
     .map_err(db_err)?;
     // Name, method with its column, and the options that the search needs.
-    let mut want: Vec<(&str, &str, &[(&str, &str)])> = Vec::new();
+    let mut want: Vec<(&str, &str, &[(&str, &str)])> = vec![(
+        "ygg_card_versions_no_vector",
+        "btree (hash) where embedding is null",
+        &[],
+    )];
     if dim <= MAX_INDEXED_DIM {
         want.push((
             "ygg_card_versions_meaning",

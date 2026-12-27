@@ -1062,7 +1062,10 @@ async fn a_bad_setting_gives_one_clear_line() {
         // Only the error, without the log.
         let w = World { log: "off", ..w };
         let hush = ["not", "the", "right", "one"].join("-");
-        let nobody = free_port();
+        // It holds the port and does not listen. So nobody else gets the port.
+        let place = tokio::net::TcpSocket::new_v4().unwrap();
+        place.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let nobody = place.local_addr().unwrap().port();
         let door = refuses_logins().await;
         let program = var("YGG_TEST_NATS_SERVER").unwrap();
         let plain = Arc::new(Nats::start(&program, &w.nats_token, false).await);

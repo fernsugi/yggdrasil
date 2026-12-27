@@ -329,6 +329,11 @@ async fn postgres(
     dim: usize,
 ) -> Result<Arc<PgStore>> {
     let url = resolve_secret(env, "store.url_env", &pg.url_env)?;
+    // The engine looks which model made the vectors, and says what to do.
+    let pg = &PgConfig {
+        any_length: true,
+        ..pg.clone()
+    };
     let store = PgStore::connect(&url, pg, clock, dim).await.map_err(|e| {
         at_start("store", e, |e| match e {
             Error::External(_) | Error::Denied(_) | Error::NotFound(_) => format!(

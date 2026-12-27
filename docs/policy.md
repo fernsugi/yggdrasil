@@ -39,18 +39,18 @@ A level says who must approve a change. Levels go from low risk to high risk.
 order: [L0, L1, L2, L3]
 default: L0
 levels:
-  L0: { for: "a normal new card", approve: ai }
-  L1: { for: "a card changes or replaces an older one", approve: ai, notify: owner }
-  L2: { for: "cards disagree", approve: ["ai:main", "ai:judge"] }
-  L3:
-    for: "a rule for the whole organization, or a change to this policy"
+  L0: { approve: ai }                         # a new card, or one more source
+  L1: { approve: ai, notify: owner }          # a card changes or replaces an older one
+  L2: { approve: ["ai:main", "ai:judge"] }    # cards disagree
+  L3:                                         # this policy changes
+    for: "a rule for the whole organization or for several departments"
     approve: ["ai:main", "ai:judge", "ai:judge-2"]
     require: all
 ```
 
 | Field | Meaning |
 |---|---|
-| `for` | Which changes belong here, in plain words. The decision model reads it to find the level of a change. Write what is risky in your organization, for example `prices and contracts`. Without it the model only knows that the level is the second of four. |
+| `for` | What else belongs here, in plain words. The [rules](#rules) know when a card changes, but they cannot read. So the decision model gets a question about each change: "Is this change, or a part of it, …?", with your words at the end. A yes gives the change this level. Write what is risky in your organization, for example `a price or a contract with a customer`. Without `for`, only the rules give this level. The lowest level needs none. |
 | `approve` | One name or a list. `ai` means `ai:main`. `ai:<name>` is an AI reviewer from the program's config. `human:<group>` is any person in that group. |
 | `require` | `all` (the default), `any`, or a number of approvals. |
 | `notify` | Who gets a notice after a merge at this level or a higher one: `owner`, or another name. `owner` is the team of the change and the owner of each card that it touches, also of a card that it replaces or deletes. |
@@ -113,8 +113,8 @@ get that long, set a lower `batch.max_events`.
 ### Rules
 
 Rules give a change its level. They are code, not AI, so they always give the
-same answer. The level is the highest one that a rule or the AI gives. The AI
-reads what each level is `for`. It can raise a level. It can never lower one.
+same answer. The level is the highest one that a rule or the AI gives. The AI looks for
+the changes that a level is `for`. It can raise a level. It can never lower one.
 
 ```yaml
 rules:

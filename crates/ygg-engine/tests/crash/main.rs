@@ -164,4 +164,5 @@ sweeps! {
     quarantine: Setup::default(), three_cards, a_quarantine;
     proposal: Setup::default(), three_cards, a_proposal;
     audit: audited(), three_cards, a_failed_audit;
+    model: Setup::default(), three_cards, another_model;
 }

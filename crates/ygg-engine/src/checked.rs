@@ -11,10 +11,12 @@
 //! `Engine::unchecked`, so the card can still be moved, hidden and deleted.
 //!
 //! What changes the store also goes through here: a pass does it only in its
-//! turn (see [`crate::turn`]).
+//! turn (see [`crate::turn`]). And no vector gets in that the model of the other
+//! vectors did not make (see [`crate::vectors`]).
 
 use crate::engine::{Engine, audit_entry, ns};
 use crate::turn::still_ours;
+use crate::vectors;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -25,8 +27,8 @@ use std::time::Duration;
 use ygg_core::card::{CardContent, CardRecord, CardVersion, Pointer};
 use ygg_core::ids::{CardId, ContentHash, NodeId};
 use ygg_core::ports::{
-    Applied, AuditEntry, AuditQuery, Clock, Hit, Hold, Notice, PrRecord, SearchScope, SourceDoc,
-    Store,
+    Applied, AuditEntry, AuditQuery, Clock, Embedder, Hit, Hold, Notice, PrRecord, SearchScope,
+    SourceDoc, Store,
 };
 use ygg_core::tree::NodeMeta;
 use ygg_core::{Error, Result};
@@ -47,6 +49,7 @@ pub(crate) fn is_changed(card: &CardRecord) -> bool {
 pub(crate) struct Checked {
     pub inner: Arc<dyn Store>,
     pub clock: Arc<dyn Clock>,
+    pub embedder: Arc<dyn Embedder>,
 }
 
 impl Checked {
@@ -117,6 +120,22 @@ store! {
             Ok(fits.then_some(version))
         }
 
+        async fn put_version(&self, v: CardVersion) -> Result<()> {
+            still_ours().await?;
+            if !v.embedding.is_empty() {
+                vectors::check_model(&*self.inner, &*self.embedder).await?;
+            }
+            self.inner.put_version(v).await
+        }
+
+        async fn without_vector(&self, limit: usize) -> Result<Vec<(ContentHash, CardContent)>> {
+            let versions = self.inner.without_vector(limit).await?;
+            for (hash, content) in &versions {
+                self.fits(hash, &content.id, content).await;
+            }
+            Ok(versions)
+        }
+
         async fn get_card(&self, id: &CardId) -> Result<Option<CardRecord>> {
             let card = self.inner.get_card(id).await?;
             Ok(self.only_fitting(card.into_iter().collect()).await.pop())
@@ -148,7 +167,8 @@ store! {
         }
     }
     in_turn {
-        put_version(v: CardVersion);
+        forget_vectors();
+        set_vector(hash: &ContentHash, vector: Vec<f32>);
         set_version_pr(hash: &ContentHash, pr: Option<&str>);
         discard_version(hash: &ContentHash);
         drop_old_versions(id: &CardId);
@@ -166,6 +186,8 @@ store! {
     }
     passed_on {
         staged_before(before: DateTime<Utc>) -> Vec<(ContentHash, Option<String>)>;
+        has_versions() -> bool;
+        count_without_vector() -> u64;
         card_count() -> u64;
         search_vector(query: &[f32], k: usize, scope: SearchScope) -> Vec<Hit>;
         search_nodes(query: &[f32], nodes: &[NodeId]) -> Vec<Hit>;

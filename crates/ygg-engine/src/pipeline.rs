@@ -116,6 +116,8 @@ pub struct PipelineReport {
     pub deferred: usize,
     /// Events that failed and will be tried again.
     pub failed: usize,
+    /// It took no events, because texts still wait for their search vectors.
+    pub waits: bool,
 }
 
 /// A card as planned in the current batch, or as it is merged.
@@ -411,6 +413,11 @@ impl Engine {
     pub async fn run_pipeline(&self) -> Result<PipelineReport> {
         let mut report = PipelineReport::default();
         if self.flag("stop.ingest").await? {
+            return Ok(report);
+        }
+        // A new decision is compared with all others by their vectors.
+        if !self.all_have_vectors().await? {
+            report.waits = true;
             return Ok(report);
         }
         // Without the forge the work of this pass could not be saved.

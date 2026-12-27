@@ -13,8 +13,8 @@ can change a slot without a change to the code, and mix vendors.
 | `auditor` | checks a small sample of merged changes again | yes |
 | `transcriber` | writes down what is said in recordings (optional) | **no**, always self-hosted |
 
-Choose the `embedder` before the first real card. A later change has a high price:
-[Change the embedding model](operations.md#change-the-embedding-model).
+You can change the `embedder` later too, but then all cards need new search vectors.
+A job makes them: [Change the embedding model](operations.md#change-the-embedding-model).
 
 ## What leaves your organization
 
@@ -123,10 +123,20 @@ A right answer had a similarity of 0.48 or more to its question, so the default 
 `relevance_floor` lost none.
 
 A `transcriber` uses `/audio/transcriptions` of such a server, for example vLLM,
-LocalAI or whisper.cpp. Start the server of whisper.cpp with
-`--inference-path /v1/audio/transcriptions --convert`. Without `--convert` it reads
-only `.wav`. The slot has the fields `base_url`, `model`, `api_key_env` and
-`self_hosted`, and these:
+LocalAI or whisper.cpp. Start the server of whisper.cpp with these options:
+
+```text
+--inference-path /v1/audio/transcriptions --convert --language auto --max-len 1000
+```
+
+- Without `--convert` it reads only `.wav`.
+- Without `--language auto` it takes every recording for English. From a German
+  meeting it then makes English sentences that nobody said.
+- Without `--max-len` it starts a new line after 60 characters, also inside of a
+  sentence.
+
+The slot has the fields `base_url`, `model`, `api_key_env` and `self_hosted`, and
+these:
 
 | Field | Default | Meaning |
 |---|---|---|

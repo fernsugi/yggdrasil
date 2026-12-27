@@ -158,8 +158,8 @@ does not.
 - The database holds the plain text of all cards and sources. Encrypt its disk
   and its backups.
 
-The length of the search vectors is fixed at the first start. With an embedding
-model of another length, `yggd` does not start. See
+All search vectors come from one embedding model. With another model in the config,
+`yggd` does not start before you run a job. See
 [Change the embedding model](#change-the-embedding-model).
 
 ## NATS
@@ -247,6 +247,7 @@ yggd job upkeep   --config config.yaml   # tree, summaries, duplicates, cleanup
 yggd job redteam  --config config.yaml   # attack texts against the checks
 yggd job sync     --config config.yaml   # the store follows the main branch
 yggd job connect  --config config.yaml   # one look at the connectors, MCP sources and drop folders
+yggd job reembed  --config config.yaml   # new search vectors after a change of the embedding model
 ```
 
 Each prints a report as JSON. All of them refuse a store that belongs to another
@@ -398,22 +399,78 @@ it. With 300,000 cards that takes about a minute. The log says so.
 
 ## Change the embedding model
 
-Choose the model before the first real card, and take one that you can keep for
-years. A model on your own machines stays as long as you want. A provider can end a
-hosted one. The same model on another server is no change.
+Search vectors of two models do not fit together. So after a change, every card
+needs a new vector. `yggd job reembed` does that:
 
-Search vectors of two models do not fit together, and there is no tool yet that
-makes the vectors of old cards again. So there is no safe way today to move all
-cards to a new model:
+1. Make a [backup](#backup).
+2. Put the new model into the config of every `yggd` process. When you wrote
+   thresholds for the old model, look at them too: `duplicate_threshold` and
+   `relevance_floor` in [Models](models.md#openai-compatible), and
+   `dedup.similarity_threshold` in the [policy](policy.md).
+3. Stop all `yggd` processes.
+4. Run `yggd job reembed --config config.yaml`.
+5. Start the processes again.
 
-- **A new model with vectors of the same length:** `yggd` starts, and at each start
-  the log has a warning. New cards get vectors of the new model. Old cards are found
-  by words only. A new decision is not compared with old cards any more, unless it
-  names them. So a repeat becomes a second card, and nobody notices when it
-  contradicts an old one. An old card gets a new vector when its text changes.
-- **A new model with another length:** with PostgreSQL, `yggd` does not start. Some
-  models can make shorter vectors: see `send_dimensions` in
-  [Models](models.md#openai-compatible).
+With the Docker stack, steps 3 to 5 are:
+
+```sh
+docker compose stop yggd
+docker compose run --rm yggd job reembed --config /etc/yggd/config.yaml
+docker compose up -d --force-recreate yggd
+```
+
+The job first asks the new model for one vector. When that fails, nothing changes.
+Then it takes all old vectors away, and makes new ones from the texts in the
+store. In the end it prints a report:
+
+```json
+{
+  "model": "openai-compatible/new-model (dim 1024)",
+  "before": "openai-compatible/old-model (dim 768)",
+  "made": 1234,
+  "refused": 0,
+  "left": 0
+}
+```
+
+`refused` counts texts that the model cannot read, or that somebody changed in the
+database. The search finds them by words only. The audit log has an entry for each:
+`error.embed` or `error.changed_content`.
+
+Some model servers fail with one text and work with all others. Then the job makes
+the other vectors, and ends with an error that names the card. Often the text is too
+long for the server: set `max_input_chars` in the config and run the job again.
+`yggd serve` tries such a text 30 times, about once a minute. After that the text
+counts as refused, and the events go on.
+
+**How long it takes.** The switch itself takes seconds. Then the job sends 64 texts
+at a time to the model. So 10,000 cards are about 160 requests. How long one takes
+depends on your model. PostgreSQL needs some milliseconds more for each card. When
+the model does not read 64 texts in `timeout_secs`, it gets them one by one, and that
+takes longer: set a smaller `batch_size`.
+
+**You do not have to wait for the end.** With PostgreSQL, start the processes when
+the log of the job says `the store has a new embedding model`. Reading works then.
+The search finds cards without a vector by words only. New events wait in the queue
+until all cards have their vectors, and pull requests with new cards can wait too:
+else a repeat becomes a second card. `health` says how many texts are still
+without a vector. With local files, only one process can run, so wait for the job.
+
+**You can stop the job.** What it made stays. Run it again, or start `yggd serve`:
+its pipeline makes the missing vectors before it reads events.
+
+`yggd` helps when you forget a step:
+
+- A process does not start when its config names another model than the store: the new
+  one before the job has run, or the old one after it. The error names both. When the
+  store has no cards yet, it takes the model of the config at once. So do `yggd dev`
+  and `yggd stdio`.
+- A process that still runs with the old model puts no vectors into the store. Its
+  pipeline stops with an error that tells you to restart it, and the events stay in
+  the queue. But its search is wrong until then.
+
+To go back to the old model, do the same steps again. The same model on another
+server is no change, when its name in the config stays the same.
 
 Never start with an empty schema on the same repository, and never send old events
 again to get new vectors:
@@ -423,16 +480,6 @@ again to get new vectors:
 - Only the old schema knows which events are off the record, and from which events
   somebody deleted a card. The texts that people wanted out would come back.
 - What people logged with a tool does not come again.
-
-If you must have the new model, start a second deployment beside the old one, with a
-schema, a NATS server or account and an empty repository of its own. `init` takes
-your policy files with `--policy-dir`. Move the sources to it, and give it only new
-events. A connector or an MCP source that starts from nothing can read old items
-too, so look at its settings first, for example `since`. Keep the old deployment
-running with its old model, without sources: people still read there, delete cards
-and take events off the record. The two do not compare their cards.
-
-A trial with test data only can start again with everything empty.
 
 ## When something is wrong
 
@@ -446,7 +493,8 @@ A trial with test data only can start again with everything empty.
 | A connector is `refused` | its `last_error` in `health` says why |
 | The store and the main branch do not match | `yggd job sync`. It compares the store with every file of the main branch. |
 | `health` names files in the wrong folder | Move them in the forge to the place that it names. Until then their cards can be read, and new cards come in, but changes of their cards wait. |
-| `health` names cards whose text does not fit its hash | Somebody changed the database by hand. Find out who. Restore the rows of these cards in `ygg_card_versions` from a backup, or delete the cards with `request_deletion`. |
+| `health` says that texts have no search vector | The embedding model has changed, and the pipeline makes the vectors. When the number does not go down, look for errors of the `embedder` in the log, and look if `emergency_stop` holds `ingest`. When the server says that a text is too large, set `max_input_chars`: see [Models](models.md#openai-compatible). |
+| `health` names cards whose text does not fit its hash | Somebody changed the database by hand. Find out who. Restore the rows of these cards in `ygg_card_versions` from a backup, with null as `embedding`, so that they get new search vectors. Or delete the cards with `request_deletion`. |
 
 ## How big, how fast
 

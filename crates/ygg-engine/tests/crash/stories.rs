@@ -29,6 +29,15 @@ pub async fn a_batch(run: &mut Run) {
     run.passes().await;
 }
 
+/// The embedding model changes while events wait. One of them repeats an old
+/// decision, and only the vectors show that.
+pub async fn another_model(run: &mut Run) {
+    run.say("slack:t-4", "payments", AGAIN).await;
+    run.say("slack:t-5", "payments", HIRING).await;
+    run.new_model().await;
+    run.passes().await;
+}
+
 /// Two teams change one file: the second pull request is built again.
 pub async fn two_teams(run: &mut Run) {
     run.say("slack:t-4", "payments", HIRING).await;

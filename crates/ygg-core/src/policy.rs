@@ -144,8 +144,9 @@ fn one_or_many<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Vec<Appro
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LevelSpec {
-    /// Which changes belong here, in plain words. The decision model reads it
-    /// to find the level of a change.
+    /// What else belongs here, beside the changes that a rule names. The words
+    /// complete the question "Is this change, or a part of it, ...?" to the
+    /// decision model.
     #[serde(rename = "for", default, skip_serializing_if = "Option::is_none")]
     pub meant_for: Option<String>,
     /// Who approves at this level.
@@ -280,6 +281,11 @@ impl Levels {
         for (name, spec) in &file.levels {
             if spec.approve.is_empty() {
                 return Err(Error::invalid(format!("levels: {name} has no approver")));
+            }
+            if spec.meant_for.as_ref().is_some_and(|w| w.trim().is_empty()) {
+                return Err(Error::invalid(format!(
+                    "levels: {name}: `for` is empty: say what belongs to this level, or remove the line"
+                )));
             }
             let unique: BTreeSet<&Approver> = spec.approve.iter().collect();
             if unique.len() != spec.approve.len() {
@@ -1173,6 +1179,7 @@ rules:
         for bad in [
             "levels: {}",
             "levels: { L0: { approve: [] } }",
+            "levels: { L0: { approve: ai, for: ' ' } }",
             "levels: { L0: { approve: robot } }",
             "levels: { L0: { approve: ai } }\norder: [L0, L1]",
             "levels: { L0: { approve: ai } }\nrules: [{ if: 'nope > 1', then: L0 }]",

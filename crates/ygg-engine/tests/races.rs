@@ -718,11 +718,11 @@ async fn a_rebuilt_pull_request_keeps_the_answers_of_the_models() {
     }
     let asked = || w.decider.as_ref().unwrap().calls.lock().unwrap().clone();
     let before = asked();
-    assert_eq!(before["level"], 2);
+    assert_eq!(before["level:L3"], 2);
     let r = w.engine.run_review().await.unwrap();
     assert_eq!((r.merged.len(), r.rebuilt.len()), (2, 1));
     assert_eq!(w.store.card_count().await.unwrap(), 2);
-    for question in ["level", "injection"] {
+    for question in ["level:L3", "injection"] {
         assert_eq!(asked()[question], before[question], "{question}");
     }
 }

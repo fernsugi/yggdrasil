@@ -139,6 +139,28 @@ def test_the_command_checks_the_extra_body(bad, capsys):
     assert "--openai-extra-body" in said
 
 
+def test_the_command_sets_the_time_for_one_question(monkeypatch, capsys):
+    from decide_server import __main__ as command
+
+    seen = []
+
+    def stop(scorer, *_):
+        seen.append(scorer.timeout)
+        raise SystemExit(0)
+
+    monkeypatch.setattr(command, "make_server", stop)
+    args = ["--backend", "openai-logprobs", "--openai-base-url", "http://127.0.0.1:1/v1"]
+    args += ["--openai-model", "m"]
+    for more in ([], ["--openai-timeout", "900"]):
+        with pytest.raises(SystemExit):
+            command.main(args + more)
+    for bad in ("0", "-1", "soon", "nan", "1e9"):
+        with pytest.raises(SystemExit):
+            command.main([*args, "--openai-timeout", bad])
+        assert "--openai-timeout" in capsys.readouterr().err
+    assert seen == [60.0, 900.0]
+
+
 def test_through_the_decide_server(mock, start):
     m = mock(tops(A=0.7, B=0.3))
     srv = start(OpenAILogprobsScorer(m.base, "m"))

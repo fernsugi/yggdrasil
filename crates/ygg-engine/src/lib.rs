@@ -27,6 +27,7 @@ mod relate;
 pub mod review;
 mod turn;
 pub mod upkeep;
+mod vectors;
 mod votes;
 pub mod walk;
 
@@ -40,3 +41,4 @@ pub use people::check_person;
 pub use pipeline::PipelineReport;
 pub use review::ReviewReport;
 pub use upkeep::{RedTeamReport, UpkeepReport};
+pub use vectors::ReembedReport;

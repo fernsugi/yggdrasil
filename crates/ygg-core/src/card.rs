@@ -372,7 +372,8 @@ pub struct CardVersion {
     pub hash: ContentHash,
     /// The text.
     pub content: CardContent,
-    /// Embedding of the search text.
+    /// Embedding of the search text. Empty: it has none yet, so the search by
+    /// meaning does not find it. All zeros: the model cannot make one.
     pub embedding: Vec<f32>,
     /// State of this version.
     pub state: VersionState,

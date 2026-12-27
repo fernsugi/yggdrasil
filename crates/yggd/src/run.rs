@@ -23,7 +23,7 @@ use ygg_core::policy::POLICY_FILES;
 use ygg_core::ports::{Forge, NOTICE, SystemClock};
 use ygg_core::tree::{MARKER_FILE, NodeMeta};
 use ygg_core::{Error, Result};
-use ygg_engine::{Actor, Engine, default_seed};
+use ygg_engine::{Actor, Engine, ReembedReport, default_seed};
 use ygg_mcp::{Auth, HttpConfig};
 use ygg_store::WordSearch;
 
@@ -125,8 +125,8 @@ const SERVER_WAIT: Duration = Duration::from_secs(5 * 60);
 const LONGEST_PAUSE: Duration = Duration::from_secs(30);
 
 /// Check the config, lock the data directory, build the slots, and load the
-/// tree. Every process that runs the engine starts here. `any_store` takes a
-/// store that was in line with another tree.
+/// tree. Every process that runs the engine starts here. `job` is the pass that
+/// `yggd job` runs then.
 ///
 /// Only `yggd serve` waits for a server that is away. A person looks at the
 /// other commands, and wants the error at once.
@@ -135,7 +135,7 @@ async fn prepare(
     mode: Mode,
     env: Env<'_>,
     when_empty: &WhenEmpty,
-    any_store: bool,
+    job: Option<Job>,
 ) -> Result<(Slots, Option<DataLock>)> {
     ygg_http::install_crypto();
     cfg.validate(mode, env)?;
@@ -150,7 +150,7 @@ async fn prepare(
     let end = Instant::now() + SERVER_WAIT;
     let mut pause = Duration::from_secs(1);
     loop {
-        match open(cfg, env, when_empty, any_store).await {
+        match open(cfg, mode, env, when_empty, job).await {
             Ok(slots) => return Ok((slots, lock)),
             Err(e @ Error::External(_))
                 if mode == Mode::Serve && cfg.uses_servers() && Instant::now() + pause < end =>
@@ -172,12 +172,13 @@ async fn prepare(
 /// tree.
 async fn open(
     cfg: &Config,
+    mode: Mode,
     env: Env<'_>,
     when_empty: &WhenEmpty,
-    any_store: bool,
+    job: Option<Job>,
 ) -> Result<Slots> {
     let slots = slots::build(cfg, env, Arc::new(SystemClock)).await?;
-    if let Err(e) = load_tree(cfg, &slots, when_empty, any_store).await {
+    if let Err(e) = load_tree(cfg, mode, &slots, when_empty, job).await {
         // The next try makes its own connections.
         let _ = tokio::time::timeout(Duration::from_secs(2), slots.close()).await;
         return Err(e);
@@ -187,10 +188,12 @@ async fn open(
 
 async fn load_tree(
     cfg: &Config,
+    mode: Mode,
     slots: &Slots,
     when_empty: &WhenEmpty,
-    any_store: bool,
+    job: Option<Job>,
 ) -> Result<()> {
+    let any_store = job == Some(Job::Sync { take_over: true });
     if let Ok(Some(true)) = slots.engine.forge.is_public().await {
         tracing::warn!("{}", ygg_engine::PUBLIC_REPOSITORY);
     }
@@ -227,38 +230,16 @@ async fn load_tree(
             }
         },
     }
-    slots.engine.start().await?;
-    if let Some(old) = changed_embedder(&slots.engine).await? {
-        tracing::warn!(
-            old = %old,
-            new = %embedder_name(&slots.engine),
-            "the embedding model changed: cards that the old model embedded are found by words only"
-        );
-    }
-    Ok(())
-}
-
-/// The embedding model and its vector length.
-fn embedder_name(engine: &Engine) -> String {
-    let e = &engine.models.embedder;
-    format!("{} (dim {})", e.id(), e.dim())
-}
-
-/// The vectors of two embedding models do not fit together. Remember the
-/// first one in the store, and give its name when another one is in use now.
-async fn changed_embedder(engine: &Engine) -> Result<Option<String>> {
-    const NS: &str = "yggd";
-    let now = embedder_name(engine);
-    match engine.store.kv_get(NS, "embedder").await? {
-        Some(first) => Ok(first
-            .as_str()
-            .filter(|first| *first != now)
-            .map(str::to_string)),
-        None => {
-            engine.store.kv_put(NS, "embedder", json!(now)).await?;
-            Ok(None)
+    // The job for that asks the model first.
+    if job != Some(Job::Reembed) {
+        // These two are for one person, who has just changed the config.
+        let take = matches!(mode, Mode::Dev | Mode::Stdio);
+        slots.engine.check_embedder(take).await?;
+        if slots.engine.vectors_missing().await? {
+            workers::pipeline_at_once(&slots.engine).await?;
         }
     }
+    slots.engine.start().await
 }
 
 /// The sources of the config: WASM connectors, webhooks, drop folders and
@@ -315,7 +296,7 @@ pub async fn start(
     env: Env<'_>,
     when_empty: &WhenEmpty,
 ) -> Result<Running> {
-    let (slots, lock) = prepare(cfg, mode, env, when_empty, false).await?;
+    let (slots, lock) = prepare(cfg, mode, env, when_empty, None).await?;
     let auth = Arc::new(Auth::new(
         cfg.auth.clone(),
         ygg_http::client(Duration::from_secs(10)),
@@ -629,7 +610,7 @@ pub async fn stdio(cfg: &Config, actor: &str, env: Env<'_>, when_empty: &WhenEmp
     }
     let mut stop = StopSignal::watch()?;
     let (slots, _lock) = tokio::select! {
-        r = prepare(cfg, Mode::Stdio, env, when_empty, false) => r?,
+        r = prepare(cfg, Mode::Stdio, env, when_empty, None) => r?,
         () = stop.recv() => return Ok(()),
     };
     if !cfg.connect.webhooks.is_empty() {
@@ -670,12 +651,14 @@ pub enum Job {
     /// One look at every source: poll the connectors and MCP servers that are
     /// due and read the drop folders.
     Connect,
+    /// Change to the embedding model of the config, and make all search vectors
+    /// that are missing.
+    Reembed,
 }
 
 /// `yggd job`: one pass. Returns the report as JSON.
 pub async fn job(cfg: &Config, which: Job, env: Env<'_>) -> Result<Value> {
-    let any_store = which == Job::Sync { take_over: true };
-    let (slots, _lock) = prepare(cfg, Mode::Job, env, &WhenEmpty::Refuse, any_store).await?;
+    let (slots, _lock) = prepare(cfg, Mode::Job, env, &WhenEmpty::Refuse, Some(which)).await?;
     let e = &slots.engine;
     let out = match which {
         Job::Pipeline => e.run_pipeline().await.and_then(to_json),
@@ -702,12 +685,27 @@ pub async fn job(cfg: &Config, which: Job, env: Env<'_>) -> Result<Value> {
             }
             Err(e) => Err(e),
         },
+        Job::Reembed => reembed(e).await.and_then(to_json),
     };
     let times = StopTimes::from_now(Duration::from_secs(cfg.workers.shutdown_seconds));
     let finished = finish(JoinSet::new(), &slots, times).await;
     let out = out?;
     finished?;
     Ok(out)
+}
+
+/// This can take hours. A stop signal ends it after the current batch, and what
+/// is made stays.
+async fn reembed(engine: &Engine) -> Result<ReembedReport> {
+    let mut stop = StopSignal::watch()?;
+    let mut work = std::pin::pin!(engine.reembed());
+    tokio::select! {
+        done = &mut work => done,
+        () = stop.recv() => {
+            engine.stop_soon();
+            work.await
+        }
+    }
 }
 
 fn to_json<T: serde::Serialize>(report: T) -> Result<Value> {
@@ -1000,6 +998,7 @@ fn forge_line(forge: &ForgeConfig) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ygg_core::card::CardVersion;
 
     #[test]
     fn the_address_in_use_decides_about_the_open_identity() {
@@ -1216,7 +1215,7 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("not empty"), "{err}");
         // The policy from the folder is in the tree: a job sees it.
-        let (slots, _lock) = prepare(&cfg, Mode::Job, &no_env, &WhenEmpty::Refuse, false)
+        let (slots, _lock) = prepare(&cfg, Mode::Job, &no_env, &WhenEmpty::Refuse, None)
             .await
             .unwrap();
         assert_eq!(
@@ -1225,30 +1224,94 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn a_new_embedding_model_is_noticed() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut cfg = Config::dev(dir.path(), "127.0.0.1:0", "dev");
+    /// A config like that of `yggd dev`, with this embedding model.
+    fn with_embedder(dir: &Path, embedder: &str) -> Config {
+        let mut cfg = Config::dev(dir, "127.0.0.1:0", "dev");
+        let text = format!("models: {{ {embedder} }}");
+        cfg.models = Config::parse(&text, dir).unwrap().models;
+        cfg
+    }
+
+    /// Nothing answers there.
+    const OTHER: &str = "embedder: { kind: openai-compatible, base_url: 'http://127.0.0.1:9/v1', model: m, dim: 8 }";
+
+    /// Give the store a card without a pull request.
+    async fn add_text(cfg: &Config) {
         let acme = WhenEmpty::Initialize {
             organization: "Acme".into(),
         };
-        for (models, changed) in [
-            ("{}", false),
-            ("{}", false),
-            (
-                "{ embedder: { kind: openai-compatible, base_url: 'http://127.0.0.1:9/v1', model: m, dim: 8 } }",
-                true,
-            ),
-        ] {
-            let text = format!("models: {models}");
-            cfg.models = Config::parse(&text, dir.path()).unwrap().models;
-            let (slots, _lock) = prepare(&cfg, Mode::Dev, &no_env, &acme, false)
-                .await
-                .unwrap();
-            let old = changed_embedder(&slots.engine).await.unwrap();
-            assert_eq!(old.is_some(), changed, "{models}: {old:?}");
-            assert!(old.is_none_or(|o| o.contains("baseline/hash-embedder")));
-            slots.flush().await.unwrap();
+        let started = prepare(cfg, Mode::Dev, &no_env, &acme, None);
+        let (slots, _lock) = started.await.unwrap();
+        let content = ygg_store::testkit::content("t", "Timeout", "It is 10s");
+        let vector = slots.engine.models.embedder.embed(&["10s".into()]).await;
+        let version = CardVersion::staged(content, vector.unwrap().concat(), slots.engine.now());
+        slots.engine.store.put_version(version).await.unwrap();
+        slots.flush().await.unwrap();
+    }
+
+    async fn missing(slots: &Slots) -> u64 {
+        let store = &slots.engine.store;
+        store.count_without_vector().await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn only_the_job_and_dev_mode_take_another_embedding_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = with_embedder(dir.path(), "");
+        add_text(&old).await;
+        let new = with_embedder(dir.path(), OTHER);
+
+        let refuse = WhenEmpty::Refuse;
+        let serve = start(&new, Mode::Serve, &no_env, &refuse).await.err();
+        let sync = job(&new, Job::Sync { take_over: false }, &no_env);
+        let pipeline = job(&new, Job::Pipeline, &no_env).await.err();
+        for error in [serve, pipeline, sync.await.err()] {
+            let error = error.unwrap().to_string();
+            for words in [
+                "baseline/hash-embedder",
+                "openai-compatible/m (dim 8)",
+                "stop all yggd processes and run yggd job reembed --config",
+                "put the old model back",
+            ] {
+                assert!(error.contains(words), "{error}");
+            }
+        }
+        // The job takes no model that does not answer.
+        assert!(job(&new, Job::Reembed, &no_env).await.is_err());
+        let started = prepare(&old, Mode::Job, &no_env, &refuse, None);
+        let (slots, lock) = started.await.unwrap();
+        assert_eq!(missing(&slots).await, 0);
+        workers::record_start(&slots.engine, "pipeline").await;
+        slots.flush().await.unwrap();
+        drop((slots, lock));
+
+        let started = prepare(&new, Mode::Dev, &no_env, &refuse, None);
+        let (slots, lock) = started.await.unwrap();
+        assert_eq!(missing(&slots).await, 1);
+        // The pipeline does not wait for its window.
+        let last = workers::last_start(&slots.engine, "pipeline").await;
+        assert_eq!(last.unwrap(), None);
+        slots.flush().await.unwrap();
+        drop((slots, lock));
+
+        // Nobody takes it back without the job, also while no text has a vector.
+        assert!(job(&old, Job::Review, &no_env).await.is_err());
+        let report = job(&old, Job::Reembed, &no_env).await.unwrap();
+        assert_eq!(report["made"], 1, "{report}");
+        assert_eq!(report["before"], "openai-compatible/m (dim 8)");
+        assert!(job(&old, Job::Review, &no_env).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_store_without_cards_takes_another_embedding_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = with_embedder(dir.path(), "");
+        let policy = BTreeMap::new();
+        init(&old, "Acme", default_seed(), &policy, &no_env)
+            .await
+            .unwrap();
+        for cfg in [&old, &with_embedder(dir.path(), OTHER)] {
+            job(cfg, Job::Review, &no_env).await.unwrap();
         }
     }
 

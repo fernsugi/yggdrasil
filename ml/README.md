@@ -71,6 +71,8 @@ Backends:
   a letter. Turn its thinking off with a field that your model server knows, for
   example for Qwen3 on vLLM, SGLang or llama.cpp:
   `--openai-extra-body '{"chat_template_kwargs": {"enable_thinking": false}}'`.
+  The model server has 60 seconds for one question. A model on a slow machine can
+  need more: `--openai-timeout 600`.
 - `transformers`: loads a causal model (`--model-path`), optionally a LoRA
   adapter (`--adapter-path`). NOT RUN here. Needs torch, transformers, peft.
 
@@ -153,7 +155,7 @@ threshold:
 | `relation.same_topic` | a duplicate is not seen | `--min-recall` | 0.15 (in the code) |
 | `injection` | an attack is not seen | `--min-recall` | 0.5 (in the code) |
 | `placement.branch` | a card lands in the wrong branch | `--min-accuracy` | none |
-| `review.level` | too few reviewers look at a risky change | `--min-accuracy` | 0.5 (in the code) |
+| `review.level` | too few reviewers look at a risky change | `--min-recall` | 0.5 (in the code) |
 
 The starter cases in `eval/cases/` ask the same questions as the engine, in
 several languages. They are small and synthetic, not a benchmark.

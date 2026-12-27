@@ -100,13 +100,25 @@ impl Transcriber for OpenAiSpeech {
             )));
         };
         Ok(Transcript {
-            text: text.trim().to_string(),
+            text: without_breaks(text),
             lang: self
                 .config
                 .language
                 .clone()
                 .or_else(|| language_code(&answer["language"])),
         })
+    }
+}
+
+/// The text of an answer. whisper.cpp starts a new line after 60 characters,
+/// also in the middle of a sentence or a word. Each of its lines keeps the space
+/// before its first word, so the lines without the breaks are the text. An
+/// answer that does not start with a space stays as it is.
+fn without_breaks(text: &str) -> String {
+    if text.starts_with(' ') {
+        text.lines().collect::<String>().trim().to_string()
+    } else {
+        text.trim().to_string()
     }
 }
 
@@ -122,6 +134,32 @@ fn language_code(value: &Value) -> Option<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_line_break_inside_of_a_sentence_goes_away() {
+        // Shaped like the answers of a real whisper.cpp server.
+        let german = " Wir haben entschieden, dass die Protokolle nur noch vierzeh\nn Tage bleiben.\n Dreißig Tage waren zu teuer.\n";
+        assert_eq!(
+            without_breaks(german),
+            "Wir haben entschieden, dass die Protokolle nur noch vierzehn Tage bleiben. Dreißig Tage waren zu teuer."
+        );
+        let english = " We decided to use a 10 second timeout for the payments\n client.\n The change starts on Monday.\n";
+        assert_eq!(
+            without_breaks(english),
+            "We decided to use a 10 second timeout for the payments client. The change starts on Monday."
+        );
+        // Other servers, and languages without spaces between words.
+        for same in [
+            "First line.\nSecond line.",
+            "保存期間を\n14日にします。",
+            "",
+            "x",
+        ] {
+            assert_eq!(without_breaks(same), same);
+        }
+        assert_eq!(without_breaks(" \n \n"), "");
+        assert_eq!(without_breaks("\nOne.\nTwo.\n"), "One.\nTwo.");
+    }
 
     #[test]
     fn only_a_code_is_a_language() {

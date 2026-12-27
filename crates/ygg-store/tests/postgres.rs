@@ -357,6 +357,8 @@ async fn many_processes_can_start_at_the_same_time() {
 async fn another_vector_length_is_refused() {
     with_db(|db| async move {
         let s = db.open().await;
+        let c = testkit::content("t", "There", "It is there");
+        merge(&s, &c, testkit::axis(DIM, 1)).await;
         let err = PgStore::connect(&db.url, &db.config, Arc::new(SystemClock), DIM * 2)
             .await
             .err()
@@ -383,6 +385,137 @@ async fn another_vector_length_is_refused() {
                 Err(Error::Invalid(_))
             ));
         }
+    })
+    .await;
+}
+
+/// The search by meaning uses its index, when the vectors are short enough.
+async fn finds_by_meaning(db: &Db, s: &PgStore, card: &CardContent, vector: Vec<f32>) {
+    let hits = s
+        .search_vector(&vector, 5, SearchScope::default())
+        .await
+        .unwrap();
+    assert_eq!(hits[0].id, card.id);
+    let mut c = db.sql().await;
+    let sql = format!(
+        "select count(*) from pg_indexes where schemaname = '{}' \
+         and indexname in ('ygg_card_versions_meaning', 'ygg_card_versions_no_vector')",
+        db.schema()
+    );
+    let indexes = if vector.len() > 2_000 { 1 } else { 2 };
+    assert_eq!(count(&mut c, &sql).await, indexes);
+}
+
+/// From a short model to a long one and back. The rest of the store stays.
+#[tokio::test]
+async fn vectors_can_get_another_length() {
+    with_db(|mut db| async move {
+        let s = db.open().await;
+        let c = testkit::content("t", "Timeout", "Payment timeout is 10s");
+        let p = merge(&s, &c, testkit::axis(DIM, 1)).await;
+        s.close().await;
+
+        db.config.any_length = true;
+        let mut old = DIM;
+        for dim in [3072, 8] {
+            let clock = Arc::new(SystemClock);
+            let open = PgStore::connect(&db.url, &db.config, clock, dim);
+            let s = open.await.unwrap();
+            // Nothing changes before somebody says so.
+            let v = s.get_version(&p.hash).await.unwrap().unwrap();
+            assert_eq!(v.embedding.len(), old);
+            let vector = testkit::axis(dim, 2);
+            let near = s.search_vector(&vector, 5, SearchScope::default()).await;
+            assert!(matches!(near, Err(Error::Invalid(_))), "{near:?}");
+            let set = s.set_vector(&p.hash, vector.clone()).await;
+            assert!(matches!(set, Err(Error::Invalid(_))), "{set:?}");
+
+            s.forget_vectors().await.unwrap();
+            assert_eq!(s.count_without_vector().await.unwrap(), 1);
+            let card = s.get_card(&c.id).await.unwrap().unwrap();
+            assert_eq!((&card.content, &card.pointer), (&c, &p));
+            let words = s.search_text("timeout", 5, SearchScope::default()).await;
+            assert_eq!(words.unwrap()[0].id, c.id);
+            s.set_vector(&p.hash, vector.clone()).await.unwrap();
+            finds_by_meaning(&db, &s, &c, vector).await;
+            s.close().await;
+            old = dim;
+        }
+        // Everything still works, and the index is in use.
+        db.config.any_length = false;
+        let clock = Arc::new(SystemClock);
+        let db = db.with_options("-c%20enable_seqscan%3Doff%20-c%20enable_sort%3Doff");
+        let open = PgStore::connect(&db.url, &db.config, clock, old);
+        let s = Arc::new(open.await.unwrap());
+        testkit::vectors(&*s, old).await;
+        s.close().await;
+        wait_for_index_use(&db, "ygg_card_versions_meaning").await;
+        wait_for_index_use(&db, "ygg_card_versions_no_vector").await;
+    })
+    .await;
+}
+
+/// The length is free as long as there is no text.
+#[tokio::test]
+async fn a_store_without_texts_takes_another_length() {
+    with_db(|db| async move {
+        for dim in [DIM, 2 * DIM, DIM] {
+            let clock = Arc::new(SystemClock);
+            let open = PgStore::connect(&db.url, &db.config, clock, dim);
+            let s = open.await.unwrap();
+            assert!(!s.has_versions().await.unwrap());
+            let c = testkit::content("t", "Short", "It is there for a moment");
+            let v = CardVersion::staged(c, testkit::axis(dim, 1), Utc::now());
+            s.put_version(v.clone()).await.unwrap();
+            s.discard_version(&v.hash).await.unwrap();
+            s.close().await;
+        }
+        testkit::run_all(Arc::new(db.open().await), DIM).await;
+    })
+    .await;
+}
+
+/// Right after a change of the model no text has a vector. A process that still
+/// has the old model must not change the length back.
+#[tokio::test]
+async fn texts_that_wait_for_their_vectors_keep_the_length() {
+    with_db(|mut db| async move {
+        let s = db.open().await;
+        let c = testkit::content("t", "Waits", "It waits for its vector");
+        let v = CardVersion::staged(c, Vec::new(), Utc::now());
+        s.put_version(v.clone()).await.unwrap();
+        for any_length in [false, true] {
+            db.config.any_length = any_length;
+            let clock = Arc::new(SystemClock);
+            let other = PgStore::connect(&db.url, &db.config, clock, 2 * DIM).await;
+            assert_eq!(other.is_ok(), any_length);
+        }
+        s.set_vector(&v.hash, testkit::axis(DIM, 1)).await.unwrap();
+    })
+    .await;
+}
+
+/// The schema of version 8: every text has a vector.
+#[tokio::test]
+async fn an_older_schema_with_cards_learns_to_wait_for_vectors() {
+    with_db(|db| async move {
+        let s = db.open().await;
+        let c = testkit::content("t", "Timeout", "Payment timeout is 10s");
+        let p = merge(&s, &c, testkit::axis(DIM, 1)).await;
+        s.close().await;
+        let mut sql = db.sql().await;
+        run(
+            &mut sql,
+            "drop index ygg_card_versions_no_vector; \
+             alter table ygg_card_versions alter column embedding set not null; \
+             delete from ygg_migrations where version > 8",
+        )
+        .await
+        .unwrap();
+        let s = db.open().await;
+        finds_by_meaning(&db, &s, &c, testkit::axis(DIM, 1)).await;
+        s.forget_vectors().await.unwrap();
+        assert_eq!(s.without_vector(5).await.unwrap(), [(p.hash, c)]);
     })
     .await;
 }
@@ -1332,6 +1465,8 @@ async fn direct_readers_see_only_merged_and_visible_text() {
         })
         .await
         .unwrap();
+        // The rights are also there after a change of the embedding model.
+        s.forget_vectors().await.unwrap();
 
         let tag = testkit::tag();
         let (member, stranger) = (format!("ygg_m_{tag}"), format!("ygg_s_{tag}"));
@@ -1706,6 +1841,7 @@ async fn config_is_strict_and_never_holds_the_url() {
         json!({}),
         json!({"url": "x", "url_env": "A"}),
         json!({"url_env": "A", "word_search": "other"}),
+        json!({"url_env": "A", "any_length": true}),
     ] {
         assert!(serde_json::from_value::<PgConfig>(bad).is_err());
     }

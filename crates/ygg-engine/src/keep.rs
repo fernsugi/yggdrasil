@@ -3,6 +3,7 @@
 //! task says "still at work" until the pass ends.
 
 use crate::turn::Turn;
+use crate::vectors::VECTORS;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -16,8 +17,8 @@ use ygg_core::ports::{Delivery, Queue, Store};
 /// middle of a pass, another one takes over after this time.
 const LEASE: Duration = Duration::from_secs(300);
 
-/// The same for a look at the main branch. Other servers wait for that, so
-/// they must not wait long for one that is gone.
+/// The same for a look at the main branch and for work on the search vectors.
+/// Other servers wait for that, so they must not wait long for one that is gone.
 const LOOK: Duration = Duration::from_secs(60);
 
 /// The lease of the server that brings the store in line with the main branch.
@@ -111,8 +112,8 @@ async fn keep(queue: Arc<dyn Queue>, open: Arc<Mutex<BTreeMap<String, Delivery>>
 }
 
 /// A lease that stays ours while a pass runs. After the pass it is not given
-/// back: it runs out by itself, so the same server normally goes on. The lease
-/// for the main branch is given back, because others wait for it.
+/// back: it runs out by itself, so the same server normally goes on. The leases
+/// that others wait for are given back.
 pub(crate) struct Lease {
     turn: Arc<Turn>,
     _beat: Beat,
@@ -132,6 +133,11 @@ impl Lease {
     /// The same for a look at the main branch.
     pub async fn take_main(store: Arc<dyn Store>, holder: &str) -> Result<Option<Self>> {
         Self::take_for(store, MAIN, holder, LOOK).await
+    }
+
+    /// The same for work on the search vectors.
+    pub async fn take_vectors(store: Arc<dyn Store>, holder: &str) -> Result<Option<Self>> {
+        Self::take_for(store, VECTORS, holder, LOOK).await
     }
 
     async fn take_for(

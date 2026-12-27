@@ -110,6 +110,22 @@ impl State {
             }
         }
     }
+
+    /// How near a version is to a query. `None` when it is not visible, or when
+    /// one of the two has no vector.
+    fn near(&self, query: &[f32], v: &CardVersion, scope: SearchScope) -> Option<Hit> {
+        if query.is_empty() || v.embedding.is_empty() {
+            return None;
+        }
+        let (staged, status) = self.visible(v, scope)?;
+        Some(Hit {
+            id: v.content.id.clone(),
+            hash: v.hash.clone(),
+            score: cosine(query, &v.embedding),
+            staged,
+            status,
+        })
+    }
 }
 
 /// The in-memory store.
@@ -243,8 +259,10 @@ impl Store for MemoryStore {
         let mut s = self.write();
         let version = match s.versions.get(&v.hash) {
             None => v,
-            Some(old) if old.content != v.content => CardVersion {
+            // The old vector can be of the wrong text.
+            Some(old) if old.content != v.content || old.embedding.is_empty() => CardVersion {
                 content: v.content,
+                embedding: v.embedding,
                 ..old.clone()
             },
             Some(_) => return Ok(()),
@@ -304,6 +322,41 @@ impl Store for MemoryStore {
             .filter(|v| v.state == VersionState::Staged && v.staged_at < before)
             .map(|v| (v.hash.clone(), v.pr.clone()))
             .collect())
+    }
+
+    async fn has_versions(&self) -> Result<bool> {
+        Ok(!self.lock().versions.is_empty())
+    }
+
+    async fn forget_vectors(&self) -> Result<()> {
+        for v in self.write().versions.values_mut() {
+            v.embedding = Vec::new();
+        }
+        Ok(())
+    }
+
+    async fn without_vector(&self, limit: usize) -> Result<Vec<(ContentHash, CardContent)>> {
+        let s = self.lock();
+        let without = s.versions.values().filter(|v| v.embedding.is_empty());
+        Ok(without
+            .take(limit)
+            .map(|v| (v.hash.clone(), v.content.clone()))
+            .collect())
+    }
+
+    async fn count_without_vector(&self) -> Result<u64> {
+        let s = self.lock();
+        let without = s.versions.values().filter(|v| v.embedding.is_empty());
+        Ok(without.count() as u64)
+    }
+
+    async fn set_vector(&self, hash: &ContentHash, vector: Vec<f32>) -> Result<()> {
+        if let Some(v) = self.write().versions.get_mut(hash)
+            && v.embedding.is_empty()
+        {
+            v.embedding = vector;
+        }
+        Ok(())
     }
 
     async fn apply_pointer(&self, node: &NodeId, pointer: &Pointer) -> Result<Applied> {
@@ -421,16 +474,7 @@ impl Store for MemoryStore {
         let hits = s
             .versions
             .values()
-            .filter_map(|v| {
-                let (staged, status) = s.visible(v, scope)?;
-                Some(Hit {
-                    id: v.content.id.clone(),
-                    hash: v.hash.clone(),
-                    score: cosine(query, &v.embedding),
-                    staged,
-                    status,
-                })
-            })
+            .filter_map(|v| s.near(query, v, scope))
             .collect();
         Ok(top_k(hits, k))
     }
@@ -441,14 +485,7 @@ impl Store for MemoryStore {
         let hits = here
             .filter_map(|p| {
                 let v = s.versions.get(&p.pointer.hash)?;
-                let (staged, status) = s.visible(v, SearchScope::default())?;
-                Some(Hit {
-                    id: v.content.id.clone(),
-                    hash: v.hash.clone(),
-                    score: cosine(query, &v.embedding),
-                    staged,
-                    status,
-                })
+                s.near(query, v, SearchScope::default())
             })
             .collect();
         Ok(top_k(hits, usize::MAX))

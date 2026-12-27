@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Notify;
-use ygg_core::card::{CardRecord, CardVersion, Pointer};
+use ygg_core::card::{CardContent, CardRecord, CardVersion, Pointer};
 use ygg_core::ids::{CardId, ContentHash, NodeId};
 use ygg_core::ports::{
     Applied, AuditEntry, AuditQuery, Delivery, Forge, Hit, Hold, Merged, NewPr, PrInfo, PrRecord,
@@ -189,6 +189,11 @@ faulty!(Store for MemoryStore {
     put set_version_pr(hash: &ContentHash, pr: Option<&str>) -> ();
     put discard_version(hash: &ContentHash) -> ();
     get staged_before(before: DateTime<Utc>) -> Vec<(ContentHash, Option<String>)>;
+    get has_versions() -> bool;
+    put forget_vectors() -> ();
+    get without_vector(limit: usize) -> Vec<(ContentHash, CardContent)>;
+    get count_without_vector() -> u64;
+    put set_vector(hash: &ContentHash, vector: Vec<f32>) -> ();
     put apply_pointer(node: &NodeId, pointer: &Pointer) -> Applied;
     get get_card(id: &CardId) -> Option<CardRecord>;
     get replaced_by(id: &CardId) -> Vec<CardRecord>;

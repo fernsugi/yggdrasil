@@ -1185,10 +1185,11 @@ async fn one_bad_server_does_not_stop_the_others() {
             "fields": { "id": "/id", "time": "/updated_at", "content": "/text" },
         })
     };
-    // Nobody listens here, and here nobody answers.
-    let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    // Nobody listens here (the socket only holds the port), and here nobody
+    // answers.
+    let closed = tokio::net::TcpSocket::new_v4().unwrap();
+    closed.bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let nobody = format!("http://{}/mcp", closed.local_addr().unwrap());
-    drop(closed);
     let silent = serve(Kind::New);
     silent.gate.forget_permits(1);
     let sources = json!([

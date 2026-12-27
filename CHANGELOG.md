@@ -44,6 +44,8 @@ is missing.
   more.
 - **`yggd`:** one program with `dev`, `init`, `serve`, `stdio`, `job`, `check`,
   `ask`, `connector` and `token-hash`.
+- **Another embedding model:** `yggd job reembed` makes new search vectors for all
+  cards. Events wait until it is done.
 - **ML tools:** a decision server, an evaluation for the filters and checks, and a
   template for LoRA training.
 - **A Docker stack** with a bootstrap script and a smoke test.

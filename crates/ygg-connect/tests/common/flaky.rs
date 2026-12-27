@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::Value;
-use ygg_core::card::{CardRecord, CardVersion, Pointer};
+use ygg_core::card::{CardContent, CardRecord, CardVersion, Pointer};
 use ygg_core::ids::{CardId, ContentHash, NodeId};
 use ygg_core::ports::*;
 use ygg_core::tree::NodeMeta;
@@ -115,6 +115,11 @@ store! {
     discard_version(hash: &ContentHash) -> ();
     drop_old_versions(id: &CardId) -> ();
     staged_before(before: chrono::DateTime<chrono::Utc>) -> Vec<(ContentHash, Option<String>)>;
+    has_versions() -> bool;
+    forget_vectors() -> ();
+    without_vector(limit: usize) -> Vec<(ContentHash, CardContent)>;
+    count_without_vector() -> u64;
+    set_vector(hash: &ContentHash, vector: Vec<f32>) -> ();
     apply_pointer(node: &NodeId, pointer: &Pointer) -> Applied;
     remove_card(id: &CardId, at: chrono::DateTime<chrono::Utc>) -> ();
     get_card(id: &CardId) -> Option<CardRecord>;

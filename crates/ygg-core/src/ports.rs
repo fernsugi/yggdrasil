@@ -655,7 +655,8 @@ pub struct AuditQuery {
 pub trait Store: Send + Sync {
     // -- card versions
     /// Save a staged version. Saving the same hash again changes nothing, but
-    /// it puts the right text back when somebody changed it in the store.
+    /// it puts the right text back when somebody changed it in the store, and
+    /// gives a vector to a version that has none. No vector is no error.
     async fn put_version(&self, v: CardVersion) -> Result<()>;
     /// Read a version by hash.
     async fn get_version(&self, hash: &ContentHash) -> Result<Option<CardVersion>>;
@@ -670,6 +671,21 @@ pub trait Store: Send + Sync {
         &self,
         before: DateTime<Utc>,
     ) -> Result<Vec<(ContentHash, Option<String>)>>;
+
+    /// True when there is a version.
+    async fn has_versions(&self) -> Result<bool>;
+
+    // -- search vectors
+    /// Take the vectors of all versions away. Then the store takes vectors of
+    /// the length that it was opened for.
+    async fn forget_vectors(&self) -> Result<()>;
+    /// Up to `limit` versions without a vector, in the order of their hashes.
+    async fn without_vector(&self, limit: usize) -> Result<Vec<(ContentHash, CardContent)>>;
+    /// How many versions have no vector.
+    async fn count_without_vector(&self) -> Result<u64>;
+    /// Give a version its vector. Nothing happens when it has one already, or
+    /// when it is gone.
+    async fn set_vector(&self, hash: &ContentHash, vector: Vec<f32>) -> Result<()>;
 
     // -- cards as merged in Git
     /// Make the store match a pointer from the main branch: activate its
@@ -694,7 +710,9 @@ pub trait Store: Send + Sync {
     async fn card_count(&self) -> Result<u64>;
     /// Hide or show a card at once (emergency quarantine).
     async fn set_hidden(&self, id: &CardId, hidden: bool) -> Result<()>;
-    /// Search by meaning. Best first.
+    /// Search by meaning. Best first. Versions without a vector are not in the
+    /// answer, and an empty query finds nothing. The same counts for
+    /// [`Self::search_nodes`].
     async fn search_vector(&self, query: &[f32], k: usize, scope: SearchScope) -> Result<Vec<Hit>>;
     /// Compare every merged card of these nodes with a query, by meaning. Best
     /// first. Cards that an emergency quarantine hides are not in the answer.

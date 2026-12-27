@@ -374,7 +374,8 @@ impl Engine {
     /// pull request. The notes stay until a comparison finds nothing new.
     pub(crate) async fn compare_returned(&self) -> Result<()> {
         let returned = self.store.kv_list(ns::RETURNED).await?;
-        if returned.is_empty() {
+        // The comparison would miss a card that has no vector yet.
+        if returned.is_empty() || self.vectors_missing().await? {
             return Ok(());
         }
         let mut open = self.store.list_prs(true).await?.into_iter();
