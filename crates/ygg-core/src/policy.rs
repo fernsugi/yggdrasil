@@ -1155,6 +1155,49 @@ rules:
         assert_eq!(level(&[people, legal, part("finance", "ops")]), "L2");
     }
 
+    /// The default file, fact by fact: the level up to a number, and the level
+    /// from the next one on.
+    #[test]
+    fn the_default_rules_give_each_fact_its_level() {
+        let l = Policy::defaults().levels;
+        let level = |fact: &str, value: Value| {
+            let mut f = known_facts();
+            assert!(f.insert(fact.into(), value).is_some(), "{fact}");
+            l.evaluate(&[f]).unwrap().level
+        };
+        for (fact, n, up_to, above) in [
+            ("cards_added", 1000, "L0", "L0"),
+            ("cards_changed", 20, "L0", "L2"),
+            ("cards_moved", 0, "L0", "L1"),
+            ("cards_moved", 64, "L1", "L2"),
+            ("nodes_added", 0, "L0", "L1"),
+            ("nodes_changed", 0, "L0", "L1"),
+            ("nodes_changed", 8, "L1", "L2"),
+            ("nodes_removed", 0, "L0", "L1"),
+            ("nodes_removed", 8, "L1", "L2"),
+            ("updates", 0, "L0", "L1"),
+            ("status_changes", 0, "L0", "L1"),
+            ("deletions", 0, "L0", "L1"),
+            ("conflicts", 0, "L0", "L2"),
+            ("quarantines", 0, "L0", "L2"),
+            ("author_cards_7d", 200, "L0", "L1"),
+        ] {
+            assert_eq!(level(fact, n.into()), up_to, "{fact} {n}");
+            assert_eq!(level(fact, (n + 1).into()), above, "{fact} {}", n + 1);
+        }
+        assert_eq!(level("source_trust", 0.5.into()), "L0");
+        assert_eq!(level("source_trust", 0.49.into()), "L1");
+        for (fact, expected) in [
+            ("strict", "L1"),
+            ("injection_suspected", "L2"),
+            ("unverified", "L2"),
+            ("config_changed", "L3"),
+            ("top_level_changed", "L3"),
+        ] {
+            assert_eq!(level(fact, true.into()), expected, "{fact}");
+        }
+    }
+
     #[test]
     fn guard_and_raise() {
         let l = Policy::defaults().levels;

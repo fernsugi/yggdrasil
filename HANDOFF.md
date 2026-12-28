@@ -6,7 +6,7 @@ still useful into `docs/`) before the implementation pull request is merged.
 
 - Last update: 2026-12-28 (twelfth session)
 - Branch: `feat/implementation`, made from `main` at `a52ad0e`
-- State of the branch: about 1,460 Rust tests and 138 Python tests pass, also
+- State of the branch: about 1,560 Rust tests and 138 Python tests pass, also
   against real PostgreSQL, NATS and Gitea servers. CI has eight jobs. One of them
   starts the whole compose stack and sends a decision through it.
 
@@ -61,20 +61,27 @@ How this is read (the owner agreed):
 | ML tools | `ml/` | done |
 | Deploy files, CI, docs | `deploy/`, `.github/`, `docs/` | done. Four readers checked every page against the code |
 
-Seven reviews with fresh eyes found more than 200 gaps in all parts. All of them
-are closed. Nearly every repair has a test that fails on the code before.
+Eight reviews with fresh eyes found more than 200 gaps in all parts. All of them
+are closed. Nearly every repair has a test that fails on the code before. One of the
+readers compared each sentence of the two design files with the code: what is not
+built is in `docs/status.md`.
 
 ### Work in progress
 
-- **Small open models.** The questions and prompts are being tried with a small
-  chat model, an embedding model and a speech model on the machine of the session.
-  What they showed is repaired and measured (`docs/models.md`, `ml/README.md`).
-  Now: a clearer question about two cards (a small model does not see that a new
-  rule breaks an older decision). Still to do: a run of a few events from end to end
-  on the final code, `find` with these models, then the result goes into
-  `docs/status.md`.
-- **Long runs of random histories** (`CONTRIBUTING.md`) on the newest code. The last
-  ones found one gap in about 1,000 histories. Each one is repaired with a test.
+Only checks are left, no part is missing.
+
+- **Orders to an AI that are hidden in a source.** The last run with a small open
+  model let a false card through that came from such an order (`docs/status.md`,
+  "Models"). Now the reviewers and the auditor get a question of their own about it, in
+  two steps: `crates/ygg-models/src/orders.rs`. The wording of the first question is
+  still measured with the small model, on 30 texts that a scanner marks and 20 normal ones. Then the
+  numbers belong into `docs/models.md` ("Reviewers") and `ml/README.md`, and the page
+  with the order should go through a running server once more.
+- **Speed of the walk through the tree** with a real decision model: the page
+  `docs/models.md` needs the number.
+- **Long runs on the final code** (`CONTRIBUTING.md`): random histories, and every
+  crash story with every call. The last 2,000 histories, now with a person who says
+  no and who reports cards, found two rare faults. Both are repaired and have tests.
 
 How a part is landed: a second agent reviews it as an attacker and fixes what
 it can prove. Then the lead brings the diff to `feat/implementation` as one

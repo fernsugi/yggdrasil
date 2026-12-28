@@ -1,7 +1,7 @@
 //! The standard event format. Every connector converts its data to this shape,
 //! so the pipeline never needs to know the source system.
 
-use crate::card::{CardKind, DraftStatus};
+use crate::card::{CardKind, DraftStatus, MAX_TITLE_CHARS, MAX_WHAT_CHARS, MAX_WHY_CHARS};
 use crate::error::{Error, Result};
 use crate::ids::{CardId, sha256_hex};
 use crate::text::{normalize_ws, truncate_chars};
@@ -182,6 +182,28 @@ pub struct Hints {
     pub owner: Option<String>,
 }
 
+impl Hints {
+    /// Fail when a text is longer than a card can hold. It would be cut there. The
+    /// card cleans its title first, so that counts here too.
+    fn check_lengths(&self) -> Result<()> {
+        let title = self.title.as_deref().map(normalize_ws);
+        let parts = [
+            ("title", title.as_deref(), MAX_TITLE_CHARS),
+            ("what", self.what.as_deref(), MAX_WHAT_CHARS),
+            ("why", self.why.as_deref(), MAX_WHY_CHARS),
+        ];
+        for (name, text, most) in parts {
+            let long = text.map_or(0, |t| t.trim().chars().count());
+            if long > most {
+                return Err(Error::invalid(format!(
+                    "`{name}` is too long for a card: it has {long} characters, and at most {most} fit. Say it in fewer words, and link the rest"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// One item from a source system, in the standard shape.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Event {
@@ -321,6 +343,11 @@ impl Event {
         {
             return Err(Error::invalid("lang must be a language code such as `en`"));
         }
+        // Who logs a decision can write it shorter. A connector cannot: what it
+        // sends is cut to the size of a card.
+        if let Some(hints) = self.hints.as_ref().filter(|_| self.source == "harness") {
+            hints.check_lengths()?;
+        }
         if let Some(link) = self.links.iter().find(|l| !l.fits()) {
             return Err(Error::invalid(format!(
                 "the link of the kind {:?} is too long: at most {MAX_LINK_KIND_CHARS} characters for the kind and {MAX_LINK_TARGET_CHARS} for the target",
@@ -394,6 +421,7 @@ pub fn parse_time(s: &str) -> Option<DateTime<Utc>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn sample() -> Event {
         serde_yaml_ng::from_str(
@@ -496,6 +524,52 @@ links:
         e.validate().unwrap();
         e.title = Some(half.replace("word", "WORD"));
         assert!(e.validate().is_err());
+    }
+
+    #[test]
+    fn a_logged_text_fits_into_a_card() {
+        let limits = [
+            ("title", MAX_TITLE_CHARS),
+            ("what", MAX_WHAT_CHARS),
+            ("why", MAX_WHY_CHARS),
+        ];
+        for (name, most) in limits {
+            // Characters count, not bytes.
+            let of = |long: usize| {
+                let text = json!({ name: format!(" {} ", "é".repeat(long)) });
+                let mut e = sample();
+                e.hints = Some(serde_json::from_value(text).unwrap());
+                e
+            };
+            for (source, long, fits) in [
+                ("harness", most, true),
+                ("harness", most + 1, false),
+                ("jira", most + 1, true),
+            ] {
+                let mut e = of(long);
+                e.source = source.into();
+                let checked = e.validate();
+                assert_eq!(checked.is_ok(), fits, "{name} {source}: {checked:?}");
+                if let Err(e) = checked {
+                    let e = e.to_string();
+                    assert!(e.contains(&format!("`{name}` is too long")), "{e}");
+                    assert!(e.contains(&format!("at most {most} fit")), "{e}");
+                }
+                // It was accepted before.
+                of(long).check().unwrap();
+            }
+        }
+        // The card cleans the spaces of its title. In a longer text they count.
+        for (name, most, fits) in [
+            ("title", MAX_TITLE_CHARS, true),
+            ("why", MAX_WHY_CHARS, false),
+        ] {
+            let spaces = format!("{}  \n {}", "é".repeat(most / 2), "é".repeat(most / 2 - 1));
+            let mut e = sample();
+            e.source = "harness".into();
+            e.hints = Some(serde_json::from_value(json!({ name: spaces })).unwrap());
+            assert_eq!(e.validate().is_ok(), fits, "{name}");
+        }
     }
 
     #[test]

@@ -7,6 +7,7 @@
 //! module keeps the allowlist honest: a trust tier needs a key that the
 //! organization knows, and a stranger cannot take a name that looks familiar.
 
+use crate::event::EventKind;
 use crate::policy::{ConnectorEntry, Connectors, Tier, is_one_line};
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -238,20 +239,9 @@ impl Connectors {
                     }
                 }
                 Some(was) if *was != e => {
-                    let text = |v: &serde_json::Value| v.to_string();
-                    let what = differences(&[
-                        ("version", was.version.clone(), e.version.clone()),
-                        ("package", was.sha256.clone(), e.sha256.clone()),
-                        ("tier", word(was.tier).into(), word(e.tier).into()),
-                        ("hosts", list(&was.hosts), list(&e.hosts)),
-                        ("secrets", list(&was.secrets), list(&e.secrets)),
-                        (
-                            "seconds between polls",
-                            was.poll_seconds.to_string(),
-                            e.poll_seconds.to_string(),
-                        ),
-                        ("config", text(&was.config), text(&e.config)),
-                    ]);
+                    let both = facts(was).into_iter().zip(facts(e));
+                    let both: Vec<_> = both.map(|((name, was), (_, is))| (name, was, is)).collect();
+                    let what = differences(&both);
                     out.push(format!("Connector `{}` changes, {maker}: {what}.", e.name));
                     if !was.publisher_key.eq_ignore_ascii_case(&e.publisher_key) {
                         out.push(format!(
@@ -270,6 +260,46 @@ impl Connectors {
         }
         out
     }
+}
+
+/// What an entry says about its connector, with names for people. The key and
+/// the signature have their own words.
+fn facts(entry: &ConnectorEntry) -> Vec<(&'static str, String)> {
+    // All fields are here, so that the compiler asks about a new one.
+    let ConnectorEntry {
+        name: _,
+        version,
+        tier,
+        sha256,
+        publisher_key: _,
+        signature: _,
+        hosts,
+        secrets,
+        data_types,
+        languages,
+        poll_seconds,
+        config,
+    } = entry;
+    let kinds = |kinds: &Vec<EventKind>| {
+        let names = kinds.iter().map(|k| serde_json::json!(k));
+        let names = names.filter_map(|k| k.as_str().map(String::from));
+        list(&names.collect::<Vec<_>>())
+    };
+    let all = || "all that its package names".into();
+    vec![
+        ("version", version.clone()),
+        ("package", sha256.clone()),
+        ("tier", word(*tier).into()),
+        ("hosts", list(hosts)),
+        ("secrets", list(secrets)),
+        (
+            "kinds of events",
+            data_types.as_ref().map_or_else(all, kinds),
+        ),
+        ("languages", list(languages)),
+        ("seconds between polls", poll_seconds.to_string()),
+        ("config", config.to_string()),
+    ]
 }
 
 fn list(items: &[String]) -> String {
@@ -487,7 +517,7 @@ mod tests {
     #[test]
     fn the_code_says_what_changes() {
         use Tier::*;
-        let old = Connectors {
+        let mut old = Connectors {
             publishers: vec![acme(Verified, &["acme-"])],
             connectors: vec![
                 entry("acme-chat", Verified, ACME),
@@ -511,6 +541,23 @@ mod tests {
                 "New connector `wikl` 1.0.0, community, signed with a key that no known publisher has. It can reach: api.example.com. It can read the secrets: none.",
                 "The name `wikl` looks like `wiki`.",
             ]
+        );
+        // A connector can bring more than before with the same package.
+        let mut more = old.clone();
+        old.connectors[0].data_types = Some(vec![EventKind::Chat]);
+        more.connectors[0].data_types = Some(vec![EventKind::Chat, EventKind::Email]);
+        more.connectors[1].languages = vec!["de".into()];
+        assert_eq!(
+            more.changes_from(&old),
+            [
+                "Connector `acme-chat` changes, signed by the publisher `Acme`: kinds of events from chat to chat, email.",
+                "Connector `wiki` changes, signed with a key that no known publisher has: languages from none to de.",
+            ]
+        );
+        more.connectors[0].data_types = None;
+        assert!(
+            more.changes_from(&old)[0]
+                .ends_with("kinds of events from chat to all that its package names.")
         );
         let back = old.changes_from(&new);
         assert_eq!(

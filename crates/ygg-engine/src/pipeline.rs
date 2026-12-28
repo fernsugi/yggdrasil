@@ -830,13 +830,26 @@ impl Engine {
         .await
     }
 
-    /// The merge bot went on with this pull request before the event was on
-    /// record, and a card of the event went to its owner. Nothing is wrong with
-    /// that one. So the event is read again after the end of the pull request.
-    async fn went_on_without(&self, pr: &str, event: &Event) -> Result<bool> {
-        let record = self.store.get_pr(pr).await?;
-        Ok(record.is_some_and(|r| r.flags.contains(INCOMPLETE))
-            && !self.late_holds(&event.key()).await?.is_empty())
+    /// An event gets on record with the open pull request that has its cards.
+    /// The models can read for minutes since the pipeline found it. When the pull
+    /// request does not have the event any more, the next pass looks again.
+    async fn carried_by(&self, pr: String, cards: Vec<CardId>, event: &Event) -> Result<Outcome> {
+        let (record, key) = (self.store.get_pr(&pr).await?, event.key());
+        let has_it = |r: &PrRecord| r.state != PrState::Closed && r.sources.contains(&key);
+        let Some(record) = record.filter(has_it) else {
+            let why = format!("pull request {pr} does not have it any more");
+            return Ok(Outcome::Deferred(why));
+        };
+        // The merge bot went on with this pull request before the event was on
+        // record, and a card of the event left it: to its owner, or because of
+        // another event. Nothing is wrong with what this event said. So it is
+        // read again after the end of the pull request.
+        if record.flags.contains(INCOMPLETE)
+            && (self.is_noted(&key, &pr).await? || !self.late_holds(&key).await?.is_empty())
+        {
+            return Ok(Outcome::WaitsFor([pr].into()));
+        }
+        Ok(Outcome::Carried(pr, cards))
     }
 
     /// An event is on record, and nothing asks for it again. The queue gives an
@@ -979,10 +992,7 @@ impl Engine {
             }
             Read::Seen => Outcome::Skipped,
             Read::OffRecord(by) => Outcome::OffRecord(by),
-            Read::Carried(pr, cards) => match self.went_on_without(&pr, event).await? {
-                true => Outcome::WaitsFor([pr].into()),
-                false => Outcome::Carried(pr, cards),
-            },
+            Read::Carried(pr, cards) => self.carried_by(pr, cards, event).await?,
             Read::Wait(why) => Outcome::Deferred(why),
             Read::WaitFor(prs) => Outcome::WaitsFor(prs),
             Read::Drop(why) => Outcome::Dropped(why),
@@ -1400,6 +1410,10 @@ impl Engine {
             Ok(there) => there,
             Err(e) => return self.not_recorded(item, &e, work, report).await,
         };
+        let carried = match &outcome {
+            Outcome::Carried(_, cards) => cards.clone(),
+            _ => Vec::new(),
+        };
         let (counter, outcome, keep_text) = match outcome {
             Outcome::Skipped => {
                 // An earlier try can have stopped right after the record.
@@ -1476,8 +1490,9 @@ impl Engine {
             ),
         };
         // Nobody sees the text again. So the admins can at least count these.
-        let dropped = match &outcome {
-            SourceOutcome::Dropped { reason } => Some(reason.clone()),
+        let gone = match &outcome {
+            SourceOutcome::Dropped { reason } => Some(("event.drop", reason.clone())),
+            SourceOutcome::Empty => Some(("event.empty", "it gave no card".into())),
             _ => None,
         };
         let doc = SourceDoc {
@@ -1491,16 +1506,16 @@ impl Engine {
             outcome,
             at: self.now(),
         };
-        if let Some(reason) = dropped {
+        if let Some((action, reason)) = gone {
             let detail = json!({ "reason": reason });
-            self.audit("pipeline", "event.drop", &event.key(), detail)
-                .await;
+            self.audit("pipeline", action, &event.key(), detail).await;
         }
         let recorded = async {
             // One of these cards can be gone since: an owner decides at any
-            // moment. Then nothing leads to the event any more, and its record
-            // must not lead to that card.
-            let earlier: BTreeSet<CardId> = there.union(&item.held).cloned().collect();
+            // moment, and an open pull request can end. Then nothing leads to
+            // the event any more, and its record must not lead to that card.
+            let earlier = there.iter().chain(&item.held).chain(&carried);
+            let earlier: BTreeSet<CardId> = earlier.cloned().collect();
             let its: BTreeSet<String> = match earlier.is_empty() {
                 true => BTreeSet::new(),
                 false => [event.key()].into(),
@@ -1649,7 +1664,7 @@ impl Engine {
             reason,
             detail: detail.to_string(),
             owner: owner.clone(),
-            team: owner.clone(),
+            team: owner,
             event: Some(event.clone()),
             sources: vec![],
             cards: vec![],
@@ -1665,15 +1680,8 @@ impl Engine {
             json!({ "reason": reason, "detail": detail, "event": event.key() }),
         )
         .await;
-        self.store.put_hold(hold).await?;
-        self.notifier
-            .notify(Notice {
-                kind: "hold".into(),
-                to: owner,
-                title: format!("An item waits for your decision ({detail})"),
-                detail: json!({ "hold": id, "reason": reason, "event": event.key() }),
-            })
-            .await;
+        self.store.put_hold(hold.clone()).await?;
+        self.after_hold(&hold).await?;
         Ok(id)
     }
 

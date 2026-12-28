@@ -7,6 +7,7 @@ use common::{Client, call, connect, gateway, gateway_with, text, token};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use ygg_core::policy::{LevelsFile, default_file};
+use ygg_core::text::estimate_tokens;
 use ygg_engine::Scope;
 use ygg_mcp::{AuthConfig, TokenConfig, YggServer, token_hash};
 
@@ -79,6 +80,41 @@ async fn found(client: &Client, query: &str) -> Vec<String> {
         .iter()
         .map(|c| c["id"].as_str().unwrap().to_string());
     ids.collect()
+}
+
+/// The caller says how long an answer can be. What it gets is not longer, with
+/// all that stands around the cards.
+#[tokio::test]
+async fn an_answer_is_not_longer_than_the_caller_wants() {
+    let g = gateway(everybody(), None).await;
+    let (member, ops) = (connect(&g.url, "emp-7").await, connect(&g.url, "ops").await);
+    let decisions = [
+        "Invoices of the API carry a running number.",
+        "Refunds need two people, also when the API starts them.",
+        "The API logs keep ninety days of calls.",
+        "New partners get a test key for the API first.",
+        "Nobody changes the API on a Friday.",
+        "Search in the API stops after one thousand rows.",
+    ];
+    for what in decisions {
+        // Each `<` is six characters in the answer.
+        let why = format!("{what} {}", "<".repeat(900));
+        let args = json!({ "what": what, "why": why, "team": "payments" });
+        ok(&member, "log_decision", args).await;
+    }
+    settle(&ops).await;
+    for (most, cards) in [(300, 1), (600, 1), (1_000, 3), (20_000, 6)] {
+        let args = json!({ "query": "API", "limit": 6, "max_tokens": most });
+        let answer = call(&member, "find", args).await;
+        let (tokens, fields) = (
+            estimate_tokens(&text(&answer)),
+            answer.structured_content.unwrap(),
+        );
+        let results = fields["results"].as_array().unwrap().len();
+        assert!(tokens <= most, "{tokens} of {most} tokens");
+        assert!(results >= cards, "{results} cards in {most} tokens");
+        assert_eq!(fields["truncated"], json!(results < 6 || most < 20_000));
+    }
 }
 
 /// Log a decision and let it merge. Gives the card.
@@ -254,6 +290,14 @@ async fn a_card_through_the_tools_of_a_member() {
     );
     assert!(!error.contains("sam"), "{error}");
 
+    // A card has no room for this. Nobody would see that the end is missing.
+    let args = json!({ "what": TIMEOUT, "why": "slow ".repeat(601) });
+    let error = refused(&member, "log_decision", args).await;
+    assert!(
+        error.starts_with("invalid: `why` is too long for a card") && error.contains("3000"),
+        "{error}"
+    );
+
     let args = json!({
         "what": "The payment API timeout is now 10s.",
         "why": "Slow calls blocked the queue in the outage.",
@@ -354,6 +398,9 @@ async fn a_card_through_the_tools_of_a_member() {
     let args = json!({ "card": "dc-2026-01-01-0000000000", "what": NEWER });
     let error = refused(&member, "propose_update", args).await;
     assert!(error.starts_with("not_found:"), "{error}");
+    let args = json!({ "card": now[0], "what": "slow ".repeat(1201) });
+    let error = refused(&member, "propose_update", args).await;
+    assert!(error.starts_with("invalid: `what` is too long"), "{error}");
 
     // A problem report waits until the owner or an admin clears it.
     let args = json!({ "card": now[0], "reason": "The test system still says 10s." });

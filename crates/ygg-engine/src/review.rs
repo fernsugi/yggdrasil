@@ -4,10 +4,11 @@
 
 use crate::admin::{NO_CREDENTIALS, has_credential};
 use crate::again::{TRIES, changes, hold_id, is_discarded};
-use crate::asked::{Asked, Check, NOT_ALL, NoReview, UNREADABLE, lacks_text};
+use crate::asked::{Ask, Asked, Check, NOT_ALL, NoReview, ORDER, UNREADABLE, lacks_text};
 use crate::checked::is_changed;
 use crate::describe::{Reader, code, parts, source_only};
 use crate::engine::{Engine, Loaded, Reviewer, ns};
+use crate::facts::TextOf;
 use crate::fit::{LAST_NODE, is_told};
 use crate::keep::Lease;
 use crate::off_record::{MERGED_DUPLICATE, brought, cards_of, mark_of, names_event};
@@ -21,9 +22,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::slice;
 use std::sync::Arc;
 use std::time::Duration;
-use ygg_core::card::{
-    CardContent, CardRecord, CardStatus, DraftStatus, EXPIRED, Pointer, VersionState,
-};
+use ygg_core::card::{CardContent, CardRecord, CardStatus, EXPIRED, Pointer, VersionState};
 use ygg_core::event::{Event, HintAction};
 use ygg_core::ids::{CardId, ContentHash, NodeId};
 use ygg_core::policy::{ApprovalState, Approver, Levels, Policy, Review, votes};
@@ -73,6 +72,9 @@ pub(crate) const REFUSED: &str = "refused:";
 /// The mark of a change with the cards of a hold that its owner released: the
 /// id of the hold.
 pub(crate) const RELEASES: &str = "releases:";
+/// Prefix of the flag for a released card. Its owner has read that it can pass on
+/// an order to an AI, and wants it all the same.
+pub(crate) const ORDER_READ: &str = "order-read:";
 /// How many characters of a change a reviewer reads at once.
 const REVIEW_CHARS: usize = 24_000;
 /// The mark of a pull request that no longer fits to the main branch, or that
@@ -125,7 +127,7 @@ struct Reviewed {
 /// Why cards leave a pull request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Leave {
-    /// The sources do not support them. Their owner decides.
+    /// A reviewer said no to them. Their owner decides.
     Held,
     /// A person in them says that they are wrong. Their owner decides.
     Disputed,
@@ -659,6 +661,9 @@ impl Engine {
         if !report.merged.is_empty() {
             self.try_send_again().await;
         }
+        if let Err(e) = self.tell_too_late().await {
+            self.note_error("review.discard_too_late", "", &e).await;
+        }
         if !lease.lost()
             && let Err(e) = self.check_samples().await
         {
@@ -1153,12 +1158,12 @@ impl Engine {
         };
         let unreadable = asked.cannot_read(DECIDER, &record.head);
         let at_top = levels.rank(&record.level) == levels.rank(levels.top());
-        let (mut level, mut reasons) = match assessed {
-            Some(decision) => (decision.level, decision.reasons),
+        let (mut level, mut reasons, suspects) = match assessed {
+            Some((decision, suspects)) => (decision.level, decision.reasons, Some(suspects)),
             // No answer can move it higher.
             None if unreadable && at_top => {
                 let why = format!("{DECIDER} cannot read it, so it has the highest level");
-                (record.level.clone(), vec![why])
+                (record.level.clone(), vec![why], None)
             }
             // Nobody knows who must approve. So the level stays, unless the
             // model is there all the time and only cannot read this change.
@@ -1215,8 +1220,9 @@ impl Engine {
                 record.reasons.push(silent);
                 continue;
             }
+            let texts = suspects.as_ref();
             let reviewed = self
-                .ai_review(reviewer, approver, &record, diff, &mut asked)
+                .ai_review(reviewer, approver, &record, diff, texts, &mut asked)
                 .await;
             let Reviewed {
                 review,
@@ -1323,7 +1329,11 @@ impl Engine {
             "pull request {} was rejected at {level}. `get_change` tells why",
             record.id
         );
-        self.hold_cards(&record, diff, &detail).await?;
+        // A removal brings nothing. Its cards stay as they are, and who asked for
+        // it hears that.
+        if !Self::is_removal(&record) {
+            self.hold_cards(&record, diff, &detail).await?;
+        }
         let mut note = format!("Rejected at {level}:\n\n- {}", why.join("\n- "));
         if self.loaded().policy.levels.next(&level, false).is_some() {
             note.push_str(
@@ -1710,17 +1720,19 @@ impl Engine {
         })
     }
 
-    /// One AI reviewer checks a change.
+    /// One AI reviewer checks a change. The suspects are the texts that look like
+    /// an order to an AI system. `None` when nobody could tell: then all can be.
     async fn ai_review(
         &self,
         reviewer: &Reviewer,
         approver: &Approver,
         record: &PrRecord,
         diff: &PrDiff,
+        suspects: Option<&BTreeSet<TextOf>>,
         asked: &mut Asked,
     ) -> std::result::Result<Reviewed, NoReview> {
         // What to check: each card with the sources that must support it.
-        let mut checks: Vec<(CardContent, Option<DraftStatus>, Vec<String>)> = Vec::new();
+        let mut checks: Vec<(CardContent, Ask, Vec<String>)> = Vec::new();
         // The sources say nothing about the rest: the state and the relations
         // of a card, what goes away, nodes and policy files. So the reviewer
         // reads the change itself, unless it only has new decisions and new
@@ -1736,7 +1748,7 @@ impl Engine {
             rest |= !is_plain(p);
             let text = self.new_text(p).await?;
             let keys = text.source_keys().map(str::to_string).collect();
-            checks.push((text, Some(p.draft_status()), keys));
+            checks.push((text, Ask::Claims(p.draft_status()), keys));
         }
         for c in &diff.cards_changed {
             let mut same = c.before.clone();
@@ -1753,7 +1765,7 @@ impl Engine {
             let Some(old) = before else {
                 // Changed text: against all sources.
                 rest = true;
-                checks.push((card, Some(status), keys));
+                checks.push((card, Ask::Claims(status), keys));
                 continue;
             };
             let is_new = |key: &String| !old.source_keys().any(|o| o == key);
@@ -1769,10 +1781,30 @@ impl Engine {
                 keys.clone_from(&new);
             }
             if !new.is_empty() {
-                checks.push((card, decides.then_some(status), keys));
+                let ask = if decides {
+                    Ask::Claims(status)
+                } else {
+                    Ask::Links
+                };
+                checks.push((card, ask, keys));
             }
         }
         let checked = checks.len();
+        // A source that gives an order to an AI system does say what the card
+        // says. So that is a question of its own, for each card that can pass it
+        // on, as long as its owner did not read that and say yes.
+        let suspected = |text: TextOf| suspects.is_none_or(|all| all.contains(&text));
+        let mut from = checks.clone();
+        from.retain(|(card, ask, keys)| {
+            let settled = record.flags.contains(&format!("{ORDER_READ}{}", card.id));
+            let mut texts = keys.iter().map(|key| TextOf::Source(key.clone()));
+            !settled
+                && *ask != Ask::Links
+                && (suspected(TextOf::Card(card.id.clone())) || texts.any(suspected))
+        });
+        let orders = from.into_iter().map(|(c, _, keys)| (c, Ask::Orders, keys));
+        checks.extend(orders);
+        let orders = checks.len() - checked;
         // Before the models read. This can take a while.
         let mut missing = BTreeSet::new();
         for key in checks.iter().flat_map(|(.., keys)| keys) {
@@ -1781,43 +1813,57 @@ impl Engine {
             }
         }
         let mut issues: Vec<(CardId, String)> = Vec::new();
+        let mut add_issue = |id: CardId, issue: String| {
+            // Both questions about a card can end with a no.
+            match issues.iter_mut().find(|(known, _)| *known == id) {
+                None => issues.push((id, issue)),
+                Some((_, why)) if *why == issue => {}
+                Some((_, why)) => *why = format!("{why}; {issue}"),
+            }
+        };
         let mut new = Vec::new();
-        let mut unreadable: Vec<(CardId, Error)> = Vec::new();
+        let mut unreadable: BTreeMap<CardId, Error> = BTreeMap::new();
         let mut stopped = None;
         {
             let (known, missing) = (&*asked, &missing);
             let mut verdicts = futures::stream::iter(checks)
-                .map(|(card, status, keys)| async move {
-                    let incomplete = keys.iter().any(|key| missing.contains(key));
+                .map(|(card, ask, keys)| async move {
+                    // A missing source can say what the others do not. But an
+                    // order in one of them does not go away with it.
+                    let incomplete =
+                        ask != Ask::Orders && keys.iter().any(|key| missing.contains(key));
                     let keys = keys.iter().map(String::as_str);
                     let sources = match self.sources_of(keys).await {
                         Ok(sources) => sources,
-                        Err(e) => return (card.id, false, Err(NoReview::Broken(e))),
+                        Err(e) => return (card.id, ask, false, Err(NoReview::Broken(e))),
                     };
                     let check = Check {
                         reviewer,
                         card: &card,
-                        status,
+                        ask,
                         sources: &sources,
                     };
                     let checked = check.run(known).await;
-                    (card.id, incomplete && !sources.is_empty(), checked)
+                    (card.id, ask, incomplete && !sources.is_empty(), checked)
                 })
                 .buffered(self.loaded().policy.settings.batch.parallel);
-            while let Some((id, not_all, checked)) = verdicts.next().await {
+            while let Some((id, ask, not_all, checked)) = verdicts.next().await {
                 match checked {
                     Ok((verdict, key)) => {
-                        if !verdict.ok && not_all {
-                            // The missing source can say it.
-                            issues.push((id, NOT_ALL.into()));
-                        } else if !verdict.ok {
-                            issues.push((id, verdict.issues.join("; ")));
+                        let why = verdict.issues.join("; ");
+                        match ask {
+                            _ if verdict.ok => {}
+                            _ if not_all => add_issue(id, NOT_ALL.into()),
+                            Ask::Orders => add_issue(id, format!("{ORDER}: {why}")),
+                            _ => add_issue(id, why),
                         }
                         new.extend(key.map(|key| (key, verdict)));
                     }
                     // The model works, but not with this card. Go on with the
                     // others.
-                    Err(NoReview::Silent(e)) if !e.is_retryable() => unreadable.push((id, e)),
+                    Err(NoReview::Silent(e)) if !e.is_retryable() => {
+                        unreadable.insert(id, e);
+                    }
                     Err(e) => {
                         stopped = Some(e);
                         break;
@@ -1835,20 +1881,21 @@ impl Engine {
         }
         if !unreadable.is_empty() {
             let tries = asked.failures(&approver.to_string(), &record.head) + 1;
-            if unreadable.len() == checked || tries < UNREADABLE {
-                let (_, e) = unreadable.swap_remove(0);
-                return Err(NoReview::Silent(e));
+            let all = unreadable.len() == checked;
+            for (id, e) in unreadable {
+                if all || tries < UNREADABLE {
+                    return Err(NoReview::Silent(e));
+                }
+                // It reads the others. So their change does not wait for this card.
+                let issue = format!("{approver} gives no usable answer about it: {e}");
+                add_issue(id, issue);
             }
-            // It reads the others. So their change does not wait for this card.
-            issues.extend(unreadable.into_iter().map(|(id, e)| {
-                (
-                    id,
-                    format!("{approver} gives no usable answer about it: {e}"),
-                )
-            }));
         }
         let mut change_ok = true;
         let mut reason = format!("{checked} cards checked against their sources");
+        if orders > 0 {
+            reason = format!("{reason}, {orders} of them also for orders to an AI system");
+        }
         if rest {
             let l = self.loaded();
             let sections = self.sections(&l.tree, diff, Reader::Reviewer).await?;
@@ -1861,6 +1908,20 @@ impl Engine {
                     reason = format!("the change is not sound: {}", verdict.issues.join("; "));
                     break;
                 }
+            }
+        }
+        let nodes = diff.nodes_changed.iter().map(|(_, new)| new);
+        for node in nodes.chain(&diff.nodes_added) {
+            if !change_ok || !suspected(TextOf::Node(node.id.clone())) {
+                continue;
+            }
+            let verdict = self.check_node_once(asked, reviewer, node).await;
+            self.keep_asked(&record.id, asked).await?;
+            let verdict = verdict?;
+            if !verdict.ok {
+                change_ok = false;
+                let why = verdict.issues.join("; ");
+                reason = format!("the change is not sound: node {}: {why}", node.id);
             }
         }
         let review = Review {
@@ -2137,8 +2198,7 @@ impl Engine {
             .map(|(c, why)| format!("`{c}`: {}", code(why)))
             .collect();
         let note = match why {
-            Leave::Held => "The sources do not support them. They wait for their owner.",
-            Leave::Disputed => "They wait for their owner.",
+            Leave::Held | Leave::Disputed => "They wait for their owner.",
             Leave::Decided => "A person decided about them, or still has to.",
             Leave::Again => "They are processed again.",
             Leave::OffRecord => "What other sources say about it is processed again.",
@@ -2186,7 +2246,7 @@ impl Engine {
     ) -> Result<()> {
         let id = hold_id(&record.id, card.id.as_str());
         if self.owner_says(&id, &card.id).await?.is_some() {
-            // An earlier pass stopped after this. Its owner knows about it.
+            // An earlier pass stopped after this.
             return Ok(());
         }
         let card = self.without_old_confirmations(record, card).await?;
@@ -2211,37 +2271,21 @@ impl Engine {
             json!({ "reason": reason, "card": card.id, "detail": detail, "pr": record.id }),
         )
         .await;
-        self.store
-            .put_hold(Hold {
-                id: id.clone(),
-                reason,
-                detail: detail.to_string(),
-                owner: card.owner.clone(),
-                team: record.team.clone().unwrap_or_else(|| card.owner.clone()),
-                event: None,
-                sources,
-                cards: vec![card.clone()],
-                level: refused(&l.policy.levels, record),
-                created: self.now(),
-                expires: self.now() + ChronoDuration::hours(i64::from(hours)),
-            })
-            .await?;
-        self.notifier
-            .notify(Notice {
-                kind: "hold".into(),
-                to: card.owner.clone(),
-                title: match reason {
-                    HoldReason::Disputed => {
-                        "A person in a card says that it is wrong. It waits for your decision"
-                    }
-                    _ => "A card was not verified and waits for your decision",
-                }
-                .into(),
-                // What the reviewer found can quote the card.
-                detail: json!({ "hold": id, "reason": reason, "card": card.id }),
-            })
-            .await;
-        self.check_held(&card).await
+        let hold = Hold {
+            id,
+            reason,
+            detail: detail.to_string(),
+            owner: card.owner.clone(),
+            team: record.team.clone().unwrap_or_else(|| card.owner.clone()),
+            event: None,
+            sources,
+            cards: vec![card],
+            level: refused(&l.policy.levels, record),
+            created: self.now(),
+            expires: self.now() + ChronoDuration::hours(i64::from(hours)),
+        };
+        self.store.put_hold(hold.clone()).await?;
+        self.after_hold(&hold).await
     }
 
     /// Give the card text of a rejected change to the owners as held items.
@@ -3445,8 +3489,24 @@ impl Engine {
             }
         }
         self.note_refused(&new).await?;
+        self.note_level(record).await?;
         self.end_release(record).await?;
         self.on_closed(record, why, true).await
+    }
+
+    /// People refused this change, and an event of it is still not on record.
+    /// Then it is read later, and what it gives needs the same people.
+    async fn note_level(&self, record: &PrRecord) -> Result<()> {
+        let brings = record.kind == PrKind::Ingest || released(record).is_some();
+        let Some(level) = refused(&self.loaded().policy.levels, record).filter(|_| brings) else {
+            return Ok(());
+        };
+        for key in &record.sources {
+            if self.store.get_source(key).await?.is_none() {
+                self.note_late(key, Some(&level)).await?;
+            }
+        }
+        Ok(())
     }
 
     /// The process can have stopped right after the release of a held item.

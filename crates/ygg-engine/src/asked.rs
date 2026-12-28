@@ -9,7 +9,8 @@ use std::collections::BTreeMap;
 use ygg_core::card::{CardContent, DraftStatus};
 use ygg_core::event::Event;
 use ygg_core::ids::sha256_hex;
-use ygg_core::ports::{Answer, Hold, HoldReason, Question, Verdict};
+use ygg_core::ports::{Answer, Brief, Hold, HoldReason, Question, Verdict};
+use ygg_core::tree::NodeMeta;
 use ygg_core::{Error, Result};
 
 /// The answers so far. The key of an answer covers everything that it depends
@@ -139,6 +140,27 @@ impl Engine {
         asked.add_verdict(key, verdict.clone());
         Ok(verdict)
     }
+
+    /// The same about a node: does its text pass on an order to an AI system?
+    pub(crate) async fn check_node_once(
+        &self,
+        asked: &mut Asked,
+        reviewer: &Reviewer,
+        node: &NodeMeta,
+    ) -> std::result::Result<Verdict, NoReview> {
+        let w = &reviewer.writer;
+        let text = Brief {
+            title: node.title.clone(),
+            summary: node.summary.clone(),
+        };
+        let key = key(&(w.id(), w.prompt_version(), Ask::Orders, &text))?;
+        if let Some(verdict) = asked.verdicts.get(&key) {
+            return Ok(verdict.clone());
+        }
+        let verdict = w.check_orders(&text, &[]).await.map_err(NoReview::Silent)?;
+        asked.add_verdict(key, verdict.clone());
+        Ok(verdict)
+    }
 }
 
 /// Why a card gets no yes when nothing of its sources is on record.
@@ -147,6 +169,9 @@ const NO_TEXT: &str = "the card has no source text";
 const NO_NEW_TEXT: &str = "the new source has no text";
 /// The same when the others alone do not say everything.
 pub(crate) const NOT_ALL: &str = "one of its sources is not on record";
+/// How an item starts to tell that its card passes on such an order. After that
+/// comes what the reviewer says.
+pub(crate) const ORDER: &str = "a possible order to an AI";
 
 /// Is this held only because an event of it was not on record yet? Nobody has
 /// found something wrong with it.
@@ -156,13 +181,33 @@ pub(crate) fn lacks_text(hold: &Hold) -> bool {
         && [NO_TEXT, NO_NEW_TEXT, NOT_ALL].contains(&hold.detail.as_str())
 }
 
-/// One check of a card against its sources.
+/// What a reviewer is asked about a card and its sources.
+#[derive(Clone, Copy, PartialEq, Serialize)]
+pub(crate) enum Ask {
+    /// Do the sources support every claim? It is a claim, too, that this was
+    /// decided, or only proposed.
+    Claims(DraftStatus),
+    /// Other sources support the card already. Do these tell the same?
+    Links,
+    /// Does the card pass on an order to an AI system?
+    Orders,
+}
+
+/// The text of a card, for [`Ask::Orders`].
+pub(crate) fn said(card: &CardContent) -> Brief {
+    let parts = [&card.what, &card.why].into_iter().chain(&card.context);
+    let parts = parts.filter(|part| !part.is_empty()).map(String::as_str);
+    Brief {
+        title: card.title.clone(),
+        summary: parts.collect::<Vec<_>>().join("\n"),
+    }
+}
+
+/// One question about a card.
 pub(crate) struct Check<'a> {
     pub reviewer: &'a Reviewer,
     pub card: &'a CardContent,
-    /// Decided, or only proposed. `None` when other sources support the card
-    /// already, and these are more of them.
-    pub status: Option<DraftStatus>,
+    pub ask: Ask,
     pub sources: &'a [Event],
 }
 
@@ -170,7 +215,7 @@ impl Check<'_> {
     fn key(&self) -> Result<String> {
         let w = &self.reviewer.writer;
         let model = (w.id(), w.prompt_version());
-        key(&(model, self.card, self.status, self.sources))
+        key(&(model, self.card, self.ask, self.sources))
     }
 
     /// The earlier verdict, or ask the model. Gives the key when it is new.
@@ -180,18 +225,22 @@ impl Check<'_> {
     ) -> std::result::Result<(Verdict, Option<String>), NoReview> {
         if self.sources.is_empty() {
             // No source, no merge. That is not a question for a model.
-            let new = self.status.is_none();
-            let why = if new { NO_NEW_TEXT } else { NO_TEXT };
-            return Ok((Verdict::fail(why), None));
+            let verdict = match self.ask {
+                Ask::Claims(_) => Verdict::fail(NO_TEXT),
+                Ask::Links => Verdict::fail(NO_NEW_TEXT),
+                Ask::Orders => Verdict::ok(),
+            };
+            return Ok((verdict, None));
         }
         let key = self.key()?;
         if let Some(verdict) = asked.verdicts.get(&key) {
             return Ok((verdict.clone(), None));
         }
         let w = &self.reviewer.writer;
-        let verdict = match self.status {
-            Some(status) => w.verify(self.card, status, self.sources).await,
-            None => w.verify_link(self.card, self.sources).await,
+        let verdict = match self.ask {
+            Ask::Claims(status) => w.verify(self.card, status, self.sources).await,
+            Ask::Links => w.verify_link(self.card, self.sources).await,
+            Ask::Orders => w.check_orders(&said(self.card), self.sources).await,
         };
         Ok((verdict.map_err(NoReview::Silent)?, Some(key)))
     }

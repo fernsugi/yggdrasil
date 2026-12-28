@@ -5,12 +5,18 @@ mod common;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
 use common::{call, connect, gateway, text, token};
+use jsonwebtoken::{Algorithm, EncodingKey};
+use p256::pkcs8::EncodePrivateKey as _;
 use rmcp::model::CallToolRequestParams;
+use rsa::pkcs1::EncodeRsaPrivateKey as _;
+use rsa::traits::PublicKeyParts as _;
+use rsa::{BoxedUint, PrivateKey};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use ygg_core::Error;
 use ygg_engine::Scope;
 use ygg_mcp::{Auth, AuthConfig, OidcConfig, TokenConfig};
 
@@ -274,7 +280,7 @@ async fn tools_work_over_http_with_token_sign_in() {
 /// A tiny identity provider: one Ed25519 key, published as a JWK set.
 struct Idp {
     url: String,
-    key: jsonwebtoken::EncodingKey,
+    key: EncodingKey,
     /// The keys that it publishes now. `None`: it is away.
     keys: Arc<Mutex<Option<Vec<Value>>>>,
     /// How often somebody asked for the keys.
@@ -282,7 +288,7 @@ struct Idp {
 }
 
 /// A key to sign with, and the same key as the provider publishes it.
-fn key_pair(seed: u8) -> (jsonwebtoken::EncodingKey, Value) {
+fn key_pair(seed: u8) -> (EncodingKey, Value) {
     let seed = [seed; 32];
     let public = ed25519_dalek::SigningKey::from_bytes(&seed)
         .verifying_key()
@@ -294,7 +300,7 @@ fn key_pair(seed: u8) -> (jsonwebtoken::EncodingKey, Value) {
     ];
     der.extend_from_slice(&seed);
     let jwk = json!({ "kty": "OKP", "crv": "Ed25519", "alg": "EdDSA", "use": "sig", "x": B64URL.encode(public) });
-    (jsonwebtoken::EncodingKey::from_ed_der(&der), jwk)
+    (EncodingKey::from_ed_der(&der), jwk)
 }
 
 fn named(jwk: &Value, kid: &str) -> Value {
@@ -332,8 +338,12 @@ async fn idp() -> Idp {
     }
 }
 
-fn sign(key: &jsonwebtoken::EncodingKey, kid: Option<&str>, claims: &Value) -> String {
-    let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::EdDSA);
+fn sign(key: &EncodingKey, kid: Option<&str>, claims: &Value) -> String {
+    sign_with(Algorithm::EdDSA, key, kid, claims)
+}
+
+fn sign_with(alg: Algorithm, key: &EncodingKey, kid: Option<&str>, claims: &Value) -> String {
+    let mut header = jsonwebtoken::Header::new(alg);
     header.kid = kid.map(str::to_string);
     jsonwebtoken::encode(&header, claims, key).unwrap()
 }
@@ -418,12 +428,7 @@ async fn single_sign_on_checks_the_token_and_maps_groups() {
     // Everything that is not a valid token of this provider for this audience is refused.
     let refused = |token: String| {
         let auth = &auth;
-        async move {
-            matches!(
-                auth.authenticate(Some(&token)).await,
-                Err(ygg_core::Error::Denied(_))
-            )
-        }
+        async move { matches!(auth.authenticate(Some(&token)).await, Err(Error::Denied(_))) }
     };
     assert!(
         refused(idp.sign(
@@ -453,9 +458,9 @@ async fn single_sign_on_checks_the_token_and_maps_groups() {
     );
     // A token signed with a shared secret (the classic downgrade attack).
     let forged = jsonwebtoken::encode(
-        &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
+        &jsonwebtoken::Header::new(Algorithm::HS256),
         &claims("emp-2", json!(["ygg-admins"])),
-        &jsonwebtoken::EncodingKey::from_secret(b"k1").unwrap(),
+        &EncodingKey::from_secret(b"k1").unwrap(),
     )
     .unwrap();
     assert!(
@@ -470,7 +475,7 @@ async fn single_sign_on_checks_the_token_and_maps_groups() {
     assert!(refused("not-a-token".into()).await);
     assert!(matches!(
         auth.authenticate(None).await,
-        Err(ygg_core::Error::Denied(_))
+        Err(Error::Denied(_))
     ));
 
     // Over HTTP: the 401 tells MCP clients where to sign in, and a good token gets in.
@@ -549,6 +554,55 @@ async fn keys_that_would_come_in_clear_text_are_refused() {
     ] {
         let error = auth(oidc).err().unwrap().to_string();
         assert!(error.contains(field), "{error}");
+    }
+}
+
+/// Many providers sign with RSA, and some with an elliptic curve.
+#[tokio::test]
+async fn single_sign_on_takes_each_kind_of_key() {
+    let idp = idp().await;
+    // The two largest prime numbers below 2^1024. Everybody can find them, so
+    // this key is no secret.
+    let prime = |last: u8| {
+        let mut bytes = [0xff; 128];
+        bytes[127] = last;
+        BoxedUint::from_be_slice_vartime(&bytes)
+    };
+    let rsa = PrivateKey::from_p_q(prime(0x97), prime(0x4d), 65_537u64.into()).unwrap();
+    let curve = p256::ecdsa::SigningKey::from_slice(&[7; 32]).unwrap();
+    let point = curve.verifying_key().to_sec1_point(false);
+    let number = |bytes: &[u8]| json!(B64URL.encode(bytes));
+    *idp.keys.lock().unwrap() = Some(vec![
+        json!({ "kid": "rsa", "kty": "RSA", "use": "sig", "n": number(&rsa.n_bytes()), "e": number(&rsa.e_bytes()) }),
+        json!({ "kid": "curve", "kty": "EC", "use": "sig", "crv": "P-256", "x": number(point.x().unwrap()), "y": number(point.y().unwrap()) }),
+    ]);
+    let rsa = EncodingKey::from_rsa_der(rsa.to_pkcs1_der().unwrap().as_bytes());
+    let curve = EncodingKey::from_ec_der(curve.to_pkcs8_der().unwrap().as_bytes());
+
+    let config = json!({ "oidc": { "issuer": idp.url, "audience": "yggdrasil" } });
+    let config: AuthConfig = serde_json::from_value(config).unwrap();
+    let auth = Auth::new(config, ygg_http::client(Duration::from_secs(5))).unwrap();
+    let claims = json!({ "iss": idp.url, "aud": "yggdrasil", "sub": "emp-1", "exp": now() + 600 });
+    for (alg, key, kid, other) in [
+        (Algorithm::RS256, &rsa, "rsa", "curve"),
+        (Algorithm::RS384, &rsa, "rsa", "curve"),
+        (Algorithm::RS512, &rsa, "rsa", "curve"),
+        (Algorithm::PS256, &rsa, "rsa", "curve"),
+        (Algorithm::PS384, &rsa, "rsa", "curve"),
+        (Algorithm::PS512, &rsa, "rsa", "curve"),
+        (Algorithm::ES256, &curve, "curve", "rsa"),
+    ] {
+        let good = sign_with(alg, key, Some(kid), &claims);
+        let actor = auth.authenticate(Some(&good)).await;
+        assert_eq!(actor.unwrap().id, "emp-1", "{alg:?}");
+        let mut parts: Vec<&str> = good.split('.').collect();
+        let payload = B64URL.encode(claims.to_string().replace("emp-1", "emp-2"));
+        parts[1] = &payload;
+        let named_wrong = sign_with(alg, key, Some(other), &claims);
+        for bad in [parts.join("."), named_wrong] {
+            let refused = auth.authenticate(Some(&bad)).await;
+            assert!(matches!(refused, Err(Error::Denied(_))), "{alg:?}");
+        }
     }
 }
 

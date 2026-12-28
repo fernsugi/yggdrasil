@@ -42,7 +42,7 @@ same as a card becomes one more source of this card. See
 | `type` | `meeting`, `chat`, `code`, `doc`, `ticket`, `voice`, `email` or `note`. |
 | `time` | When it happened, in RFC 3339. A time without a zone is UTC. A time in the future becomes the time when the event came in: nothing is said later than it arrives. |
 | `people` | Who took part, as account names of your system. An admin maps them to person ids (tool `map_identity`). An unknown name becomes an opaque id, and the name is not stored on cards. At most 500: an event with more is refused. |
-| `team` | The team that owns the item: a slug of `a-z`, `0-9`, `-`, `_`, `.`. Leave it out when you do not know it. |
+| `team` | The team that owns the item: a slug of `a-z`, `0-9`, `-`, `_`, `.`. Leave it out when you do not know it. Then the `team` of the source in the config counts. When the source has none, the item belongs to the team `default`, see [Filters](policy.md#filters). The entry of a WASM connector has no `team`, so such a connector sends it itself. |
 | `lang` | The language code of the text, for example `en` or `zh-Hant-TW`. Leave it out when you do not know it. |
 | `title` | A title. |
 | `content` | The text, up to 1,000,000 bytes together with all the other fields. Send the words as they were said or written, not a summary, when you have them. |

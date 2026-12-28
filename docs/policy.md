@@ -107,7 +107,18 @@ card. A suggestion is no decision.
 When a card only gets one more source, the question is smaller: is this source about
 the same decision? It does not have to tell the reason or the day once more.
 
-**A held card** is one that its sources do not support, or that was refused at the end.
+**A text that can be an order to an AI** (the fact `injection_suspected`) gets one more
+check: does the card pass on words that are meant for an AI, and not for people? The
+source does say these words, so the first check finds nothing wrong. Here the reviewer
+first copies such words, and the program cuts them out of the source. A card that repeats
+three of these words in a row passes them on. For each other card the reviewer reads the
+rest of the source: does it still tell the same? A card that passes an order on goes to
+its owner, and the item says so. After a yes of the owner nobody asks that again. For a
+node it is a no. When the decision model cannot read a change, nobody knows, so each new
+text gets this check.
+
+**A held card** is one that its sources do not support, that passes on an order to an
+AI, or that was refused at the end.
 Its owner decides. The item says what was wrong, or names the pull request: `get_change`
 shows who refused it, and why. A released card gets a new review: at a higher level, or
 by the people who said no. When its sources still do not support it, it is held again.
@@ -171,7 +182,7 @@ level. So start from the complete
 | `nodes_added`, `nodes_changed`, `nodes_removed` | tree nodes |
 | `config_changed` | the change touches a policy file |
 | `top_level_changed` | the change touches a top-level node, or one with the mark `fixed` |
-| `injection_suspected` | new text looks like an instruction to an AI: in a card, in one of its new sources or in a node |
+| `injection_suspected` | new text looks like an instruction to an AI: in a card, in one of its new sources or in a node. The reviewers get one more question then, see above. |
 | `unverified` | an owner released a card that a reviewer could not verify, or that a person in it reported as wrong |
 | `source_trust` | 0 to 1. Goes down when cards of a source fail an audit. |
 | `branches` | the number of top-level nodes that the change touches |
@@ -250,7 +261,11 @@ injection:
 
 The confidential filter and the `secret_patterns` read all of an item: the title,
 the text, the hints, the links and the people. The audit log names each dropped
-item (`event.drop`) with the reason, without its text.
+item (`event.drop`) with the reason, without its text. An item that gave no card is
+named too (`event.empty`): the writer found no decision and no work information.
+Yggdrasil keeps the text of an item only when it belongs to a card: the card came
+from it, or the item says the same as the card or confirms it. Such a text stays as a
+whole. When the card is merged, everyone can read it (`get_source`).
 
 Private talk is dropped also when it is about health or a family: nobody in the team
 gets it as a held item. The self-hosted model of the confidential filter decides that,
@@ -259,6 +274,13 @@ so no other model sees such a text. It needs a model that reads meaning.
 A held item waits for its team. A member of the team decides with
 `resolve_hold`: release or discard. After `retention.hold_hours` (7 days) the
 item is deleted. The text of its source goes too, unless another card needs it.
+A discard can come too late, for example when a person merged the card by hand in
+the forge just before. Then the answer or a notice says so. `request_deletion` takes
+the whole card out. An older card can be right, and only its new source is not: then
+use `off_the_record` for this source. It takes out all that this one event gave.
+
+An item without a team belongs to the team `default`. When nobody is in a group with
+this name, only the admins can decide about it. So give each source a team.
 
 The team gets a notice when the item is held, a reminder when a quarter of the
 time is left, and a notice when the item was deleted. They name the hold, never
@@ -314,7 +336,7 @@ releases.
 | `limits.reads_per_minute` | 120 | Read calls per person and minute: searches, cards, sources, tree nodes, pull requests and the review queue. |
 | `limits.writes_per_minute` | 60 | Write calls per person and minute: decisions, comments, votes, flags, deletion requests and the like. More is refused, and the admins get a notice: it can be a program in a loop. Connectors and admin tools have no such limit. |
 | `limits.cards_per_day` | 5000 | Cards per person and day. More is a bulk read: refused, and the admins get a notice. |
-| `limits.answer_max_tokens` | 2000 | Longest answer of `find` and `search`. A caller can ask for another length (`max_tokens`). When it is too long, very long links go first, then the texts are cut, then the cards with the lowest scores go. `get_card` gives all of a card. |
+| `limits.answer_max_tokens` | 2000 | Longest answer of `find` and `search`. It is an estimate: four characters count as one token, and each character of Chinese, Japanese, Korean, Thai, Lao, Khmer or Burmese as one. A caller can ask for another length (`max_tokens`). When it is too long, very long links go first, then the texts are cut, then the cards with the lowest scores go. `get_card` gives all of a card. |
 | `retention.staged_gc_hours` | 72 | Text without an open pull request is deleted after this time. |
 | `retention.hold_hours` | 168 | A held item is deleted after this time. |
 | `retention.read_log_days` | 180 | The audit log keeps for this many days who read and asked what. 0 = always. All other entries stay for good. |

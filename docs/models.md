@@ -13,6 +13,20 @@ can change a slot without a change to the code, and mix vendors.
 | `auditor` | checks a small sample of merged changes again | yes |
 | `transcriber` | writes down what is said in recordings (optional) | **no**, always self-hosted |
 
+The `writer`, the `reviewers` and the `auditor` get the whole text of an event in one
+call: a long meeting is not divided. So give these models a context that is long enough
+for your longest meeting. When a model refuses a text:
+
+- **The writer** tries it three times. When it reads other texts in this time, the team
+  gets this one as a held item.
+- **A reviewer** tries it three times too. When it reads the other cards of the change,
+  the card leaves the change, and its owner gets it. When it reads none of them, the
+  change stays open and moves up level by level, and the admins get the notice
+  `model_silent`. Give the model a longer context, or close the pull request in the
+  forge.
+
+A server that cuts a long text without an error gives cards from only a part of it.
+
 You can change the `embedder` later too, but then all cards need new search vectors.
 A job makes them: [Change the embedding model](operations.md#change-the-embedding-model).
 
@@ -107,12 +121,12 @@ these fields:
 
 | Field | Default | Meaning |
 |---|---|---|
-| `dim` | | The vector length of the model. |
+| `dim` | | The vector length of the model. PostgreSQL has an index only for up to 2,000 numbers. With longer vectors each search by meaning reads all cards. |
 | `batch_size` | 64 | Most texts in one call. |
 | `max_input_chars` | no limit | A longer text is cut. Set it when the model has a small input limit: the search finds a text that the model does not read by words only. |
 | `duplicate_threshold` | 0.6 | From this similarity on, two cards are compared. With a decision model, from 80% of it on. |
 | `relevance_floor` | 0.35 | Below this similarity, the search by meaning does not give a card. The search by words still can. |
-| `send_dimensions` | `false` | Ask the model for shorter vectors of length `dim`. |
+| `send_dimensions` | `false` | Ask the model for shorter vectors of length `dim`, when it can make them. |
 | `timeout_secs` | 60 | Longest wait for one answer. |
 
 Each model spreads its similarities in another way. Measure both thresholds on
@@ -132,11 +146,25 @@ contradict each other stay side by side and nobody sees it.
 A rule is the hardest case, because it can look very different from what it forbids:
 "only code with a permissive licence" and "a chart library under the GPL". We put 14
 such pairs between 462 other decisions. The older decision was among the 5 cards that
-are compared (`dedup.max_candidates`) for 7 of the 14 rules. So look for older
-decisions yourself when you make a rule.
+are compared (`dedup.max_candidates`) for 7 of the 14 rules. A small writer does not
+help then: Qwen3 4B saw the contradiction in 2 of the 14 pairs, and in 3 when we asked
+in other words. So look for older decisions yourself when you make a rule.
 
 A right answer had a similarity of 0.40 or more to its question (66 questions, 462
 decisions), so the default for `relevance_floor` lost none.
+
+A real embedder makes `find` much better than the built-in one. We put 14 questions to
+24 decisions in seven languages. The questions had other words than the cards, and
+often another language:
+
+| Embedder | right card first | among the first three |
+|---|---|---|
+| Qwen3-Embedding 0.6B | 11 of 14 | 14 of 14 |
+| built-in | 0 of 14 | 2 of 14 |
+
+With the real one, half of the answers took at most 0.15 seconds and the longest one
+0.24 seconds, on a machine with 4 cores and no graphics card. No decision model was
+used here: the built-in stand-in chose the way through the tree by comparing words.
 
 A `transcriber` uses `/audio/transcriptions` of such a server, for example vLLM,
 LocalAI or whisper.cpp. Start the server of whisper.cpp with these options:

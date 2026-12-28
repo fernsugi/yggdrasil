@@ -175,6 +175,11 @@ pub(crate) fn mark_of(event: &Event) -> Link {
     }
 }
 
+/// Is this the link of an event?
+pub(crate) fn is_mark(link: &Link) -> bool {
+    matches!(link.kind.as_str(), "source" | "confirmed-by")
+}
+
 /// Does this card name the event as what it comes from, or who confirmed it?
 pub(crate) fn names_event(card: &CardContent, doc: &SourceDoc) -> bool {
     match &doc.event {
@@ -334,7 +339,7 @@ impl Engine {
         Ok(None)
     }
 
-    async fn off_record_by(&self, key: &str) -> Result<Option<String>> {
+    pub(crate) async fn off_record_by(&self, key: &str) -> Result<Option<String>> {
         let flag = self.store.kv_get(ns::OTR, key).await?;
         Ok(flag.map(|v| v["by"].as_str().unwrap_or("admin").to_string()))
     }
@@ -606,9 +611,8 @@ impl Engine {
         let unknown = removal.links.is_empty() && removal.people.is_empty();
         let mut card = card.clone();
         card.links.retain(|l| {
-            let a_mark = matches!(l.kind.as_str(), "source" | "confirmed-by");
             let its_own = unknown || removal.links.contains(l);
-            *l != removal.mark && (a_mark || !its_own || links.contains(l))
+            *l != removal.mark && (is_mark(l) || !its_own || links.contains(l))
         });
         for link in &card.links {
             if link.kind == "confirmed-by" {

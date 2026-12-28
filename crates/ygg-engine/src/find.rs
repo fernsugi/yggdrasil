@@ -14,7 +14,7 @@ use ygg_core::card::{CardKind, CardRecord, CardStatus};
 use ygg_core::event::{Event, Link};
 use ygg_core::ids::{CardId, NodeId};
 use ygg_core::ports::{Hit, Notice, SearchScope};
-use ygg_core::text::{estimate_tokens, part, truncate_chars};
+use ygg_core::text::{data_json, estimate_tokens, part, truncate_chars};
 use ygg_core::tree::{NodeMeta, Tree};
 use ygg_core::{Error, Result};
 
@@ -146,7 +146,13 @@ pub struct Found {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub review_by: Option<NaiveDate>,
     /// Relevance, higher is better. Only comparable inside one answer.
-    pub score: f32,
+    pub score: f64,
+}
+
+/// Four digits are enough. A number of 32 bits gets many more on its way into an
+/// answer, and nobody would count them.
+fn short_score(score: f32) -> f64 {
+    (f64::from(score) * 10_000.0).round() / 10_000.0
 }
 
 impl Found {
@@ -177,7 +183,7 @@ impl Found {
             conflicts_with: p.conflicts_with,
             see_also: p.see_also,
             review_by: p.review_by.filter(|_| p.status == CardStatus::Proposed),
-            score,
+            score: short_score(score),
         }
     }
 }
@@ -198,6 +204,10 @@ pub struct FindResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unavailable: Vec<String>,
 }
+
+/// Tokens of an answer without its cards: the other fields, and the words of the
+/// gateway around it.
+const FRAME_TOKENS: usize = 80;
 
 /// Characters of a long text in one answer.
 const PART_CHARS: usize = 20_000;
@@ -493,8 +503,7 @@ impl Engine {
         out.truncate(limit);
         out.sort_by(decided_first);
 
-        let size =
-            |cards: &[Found]| estimate_tokens(&serde_json::to_string(cards).unwrap_or_default());
+        let size = |cards: &[Found]| FRAME_TOKENS + estimate_tokens(&data_json(&cards));
         let mut truncated = false;
         let mut text_limit = 4000usize;
         while size(&out) > budget && !out.is_empty() {

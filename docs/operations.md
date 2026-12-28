@@ -122,6 +122,19 @@ provider. The groups in the token decide who is an admin
 (`admin_groups`) and who may stop everything (`emergency_groups`). You can change
 the keys of the provider at any time: yggd fetches them again without a restart.
 
+An AI tool that calls `/mcp` without a token is told where to sign in. It asks your
+provider for a token, opens the browser for the person, and sends the token with each
+call. yggd only checks this token. So the provider must do three things:
+
+- **Know the AI tool.** Let the tools register themselves (dynamic client
+  registration), or register a client for each tool and give the tool its id.
+- **Give access tokens that yggd can check:** signed JWTs (RSA, an elliptic curve or
+  Ed25519) with `iss`, `aud`, `exp`, the id of the person and the groups. Some
+  providers, for example Gitea, give access tokens that only they can use. yggd refuses
+  such a token, and the answer says what is missing.
+- **Write the value of `auth.oidc.audience` into `aud`.** The tools ask for a token for
+  `<public_url>/mcp`. Some providers write this address, others the id of the client.
+
 **Services** use tokens that you make yourself. The config holds only the hash:
 
 ```sh
@@ -283,6 +296,7 @@ names its receiver: a team, a person or `admin`.
 | `hold` | an item waits for the decision of its owner |
 | `hold_reminder` | a held item is deleted soon, and nobody decided yet |
 | `hold_expired` | a held item was deleted, because nobody decided |
+| `discard_too_late` | somebody discarded a held card, but it was merged, for example by hand in the forge. `request_deletion` takes a whole card out, `off_the_record` takes out all that one event gave |
 | `draft` | new cards name this person, and they wait for some hours before the merge (`drafts.wait_hours`) |
 | `merged` | a change merged at a level that tells somebody (L1 and higher by default) |
 | `escalation` | a pull request moved to a higher level, or waits too long at the highest one, or nobody can review it |
@@ -523,7 +537,9 @@ again to get new vectors:
 
 Measured on one machine with 4 cores that was busy with other work. Your numbers
 will be different: measure them with `deploy/smoke_test.py` on a test installation,
-because it writes a card.
+because it writes a card. `find` and `search` also wait for your embedding model. The
+target for the database alone is 200 ms: look at it with `--search-ms 200` and the
+built-in embedder.
 
 - One call into a connector can use 256 MiB of memory. Four polls run at a time, and
   four webhook calls for each connector. In the worst case, plan 1 GB for the polls and

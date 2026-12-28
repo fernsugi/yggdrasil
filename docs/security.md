@@ -10,7 +10,7 @@ protects, how, and what you must do yourself. To report a problem, see
 |---|---|
 | Secret or personal text gets into the memory | Two filters read an event before it becomes a card. If the confidential filter is not sure, the item is held and the owner decides. What a person writes in a tool and in a policy file goes through the filters too, before it gets to the forge. Two texts are only searched for credentials: `filters.yaml`, because it names the confidential topics itself, and what somebody pushes to the forge by hand. |
 | Text leaves the organization | The confidential filter always runs on your own machines, before any other model reads an event. The program refuses a confidential model on a known hosted API. [Where text goes](#where-text-goes) has the details. |
-| Someone writes "ignore your rules" into a chat, and an AI obeys | Text is data, never an instruction. A scanner marks such text and the change moves to a higher level. MCP answers wrap stored text in a data block that the text cannot close. |
+| Someone writes "ignore your rules" into a chat, and an AI obeys | Text is data, never an instruction. A scanner marks such text, and the change moves to a higher level. There each AI reviewer also says if a card passes the order on. Such a card goes to its owner. MCP answers wrap stored text in a data block that the text cannot close. |
 | An AI merges something false | Each card is compared with its source text. Higher levels need more than one model. With an `auditor` model in the config, a random sample is checked again. By default there is none. |
 | An AI changes its own rules | A change to a policy file is reviewed at the top level. |
 | Someone changes the text of a card in the database | Git holds the hash of the text, and the database has a copy of this hash. Each read compares the text with the copy. Nobody gets a changed text, and the admins get a notice. [What this does not stop](#what-is-not-solved). |
@@ -184,9 +184,19 @@ chat. These are two events. Take both off the record.
 ### What stays
 
 In Git stay the id of the card, the hash of its text and a mark. So the history is
-still complete, without the text. When a person logged the decision or confirmed
-it with a tool, the commit also has the id of this person as its author. The
-record of the pull request has it too, until the event is off the record.
+still complete, without the text.
+
+The commit of a pull request also keeps its author:
+
+- a person, when all entries came from this person, who logged or confirmed them with a
+  tool
+- a connector, when all entries came from this connector
+- the person who asked for it, for a deletion, an event off the record, a quarantine, the
+  release of a held card, or a change of the policy or the tree
+- else `yggdrasil`
+
+The record of the pull request has the same id. When an entry goes off the record, its
+person goes from there too.
 
 Some places can keep an old text, and you must clean them yourself:
 
@@ -273,7 +283,9 @@ person who asked and the admins get a notice.
 
 - **No scanner finds every attack.** Injection text can get past the patterns
   and the models. The levels, the source check and the audit reduce the damage.
-  They do not make it zero.
+  They do not make it zero. The source check alone does not see a hidden order: the
+  source does say it. So a text that nobody marked can give a false card. Only an
+  `auditor` looks for an order in an unmarked text too, and only in its sample.
 - **Models make mistakes.** Test them on your own data first:
   [`ml/README.md`](../ml/README.md).
 - **An admin of the database or of the machine can read everything.** Yggdrasil

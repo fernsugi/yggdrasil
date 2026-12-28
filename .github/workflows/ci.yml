@@ -196,7 +196,7 @@ jobs:
         working-directory: deploy
         run: |
           set -a; . ./.env; set +a
-          python smoke_test.py --url "http://127.0.0.1:$YGG_PORT/mcp" --token-env YGG_ADMIN_TOKEN --timeout 180
+          python smoke_test.py --url "http://127.0.0.1:$YGG_PORT/mcp" --token-env YGG_ADMIN_TOKEN --timeout 180 --search-ms 200
       - name: PostgreSQL has the extensions
         working-directory: deploy
         run: |
@@ -209,7 +209,7 @@ jobs:
           docker compose kill postgres
           docker compose up -d --wait postgres yggd
           set -a; . ./.env; set +a
-          python smoke_test.py --url "http://127.0.0.1:$YGG_PORT/mcp" --token-env YGG_ADMIN_TOKEN --timeout 180
+          python smoke_test.py --url "http://127.0.0.1:$YGG_PORT/mcp" --token-env YGG_ADMIN_TOKEN --timeout 180 --search-ms 200
       - name: A second bootstrap keeps everything
         working-directory: deploy
         run: |
@@ -220,7 +220,7 @@ jobs:
           docker compose logs --no-color --tail 5 yggd | grep -q stopped
           docker compose up -d --wait yggd
           set -a; . ./.env; set +a
-          python smoke_test.py --url "http://127.0.0.1:$YGG_PORT/mcp" --token-env YGG_ADMIN_TOKEN --timeout 180
+          python smoke_test.py --url "http://127.0.0.1:$YGG_PORT/mcp" --token-env YGG_ADMIN_TOKEN --timeout 180 --search-ms 200
       - name: A signed event of a webhook source becomes a card
         working-directory: deploy
         run: |

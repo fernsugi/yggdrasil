@@ -5,9 +5,9 @@
 use crate::admin::reported_card;
 use crate::again::can_come_again;
 use crate::ask;
-use crate::asked::{lacks_text, silence};
+use crate::asked::{ORDER, lacks_text, said, silence};
 use crate::describe::node_name;
-use crate::engine::{Engine, MUST_RENEW, ns};
+use crate::engine::{Engine, LONGEST_WORK, MUST_RENEW, Reviewer, ns};
 use crate::fit::{Change, is_told};
 use crate::keep::Lease;
 use crate::left::RENEWS;
@@ -22,13 +22,14 @@ use serde_json::{Value, json};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use ygg_core::Result;
-use ygg_core::card::{CardRecord, CardStatus, EXPIRED, Pointer};
+use ygg_core::card::{CardRecord, CardStatus, DraftStatus, EXPIRED, Pointer};
+use ygg_core::event::Event;
 use ygg_core::ids::{CardId, ContentHash, NodeId, sha256_hex};
 use ygg_core::math::{cosine, split_groups};
 use ygg_core::policy::{Approver, AutoF32, TreeSettings};
 use ygg_core::ports::{
     Brief, Hold, HoldReason, Notice, PrKind, PrRecord, PrState, Relation, SearchScope,
-    SourceOutcome,
+    SourceOutcome, Verdict,
 };
 use ygg_core::repo::{CardsFile, Op};
 use ygg_core::text::{contains_phrase, has_address, sentences, truncate_chars};
@@ -204,6 +205,29 @@ fn texts_of(record: &PrRecord) -> impl Iterator<Item = &ContentHash> {
     record.staged.iter().chain(cards)
 }
 
+/// What the auditor says about a merged card. The reviewers look for orders to an
+/// AI only in a text that is marked. So this is the question for the others. A card
+/// that only got one more source was checked before, and its owner can want it.
+async fn audit_card(
+    auditor: &Reviewer,
+    record: &PrRecord,
+    card: &CardRecord,
+    status: DraftStatus,
+    sources: &[Event],
+) -> Result<Verdict> {
+    let writer = &auditor.writer;
+    let verdict = writer.verify(&card.content, status, sources).await?;
+    let is_new = |key: &str| record.sources.iter().any(|k| k == key);
+    if !verdict.ok || !card.content.source_keys().all(is_new) {
+        return Ok(verdict);
+    }
+    let mut verdict = writer.check_orders(&said(&card.content), sources).await?;
+    for issue in &mut verdict.issues {
+        *issue = format!("{ORDER}: {issue}");
+    }
+    Ok(verdict)
+}
+
 impl Engine {
     /// Another model checks a sample of the merges that no person approved.
     /// Note that this one is in the sample. The check itself comes at the end
@@ -287,7 +311,7 @@ impl Engine {
                 continue;
             }
             let status = pointer.draft_status();
-            let verdict = auditor.writer.verify(&card.content, status, &sources);
+            let verdict = audit_card(auditor, record, &card, status, &sources);
             let verdict = match verdict.await {
                 Err(e) if last && !e.is_retryable() => {
                     unreadable.push(&pointer.id);
@@ -513,12 +537,52 @@ impl Engine {
         Ok(brings || holds.iter().any(|h| h.cards.iter().any(|c| c.id == *card)))
     }
 
+    /// What comes after something is held: its owner hears about it, and what
+    /// people did at the same moment counts. A worker can stop before the end.
+    /// Then there is no note, and the upkeep does it.
+    pub(crate) async fn after_hold(&self, hold: &Hold) -> Result<()> {
+        let mut detail = json!({ "hold": hold.id, "reason": hold.reason });
+        let title = match (&hold.event, hold.reason) {
+            (Some(event), _) => {
+                detail["event"] = json!(event.key());
+                format!("An item waits for your decision ({})", hold.detail)
+            }
+            // What a reviewer found can quote the card, so it is not in here.
+            (None, HoldReason::Disputed) => {
+                "A person in a card says that it is wrong. It waits for your decision".into()
+            }
+            (None, HoldReason::RemovedBefore) => {
+                "A card can be one that was held or removed before, and waits for your decision"
+                    .into()
+            }
+            (None, _) => "A card was not verified and waits for your decision".into(),
+        };
+        if let Some(card) = hold.cards.first() {
+            detail["card"] = json!(card.id);
+        }
+        self.notifier
+            .notify(Notice {
+                kind: "hold".into(),
+                to: hold.owner.clone(),
+                title,
+                detail,
+            })
+            .await;
+        for card in &hold.cards {
+            self.check_held(card).await?;
+        }
+        let now = json!(self.now());
+        self.store.kv_put(ns::TOLD, &hold.id, now).await
+    }
+
     /// Remind the owners of held items, and delete the items that nobody
     /// decided. No item goes before its owner got the reminder, also when no
     /// upkeep ran for days.
     async fn clean_holds(&self, report: &mut UpkeepReport) -> Result<()> {
         let now = self.now();
         let hour = ChronoDuration::hours(1);
+        let told = self.store.kv_list(ns::TOLD).await?;
+        let mut told: BTreeSet<String> = told.into_iter().map(|(id, _)| id).collect();
         let marks = self.store.kv_list(ns::REMINDED).await?;
         let mut marks: BTreeMap<String, Value> = marks.into_iter().collect();
         for id in self.store.hold_ids(None).await? {
@@ -526,6 +590,10 @@ impl Engine {
             let Some(hold) = self.store.get_hold(&id).await? else {
                 continue;
             };
+            if !told.remove(&id) && now - hold.created > LONGEST_WORK {
+                self.after_hold(&hold).await?;
+                continue;
+            }
             let end: Option<DateTime<Utc>> = marks
                 .remove(&hold.id)
                 .and_then(|end| serde_json::from_value(end).ok());
@@ -552,6 +620,9 @@ impl Engine {
         // What is left belongs to items that somebody decided.
         for id in marks.keys() {
             self.store.kv_delete(ns::REMINDED, id).await?;
+        }
+        for id in &told {
+            self.store.kv_delete(ns::TOLD, id).await?;
         }
         Ok(())
     }
@@ -612,6 +683,7 @@ impl Engine {
             self.note_refused(&hold.cards).await?;
         }
         self.end_hold(hold).await?;
+        self.store.kv_delete(ns::TOLD, &hold.id).await?;
         self.store.kv_delete(ns::REMINDED, &hold.id).await
     }
 

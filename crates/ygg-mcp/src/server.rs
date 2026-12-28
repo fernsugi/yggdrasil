@@ -1,5 +1,6 @@
-//! The MCP server: every way into Yggdrasil is one of these tools. There is
-//! no admin screen. Agents call the tools; people use them through agents.
+//! The MCP server: people and AI tools use Yggdrasil only through these tools.
+//! There is no admin screen. Agents call the tools; people use them through
+//! agents. Other systems can also send events in other ways, see `ygg-connect`.
 
 use chrono::{DateTime, NaiveDate, Utc};
 use rmcp::model::{
@@ -13,11 +14,12 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::sync::Arc;
-use ygg_core::card::{CardKind, DraftStatus};
+use ygg_core::card::{CardKind, DraftStatus, MAX_TITLE_CHARS, MAX_WHAT_CHARS, MAX_WHY_CHARS};
 use ygg_core::event::{Event, EventKind, HintAction, Hints, Link};
 use ygg_core::ids::{CardId, NodeId, sha256_hex};
 use ygg_core::policy::POLICY_FILES;
 use ygg_core::ports::AuditQuery;
+use ygg_core::text::data_json;
 use ygg_core::tree::NodeMeta;
 use ygg_core::{Error, Result};
 use ygg_engine::{Actor, Engine, FindOptions, KEEP_DAYS, Scope, check_person};
@@ -65,6 +67,11 @@ fn policy_file() -> Value {
 
 fn string(description: &str) -> Value {
     json!({ "type": "string", "description": description })
+}
+
+/// A text of a card. A longer one is refused.
+fn text(description: &str, most: usize) -> Value {
+    json!({ "type": "string", "maxLength": most, "description": description })
 }
 
 fn tool_defs() -> Vec<ToolDef> {
@@ -169,12 +176,12 @@ fn tool_defs() -> Vec<ToolDef> {
             "log_decision",
             Scope::Write,
             false,
-            "Record a decision, a change or work information. It goes through the filters and the review like any other source and becomes a card after the merge. Use it for hallway talk and for decisions made in this session: one call per decision, not per action.",
+            "Record a decision, a change or work information. It goes through the filters and the review like any other source and becomes a card after the merge. Use it for hallway talk and for decisions made in this session: one call per decision, not per action. For a change of code, say in short what changed and why, and give its commit or pull request in `links`.",
             object(
                 json!({
-                    "what": string("What was decided, what changed, or the information. One decision."),
-                    "why": string("Why. The reason is the most valuable part."),
-                    "title": string("Short title."),
+                    "what": text("What was decided, what changed, or the information. One decision.", MAX_WHAT_CHARS),
+                    "why": text("Why. The reason is the most valuable part.", MAX_WHY_CHARS),
+                    "title": text("Short title.", MAX_TITLE_CHARS),
                     "team": string("Team that owns it (a slug, for example payments)."),
                     "status": { "type": "string", "enum": ["decided", "proposed"], "description": "Default: decided." },
                     "kind": { "type": "string", "enum": ["decision", "change", "info"], "description": "Default: decision." },
@@ -195,9 +202,9 @@ fn tool_defs() -> Vec<ToolDef> {
             object(
                 json!({
                     "card": card(),
-                    "what": string("The new decision."),
-                    "why": string("Why it changed."),
-                    "title": string("Short title.")
+                    "what": text("The new decision.", MAX_WHAT_CHARS),
+                    "why": text("Why it changed.", MAX_WHY_CHARS),
+                    "title": text("Short title.", MAX_TITLE_CHARS)
                 }),
                 &["card", "what"],
             ),
@@ -456,10 +463,7 @@ fn person_mark(actor: &Actor) -> String {
 
 /// Wrap stored text so that a model reads it as data.
 fn data_block(value: &Value) -> String {
-    // No `<` inside the JSON, so nothing in it can close or open a tag.
-    let json = serde_json::to_string_pretty(value)
-        .unwrap_or_default()
-        .replace('<', "\\u003c");
+    let json = data_json(value);
     format!("<yggdrasil-data note=\"{DATA_NOTE}\">\n{json}\n</yggdrasil-data>")
 }
 
@@ -1114,6 +1118,9 @@ mod tests {
             (Some(min), None) => text.push_str(&format!(", at least {min}")),
             _ => {}
         }
+        if let Some(most) = schema["maxLength"].as_u64() {
+            text.push_str(&format!(", at most {most} characters"));
+        }
         text
     }
 
@@ -1123,7 +1130,9 @@ mod tests {
             "# MCP tools\n\n\
              <!-- Made from the tool table in crates/ygg-mcp/src/server.rs. Do not edit.\n     \
              Make it again: YGG_UPDATE_DOCS=1 cargo test -p ygg-mcp tool_reference -->\n\n\
-             Every way into Yggdrasil is one of these tools. There is no admin screen.\n\
+             People and AI tools use Yggdrasil only through these tools. There is no admin\n\
+             screen. Other systems can also send events with a connector, a signed webhook\n\
+             or a file: see [Connectors](connector-sdk.md).\n\n\
              The address is `https://<your host>/mcp` (Streamable HTTP), or\n\
              `yggd stdio --as <your name>` for a program that starts Yggdrasil itself.\n\n\
              A caller sees only the tools that its permissions allow. Text that a tool\n\

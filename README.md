@@ -16,12 +16,12 @@ Every work decision — from meetings, chat, hallway talk, code and infra change
 Organizations lose the **why** behind their decisions. Git, Jira and Terraform record *what* changed; the reasons live in meetings and chat, then disappear when people move on. New staff — and AI agents — repeat old mistakes because they cannot see past decisions.
 
 Yggdrasil keeps that memory:
-- **Code / infra changes** → a card stores the *why* and links to the source.
+- **Code / infra changes** → a card stores in short what changed and *why*, and links to the source.
 - **Non-code decisions** (vendor, hiring, pricing, process) → the card *is* the official record.
 
 ## Try it
 
-You need Rust 1.98 and a C compiler. Nothing else: no database, no Docker, no model.
+You need Rust 1.98 or newer and a C compiler. Nothing else: no database, no Docker, no model.
 
 ```bash
 cargo run --release -p yggd -- dev

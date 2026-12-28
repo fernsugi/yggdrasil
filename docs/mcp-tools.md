@@ -3,7 +3,10 @@
 <!-- Made from the tool table in crates/ygg-mcp/src/server.rs. Do not edit.
      Make it again: YGG_UPDATE_DOCS=1 cargo test -p ygg-mcp tool_reference -->
 
-Every way into Yggdrasil is one of these tools. There is no admin screen.
+People and AI tools use Yggdrasil only through these tools. There is no admin
+screen. Other systems can also send events with a connector, a signed webhook
+or a file: see [Connectors](connector-sdk.md).
+
 The address is `https://<your host>/mcp` (Streamable HTTP), or
 `yggd stdio --as <your name>` for a program that starts Yggdrasil itself.
 
@@ -91,11 +94,11 @@ Record decisions and take part in the review. Every change goes through the filt
 
 ### `log_decision`
 
-Record a decision, a change or work information. It goes through the filters and the review like any other source and becomes a card after the merge. Use it for hallway talk and for decisions made in this session: one call per decision, not per action.
+Record a decision, a change or work information. It goes through the filters and the review like any other source and becomes a card after the merge. Use it for hallway talk and for decisions made in this session: one call per decision, not per action. For a change of code, say in short what changed and why, and give its commit or pull request in `links`.
 
 | Argument | Type | Meaning |
 |---|---|---|
-| `what` (required) | string | What was decided, what changed, or the information. One decision. |
+| `what` (required) | string, at most 6000 characters | What was decided, what changed, or the information. One decision. |
 | `decided` | date | Day of the decision (YYYY-MM-DD). Default: today. |
 | `id` | string | Your own id for this entry. The same id from you is stored only once. For `off_the_record`, use the id from the key in the answer. |
 | `kind` | one of `decision`, `change`, `info` | Default: decision. |
@@ -104,8 +107,8 @@ Record a decision, a change or work information. It goes through the filters and
 | `people` | list of strings | Person ids of the people involved. |
 | `status` | one of `decided`, `proposed` | Default: decided. |
 | `team` | string | Team that owns it (a slug, for example payments). |
-| `title` | string | Short title. |
-| `why` | string | Why. The reason is the most valuable part. |
+| `title` | string, at most 160 characters | Short title. |
+| `why` | string, at most 3000 characters | Why. The reason is the most valuable part. |
 
 ### `propose_update`
 
@@ -114,9 +117,9 @@ Replace an existing card with a newer decision. The new card has the same owner.
 | Argument | Type | Meaning |
 |---|---|---|
 | `card` (required) | string | Card id, for example dc-2026-12-03-7f3a9c21ab |
-| `what` (required) | string | The new decision. |
-| `title` | string | Short title. |
-| `why` | string | Why it changed. |
+| `what` (required) | string, at most 6000 characters | The new decision. |
+| `title` | string, at most 160 characters | Short title. |
+| `why` | string, at most 3000 characters | Why it changed. |
 
 ### `confirm`
 

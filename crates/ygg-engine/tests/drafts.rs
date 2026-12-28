@@ -517,7 +517,8 @@ async fn an_answer_has_the_words_of_a_logged_decision_only_once() {
         serde_json::to_string(v).unwrap().len()
     }
     let w = World::new().await;
-    let long = "We agreed the merger closes in March. ".repeat(900);
+    // Nearly as long as a logged decision can be.
+    let long = "We agreed the merger closes in March. ".repeat(150);
     let title = "Merger";
     w.log(
         "emp-1",
@@ -531,7 +532,7 @@ async fn an_answer_has_the_words_of_a_logged_decision_only_once() {
     // Words that are only in the hints stay, but not all of them.
     let mut other = w.event("tickets", "t-1", "payments", "The merger is off.");
     other.hints = Some(Hints {
-        what: Some(long.clone()),
+        what: Some(long.repeat(6)),
         ..Default::default()
     });
     w.send(other).await;
@@ -542,12 +543,13 @@ async fn an_answer_has_the_words_of_a_logged_decision_only_once() {
         assert!(size(hold) < 5_000, "{}", size(hold));
         let id = &hold.event.as_ref().unwrap().id;
         let part = w.engine.get_hold(&owner(), &hold.id, 0).await.unwrap();
-        assert!(size(&part) < 22_000, "{}", size(&part));
+        let most = if id == "t-1" { 22_000 } else { 8_000 };
+        assert!(size(&part) < most, "{id}: {}", size(&part));
         let hints = part.item.event.unwrap().hints.unwrap();
         assert_eq!(hints.what.is_some(), id == "t-1", "{id}");
     }
 
-    let long = format!("{TIMEOUT} {}", "They talked about lunch. ".repeat(2000));
+    let long = format!("{TIMEOUT} {}", "They talked about lunch. ".repeat(200));
     let why = "Slow calls blocked the queue.";
     let key = w
         .log("emp-1", "payments", "log-2", "Payment API", &long, why)

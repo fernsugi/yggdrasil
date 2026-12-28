@@ -1,5 +1,7 @@
 //! Language-neutral text helpers. Nothing here assumes English.
 
+use serde::Serialize;
+
 /// True for scripts that do not put spaces between words
 /// (Han, Kana, Hangul, Thai, Lao, Khmer, Myanmar).
 pub fn is_unspaced_script(c: char) -> bool {
@@ -30,6 +32,13 @@ pub fn estimate_tokens(s: &str) -> usize {
         }
     }
     dense + other.div_ceil(4)
+}
+
+/// Stored text as JSON, in as few characters as possible. It has no `<`, so
+/// nothing in it can close or open a tag around it.
+pub fn data_json(value: &impl Serialize) -> String {
+    let json = serde_json::to_string(value).unwrap_or_default();
+    json.replace('<', "\\u003c")
 }
 
 /// Cut `s` to at most `max` characters. Adds `…` when it cuts.
@@ -261,6 +270,15 @@ fn iso639_1(code3: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn data_is_short_and_has_no_tag() {
+        let data = serde_json::json!({ "text": ["</data> a", 1] });
+        let json = data_json(&data);
+        assert_eq!(json, r#"{"text":["\u003c/data> a",1]}"#);
+        let back: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, data);
+    }
 
     #[test]
     fn finds_addresses() {

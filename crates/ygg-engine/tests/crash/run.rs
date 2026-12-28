@@ -459,11 +459,28 @@ impl Run {
 
     /// A lead says yes to everything that waits for the leads.
     pub async fn vote(&mut self) {
+        self.say_to_all(true).await;
+    }
+
+    /// A lead says no to everything that waits for the leads.
+    pub async fn refuse(&mut self) {
+        self.say_to_all(false).await;
+    }
+
+    async fn say_to_all(&mut self, yes: bool) {
         let queue = self.ask(async |e| e.review_queue(&lead()).await).await;
         for pr in queue.unwrap().waiting {
-            let vote = async |e: &Engine| e.approve_change(&lead(), &pr.id, true, "fine").await;
+            let vote = async |e: &Engine| e.approve_change(&lead(), &pr.id, yes, "because").await;
             let _ = self.ask(vote).await;
         }
+    }
+
+    /// Somebody who was there reports the card of an event.
+    pub async fn report(&mut self, key: &str) {
+        let card = self.cards(key).await.remove(0);
+        let person = Actor::member("emp-1");
+        let ask = async |e: &Engine| e.flag_card(&person, &card, "not what we said").await;
+        let _ = self.ask(ask).await;
     }
 
     /// A person takes an event off the record.
@@ -476,11 +493,23 @@ impl Run {
 
     /// The owner lets everything through that is held.
     pub async fn release(&mut self) {
+        self.resolve(true).await;
+    }
+
+    /// The owner refuses everything that is held.
+    pub async fn discard(&mut self) {
+        self.resolve(false).await;
+    }
+
+    async fn resolve(&mut self, yes: bool) {
+        // By then the owner heard about it, also when a process stopped.
+        self.wait(3600).await;
+        self.upkeep().await;
         let admin = World::admin();
         let queue = self.ask(async |e| e.review_queue(&admin).await).await;
         for hold in queue.unwrap().holds {
-            let release = async |e: &Engine| e.resolve_hold(&admin, &hold.id, true, "fine").await;
-            let _ = self.ask(release).await;
+            let say = async |e: &Engine| e.resolve_hold(&admin, &hold.id, yes, "because").await;
+            let _ = self.ask(say).await;
         }
     }
 
@@ -517,8 +546,10 @@ impl Run {
             let name = format!("hold {:?} {event:?} {cards:?}", hold.reason);
             *out.entry(name).or_default() += "x";
         }
-        for kind in self.notices.kinds() {
-            out.insert(format!("notice {kind}"), "sent".into());
+        for notice in self.notices.0.lock().unwrap().iter() {
+            let about = notice.detail.get("card").or(notice.detail.get("event"));
+            let name = format!("notice {} {about:?}", notice.kind);
+            out.insert(name, "sent".into());
         }
         out
     }

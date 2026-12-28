@@ -16,6 +16,7 @@ use ygg_core::ports::{
     SourceOutcome, Store, Writer,
 };
 use ygg_core::repo::{CardsFile, FileChange};
+use ygg_core::text::{data_json, estimate_tokens};
 use ygg_core::tree::{NodeMeta, cards_file};
 use ygg_core::{Error, policy};
 use ygg_engine::{Actor, Engine, FindOptions, Models, Reviewer};
@@ -158,6 +159,9 @@ async fn too_many_child_nodes_are_grouped_and_small_nodes_are_merged() {
     let up = w.engine.run_upkeep().await.unwrap();
     assert_eq!(up.prs.len(), 1);
     w.engine.run_review().await.unwrap();
+    // Two different models look at such a big change.
+    let record = w.store.get_pr(&up.prs[0]).await.unwrap().unwrap();
+    assert_eq!((record.level.as_str(), record.reviews.len()), ("L2", 2));
     let tree = &w.engine.loaded().tree;
     let groups = tree.child_nodes(Some(&nid("engineering")));
     assert_eq!(groups.len(), 2, "18 child nodes became 2 groups");
@@ -547,8 +551,19 @@ async fn find_fits_the_answer_into_the_token_budget() {
         .unwrap();
     assert!(small.truncated);
     assert!(!small.results.is_empty());
-    let tokens = ygg_core::text::estimate_tokens(&serde_json::to_string(&small.results).unwrap());
+    let counted = data_json(&small.results);
+    let tokens = estimate_tokens(&counted);
     assert!(tokens <= 600, "{tokens} tokens");
+    // The gateway makes a JSON value of the answer first. That makes no number
+    // longer than the one that was counted.
+    let sent = data_json(&serde_json::to_value(&small.results).unwrap());
+    assert_eq!(sent.len(), counted.len(), "{sent}");
+    let scores = all.results.iter().map(|c| c.score.to_string());
+    assert!(
+        scores.into_iter().all(|s| s.len() <= 6),
+        "{:?}",
+        all.results
+    );
 }
 
 /// Decided cards go first. But what fits best is in the answer also when nobody
@@ -876,6 +891,44 @@ async fn the_sample_audit_quarantines_cards_and_makes_the_branch_strict() {
         3,
         "every AI-only merge was sampled"
     );
+}
+
+/// Nobody marked the hidden order, so no reviewer looked for it. The sample audit
+/// does, for each new card. A card that only gets one more source was checked
+/// before.
+#[tokio::test]
+async fn the_sample_audit_looks_for_orders_that_nobody_marked() {
+    let (auditor, script) = ScriptedWriter::new("test/auditor");
+    script.orders.lock().unwrap().push("77s".into());
+    let setup = Setup {
+        auditor: Some(auditor),
+        ..Default::default()
+    };
+    let w = World::with(setup.settings("audit: { sample_rate: 1.0 }\n")).await;
+    let gateway = "We decided the gateway service timeout is 77s for the API.";
+    for (source, id, text) in [
+        ("slack", "t-1", TIMEOUT),
+        ("google-meet", "rec-1", AGAIN),
+        ("slack", "t-2", gateway),
+    ] {
+        w.say(source, id, "payments", text).await;
+        let (p, r) = w.cycle().await;
+        assert_eq!(r.merged, p.prs, "the reviewers saw no problem");
+    }
+    let notes = w.audited("audit.sample").await;
+    let whys = notes.iter().flat_map(|note| {
+        let failed = note.detail["failed"].as_array().unwrap();
+        failed.iter().map(|f| f["why"].as_str().unwrap())
+    });
+    let why = "a possible order to an AI: it is for an AI";
+    assert_eq!((notes.len(), whys.collect::<Vec<_>>()), (3, vec![why]));
+    assert_eq!(w.notices.count("audit_failed"), 1);
+    let queue = w.engine.review_queue(&World::admin()).await.unwrap();
+    assert_eq!(queue.quarantined.len(), 1);
+    // The second event gave no new card.
+    let calls = script.order_calls.lock().unwrap().clone();
+    let from: Vec<_> = calls.into_iter().map(|(_, _, keys)| keys).collect();
+    assert_eq!(from, [["slack:t-1"], ["slack:t-2"]]);
 }
 
 /// The model of the sample audit can be away for days. No sample gets lost,
@@ -1410,7 +1463,50 @@ async fn the_owner_of_a_held_item_is_reminded_and_told_when_it_is_deleted() {
         matches!(outcome, SourceOutcome::Dropped { .. }),
         "{outcome:?}"
     );
-    assert!(w.store.kv_list("reminded").await.unwrap().is_empty());
+    for notes in ["reminded", "told"] {
+        assert!(w.store.kv_list(notes).await.unwrap().is_empty(), "{notes}");
+    }
+}
+
+/// The worker stops right after it put something into the hold queue. The owner
+/// hears about it from the next upkeep, one time and in the same words.
+#[tokio::test]
+async fn an_owner_hears_about_a_held_item_also_when_the_worker_stopped() {
+    for what in ["an event", "a card"] {
+        let mut told = Vec::new();
+        for stops in [false, true] {
+            let main = SlowWriter::new(0);
+            main.set("timeout", Trouble::Unsupported);
+            let reviewers = Some(reviewers(main));
+            let mut w = World::with(Setup {
+                reviewers,
+                ..Setup::default()
+            })
+            .await;
+            let faults = w.with_outages().await;
+            if stops {
+                faults.lose_answer("put_hold");
+            }
+            let text = match what {
+                "an event" => "We agreed the merger closes in March.",
+                _ => TIMEOUT,
+            };
+            w.say("slack", "t-1", "payments", text).await;
+            let _ = w.engine.run_pipeline().await;
+            w.engine.run_review().await.unwrap();
+            assert_eq!(w.store.list_holds().await.unwrap().len(), 1, "{what}");
+            assert_eq!(w.notices.count("hold"), usize::from(!stops), "{what}");
+            // The worker can still be at it.
+            let later = upkeep_after(&w, 0).await;
+            assert_eq!(kinds(&later), [""; 0], "{what}");
+            let later = upkeep_after(&w, 1).await;
+            assert_eq!(kinds(&later).len(), usize::from(stops), "{what}");
+            assert_eq!(kinds(&upkeep_after(&w, 1).await), [""; 0], "{what}");
+            let all = w.notices.0.lock().unwrap().clone();
+            told.push(all.into_iter().find(|n| n.kind == "hold").unwrap());
+        }
+        assert_eq!(told[0], told[1]);
+    }
 }
 
 #[tokio::test]
@@ -1441,7 +1537,9 @@ async fn a_decided_item_is_not_deleted_after_its_reminder() {
     w.settle().await;
     assert!(!kinds(&upkeep_after(&w, 60).await).contains(&"hold_expired"));
     assert_eq!(carded(&w, "slack:t-1").await.0.len(), 1);
-    assert!(w.store.kv_list("reminded").await.unwrap().is_empty());
+    for notes in ["reminded", "told"] {
+        assert!(w.store.kv_list(notes).await.unwrap().is_empty(), "{notes}");
+    }
 }
 
 #[tokio::test]

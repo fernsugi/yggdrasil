@@ -5,15 +5,17 @@
 
 use crate::actor::{Actor, Scope};
 use crate::again::{DISCARDED, is_carded, is_processed};
+use crate::asked::ORDER;
 use crate::checked::is_changed;
 use crate::describe::code;
 use crate::drafts::Draft;
 use crate::engine::{CONNECTOR_STATE, Engine, Loaded, ns};
 use crate::find::{PREVIEW_CHARS, Part, shorten_around};
-use crate::off_record::{DELETES, cards_of, people_in};
+use crate::off_record::{DELETES, cards_of, is_mark, people_in};
 use crate::quarantine::Quarantine;
-use crate::review::{REFUSED, RELEASES, is_described, state_of};
+use crate::review::{ORDER_READ, REFUSED, RELEASES, is_described, state_of};
 use crate::votes::add_votes;
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -40,6 +42,31 @@ pub const PUBLIC_REPOSITORY: &str = "the repository of the tree is public: every
 const PROCESSED: &str = "released; the event was processed before";
 /// The answer to an owner who discards an event too late.
 const TOO_LATE: &str = "not discarded: the event was released and processed before. One of its people or an admin can take it out with `off_the_record`";
+
+/// What an owner can do about a card that was merged after the no. An older card
+/// can be right, and only its new source is not.
+const TAKE_OUT: &str =
+    "`request_deletion` takes a whole card out, `off_the_record` takes out all that one event gave";
+
+/// A held card that its owner refused.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Refused {
+    hold: String,
+    /// Its sources, and who confirmed it. An older card can have some of them.
+    links: Vec<Link>,
+    pub(crate) at: DateTime<Utc>,
+}
+
+impl Refused {
+    fn new(hold: &str, card: &CardContent, at: DateTime<Utc>) -> Self {
+        let links = card.links.iter().filter(|link| is_mark(link));
+        Self {
+            hold: hold.to_string(),
+            links: links.cloned().collect(),
+            at,
+        }
+    }
+}
 
 /// A pull request that waits, as shown in the review queue.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -414,17 +441,20 @@ impl Engine {
                 self.store.kv_put(ns::TAKEN_BACK, id, now).await?;
                 let mut merged = Vec::new();
                 for card in &hold.cards {
-                    // It can have more sources by now.
-                    let there = self.unchecked.get_card(&card.id).await?;
-                    let has =
-                        |c: &CardRecord| card.links.iter().all(|l| c.content.links.contains(l));
-                    if there.is_some_and(|there| has(&there)) {
+                    // First the note, then the look. A merge that comes later is
+                    // for the merge bot.
+                    let refused = Refused::new(id, card, self.now());
+                    self.store
+                        .kv_put(ns::REFUSED, card.id.as_str(), json!(refused))
+                        .await?;
+                    if self.came_through(&card.id, &refused).await?.is_some() {
+                        self.store.kv_delete(ns::REFUSED, card.id.as_str()).await?;
                         merged.push(card.id.as_str());
                     }
                 }
                 if !merged.is_empty() {
                     result = format!(
-                        "discarded; but the main branch has {} already. `request_deletion` takes a card out",
+                        "discarded; but the main branch has {} already. {TAKE_OUT}",
                         merged.join(", ")
                     );
                 }
@@ -437,6 +467,44 @@ impl Engine {
             self.end_hold(&hold).await?;
         }
         Ok(result)
+    }
+
+    /// The card on the main branch, when it has all that its owner refused. It
+    /// can have more sources by now.
+    async fn came_through(&self, id: &CardId, refused: &Refused) -> Result<Option<CardRecord>> {
+        let there = self.unchecked.get_card(id).await?;
+        let has_all = |card: &CardRecord| {
+            let links = &card.content.links;
+            refused.links.iter().all(|link| links.contains(link))
+        };
+        Ok(there.filter(has_all))
+    }
+
+    /// The owner of a held card said no, but it got onto the main branch after
+    /// that: a person merged it by hand, or in the same moment. The answer to the
+    /// owner could not tell that.
+    pub(crate) async fn tell_too_late(&self) -> Result<()> {
+        for (id, note) in self.store.kv_list(ns::REFUSED).await? {
+            let refused = serde_json::from_value(note);
+            let (Ok(id), Ok(refused)) = (CardId::parse(&id), refused) else {
+                continue;
+            };
+            let Some(card) = self.came_through(&id, &refused).await? else {
+                continue;
+            };
+            self.notifier
+                .notify(Notice {
+                    kind: "discard_too_late".into(),
+                    to: card.content.owner,
+                    title: format!(
+                        "The held card {id} was discarded, but it was merged. {TAKE_OUT}"
+                    ),
+                    detail: json!({ "hold": refused.hold, "card": id }),
+                })
+                .await;
+            self.store.kv_delete(ns::REFUSED, id.as_str()).await?;
+        }
+        Ok(())
     }
 
     /// Release cards that did not get through their review. The owner vouches
@@ -498,6 +566,11 @@ impl Engine {
             Some(level) => (format!("{REFUSED}{level}"), "that people refused"),
             None => ("unverified".to_string(), "that were held as not verified"),
         };
+        let mut flags = BTreeSet::from([mark, format!("{RELEASES}{id}")]);
+        if hold.detail.contains(ORDER) {
+            let read = hold.cards.iter().map(|c| format!("{ORDER_READ}{}", c.id));
+            flags.extend(read);
+        }
         let title = format!("Release {} cards {why}", hold.cards.len());
         let about = format!(
             "Released by {}: {}\n\nHeld because: {}",
@@ -511,6 +584,9 @@ impl Engine {
         if self.store.kv_get(ns::TAKEN_BACK, id).await? == taken_back {
             if taken_back.is_some() {
                 self.store.kv_delete(ns::TAKEN_BACK, id).await?;
+            }
+            for card in &hold.cards {
+                self.store.kv_delete(ns::REFUSED, card.id.as_str()).await?;
             }
             held = self.still_held(hold).await;
         }
@@ -533,7 +609,7 @@ impl Engine {
                     staged,
                     sources,
                     &format!("release:{id}"),
-                    [mark, format!("{RELEASES}{id}")].into(),
+                    flags,
                 )
                 .await?;
             for text in texts {

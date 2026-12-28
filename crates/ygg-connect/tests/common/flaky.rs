@@ -43,6 +43,7 @@ impl Stopped {
 #[derive(Clone, Default)]
 pub struct Faults {
     rule: Arc<Mutex<Option<Rule>>>,
+    unanswered: Arc<Mutex<Option<&'static str>>>,
     meeting: Arc<Mutex<Option<(&'static str, Arc<Barrier>)>>>,
     stop: Arc<Mutex<Option<(String, Arc<Stopped>)>>>,
 }
@@ -93,14 +94,30 @@ impl Faults {
         });
     }
 
+    /// The next call that starts with this text has its effect, but its answer
+    /// gets lost.
+    #[allow(dead_code)]
+    pub fn lose_answer(&self, start: &'static str) {
+        *self.unanswered.lock().unwrap() = Some(start);
+    }
+
     /// Everything works again.
     pub fn clear(&self) {
         *self.rule() = None;
+        *self.unanswered.lock().unwrap() = None;
     }
 
     /// A rule can also panic: the next call finds it as it was.
     fn rule(&self) -> std::sync::MutexGuard<'_, Option<Rule>> {
         self.rule.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn answer(&self, call: &str) -> Result<()> {
+        let here = |start: &mut &'static str| call.starts_with(*start);
+        match self.unanswered.lock().unwrap().take_if(here) {
+            Some(_) => Err(Error::external("the answer was lost")),
+            None => Ok(()),
+        }
     }
 
     fn check(&self, call: &str) -> Result<()> {
@@ -160,7 +177,9 @@ macro_rules! store {
                 $(call.push_str(&format!(" {:?}", $arg));)*
                 self.faults.wait(&call).await;
                 self.faults.check(&call)?;
-                self.inner.$name($($arg),*).await
+                let done = self.inner.$name($($arg),*).await;
+                self.faults.answer(&call)?;
+                done
             })*
         }
     };

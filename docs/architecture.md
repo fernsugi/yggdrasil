@@ -66,17 +66,19 @@ change. `<bucket>` is made from the node id and keeps folders small.
 An event comes in through a tool call, a connector, a webhook or a file. It goes
 on the queue. The pipeline takes a batch and processes it team by team:
 
-1. **Seen before?** The same source id again is skipped. The same text from
-   another tool adds a source to the cards that are there. When something else was
-   decided in between, or when one of these cards was refused or deleted, the text
-   is read again.
+1. **Seen before?** The same source id again is skipped. The same text with the
+   same title from another tool adds a source to the cards that are there. When
+   something else was decided in between, or when one of these cards was refused or
+   deleted, the text is read again. With another title it is read again too, and
+   step 6 puts the cards together.
 2. **Credentials.** Text that looks like a key or a password is held at once. No
    model sees it.
 3. **Confidential?** The confidential model reads the text first. This model is
    always self-hosted. If it is not sure, the item is held and the owner is asked.
 4. **About work?** Private talk is dropped. If the model is not sure, the text is
    kept.
-5. **Extract.** The writer model makes zero, one or more draft cards.
+5. **Extract.** The writer model gets the whole text in one call and makes draft
+   cards: none, one or more, at most 20. When it finds nothing, the text is not kept.
 6. **Compare.** Similar cards are found by meaning and by words. The result is
    new, duplicate, update or conflict. A duplicate adds a source to the existing
    card. A conflict keeps both sides. More about this below.
@@ -178,9 +180,10 @@ For each open pull request the merge bot:
 3. sets the level: the highest of the rules, the AI and the level so far. Rules
    are code. The AI can raise a level and never lower it.
 4. asks the AI reviewers of that level. They compare each card with its source
-   text. A card that its source does not support is taken out and held. They also
-   read everything else that changes: what a card replaces, what goes away, nodes
-   and policy files. A long change is read in parts, and each part must pass.
+   text. A card that its source does not support is taken out and held. The same for
+   a card that passes on an order to an AI: they look for that when a text is marked.
+   They also read everything else that changes: what a card replaces, what goes away,
+   nodes and policy files. A long change is read in parts, and each part must pass.
 5. waits for people, if the level names a group.
 6. looks at everything that reached the main branch since the change was planned.
    A new card that has to do with something there leaves the pull request, and its
@@ -194,9 +197,10 @@ items. The no of a person is stronger: only people of a higher level overrule it
 See [Policy](policy.md).
 
 After a merge, a small random sample is checked again by an independent model, when
-the config has an `auditor`. By default there is none. If that check fails, the card
-is hidden at once, a pull request puts it in quarantine, and the branch gets a
-stricter level for some days.
+the config has an `auditor`. By default there is none. It compares each card with its
+sources. In a new card it also looks for an order to an AI, marked or not. If a check
+fails, the card is hidden at once, a pull request puts it in quarantine, and the
+branch gets a stricter level for some days.
 
 Git shows only a hash of each card. So the description of a pull request tells
 everything that merges, in the same words that the reviewers read. After a push,
@@ -213,7 +217,8 @@ readers do not get it any more, and its text is deleted after
 `retention.staged_gc_hours`. When the card comes back before that, all is as
 before. To close a pull request there is a no: the text of its new cards is
 deleted at once, and no owner gets them as held items. So use the tool
-`approve_change` to say no.
+`approve_change` to say no. A card that its owner released before has a pull
+request of its own, and that one goes on.
 
 A change can wait days for a person. The merge bot looks at it in every pass, but
 asks a model each question about the same text only once. It keeps the answers in
@@ -251,7 +256,8 @@ If a model does not answer in 0.8 seconds, `find` answers without it. The answer
 then names the missing part in `unavailable`. You can give it more time
 (`find.model_timeout_ms` in `config/settings.yaml`).
 
-Reads never touch the queue or the forge.
+Reads never touch the queue or the forge. The store knows the node of each card.
+The path above the node comes from the tree, which each process keeps in memory.
 
 ## Upkeep
 

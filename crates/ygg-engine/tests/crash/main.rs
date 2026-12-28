@@ -27,13 +27,16 @@ use ygg_core::ids::sha256_hex;
 /// How many calls go wrong in a normal run of one test.
 const TRIES: usize = 4;
 
-/// What is different. An entry too many in the audit log is fine.
+/// What is different. An entry too many in the audit log is fine. The notice about
+/// a report can get lost with its process: the merge bot takes the card out, and
+/// the owner hears about that.
 fn compare(expected: &Picture, got: &Picture) -> Vec<String> {
     let names: BTreeSet<&String> = expected.keys().chain(got.keys()).collect();
     let both = names
         .into_iter()
         .map(|n| (n, expected.get(n), got.get(n)))
-        .filter(|(n, a, b)| a != b && !(a.is_none() && n.starts_with("audit ")));
+        .filter(|(n, a, b)| a != b && !(a.is_none() && n.starts_with("audit ")))
+        .filter(|(n, _, b)| !(b.is_none() && n.starts_with("notice flagged")));
     both.map(|(n, a, b)| format!("{n}: expected {a:?}, got {b:?}"))
         .collect()
 }
@@ -159,6 +162,13 @@ sweeps! {
     duplicate: Setup::default(), a_late_duplicate, an_upkeep;
     unverified: Setup::default(), three_cards, an_unverified_card;
     held: Setup::default(), three_cards, a_held_event;
+    discard: Setup::default(), three_cards, a_no_of_the_owner;
+    refused: with_leads(), three_voted_cards, a_refused_change;
+    unwanted: with_leads(), three_voted_cards, a_change_that_nobody_wants;
+    reported: with_leads(), three_voted_cards, a_reported_card;
+    sources: with_leads(), a_card_with_two_sources, a_no_to_a_card_with_two_sources;
+    half: with_leads(), three_voted_cards, a_no_to_one_of_two;
+    other_half: with_leads(), three_voted_cards, a_yes_to_one_of_two;
     late: Setup::default(), a_card_held_too_early, its_event_comes;
     late_open: voted(), a_card_held_and_one_open, its_event_comes_before_the_vote;
     hand: with_leads(), three_voted_cards, by_hand;

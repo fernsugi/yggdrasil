@@ -11,6 +11,7 @@ use crate::review::{brought_by, by_hand};
 use crate::walk::chunks;
 use chrono::Duration as ChronoDuration;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::time::Duration;
 use ygg_core::Result;
 use ygg_core::card::{CardStatus, Pointer};
@@ -41,6 +42,25 @@ struct Part {
     authors: Names,
 }
 
+/// Where a text of a change is.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum TextOf {
+    Card(CardId),
+    /// The key of the event.
+    Source(String),
+    Node(NodeId),
+}
+
+impl fmt::Display for TextOf {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Card(id) => write!(f, "card {id}"),
+            Self::Source(key) => write!(f, "the source {key}"),
+            Self::Node(id) => write!(f, "node {id}"),
+        }
+    }
+}
+
 /// What a change does.
 #[derive(Default)]
 struct Look {
@@ -48,8 +68,8 @@ struct Look {
     counts: BTreeMap<&'static str, usize>,
     top_level_changed: bool,
     parts: Vec<Part>,
-    /// New text from outside: what it is, and its words.
-    texts: Vec<(String, String)>,
+    /// New text from outside.
+    texts: Vec<(TextOf, String)>,
     /// The sources that must support something new, with who said them.
     sources: BTreeMap<String, String>,
 }
@@ -97,17 +117,19 @@ fn touched(diff: &PrDiff) -> Vec<Touched<'_>> {
 
 impl Engine {
     /// The level that a change needs, and why: the highest one that a rule or
-    /// the decision model gives.
+    /// the decision model gives. Also the texts that look like an instruction to
+    /// an AI system.
     pub(crate) async fn assess(
         &self,
         l: &Loaded,
         record: &PrRecord,
         diff: &PrDiff,
         asked: &mut Asked,
-    ) -> std::result::Result<LevelDecision, NoReview> {
+    ) -> std::result::Result<(LevelDecision, BTreeSet<TextOf>), NoReview> {
         let look = self.look_at(l, record, diff).await?;
-        let notes = self.instructions(l, &look.texts, asked).await?;
-        let facts = self.facts(record, diff, &look, &notes).await?;
+        let found = self.instructions(l, &look.texts, asked).await?;
+        let (suspects, notes): (BTreeSet<_>, Vec<_>) = found.into_iter().unzip();
+        let facts = self.facts(record, diff, &look, &suspects).await?;
         let mut decision = l.policy.levels.evaluate(&facts)?;
         decision.reasons.extend(notes);
         if let Some(level) = self.raised(l, diff, &decision.level, asked).await? {
@@ -115,7 +137,7 @@ impl Engine {
             decision.reasons.push(why);
             decision.level = level;
         }
-        Ok(decision)
+        Ok((decision, suspects))
     }
 
     /// The level above `level` that the decision model gives a change.
@@ -199,7 +221,7 @@ impl Engine {
             look.count("duplicates", more.is_some());
             look.count("updates", other_text || replaces);
             if let Some(new) = new {
-                let what = format!("card {}", after.id);
+                let what = TextOf::Card(after.id.clone());
                 look.texts.push((what, new.all_text()));
                 // A new text needs all of its sources. A text that was there
                 // before needs the new ones.
@@ -221,7 +243,7 @@ impl Engine {
         let new: Vec<&NodeMeta> = new.chain(&diff.nodes_added).collect();
         for n in &new {
             let words = n.words().collect::<Vec<_>>().join("\n");
-            look.texts.push((format!("node {}", n.id), words));
+            look.texts.push((TextOf::Node(n.id.clone()), words));
         }
         for n in old.chain(&diff.nodes_removed).chain(new) {
             // The mark `fixed` alone does not tell it: the proposer can leave
@@ -246,28 +268,27 @@ impl Engine {
         let mut who = caller.to_string();
         if let Some(e) = event {
             let text = format!("{}\n{}", e.text_around(), e.content);
-            look.texts.push((format!("the source {key}"), text));
+            look.texts.push((TextOf::Source(key.to_string()), text));
             who = e.submitted_by.unwrap_or_default();
         }
         look.sources.insert(key.to_string(), who.clone());
         Ok(who)
     }
 
-    /// Texts that look like an instruction to an AI system, one note for each.
+    /// Texts that look like an instruction to an AI system, with a note for each.
     /// A note does not quote the text: it stays when the card is deleted.
     async fn instructions(
         &self,
         l: &Loaded,
-        texts: &[(String, String)],
+        texts: &[(TextOf, String)],
         asked: &mut Asked,
-    ) -> std::result::Result<Vec<String>, NoReview> {
+    ) -> std::result::Result<Vec<(TextOf, String)>, NoReview> {
         let question = [ask::injection()];
-        let mut notes = Vec::new();
+        let mut found = Vec::new();
         for (what, text) in texts {
             if !l.scanner.injection_hits(text).is_empty() {
-                notes.push(format!(
-                    "{what} has text that looks like an instruction to an AI system"
-                ));
+                let note = "has text that looks like an instruction to an AI system";
+                found.push((what.clone(), format!("{what} {note}")));
                 continue;
             }
             if !self.models.decider.semantic() {
@@ -276,14 +297,15 @@ impl Engine {
             for part in chunks(text, LEVEL_CHARS) {
                 let answers = self.decide_once(asked, &part, &question).await?;
                 if answers.iter().any(|a| a.yes() >= ask::INJECTION_MIN) {
-                    notes.push(format!(
+                    let note = format!(
                         "the decision model marked {what} as a possible instruction to an AI system"
-                    ));
+                    );
+                    found.push((what.clone(), note));
                     break;
                 }
             }
         }
-        Ok(notes)
+        Ok(found)
     }
 
     /// The facts for the rules: one set for each branch, team, author and kind
@@ -293,7 +315,7 @@ impl Engine {
         record: &PrRecord,
         diff: &PrDiff,
         look: &Look,
-        notes: &[String],
+        suspects: &BTreeSet<TextOf>,
     ) -> Result<Vec<Facts>> {
         let mut trust = 1.0f32;
         let keys = record.sources.iter().chain(look.sources.keys());
@@ -315,7 +337,7 @@ impl Engine {
         set("branches", branches.len().into());
         set("config_changed", (!diff.config_changed.is_empty()).into());
         set("top_level_changed", look.top_level_changed.into());
-        set("injection_suspected", (!notes.is_empty()).into());
+        set("injection_suspected", (!suspects.is_empty()).into());
         set("unverified", record.flags.contains("unverified").into());
         set("source_trust", f64::from(trust).into());
 

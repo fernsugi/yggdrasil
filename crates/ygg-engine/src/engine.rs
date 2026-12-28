@@ -200,6 +200,9 @@ pub(crate) mod ns {
     pub const CLEARED: &str = "cleared";
     /// Holds that their owner discarded: when, by hold id.
     pub const TAKEN_BACK: &str = "taken-back";
+    /// The same for each card that was held. It goes when the owner knows that
+    /// the main branch has the card all the same.
+    pub const REFUSED: &str = "refused";
     pub const CONFLICT: &str = "idx.conflict";
     pub const QUARANTINED: &str = "idx.quarantined";
     pub const PROPOSED: &str = "idx.proposed";
@@ -222,6 +225,8 @@ pub(crate) mod ns {
     pub const SHOWN: &str = "shown";
     pub const OPENING: &str = "opening";
     pub const REMINDED: &str = "reminded";
+    /// Holds that need nothing more than a decision, see `Engine::after_hold`.
+    pub const TOLD: &str = "told";
     pub const CHANGED: &str = "changed";
     pub const TURN: &str = "turn";
     pub const REDO: &str = "sync.again";
@@ -239,8 +244,9 @@ pub(crate) const MUST_RENEW: u64 = u32::MAX as u64;
 const PATIENCE: Duration = Duration::from_secs(600);
 
 /// No process needs longer from its note about [`Freed`] events to the end of
-/// that work. So an older note is from a process that stopped.
-const LONGEST_WORK: TimeDelta = TimeDelta::minutes(10);
+/// that work, or from a held item to the notice about it. So something older is
+/// from a process that stopped.
+pub(crate) const LONGEST_WORK: TimeDelta = TimeDelta::minutes(10);
 
 /// Key-value namespace in the store where connector runners keep the state
 /// of each connector, by name. [`Engine::health`] shows it.

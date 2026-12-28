@@ -283,6 +283,39 @@ async fn a_refused_removal_stays_refused_until_a_person_asks_again() {
     assert_gone(&w, KEY, "canary").await;
 }
 
+/// People say no at each level. Then the cards stay as they are, and nobody has
+/// to decide anything: the item would show a card that is on the main branch, and
+/// a yes to it would take the source out after all.
+#[tokio::test]
+async fn a_refused_removal_leaves_nothing_to_decide() {
+    let people = ["L0", "L1", "L2", "L3"].map(|l| (l, "approve: [ai:main, human:leads]"));
+    let w = World::with(Setup::default().levels(&levels(&people))).await;
+    for (key, text) in [("slack:t-1", TIMEOUT), (KEY, AGAIN)] {
+        w.send(of(&w, key, &["emp-1"], text)).await;
+        w.engine.run_pipeline().await.unwrap();
+        let pr = w.engine.run_review().await.unwrap().waiting.remove(0);
+        vote(&w, &pr).await;
+        w.settle().await;
+    }
+    let before = card_of(&w, "slack:t-1").await;
+    assert_eq!(sources(&before), [KEY, "slack:t-1"]);
+    ask(&w, "emp-1", KEY).await.unwrap();
+    let pr = w.engine.run_review().await.unwrap().waiting.remove(0);
+    let lead = lead();
+    let state = async || w.store.get_pr(&pr).await.unwrap().unwrap().state;
+    while state().await == PrState::Open {
+        let no = w.engine.approve_change(&lead, &pr, false, "Keep it");
+        no.await.unwrap();
+        w.settle().await;
+    }
+    assert_eq!(state().await, PrState::Closed);
+    assert_eq!(w.store.list_holds().await.unwrap(), []);
+    assert_eq!(w.notices.count("off_the_record_refused"), 2);
+    assert_eq!(w.notices.count("hold"), 0);
+    assert_eq!(card_of(&w, "slack:t-1").await, before);
+    assert_whole(&w).await;
+}
+
 #[tokio::test]
 async fn a_removal_that_does_not_fit_any_more_is_made_again() {
     let w = World::with(with_leads()).await;

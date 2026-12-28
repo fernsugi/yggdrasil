@@ -94,6 +94,9 @@ impl Writer for Scribe {
     ) -> Result<Verdict> {
         BaselineWriter.verify(card, status, sources).await
     }
+    async fn check_orders(&self, text: &Brief, sources: &[Event]) -> Result<Verdict> {
+        BaselineWriter.check_orders(text, sources).await
+    }
     async fn summarize(&self, title: Option<&str>, below: &[Brief], max: usize) -> Result<Brief> {
         let all = below.iter().map(|b| format!("{} {}", b.title, b.summary));
         let all: Vec<String> = all.collect();

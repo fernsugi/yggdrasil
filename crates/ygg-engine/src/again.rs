@@ -18,7 +18,7 @@ use std::slice;
 use ygg_core::card::{CardContent, CardRecord, Draft};
 use ygg_core::event::Event;
 use ygg_core::ids::{CardId, sha256_hex};
-use ygg_core::ports::{Hold, HoldReason, Notice, PrKind, PrRecord, SourceDoc, SourceOutcome};
+use ygg_core::ports::{Hold, HoldReason, PrKind, PrRecord, SourceDoc, SourceOutcome};
 use ygg_core::repo::Op;
 use ygg_core::{Error, Result};
 
@@ -76,11 +76,40 @@ impl Engine {
         Ok(note.and_then(|v| serde_json::from_value(v).ok()))
     }
 
+    /// Is there a note that this event comes again from this pull request, or
+    /// from one that it replaced?
+    pub(crate) async fn is_noted(&self, key: &str, pr: &str) -> Result<bool> {
+        let Some(note) = self.again(key).await? else {
+            return Ok(false);
+        };
+        let last = self.last_rebuild(&note.from).await?;
+        Ok(last.is_some_and(|record| record.id == pr))
+    }
+
+    async fn note(&self, key: &str, from: &str, refused: Option<&str>) -> Result<()> {
+        // An earlier note can still wait for the event. Nobody overruled what
+        // people said then.
+        let before = self.again(key).await?.and_then(|note| note.refused);
+        let said = before.into_iter().chain(refused.map(str::to_string));
+        let levels = &self.loaded().policy.levels;
+        let note = Again {
+            from: from.to_string(),
+            sent: false,
+            refused: said.max_by_key(|level| levels.rank(level)),
+        };
+        self.store.kv_put(ns::AGAIN, key, json!(note)).await
+    }
+
     /// The id for a hold of this event. The same id again when an earlier try
     /// stopped half way, so its owner sees one item. When the event comes back
     /// from there, the next hold is another one.
     pub(crate) async fn event_hold_id(&self, key: &str) -> Result<String> {
-        let from = self.again(key).await?.map(|note| note.from);
+        // The note of an event that is not on record yet can come between two
+        // tries. It says nothing about a hold.
+        let from = match self.store.get_source(key).await? {
+            Some(_) => self.again(key).await?.map(|note| note.from),
+            None => None,
+        };
         Ok(hold_id(key, &from.unwrap_or_default()))
     }
 
@@ -137,8 +166,20 @@ impl Engine {
         self.take_votes(record).await?;
         let refused = refused(&self.loaded().policy.levels, record);
         let mut noted = BTreeSet::new();
+        let mut late = 0;
         for key in &record.sources {
             let Some(doc) = self.store.get_source(key).await? else {
+                let (goes, stays) = match only_cards {
+                    Some(out) => self.parts_of(record, key, out).await?,
+                    None => (true, false),
+                };
+                if goes && self.note_late(key, refused.as_deref()).await? {
+                    if stays {
+                        late += 1;
+                    } else {
+                        noted.insert(key.clone());
+                    }
+                }
                 continue;
             };
             let (Some(event), SourceOutcome::Carded { cards, pr }) = (&doc.event, &doc.outcome)
@@ -164,7 +205,42 @@ impl Engine {
         if !noted.is_empty() {
             self.keep_events(record, |key| !noted.contains(key)).await?;
         }
-        Ok(noted.len())
+        Ok(noted.len() + late)
+    }
+
+    /// A card goes, or its whole pull request, before its event is on record.
+    /// The event can still get there with what is left of the pull request, and
+    /// that is less than it said. So it comes again after that. Or it is read as
+    /// a new one: then the note only tells the level where people refused what it
+    /// gave. False when the event is off the record: nothing comes any more.
+    pub(crate) async fn note_late(&self, key: &str, refused: Option<&str>) -> Result<bool> {
+        if self.off_record_by(key).await?.is_some() {
+            return Ok(false);
+        }
+        let mut its = self.store.prs_about(&[key.to_string()]).await?;
+        its.retain(|r| r.kind == PrKind::Ingest && r.sources.iter().any(|k| k == key));
+        // The pipeline can have found it a moment before it ended. An open one
+        // counts first, and the last of them.
+        let last = its.iter().max_by_key(|r| is_pending(r));
+        let from = last.map_or("", |record| &record.id);
+        self.note(key, from, refused).await?;
+        Ok(true)
+    }
+
+    /// These cards leave a pull request. Does one of them have this event as a
+    /// source? And does another card of the event stay?
+    async fn parts_of(
+        &self,
+        record: &PrRecord,
+        key: &str,
+        out: &BTreeSet<&CardId>,
+    ) -> Result<(bool, bool)> {
+        let has_it = |card: &CardContent| card.source_keys().any(|k| k == key);
+        let texts = self.contents(record).await?.into_iter();
+        let (go, stay): (Vec<_>, Vec<_>) = texts.partition(|card| out.contains(&card.id));
+        // The text of a card can be gone already. Then each event can have given it.
+        let goes = go.len() < out.len() || go.iter().any(has_it);
+        Ok((goes, stay.iter().any(has_it)))
     }
 
     /// The other events leave a pull request. Nothing leads from them to its
@@ -206,12 +282,7 @@ impl Engine {
         if !self.change_record(key, change).await? {
             return Ok(false);
         }
-        let note = Again {
-            from: from.to_string(),
-            sent: false,
-            refused: refused.map(str::to_string),
-        };
-        self.store.kv_put(ns::AGAIN, key, json!(note)).await?;
+        self.note(key, from, refused).await?;
         Ok(true)
     }
 
@@ -236,10 +307,14 @@ impl Engine {
         known: &BTreeSet<String>,
     ) -> Result<()> {
         for key in hold.sources.iter().filter(|key| !known.contains(*key)) {
+            let refused = hold.level.as_deref();
+            if self.store.get_source(key).await?.is_none() {
+                self.note_late(key, refused).await?;
+                continue;
+            }
             let has_it = |doc: &SourceDoc| cards_of(doc).contains(&card.id);
             let is_source = |e: &Event| mark_of(e).kind == "source";
             let gives = |doc: &SourceDoc| has_it(doc) && doc.event.as_ref().is_some_and(is_source);
-            let refused = hold.level.as_deref();
             if !self.again_after(key, &hold.id, refused, gives).await? {
                 self.change_record(key, |before| {
                     let (mut doc, _) = before?;
@@ -567,32 +642,21 @@ impl Engine {
             json!({ "reason": reason, "card": card.id, "event": key }),
         )
         .await;
-        self.store
-            .put_hold(Hold {
-                id: id.clone(),
-                reason,
-                detail: "a card of the same event waits for its owner, or a person deleted or refused it. This can be that card in other words".into(),
-                owner: owner.clone(),
-                team: event.team_or_default().to_string(),
-                event: None,
-                sources: vec![key.clone()],
-                cards: vec![card.clone()],
-                level: refused.map(str::to_string),
-                created: self.now(),
-                expires: self.now() + Duration::hours(i64::from(hours)),
-            })
-            .await?;
-        self.notifier
-            .notify(Notice {
-                kind: "hold".into(),
-                to: owner,
-                title:
-                    "A card can be one that was held or removed before, and waits for your decision"
-                        .into(),
-                detail: json!({ "hold": id, "reason": reason, "card": card.id }),
-            })
-            .await;
-        self.check_held(&card).await
+        let hold = Hold {
+            id,
+            reason,
+            detail: "a card of the same event waits for its owner, or a person deleted or refused it. This can be that card in other words".into(),
+            owner,
+            team: event.team_or_default().to_string(),
+            event: None,
+            sources: vec![key],
+            cards: vec![card],
+            level: refused.map(str::to_string),
+            created: self.now(),
+            expires: self.now() + Duration::hours(i64::from(hours)),
+        };
+        self.store.put_hold(hold.clone()).await?;
+        self.after_hold(&hold).await
     }
 
     /// Put the noted events on the queue. The merge bot also calls this at the
@@ -601,9 +665,15 @@ impl Engine {
         for (key, value) in self.store.kv_list(ns::AGAIN).await? {
             let doc = self.store.get_source(&key).await?;
             let note = serde_json::from_value::<Again>(value).ok();
-            let (Some(doc), Some(note)) = (doc, note) else {
-                self.store.kv_delete(ns::AGAIN, &key).await?;
-                continue;
+            let (doc, note) = match (doc, note) {
+                (Some(doc), Some(note)) => (doc, note),
+                // The pipeline still has to put it on record. Until then the
+                // note counts, also when its pull request ends before that.
+                (None, Some(_)) => continue,
+                (_, None) => {
+                    self.store.kv_delete(ns::AGAIN, &key).await?;
+                    continue;
+                }
             };
             if !note.fits(&doc) {
                 // The pipeline processed it. The note has done its work, and so

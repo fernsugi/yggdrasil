@@ -182,6 +182,114 @@ pub async fn a_held_event(run: &mut Run) {
     run.passes().await;
 }
 
+/// The owner refuses a card that a reviewer did not find in the source, and a
+/// confidential text. Their words are gone.
+pub async fn a_no_of_the_owner(run: &mut Run) {
+    run.reviewer.set("holidays", Trouble::Unsupported);
+    run.say("slack:t-4", "payments", HIRING).await;
+    run.say("slack:t-5", "payments", HOLIDAYS).await;
+    let text = "We agreed to tell the teams about the merger in March.";
+    run.say("slack:t-6", "payments", text).await;
+    run.passes().await;
+    run.reviewer.trouble.lock().unwrap().clear();
+    run.discard().await;
+    run.gone.extend(["more holidays", "merger"]);
+    run.passes().await;
+}
+
+/// A lead refuses a change with two cards. The owner of the cards lets them
+/// through after all.
+pub async fn a_refused_change(run: &mut Run) {
+    run.say("slack:t-4", "payments", HIRING).await;
+    run.say("slack:t-5", "payments", HOLIDAYS).await;
+    run.passes().await;
+    run.refuse().await;
+    run.passes().await;
+    run.release().await;
+    run.passes().await;
+    run.vote().await;
+    run.passes().await;
+}
+
+/// The same, and the owner refuses them too.
+pub async fn a_change_that_nobody_wants(run: &mut Run) {
+    run.say("slack:t-4", "payments", HIRING).await;
+    run.say("slack:t-5", "payments", HOLIDAYS).await;
+    run.passes().await;
+    run.refuse().await;
+    run.passes().await;
+    run.discard().await;
+    run.gone.extend(["support desk", "more holidays"]);
+    run.passes().await;
+}
+
+/// Somebody who was there says that a new card is wrong. It leaves the pull
+/// request, and its owner refuses it.
+pub async fn a_reported_card(run: &mut Run) {
+    run.say("slack:t-4", "payments", HIRING).await;
+    run.say("slack:t-5", "payments", HOLIDAYS).await;
+    run.passes().await;
+    run.report("slack:t-5").await;
+    run.passes().await;
+    run.discard().await;
+    run.gone.push("more holidays");
+    run.passes().await;
+    run.vote().await;
+    run.passes().await;
+}
+
+/// Two events say the same, and their card waits for a vote. This is no part of
+/// the story: after trouble the second event can come when the first one is
+/// decided, and then it speaks for itself.
+pub async fn a_card_with_two_sources(run: &mut Run) {
+    three_voted_cards(run).await;
+    run.say("slack:t-4", "payments", FLOOR).await;
+    run.say("slack:t-5", "payments", FLOOR_AGAIN).await;
+    run.say("slack:t-6", "payments", HIRING).await;
+    run.passes().await;
+}
+
+/// Somebody reports a card with two sources, and its owner refuses it. So the
+/// words of both are gone.
+pub async fn a_no_to_a_card_with_two_sources(run: &mut Run) {
+    run.report("slack:t-4").await;
+    run.passes().await;
+    run.discard().await;
+    run.gone.push("second floor");
+    run.passes().await;
+    run.vote().await;
+    run.passes().await;
+}
+
+/// A meeting brings two decisions. One of them is held, and its owner refuses it
+/// while the other one waits for a vote.
+pub async fn a_no_to_one_of_two(run: &mut Run) {
+    run.reviewer.set("holidays", Trouble::Unsupported);
+    let both = format!("{HIRING} {HOLIDAYS}");
+    run.say("slack:t-4", "payments", &both).await;
+    run.passes().await;
+    run.reviewer.trouble.lock().unwrap().clear();
+    run.discard().await;
+    run.passes().await;
+    run.vote().await;
+    run.passes().await;
+}
+
+/// The same, and the owner lets it through. The other one is merged before.
+pub async fn a_yes_to_one_of_two(run: &mut Run) {
+    run.reviewer.set("holidays", Trouble::Unsupported);
+    let both = format!("{HIRING} {HOLIDAYS}");
+    run.say("slack:t-4", "payments", &both).await;
+    run.passes().await;
+    run.reviewer.trouble.lock().unwrap().clear();
+    run.vote().await;
+    run.passes().await;
+    run.release().await;
+    run.passes().await;
+    run.vote().await;
+    run.passes().await;
+}
+
 /// One of two events in a pull request does not get on record. So its card goes
 /// to its owner.
 async fn a_card_without_its_event(run: &mut Run) {

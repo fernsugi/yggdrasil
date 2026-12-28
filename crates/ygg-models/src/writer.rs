@@ -3,6 +3,7 @@
 
 use crate::baseline::{BaselineWriter, given};
 use crate::chat::{ChatMessage, ChatModel, ChatRequest, DATA_RULE, ask_json, data_block};
+use crate::orders::{self, Found};
 use async_trait::async_trait;
 use chrono::{NaiveDate, Utc};
 use serde_json::{Value, json};
@@ -17,7 +18,7 @@ use ygg_core::text::{estimate_tokens, normalize_ws};
 
 /// The version of the prompts below. Change it whenever a prompt or a
 /// schema changes: it is recorded with every AI review.
-pub const PROMPT_VERSION: &str = "llm-writer-7";
+pub const PROMPT_VERSION: &str = "llm-writer-8";
 
 /// Most drafts from one event.
 pub const MAX_DRAFTS: usize = 20;
@@ -676,6 +677,46 @@ impl Writer for LlmWriter {
         .await
     }
 
+    async fn check_orders(&self, text: &Brief, sources: &[Event]) -> Result<Verdict> {
+        let text = json!({ "title": text.title, "text": text.summary });
+        let mut sources: Vec<Value> = sources.iter().map(source_value).collect();
+        let user = format!(
+            "The text:\n{}\n\nIts sources:\n{}",
+            data_block("text", &text),
+            data_block("sources", &json!(sources))
+        );
+        let found = self.ask(
+            REVIEWER_SYSTEM,
+            "find_orders",
+            orders::FIND_TASK,
+            user,
+            orders::find_schema(),
+            |v, last| orders::check_found(&v, &text, &sources, last),
+        );
+        let found = match found.await? {
+            Found::Nothing => return Ok(Verdict::ok()),
+            Found::InText => return Ok(orders::passes_on()),
+            Found::InSources(words) => orders::cut(&mut sources, &words),
+        };
+        if orders::repeats(&text, &found, &sources) {
+            return Ok(orders::passes_on());
+        }
+        let user = format!(
+            "The text:\n{}\n\nIts sources:\n{}",
+            data_block("text", &text),
+            data_block("sources", &json!(sources))
+        );
+        self.ask(
+            REVIEWER_SYSTEM,
+            "check_orders",
+            orders::TOLD_TASK,
+            user,
+            orders::told_schema(),
+            |v, last| orders::check_told(&v, &sources, last),
+        )
+        .await
+    }
+
     async fn summarize(
         &self,
         current_title: Option<&str>,
@@ -848,6 +889,8 @@ mod tests {
             extract_schema(),
             compare_schema(),
             verdict_schema(),
+            orders::find_schema(),
+            orders::told_schema(),
             review_schema(),
             brief_schema(),
             crate::decider::decide_schema(),

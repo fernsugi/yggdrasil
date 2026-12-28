@@ -2,7 +2,8 @@
 """Smoke test for a running Yggdrasil, with the official Python MCP client.
 
 It logs one decision, waits until the workers turn it into a merged card,
-finds and reads the card, and measures the speed and the size of `find`.
+finds and reads the card, and measures how fast it can be read and how long an
+answer is.
 
     pip install "mcp>=2.4,<3"
     python deploy/smoke_test.py --url http://127.0.0.1:7878/mcp --token-env YGG_ADMIN_TOKEN --timeout 180
@@ -17,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import math
 import os
 import re
 import shlex
@@ -29,6 +31,7 @@ from mcp.client.streamable_http import create_mcp_http_client, streamable_http_c
 
 CORE_TOOLS = {"find", "search", "get_card", "browse", "log_decision", "propose_update", "whoami", "health"}
 CARD_ID = re.compile(r"dc-\d{4}-\d{2}-\d{2}-[0-9a-z]+")
+RATE_LIMITED = re.compile(r"rate_limited: retry after (\d+)s")
 
 
 class Failed(Exception):
@@ -45,12 +48,43 @@ def text_of(result) -> str:
     return "\n".join(c.text for c in result.content if getattr(c, "type", "") == "text")
 
 
+async def timed_call(client: Client, tool: str, args: dict | None = None) -> tuple[str, float]:
+    """Call a tool. Gives its answer, and how long it took in milliseconds.
+
+    A person can read 120 times a minute, and two runs of this test read more. Then the
+    server says how long to wait. This time does not count.
+    """
+    while True:
+        started = time.perf_counter()
+        result = await client.call_tool(tool, args or {})
+        took = (time.perf_counter() - started) * 1000
+        text = text_of(result)
+        if not result.is_error:
+            return text, took
+        wait = RATE_LIMITED.search(text)
+        # The limits for a day ask for many hours.
+        if wait is None or int(wait[1]) > 60:
+            raise Failed(f"{tool} failed: {text[:300]}")
+        print(f"      no more calls in this minute, so {tool} waits for {wait[1]} s", flush=True)
+        await asyncio.sleep(int(wait[1]) + 1)
+
+
 async def call(client: Client, tool: str, args: dict | None = None) -> str:
-    result = await client.call_tool(tool, args or {})
-    text = text_of(result)
-    if result.is_error:
-        raise Failed(f"{tool} failed: {text[:300]}")
-    return text
+    return (await timed_call(client, tool, args))[0]
+
+
+async def measure(client: Client, tool: str, args: dict, rounds: int) -> tuple[float, int]:
+    """Call a tool some times. Gives how long it takes (p95), and the length of its longest answer."""
+    times = []
+    size = 0
+    for _ in range(rounds):
+        answer, took = await timed_call(client, tool, args)
+        times.append(took)
+        size = max(size, len(answer))
+    times.sort()
+    p50, p95 = (times[math.ceil(len(times) * share) - 1] for share in (0.5, 0.95))
+    print(f"      {tool}: p50 {p50:.0f} ms, p95 {p95:.0f} ms", flush=True)
+    return p95, size
 
 
 async def steps(client: Client, opts: argparse.Namespace) -> None:
@@ -78,23 +112,23 @@ async def steps(client: Client, opts: argparse.Namespace) -> None:
         if mark in answer:
             card = CARD_ID.search(answer)
         if card is None:
-            await asyncio.sleep(1.0)
+            await asyncio.sleep(2.0)
     check(card is not None, f"the decision became a card that find returns ({time.monotonic() - started:.1f} s)")
     body = await call(client, "get_card", {"id": card.group(0)})
     check(f"Slow calls to {mark} blocked the queue." in body, f"get_card returns the reason ({card.group(0)})")
 
-    times = []
-    size = 0
-    for _ in range(opts.rounds):
-        t = time.perf_counter()
-        answer = await call(client, "find", {"query": f"gateway timeout {mark}"})
-        times.append((time.perf_counter() - t) * 1000)
-        size = max(size, len(answer))
-    times.sort()
-    p95 = times[min(len(times) - 1, int(len(times) * 0.95))]
-    print(f"      find: p50 {times[len(times) // 2]:.0f} ms, p95 {p95:.0f} ms, largest answer {size} characters (about {size // 4} tokens)")
-    check(p95 < 1000, "find answers in less than 1 second (p95)")
-    check(size // 4 < 2000, "the answer of find is smaller than 2000 tokens")
+    # The targets of the design. All three are measured before the first one can fail.
+    question = {"query": f"gateway timeout {mark}"}
+    tools = {
+        "get_card": ({"id": card.group(0)}, 100),
+        "search": (question, opts.search_ms),
+        "find": (question, 1000),
+    }
+    measured = {tool: await measure(client, tool, args, opts.rounds) for tool, (args, _) in tools.items()}
+    for tool, (_, most) in tools.items():
+        check(measured[tool][0] < most, f"{tool} answers in less than {most} ms (p95)")
+    size = measured["find"][1]
+    check(size // 4 < 2000, f"the longest answer of find has {size} characters (about {size // 4} tokens, 2000 are allowed)")
 
 
 async def refused(url: str) -> bool:
@@ -130,7 +164,9 @@ def main() -> int:
     where.add_argument("--stdio", help="a command that speaks MCP over standard input and output")
     p.add_argument("--token-env", help="name of the environment variable that holds the bearer token")
     p.add_argument("--timeout", type=float, default=60, help="seconds to wait for the merged card")
-    p.add_argument("--rounds", type=int, default=20, help="how often to measure find")
+    p.add_argument("--rounds", type=int, default=20, help="how often to measure each tool that reads")
+    p.add_argument("--search-ms", type=int, default=1000,
+                   help="how long search may take (p95). The target for the database alone is 200, and an embedding model adds its time")
     opts = p.parse_args()
     try:
         asyncio.run(run(opts))

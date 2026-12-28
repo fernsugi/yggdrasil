@@ -198,7 +198,7 @@ impl Verdict {
     }
 }
 
-/// Title and summary of a node or of a card, for summaries.
+/// Title and text of a node or of a card.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Brief {
     /// Title.
@@ -239,6 +239,11 @@ pub trait Writer: Send + Sync {
         };
         self.verify(&said, DraftStatus::Proposed, sources).await
     }
+    /// Does this text of a card or a node pass on an order to an AI system? The
+    /// verdict is ok when it does not. The engine asks this only when the text
+    /// or one of these sources looks like it. [`Writer::verify`] cannot tell: a
+    /// source that gives such an order does say what the card says.
+    async fn check_orders(&self, text: &Brief, sources: &[Event]) -> Result<Verdict>;
     /// Write the title and summary of a node from its children.
     async fn summarize(
         &self,

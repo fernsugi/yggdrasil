@@ -18,6 +18,7 @@ pub mod config;
 pub mod decider;
 pub mod embedder;
 pub mod openai;
+mod orders;
 pub mod speech;
 pub mod writer;
 
