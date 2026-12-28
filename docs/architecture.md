@@ -67,8 +67,9 @@ An event comes in through a tool call, a connector, a webhook or a file. It goes
 on the queue. The pipeline takes a batch and processes it team by team:
 
 1. **Seen before?** The same source id again is skipped. The same text from
-   another tool adds a source to the card that is there. When something else was
-   decided in between, it is a new decision.
+   another tool adds a source to the cards that are there. When something else was
+   decided in between, or when one of these cards was refused or deleted, the text
+   is read again.
 2. **Credentials.** Text that looks like a key or a password is held at once. No
    model sees it.
 3. **Confidential?** The confidential model reads the text first. This model is
@@ -108,6 +109,7 @@ before it.
   is read again when that change is merged or closed.
 - **A card that counts again is compared again**, for example after a quarantine,
   or when the card that replaced it is deleted. Other cards came in the meantime.
+  Some of them can still wait in a pull request: they are compared before the merge.
 
 ### When something does not work
 

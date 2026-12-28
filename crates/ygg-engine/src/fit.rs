@@ -5,7 +5,7 @@
 
 use crate::engine::{Engine, Loaded};
 use crate::review::{crossed, merge_pointer};
-use futures::StreamExt as _;
+use futures::{StreamExt as _, TryStreamExt as _};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use ygg_core::card::{CardRecord, CardStatus, Pointer};
@@ -50,11 +50,14 @@ impl Engine {
     /// but more cards can come into the leaf while its change waits. The
     /// pointers of deleted cards have no text, so nobody sees them and nobody
     /// can move them. They always go along, also when their node goes.
+    ///
+    /// A card can be above the leaves already: somebody merged it by hand after
+    /// its node got child nodes. Each change of such a card takes it to a leaf.
     pub(crate) async fn take_along(
         &self,
         l: &Loaded,
         kind: PrKind,
-        mut ops: Vec<Op>,
+        ops: Vec<Op>,
     ) -> Result<Vec<Op>> {
         let mut after = l.tree.clone();
         // With the new nodes, and still with those that go.
@@ -90,14 +93,9 @@ impl Engine {
         nodes.retain(|id| is_leaf(&l.tree, id) && !is_leaf(&after, id));
         let mut moves = Vec::new();
         for from in &nodes {
-            let mut deleted: Vec<CardId> = Vec::new();
-            let mut cards: Vec<CardId> = Vec::new();
-            for p in self.pointers_of(l, from).await?.iter() {
-                if !taken.contains(&p.id) {
-                    let list = if p.deleted { &mut deleted } else { &mut cards };
-                    list.push(p.id.clone());
-                }
-            }
+            let stay = self.pointers_of(l, from).await?;
+            let stay = stay.iter().filter(|p| !taken.contains(&p.id)).cloned();
+            let (deleted, cards): (Vec<Pointer>, Vec<Pointer>) = stay.partition(|p| p.deleted);
             // Close by, if possible. It must hold cards before the old node goes.
             let above = both.path(from).into_iter().rev().map(|n| &n.id);
             let near = above.chain(after.children(None));
@@ -105,22 +103,10 @@ impl Engine {
             let first = leaves.find(|id| after.get(id).is_some() && both.is_leaf(id));
             let mut places: Vec<(CardId, NodeId)> = Vec::new();
             if let Some(first) = first {
-                places.extend(deleted.into_iter().map(|id| (id, first.clone())));
+                places.extend(deleted.into_iter().map(|p| (p.id, first.clone())));
             }
             if matches!(kind, PrKind::Admin | PrKind::Upkeep) && after.get(from).is_some() {
-                let after = &after;
-                let each = cards.into_iter().map(|id| async move {
-                    let card = self.unchecked.get_card(&id).await?;
-                    let text = card.map(|c| c.content.search_text()).unwrap_or_default();
-                    let to = self.place_below(after, from, &text).await?;
-                    Ok::<_, Error>((id, to))
-                });
-                let each: Vec<_> = each.collect();
-                let each = futures::stream::iter(each);
-                let mut each = each.buffered(l.policy.settings.batch.parallel);
-                while let Some(place) = each.next().await {
-                    places.push(place?);
-                }
+                places.extend(self.leaves_below(l, &after, from, cards).await?);
             }
             moves.extend(places.into_iter().map(|(card, to)| Op::MoveCard {
                 card,
@@ -128,10 +114,64 @@ impl Engine {
                 to,
             }));
         }
+        let above = |tree: &Tree, id: &NodeId| tree.get(id).is_some() && !tree.is_leaf(id);
+        let mut others = Vec::with_capacity(ops.len());
+        for op in ops {
+            let (node, pointer) = match op {
+                Op::PutCard { node, pointer } if above(&l.tree, &node) && above(&after, &node) => {
+                    (node, pointer)
+                }
+                op => {
+                    others.push(op);
+                    continue;
+                }
+            };
+            let to = self.leaf_below(&after, &node, &pointer).await?;
+            moves.push(Op::MoveCard {
+                card: pointer.id.clone(),
+                from: node,
+                to: to.clone(),
+            });
+            moves.push(Op::PutCard { node: to, pointer });
+        }
+        let mut ops = others;
         let goes = |op: &Op| matches!(op, Op::RemoveNode { .. });
         let at = ops.iter().position(goes).unwrap_or(ops.len());
         ops.splice(at..at, moves);
         Ok(ops)
+    }
+
+    /// The leaf below this node where a card belongs. The pointer of a deleted
+    /// card has no text. It goes to the first one.
+    async fn leaf_below(&self, tree: &Tree, node: &NodeId, p: &Pointer) -> Result<NodeId> {
+        let version = match p.deleted {
+            true => None,
+            false => self.store.get_version(&p.hash).await?,
+        };
+        if let Some(version) = version {
+            let text = version.content.search_text();
+            return self.place_below(tree, node, &text).await;
+        }
+        let first = tree.leaves_under(node).into_iter().next();
+        first.ok_or_else(|| Error::internal(format!("no leaf below {node}")))
+    }
+
+    /// [`Engine::leaf_below`] for each of these cards.
+    pub(crate) async fn leaves_below(
+        &self,
+        l: &Loaded,
+        tree: &Tree,
+        node: &NodeId,
+        cards: Vec<Pointer>,
+    ) -> Result<Vec<(CardId, NodeId)>> {
+        let each = cards.into_iter().map(|p| async move {
+            let to = self.leaf_below(tree, node, &p).await?;
+            Ok::<_, Error>((p.id, to))
+        });
+        let each: Vec<_> = each.collect();
+        let each = futures::stream::iter(each);
+        let each = each.buffered(l.policy.settings.batch.parallel);
+        each.try_collect().await
     }
 
     /// Fit a planned change to the newest main branch, card by card, as a

@@ -7,23 +7,22 @@ mod common;
 
 use async_trait::async_trait;
 use chrono::Duration as ChronoDuration;
-use common::state::all_cards;
+use common::state::{all_cards, assert_whole};
 use common::*;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use ygg_core::card::{CardContent, CardRecord, CardStatus, Draft, DraftStatus, Pointer};
-use ygg_core::event::{Event, HintAction, Hints, Link};
+use ygg_core::card::{CardRecord, CardStatus, DraftStatus, Pointer};
+use ygg_core::event::{HintAction, Hints, Link};
 use ygg_core::ids::{CardId, ContentHash, NodeId, sha256_hex};
 use ygg_core::ports::{
-    Answer, AuditEntry, AuditQuery, Brief, Comparison, Decider, Forge, HoldReason, Merged, NewPr,
-    PrInfo, PrKind, PrRecord, PrState, Question, SourceOutcome, Store, Verdict, Writer,
+    Answer, AuditEntry, AuditQuery, Decider, Forge, Hold, HoldReason, Merged, NewPr, PrInfo,
+    PrKind, PrRecord, PrState, Question, SourceOutcome, Store, Writer,
 };
 use ygg_core::repo::{CardsFile, FileChange, Op, node_bytes};
 use ygg_core::tree::{NodeMeta, cards_file, config_file, node_file};
 use ygg_core::{Error, Result, policy};
 use ygg_engine::{Actor, Engine, FindOptions, Scope};
-use ygg_models::BaselineWriter;
 
 const HOLIDAYS: &str = "We decided to move the holidays of the teams to Friday.";
 /// Text that talks to a model.
@@ -595,70 +594,6 @@ async fn a_change_waits_for_the_decision_model() {
     w.clock.advance(ChronoDuration::hours(1));
     w.settle().await;
     assert_eq!(record(&w, &pr).await.state, PrState::Merged);
-}
-
-/// A reviewer that believes nothing: the reason, the day, the owner and the
-/// state of a decision must be in the sources too.
-struct Strict;
-
-#[async_trait]
-impl Writer for Strict {
-    fn id(&self) -> String {
-        "test/strict".into()
-    }
-    fn prompt_version(&self) -> String {
-        "1".into()
-    }
-    async fn extract(&self, event: &Event) -> Result<Vec<Draft>> {
-        BaselineWriter.extract(event).await
-    }
-    async fn compare(&self, a: &CardContent, b: &CardContent) -> Result<Comparison> {
-        BaselineWriter.compare(a, b).await
-    }
-    async fn verify(
-        &self,
-        card: &CardContent,
-        status: DraftStatus,
-        sources: &[Event],
-    ) -> Result<Verdict> {
-        let told = |yes: &dyn Fn(&Event) -> bool| sources.iter().any(yes);
-        let day = |e: &Event| {
-            let hint = e.hints.as_ref().and_then(|h| h.decided);
-            card.decided == Some(e.time.date_naive()) || card.decided == hint
-        };
-        let owner = |e: &Event| card.owner == e.team_or_default() || e.people.contains(&card.owner);
-        let reason = |e: &Event| e.content.contains(&card.why);
-        let decides = |e: &Event| !e.content.contains("could");
-        let wrong = if card.decided.is_some() && !told(&day) {
-            "nobody says this day"
-        } else if !told(&reason) {
-            "nobody gives this reason"
-        } else if !told(&owner) {
-            "nobody names this owner"
-        } else if status == DraftStatus::Decided && !told(&decides) {
-            "it was only suggested"
-        } else {
-            return BaselineWriter.verify(card, status, sources).await;
-        };
-        Ok(Verdict::fail(wrong))
-    }
-    async fn summarize(&self, title: Option<&str>, below: &[Brief], max: usize) -> Result<Brief> {
-        BaselineWriter.summarize(title, below, max).await
-    }
-    async fn review_change(&self, _: &str) -> Result<Verdict> {
-        Ok(Verdict::ok())
-    }
-}
-
-/// All reviewers are strict.
-async fn strict() -> World {
-    let strict = |name: &str| (name.to_string(), Arc::new(Strict) as Arc<dyn Writer>);
-    let reviewers = ["main", "judge", "judge-2"].map(strict);
-    World::with(Setup {
-        reviewers: Some(reviewers.into()),
-        ..Setup::default()
-    })
-    .await
 }
 
 #[tokio::test]
@@ -2060,6 +1995,9 @@ async fn the_source_of_a_refused_card_goes_when_nobody_wants_the_card() {
         voted(&w, false).await;
         let holds = w.store.list_holds().await.unwrap();
         assert_eq!(holds.len(), 2);
+        // Its owner can find out who refused it, and why.
+        let tells = |h: &Hold| h.detail.contains("`get_change` tells why");
+        assert!(holds.iter().all(tells), "{holds:?}");
         assert!(doc(&w, "slack:t-2").await.event.is_some());
         for hold in holds.iter().filter(|_| end != "too late") {
             let release = end != "discarded";
@@ -2078,6 +2016,71 @@ async fn the_source_of_a_refused_card_goes_when_nobody_wants_the_card() {
         let gone = doc(&w, "slack:t-2").await;
         assert_eq!((gone.event, gone.outcome), (None, SourceOutcome::Rejected));
         assert!(doc(&w, "slack:t-1").await.event.is_some());
+    }
+}
+
+/// One meeting gave two cards, and one of them is gone. When another tool sends
+/// the same words, its record does not answer for both. So they are read again.
+#[tokio::test]
+async fn the_same_words_are_read_again_after_one_of_their_cards_went() {
+    for end in ["discarded", "run out", "deleted", "read again"] {
+        let (script, setup) = panel();
+        let w = World::with(setup).await;
+        let admin = World::admin();
+        if end != "deleted" {
+            script.unverifiable.lock().unwrap().push("canary".into());
+        }
+        if end == "read again" {
+            // The meeting backs the card of this chat at first.
+            w.send(of(&w, "teams:c-1", &["emp-7"], AGAIN)).await;
+            w.settle().await;
+        }
+        let meeting = format!("{TIMEOUT}\n{CANARY}");
+        w.say("google-meet", "m-1", "payments", &meeting).await;
+        w.settle().await;
+        let canary = |c: &&CardRecord| c.content.what.contains("canary");
+        match end {
+            "discarded" | "read again" => {
+                let hold = w.store.list_holds().await.unwrap().remove(0);
+                let no = w.engine.resolve_hold(&admin, &hold.id, false, "no");
+                no.await.unwrap();
+                if end == "read again" {
+                    // Now it gives a card of its own, and not the other one.
+                    ask(&w, "emp-7", "teams:c-1").await.unwrap();
+                    w.settle().await;
+                    let own = card_of(&w, "google-meet:m-1").await;
+                    assert!(own.content.is_from("google-meet:m-1"));
+                }
+            }
+            "run out" => {
+                for _ in 0..2 {
+                    // The owner gets a reminder first.
+                    w.clock.advance(ChronoDuration::days(8));
+                    w.engine.run_upkeep().await.unwrap();
+                }
+            }
+            _ => {
+                let cards = all_cards(&w).await;
+                let id = &cards.iter().find(canary).unwrap().content.id;
+                let done = w.engine.request_deletion(&admin, id, "old").await;
+                done.unwrap();
+                w.settle().await;
+            }
+        }
+        assert_eq!(w.store.list_holds().await.unwrap().len(), 0, "{end}");
+        assert_eq!(all_cards(&w).await.len(), 1, "{end}");
+
+        script.unverifiable.lock().unwrap().clear();
+        w.say("slack", "t-1", "payments", &meeting).await;
+        w.settle().await;
+        let cards = all_cards(&w).await;
+        assert_eq!(cards.len(), 2, "{end}");
+        for card in &cards {
+            let both = !canary(&card);
+            assert_eq!(sources(card).len(), if both { 2 } else { 1 }, "{end}");
+        }
+        assert_eq!(carded(&w, "slack:t-1").await.0.len(), 2, "{end}");
+        assert_whole(&w).await;
     }
 }
 

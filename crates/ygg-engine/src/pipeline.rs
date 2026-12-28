@@ -12,8 +12,8 @@ use crate::engine::{Engine, Loaded, ns};
 use crate::fit::Change;
 use crate::keep::InWork;
 use crate::off_record::{MERGED_DUPLICATE, cards_of};
-use crate::relate::{Related, Said, said_when, still_newest};
-use crate::review::{Ended, REFUSED};
+use crate::relate::{Compared, Related, Said, said_when, still_newest};
+use crate::review::{Ended, INCOMPLETE, REFUSED};
 use crate::walk::chunks;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use futures::stream::FuturesOrdered;
@@ -54,12 +54,6 @@ const SOON: Duration = Duration::from_secs(15);
 
 /// The start of the branch names of our own pull requests.
 pub(crate) const OUR_BRANCHES: &str = "ygg/";
-/// The mark of a pull request of the pipeline: the commit of the main branch
-/// that its cards were compared with follows.
-pub(crate) const COMPARED_WITH: &str = "compared-with:";
-/// The mark of a pull request of the pipeline: a card follows that was hidden
-/// when the new cards were compared, although the main branch did not say so.
-pub(crate) const NOT_SEEN: &str = "not-seen:";
 
 /// The branch of a pull request that we make. The same change gives the same
 /// name, so after a crash the pull request is found again.
@@ -170,12 +164,13 @@ pub(crate) struct Plan {
     pub planned: BTreeMap<CardId, Planned>,
     /// When the events happened, by key.
     pub said: BTreeMap<String, DateTime<Utc>>,
-    /// Cards that the comparison did not see: somebody hid them, and that is
-    /// not merged yet.
-    not_seen: BTreeSet<String>,
     cards: Vec<CardId>,
-    /// New cards that a person must look at first. `None`: nobody has to.
-    asks: Option<Vec<CardContent>>,
+    /// The drafts that a person must look at first, when they are new cards.
+    doubts: BTreeSet<CardId>,
+    /// These new cards.
+    asks: Vec<CardContent>,
+    /// The held items that end when the event is on record.
+    late: BTreeSet<String>,
     new: usize,
     updated: usize,
     linked: usize,
@@ -208,7 +203,6 @@ impl Plan {
         self.staged.extend(other.staged);
         self.planned.extend(other.planned);
         self.said.extend(other.said);
-        self.not_seen.extend(other.not_seen);
         self.new += other.new;
         self.updated += other.updated;
         self.linked += other.linked;
@@ -224,6 +218,8 @@ struct Item {
     twin: bool,
     /// It comes again, and people refused what it gave before: the level.
     refused: Option<String>,
+    /// The held items that end when it is on record.
+    late: BTreeSet<String>,
     /// The part of its batch, see [`Batch`].
     part: String,
 }
@@ -231,6 +227,8 @@ struct Item {
 /// What all events of one pass share.
 struct Pass {
     loaded: Arc<Loaded>,
+    /// What its new cards are compared with.
+    compares: Compared,
     /// Events that are in an open pull request, by key. An event that comes
     /// from the queue and is in here got into it before a crash.
     carried: BTreeMap<String, Arc<PrRecord>>,
@@ -302,13 +300,13 @@ fn both(mut first: SourceDoc, second: SourceDoc) -> SourceDoc {
     first
 }
 
-/// An event was read again. Its new record also names the cards of the one
-/// `before` that are still `there`.
-fn with_earlier(mut new: SourceDoc, before: &SourceDoc, there: &BTreeSet<CardId>) -> SourceDoc {
+/// An event was read again. Its new record also names the cards from `before`
+/// that are still `there`.
+fn with_earlier(mut new: SourceDoc, before: &[CardId], there: &BTreeSet<CardId>) -> SourceDoc {
     if let SourceOutcome::Carded { cards, .. } | SourceOutcome::Held { cards, .. } =
         &mut new.outcome
     {
-        let earlier = cards_of(before).iter().filter(|c| there.contains(c));
+        let earlier = before.iter().filter(|c| there.contains(c));
         add(cards, earlier.cloned().collect());
     }
     new
@@ -451,6 +449,9 @@ impl Engine {
         // The filters are policy: the newest one counts. Another process can have
         // merged since the last pass of this one.
         let loaded = self.with_policy().await?;
+        // The models can read for a long time. A card that somebody hides or
+        // shows in this time counts as not compared.
+        let compares = self.compares_with(&loaded).await?;
         let settings = &loaded.policy.settings.batch;
         let deliveries = self
             .queue
@@ -475,6 +476,7 @@ impl Engine {
         };
         let pass = Pass {
             loaded: loaded.clone(),
+            compares,
             carried,
             stopped: AtomicBool::new(false),
         };
@@ -493,6 +495,7 @@ impl Engine {
                         event,
                         twin: false,
                         refused: None,
+                        late: BTreeSet::new(),
                         part: String::new(),
                     };
                     match self.keep_owner(&mut item.event).await {
@@ -682,12 +685,6 @@ impl Engine {
             let cards = self.cards_from(record, event).await?;
             // Without its cards it only waits for its end.
             if !cards.is_empty() {
-                if !self.late_holds(&key).await?.is_empty() {
-                    // It gave another card too. Nothing is wrong with that one:
-                    // the event was only not on record. So it is read after the
-                    // end of this pull request.
-                    return Ok(Read::WaitFor([record.id.clone()].into()));
-                }
                 return Ok(Read::Carried(record.id.clone(), cards));
             }
         }
@@ -828,6 +825,15 @@ impl Engine {
         .await
     }
 
+    /// The merge bot went on with this pull request before the event was on
+    /// record, and a card of the event went to its owner. Nothing is wrong with
+    /// that one. So the event is read again after the end of the pull request.
+    async fn went_on_without(&self, pr: &str, event: &Event) -> Result<bool> {
+        let record = self.store.get_pr(pr).await?;
+        Ok(record.is_some_and(|r| r.flags.contains(INCOMPLETE))
+            && !self.late_holds(&event.key()).await?.is_empty())
+    }
+
     /// An event is on record, and nothing asks for it again. The queue gives an
     /// event to another worker when one stands still for too long. So this can
     /// also become true while this worker has it.
@@ -840,7 +846,7 @@ impl Engine {
 
     /// The open pull requests that an event waits for, as an earlier pass
     /// noted them. A rebuilt one goes on under another id.
-    async fn still_waits(&self, key: &str) -> Result<BTreeSet<String>> {
+    pub(crate) async fn still_waits(&self, key: &str) -> Result<BTreeSet<String>> {
         let mut open = BTreeSet::new();
         let Some(note) = self.store.kv_get(ns::WAITS, key).await? else {
             return Ok(open);
@@ -859,17 +865,29 @@ impl Engine {
     }
 
     /// An event says the same words as an earlier one: it becomes a source of
-    /// the same cards. `None` when the words are news again: something said in
-    /// between replaced a card, or a card is held or deleted.
+    /// the same cards. `None` when it must be read by itself. The words are news
+    /// again when something said in between replaced a card, or a card is held,
+    /// refused or deleted. Or the event gave cards before it was on record.
     async fn plan_same(
         &self,
         batch: &Plan,
         event: &Event,
         first: &First,
     ) -> Result<Option<(Outcome, Plan)>> {
+        let key = event.key();
+        if !self.late_holds(&key).await?.is_empty() {
+            // The first event can have given less than this one.
+            return Ok(None);
+        }
         let mut waits = BTreeSet::new();
         let mut cards: BTreeMap<CardId, Planned> = BTreeMap::new();
         let mut plan = Plan::default();
+        for id in self.gone_cards(&first.key).await? {
+            // The record of the first event does not name this one any more.
+            if self.kept(batch, &plan, &id).await?.is_none() {
+                return Ok(None);
+            }
+        }
         for id in &first.cards {
             let Some(card) = self.kept(batch, &plan, id).await? else {
                 match &first.pr {
@@ -895,6 +913,9 @@ impl Engine {
                     return Ok(None);
                 }
             }
+            if self.is_refused_link(&card, &key).await? {
+                return Ok(None);
+            }
             cards.insert(card.content.id.clone(), card);
         }
         // Another pull request can replace one of the cards.
@@ -914,17 +935,12 @@ impl Engine {
         if cards.is_empty() {
             return Ok(None);
         }
-        let key = event.key();
         plan.said.insert(key.clone(), said_when(event, self.now()));
         for (id, card) in &cards {
             self.plan_link(&mut plan, card, event).await?;
             let idea = self.is_idea(id, &first.key).await?;
             self.set_idea(id, &key, idea).await?;
         }
-        // Whatever it gave when it was not on record, these cards say it.
-        let late = self.late_holds(&key).await?.into_iter();
-        let late = late.map(|hold| (hold, BTreeSet::new())).collect();
-        self.end_late_holds(event, late, |_| true).await?;
         Ok(Some((Outcome::Same(cards.into_keys().collect()), plan)))
     }
 
@@ -958,7 +974,10 @@ impl Engine {
             }
             Read::Seen => Outcome::Skipped,
             Read::OffRecord(by) => Outcome::OffRecord(by),
-            Read::Carried(pr, cards) => Outcome::Carried(pr, cards),
+            Read::Carried(pr, cards) => match self.went_on_without(&pr, event).await? {
+                true => Outcome::WaitsFor([pr].into()),
+                false => Outcome::Carried(pr, cards),
+            },
             Read::Wait(why) => Outcome::Deferred(why),
             Read::WaitFor(prs) => Outcome::WaitsFor(prs),
             Read::Drop(why) => Outcome::Dropped(why),
@@ -975,7 +994,7 @@ impl Engine {
             },
             Read::Drafts(drafts) => {
                 let given = self.without_gone(event, drafts).await?;
-                plan.asks = given.unsure.then(Vec::new);
+                plan.doubts = given.doubts;
                 plan.cards.extend(given.held);
                 let mut target = event
                     .hints
@@ -994,11 +1013,15 @@ impl Engine {
                         return Ok((Outcome::WaitsFor(waits), Plan::default()));
                     }
                 }
-                for card in plan.asks.take().into_iter().flatten() {
+                for card in std::mem::take(&mut plan.asks) {
                     self.hold_new_card(event, card, refused).await?;
                 }
+                // A merged card is not among the drafts, but the event can
+                // back it.
                 let backs = |id: &CardId| plan.planned.contains_key(id);
-                self.end_late_holds(event, given.late, backs).await?;
+                let late = given.late.into_iter();
+                let late = late.filter(|(_, missing)| missing.iter().all(backs));
+                plan.late = late.map(|(hold, _)| hold).collect();
                 let mut cards = Vec::new();
                 add(&mut cards, plan.cards.clone());
                 if cards.is_empty() {
@@ -1042,13 +1065,14 @@ impl Engine {
     async fn take_outcome(
         &self,
         batch: &mut Batch,
-        item: Item,
+        mut item: Item,
         outcome: Outcome,
-        plan: Plan,
+        mut plan: Plan,
         work: &InWork,
         report: &mut PipelineReport,
     ) {
         let key = item.event.key();
+        item.late = std::mem::take(&mut plan.late);
         self.clear_note(ns::WAITS, &item).await;
         match &outcome {
             Outcome::Deferred(why) => {
@@ -1248,12 +1272,12 @@ impl Engine {
             plan.new, plan.updated, plan.linked, plan.conflicts
         );
         let mut about = format!("Batch of {} events for team `{team}`.", keys.len());
-        let mut marks = BTreeSet::from([format!("{COMPARED_WITH}{}", pass.loaded.head)]);
+        let mut marks = BTreeSet::new();
+        pass.compares.mark(&mut marks);
         if let Some(level) = &refused {
             about += &format!(" People refused these events at {level} before.");
             marks.insert(format!("{REFUSED}{level}"));
         }
-        marks.extend(plan.not_seen.iter().map(|card| format!("{NOT_SEEN}{card}")));
         let seed = format!("{team}\n{}", keys.join("\n"));
         let change = plan.into_change();
         let planned = change.staged.clone();
@@ -1275,6 +1299,7 @@ impl Engine {
                 // The forge has an earlier try, and a model found other words
                 // for its cards then.
                 for (item, outcome) in &mut waiting {
+                    item.late.clear();
                     if let Outcome::Carded(cards) | Outcome::Same(cards) = outcome {
                         let found = self.cards_from(&record, &item.event).await?;
                         if !found.is_empty() {
@@ -1353,7 +1378,8 @@ impl Engine {
             | Outcome::Deferred(_)
             | Outcome::WaitsFor(_)
             | Outcome::OffRecord(_) => Ok(BTreeSet::new()),
-            _ => self.given_before(event).await,
+            Outcome::Carried(pr, _) => self.given_before(event, Some(pr), &item.late).await,
+            _ => self.given_before(event, pr, &item.late).await,
         };
         let there = match there {
             Ok(there) => there,
@@ -1361,6 +1387,10 @@ impl Engine {
         };
         let (counter, outcome, keep_text) = match outcome {
             Outcome::Skipped => {
+                // An earlier try can have stopped right after the record.
+                if let Err(e) = self.end_late_holds(event, &item.late).await {
+                    return self.not_recorded(item, &e, work, report).await;
+                }
                 report.skipped += 1;
                 work.ack(&item.delivery).await;
                 return;
@@ -1458,17 +1488,19 @@ impl Engine {
                 // event any more.
                 freed = Some(self.note_freed(&[event.key()].into()).await?);
             }
+            let all: Vec<CardId> = there.iter().cloned().collect();
             // What another worker found meanwhile counts: people can have seen
             // it. But the record names each card that has the event.
             self.change_record(&event.key(), |before| match before {
                 Some((before, false)) => Some(both(before, doc.clone())),
-                Some((before, true)) => Some(with_earlier(doc.clone(), &before, &there)),
-                None => Some(doc.clone()),
+                Some((before, true)) => Some(with_earlier(doc.clone(), cards_of(&before), &there)),
+                None => Some(with_earlier(doc.clone(), &all, &there)),
             })
             .await?;
             if let Some(freed) = freed {
                 self.forget_freed(freed, Ended::Other).await?;
             }
+            self.end_late_holds(event, &item.late).await?;
             // The request to take it off the record can have come just now.
             if let Some(by) = self.off_record(event).await? {
                 self.take_off_record(&event.key(), &by, Some(event)).await?;
@@ -1656,6 +1688,13 @@ impl Engine {
         Ok(hash)
     }
 
+    /// Did the owner of a merged card say no to this event as a source of it?
+    /// They could decide that before the event was on record.
+    async fn is_refused_link(&self, card: &Planned, key: &str) -> Result<bool> {
+        let has_it = card.content.source_keys().any(|k| k == key);
+        Ok(!has_it && self.gone_cards(key).await?.contains(&card.content.id))
+    }
+
     /// Add the links and people of an event to an existing card (no new card).
     /// False when the event comes again, and what it gave this card is held.
     /// Then only its owner decides about that.
@@ -1763,9 +1802,6 @@ impl Engine {
         let related = self
             .relate(l, batch, plan, &said, update_of.as_ref(), true)
             .await?;
-        let hidden = self.store.kv_list(ns::QUARANTINE).await?;
-        plan.not_seen
-            .extend(hidden.into_iter().map(|(card, _)| card));
         if !related.waits.is_empty() {
             return Ok(related.waits);
         }
@@ -1775,11 +1811,11 @@ impl Engine {
             return Ok(BTreeSet::new());
         }
 
-        if let Some(asks) = &mut plan.asks {
+        if plan.doubts.contains(&content.id) {
             // It can be a card that a person deleted or refused before.
             self.set_idea(&content.id, &key, proposed).await?;
             plan.cards.push(content.id.clone());
-            asks.push(content);
+            plan.asks.push(content);
             return Ok(BTreeSet::new());
         }
 
@@ -1839,6 +1875,9 @@ impl Engine {
         let missing = || Error::Conflict(format!("card {same} vanished"));
         let card = self.current(batch, plan, same).await?.ok_or_else(missing)?;
         still_newest(&card, same)?;
+        if self.is_refused_link(&card, &event.key()).await? {
+            return Ok(());
+        }
         let linked = self.plan_link(plan, &card, event).await?;
         self.set_idea(same, &event.key(), proposed).await?;
         if !linked {
@@ -2025,7 +2064,8 @@ impl Engine {
             level: l.policy.levels.lowest().to_string(),
             reasons: vec![],
             raised: None,
-            ops,
+            // In the form in which the merge bot reads them from the files.
+            ops: diff.to_ops(),
             staged,
             sources,
             reviews: vec![],

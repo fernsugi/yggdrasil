@@ -400,6 +400,70 @@ impl Writer for OneTitle {
     }
 }
 
+/// A reviewer that believes nothing: the reason, the day, the owner and the
+/// state of a decision must be in the sources too.
+pub struct Strict;
+
+#[async_trait]
+impl Writer for Strict {
+    fn id(&self) -> String {
+        "test/strict".into()
+    }
+    fn prompt_version(&self) -> String {
+        "1".into()
+    }
+    async fn extract(&self, event: &Event) -> Result<Vec<Draft>> {
+        BaselineWriter.extract(event).await
+    }
+    async fn compare(&self, a: &CardContent, b: &CardContent) -> Result<Comparison> {
+        BaselineWriter.compare(a, b).await
+    }
+    async fn verify(
+        &self,
+        card: &CardContent,
+        status: DraftStatus,
+        sources: &[Event],
+    ) -> Result<Verdict> {
+        let told = |yes: &dyn Fn(&Event) -> bool| sources.iter().any(yes);
+        let day = |e: &Event| {
+            let hint = e.hints.as_ref().and_then(|h| h.decided);
+            card.decided == Some(e.time.date_naive()) || card.decided == hint
+        };
+        let owner = |e: &Event| card.owner == e.team_or_default() || e.people.contains(&card.owner);
+        let reason = |e: &Event| e.content.contains(&card.why);
+        let decides = |e: &Event| !e.content.contains("could");
+        let wrong = if card.decided.is_some() && !told(&day) {
+            "nobody says this day"
+        } else if !told(&reason) {
+            "nobody gives this reason"
+        } else if !told(&owner) {
+            "nobody names this owner"
+        } else if status == DraftStatus::Decided && !told(&decides) {
+            "it was only suggested"
+        } else {
+            return BaselineWriter.verify(card, status, sources).await;
+        };
+        Ok(Verdict::fail(wrong))
+    }
+    async fn summarize(&self, title: Option<&str>, below: &[Brief], max: usize) -> Result<Brief> {
+        BaselineWriter.summarize(title, below, max).await
+    }
+    async fn review_change(&self, _: &str) -> Result<Verdict> {
+        Ok(Verdict::ok())
+    }
+}
+
+/// All reviewers are strict.
+pub async fn strict() -> World {
+    let strict = |name: &str| (name.to_string(), Arc::new(Strict) as Arc<dyn Writer>);
+    let reviewers = ["main", "judge", "judge-2"].map(strict);
+    World::with(Setup {
+        reviewers: Some(reviewers.into()),
+        ..Setup::default()
+    })
+    .await
+}
+
 /// Every card has the same title.
 pub fn one_title() -> Setup {
     Setup {
@@ -530,10 +594,15 @@ pub struct FlakyForge {
     pub lose_open_answers: AtomicUsize,
     /// Refuse to open the next pull requests.
     pub fail_opens: AtomicUsize,
+    /// Somebody looks for a pull request, and the next times it is not there
+    /// yet: the server still works on it.
+    pub hide_opened: AtomicUsize,
     /// Close the next pull requests, but lose the answer.
     pub lose_close_answers: AtomicUsize,
     /// Refuse to close the next pull requests.
     pub fail_closes: AtomicUsize,
+    /// Refuse the next commits to a pull request.
+    pub fail_commits: AtomicUsize,
     /// Someone pushes these files to the branch right before the next merge.
     pub push_at_merge: Mutex<Vec<FileChange>>,
     /// Someone merges one of these changes right before each merge.
@@ -627,6 +696,9 @@ impl Forge for FlakyForge {
         Ok(info)
     }
     async fn find_pr(&self, branch: &str) -> Result<Option<PrInfo>> {
+        if take(&self.hide_opened) {
+            return Ok(None);
+        }
         self.inner.find_pr(branch).await
     }
     async fn get_pr(&self, id: &str) -> Result<PrInfo> {
@@ -653,6 +725,9 @@ impl Forge for FlakyForge {
         changes: Vec<FileChange>,
         message: &str,
     ) -> Result<String> {
+        if take(&self.fail_commits) {
+            return Err(Error::external("the forge is full"));
+        }
         self.inner.commit_to_pr(id, head, changes, message).await
     }
     async fn set_body(&self, id: &str, body: &str) -> Result<()> {
@@ -832,8 +907,10 @@ impl World {
             inner: forge.clone(),
             lose_open_answers: AtomicUsize::new(0),
             fail_opens: AtomicUsize::new(0),
+            hide_opened: AtomicUsize::new(0),
             lose_close_answers: AtomicUsize::new(0),
             fail_closes: AtomicUsize::new(0),
+            fail_commits: AtomicUsize::new(0),
             push_at_merge: Mutex::default(),
             merged_before: Mutex::default(),
             hide_merged_paths: AtomicBool::new(false),

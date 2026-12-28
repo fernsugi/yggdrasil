@@ -135,7 +135,10 @@ pub async fn done(w: &World) -> Vec<String> {
 pub async fn problems(w: &World) -> Vec<String> {
     let main = main_branch(w).await;
     let mut bad = Vec::new();
-    shape(&main, &mut bad);
+    // People can say no to a change of a node. Then upkeep leaves it alone.
+    let left = w.store.kv_list("left").await.unwrap();
+    let left = left.into_iter().map(|(key, _)| key).collect();
+    shape(&main, &left, &mut bad);
     relations(&main, &mut bad);
     store_and_main(w, &main, &mut bad).await;
     sources(w, &main, &mut bad).await;
@@ -151,7 +154,7 @@ pub async fn assert_whole(w: &World) {
 }
 
 /// One node for each card, cards only in leaves, a parent for each node.
-fn shape(main: &Main, bad: &mut Vec<String>) {
+fn shape(main: &Main, left: &BTreeSet<String>, bad: &mut Vec<String>) {
     let tree = match Tree::build(main.nodes.values().cloned()) {
         Ok(tree) => tree,
         Err(e) => {
@@ -166,7 +169,7 @@ fn shape(main: &Main, bad: &mut Vec<String>) {
         }
         if tree.get(node).is_none() {
             bad.push(format!("shape: {} is in {node}, which is gone", p.id));
-        } else if !tree.is_leaf(node) {
+        } else if !tree.is_leaf(node) && !left.contains(&format!("node:{node}")) {
             bad.push(format!("shape: {} is in {node}, which has nodes", p.id));
         }
     }

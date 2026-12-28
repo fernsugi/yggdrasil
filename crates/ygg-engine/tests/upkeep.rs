@@ -408,6 +408,40 @@ async fn a_split_makes_no_level_that_is_too_wide() {
     }
 }
 
+/// Somebody moves a card by hand to the node above a leaf that is too large. It
+/// goes down first. Divided in the same change, the leaf could not take it.
+#[tokio::test]
+async fn a_card_goes_down_before_the_leaf_below_it_is_divided() {
+    let (w, _) = world(with_a_free_node(Setup::default())).await;
+    for i in 0..9 {
+        let (db, fe) = (format!("db-{i}"), format!("fe-{i}"));
+        let storage = topic_card(i, "database storage");
+        w.say("slack", &db, "platform", &storage).await;
+        let browser = topic_card(i + 9, "frontend browser");
+        w.say("slack", &fe, "platform", &browser).await;
+    }
+    w.settle().await;
+    let (above, leaf) = (nid("engineering"), nid("eng-apis"));
+    let card = card_of(&w, "slack:db-0").await.content.id;
+    let mut line = None;
+    let take = state::edit_cards(&w, &leaf, |file| line = file.take(&card)).await;
+    let put = state::edit_cards(&w, &above, |file| file.put(line.unwrap())).await;
+    let pr = state::open_by_hand(&w, "up", vec![take, put]).await;
+    state::merge_by_hand(&w, &pr).await;
+    w.settle().await;
+    let count = async |node| w.store.cards_in_node(node).await.unwrap().len();
+    assert_eq!([count(&above).await, count(&leaf).await], [1, 17]);
+
+    w.engine.run_upkeep().await.unwrap();
+    w.settle().await;
+    assert_eq!([count(&above).await, count(&leaf).await], [0, 18]);
+    assert_whole(&w).await;
+    w.engine.run_upkeep().await.unwrap();
+    w.settle().await;
+    assert_eq!([count(&above).await, count(&leaf).await], [0, 0]);
+    assert_whole(&w).await;
+}
+
 #[tokio::test]
 async fn a_split_does_not_tell_about_a_hidden_card() {
     for merged in [true, false] {

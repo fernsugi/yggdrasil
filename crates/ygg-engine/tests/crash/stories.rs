@@ -3,7 +3,7 @@
 use super::run::Run;
 use crate::common::*;
 use ygg_core::card::CardStatus;
-use ygg_core::ports::{Forge, Relation};
+use ygg_core::ports::{Forge, Relation, Store};
 use ygg_engine::{Actor, Engine};
 
 const INVOICES: &str = "We agreed to pay vendor invoices within 30 days.";
@@ -180,6 +180,49 @@ pub async fn a_held_event(run: &mut Run) {
     let text = "We agreed that the merger needs a new name.";
     run.say("slack:t-6", "payments", text).await;
     run.passes().await;
+}
+
+/// One of two events in a pull request does not get on record. So its card goes
+/// to its owner.
+async fn a_card_without_its_event(run: &mut Run) {
+    run.say("slack:t-4", "payments", HIRING).await;
+    run.say("slack:t-5", "payments", HOLIDAYS).await;
+    run.without_the_record_of("slack:t-5").await;
+    let holds = run.store.get().list_holds().await.unwrap();
+    assert_eq!(holds.len(), 1);
+    assert_eq!(holds[0].sources, ["slack:t-5"]);
+}
+
+pub async fn a_card_held_too_early(run: &mut Run) {
+    three_cards(run).await;
+    a_card_without_its_event(run).await;
+}
+
+/// The same, and the other card still waits for a vote.
+pub async fn a_card_held_and_one_open(run: &mut Run) {
+    three_voted_cards(run).await;
+    a_card_without_its_event(run).await;
+    assert_eq!(run.store.get().list_prs(true).await.unwrap().len(), 1);
+}
+
+/// The event comes after all. Then nobody has to decide about its card.
+pub async fn its_event_comes(run: &mut Run) {
+    run.say("slack:t-5", "payments", HOLIDAYS).await;
+    run.passes().await;
+    let left = run.store.get().list_holds().await.unwrap();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+/// The event waits for the end of the open pull request.
+pub async fn its_event_comes_before_the_vote(run: &mut Run) {
+    run.say("slack:t-5", "payments", HOLIDAYS).await;
+    for _ in 0..2 {
+        run.passes().await;
+        run.vote().await;
+    }
+    run.passes().await;
+    let left = run.store.get().list_holds().await.unwrap();
+    assert!(left.is_empty(), "{left:?}");
 }
 
 /// People merge and close pull requests in the forge.

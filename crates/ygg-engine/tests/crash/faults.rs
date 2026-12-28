@@ -60,6 +60,9 @@ pub struct Faults {
     pub awake: Notify,
     /// A process stopped, or fell asleep.
     pub died: Notify,
+    /// The store does not take the record of this event. That is a part of a
+    /// story, not trouble.
+    pub unrecorded: Mutex<Option<String>>,
 }
 
 impl Faults {
@@ -69,7 +72,7 @@ impl Faults {
         process: usize,
         name: &str,
         writes: bool,
-        args: impl FnOnce() -> String,
+        args: impl Fn() -> String,
     ) -> Option<Fault> {
         if self.dead.load(Ordering::SeqCst) {
             std::future::pending::<()>().await;
@@ -78,6 +81,12 @@ impl Faults {
             self.awake.notified().await;
         }
         if self.away.load(Ordering::SeqCst) {
+            return Some(Fault::Down);
+        }
+        let unrecorded = self.unrecorded.lock().unwrap().clone();
+        if name == "Store::replace_source"
+            && unrecorded.is_some_and(|key| args().contains(&format!("key: {key:?}")))
+        {
             return Some(Fault::Down);
         }
         let fault = {

@@ -5,13 +5,14 @@ mod common;
 
 use common::state::{assert_whole, main_branch, merge_by_hand, open_by_hand};
 use common::{
-    CANARY, NEWER, ScriptedWriter, Setup, SlowWriter, TIMEOUT, World, card_of, carded, node, seed,
+    CANARY, NEWER, ScriptedWriter, Setup, SlowWriter, TIMEOUT, World, ask, card_of, carded, lead,
+    levels, node, seed, vote, with_leads,
 };
-use ygg_core::NodeId;
 use ygg_core::card::{CardRecord, CardStatus, Pointer};
-use ygg_core::ports::{Forge, Store};
+use ygg_core::ports::{Forge, PrState, Store};
 use ygg_core::repo::{CardsFile, FileChange, node_bytes, parse_node};
 use ygg_core::tree::{NodeMeta, node_dir};
+use ygg_core::{CardId, NodeId};
 
 const FILES: [&str; 2] = ["node.yaml", "cards.jsonl"];
 
@@ -604,6 +605,130 @@ async fn upkeep_leaves_a_node_with_misplaced_files_alone() {
         assert_eq!(w.notices.count("cards_removed"), 0);
         assert_whole(&w).await;
     }
+}
+
+/// A new card waits for people. Meanwhile its node gets child nodes, and then
+/// somebody merges the card in the forge. Git sees no conflict. But whoever
+/// walks down the tree does not come to it there.
+async fn a_card_above_the_leaves(setup: Setup) -> (World, CardId) {
+    let w = World::with(setup).await;
+    w.say("slack", "t-1", "payments", TIMEOUT).await;
+    w.settle().await;
+    let (cards, pr) = carded(&w, "slack:t-1").await;
+    let web = "Pages, browsers, styles and pictures.";
+    let apis = "APIs, services, payment timeouts, gateways and deploys.";
+    let below = nid("engineering");
+    let put = vec![
+        node("eng-web", Some(below.as_str()), "Web", web),
+        node("eng-apis", Some(below.as_str()), "APIs", apis),
+    ];
+    let admin = World::admin();
+    let more = w.engine.propose_nodes(&admin, put, vec![], "more room");
+    merge_by_hand(&w, &more.await.unwrap()).await;
+    // The next pass of the merge bot would build this one again.
+    merge_by_hand(&w, &pr.unwrap()).await;
+    w.settle().await;
+    assert_eq!(card_of(&w, "slack:t-1").await.node, below);
+    (w, cards[0].clone())
+}
+
+#[tokio::test]
+async fn upkeep_moves_a_card_out_of_a_node_with_child_nodes() {
+    let (w, id) = a_card_above_the_leaves(with_leads()).await;
+    w.engine.run_upkeep().await.unwrap();
+    w.settle().await;
+    let card = w.store.get_card(&id).await.unwrap().unwrap();
+    assert_eq!(card.node, nid("eng-apis"));
+    assert_whole(&w).await;
+}
+
+/// When people want to keep it there, upkeep does not ask them each hour.
+#[tokio::test]
+async fn people_can_keep_a_card_in_a_node_with_child_nodes() {
+    let people = "approve: [ai:main, human:leads]";
+    let setup = Setup::default().levels(&levels(&[("L0", people), ("L1", people)]));
+    let (w, id) = a_card_above_the_leaves(setup).await;
+    let prs = w.engine.run_upkeep().await.unwrap().prs;
+    assert_eq!(prs.len(), 1);
+    w.engine.run_review().await.unwrap();
+    let lead = lead();
+    let no = w.engine.approve_change(&lead, &prs[0], false, "keep it");
+    no.await.unwrap();
+    w.settle().await;
+    for _ in 0..3 {
+        w.clock.advance(chrono::Duration::hours(30));
+        assert_eq!(w.engine.run_upkeep().await.unwrap().prs, [""; 0]);
+    }
+    assert_eq!(line_of(&w, &id).await.0, nid("engineering"));
+    assert_whole(&w).await;
+}
+
+/// What comes in before the upkeep does not fail at that place.
+#[tokio::test]
+async fn a_change_takes_a_card_out_of_a_node_with_child_nodes() {
+    let (w, old) = a_card_above_the_leaves(with_leads()).await;
+    w.say("slack", "t-2", "payments", NEWER).await;
+    w.settle().await;
+    let (cards, pr) = carded(&w, "slack:t-2").await;
+    let record = w.store.get_pr(&pr.unwrap()).await.unwrap().unwrap();
+    assert_eq!(record.state, PrState::Merged, "{record:#?}");
+    for id in [&old, &cards[0]] {
+        let card = w.store.get_card(id).await.unwrap().unwrap();
+        assert_eq!(card.node, nid("eng-apis"), "{}", card.content.what);
+    }
+    assert_whole(&w).await;
+}
+
+/// Where the line of this card is on the main branch, and what it says.
+async fn line_of(w: &World, id: &CardId) -> (NodeId, Pointer) {
+    let mut cards = main_branch(w).await.cards.into_iter();
+    cards.find(|(_, p)| p.id == *id).unwrap()
+}
+
+/// Such a card can be hidden and deleted like all others.
+#[tokio::test]
+async fn a_card_in_a_node_with_child_nodes_can_go() {
+    for way in ["hidden", "deleted", "off the record"] {
+        let (w, id) = a_card_above_the_leaves(with_leads()).await;
+        let hash = line_of(&w, &id).await.1.hash;
+        let admin = World::admin();
+        match way {
+            "hidden" => drop(w.engine.quarantine(&admin, &id, "wrong").await.unwrap()),
+            "deleted" => drop(w.engine.request_deletion(&admin, &id, "old").await.unwrap()),
+            _ => drop(ask(&w, "emp-1", "slack:t-1").await.unwrap()),
+        }
+        w.settle().await;
+        let (node, line) = line_of(&w, &id).await;
+        assert_eq!(node, nid("eng-apis"), "{way}");
+        assert_eq!(line.deleted, way != "hidden", "{way}");
+        let text = w.store.get_version(&hash).await.unwrap();
+        assert_eq!(text.is_some(), way == "hidden", "{way}");
+        assert_whole(&w).await;
+    }
+}
+
+/// People said yes to a deletion, and then something else merged first. They
+/// need not say it again, also when the card moves with it.
+#[tokio::test]
+async fn a_yes_to_a_deletion_counts_when_the_card_moves_with_it() {
+    let people = "approve: [ai:main, human:leads]";
+    let setup = Setup::default().levels(&levels(&[("L0", people), ("L1", people)]));
+    let (w, id) = a_card_above_the_leaves(setup).await;
+    let admin = World::admin();
+    let ask = w.engine.request_deletion(&admin, &id, "old").await;
+    let ask = ask.unwrap();
+    w.engine.run_review().await.unwrap();
+    vote(&w, &ask).await;
+    let summary = "Money, invoices and taxes.";
+    let other = node("finance", None, "Finance", summary);
+    let place = path("finance", "finance", FILES[0]);
+    let change = vec![put(&place, node_bytes(&other))];
+    merge_by_hand(&w, &open_by_hand(&w, "other", change).await).await;
+    w.settle().await;
+    let record = w.store.get_pr(&ask).await.unwrap().unwrap();
+    assert_eq!(record.state, PrState::Closed, "it goes on in another one");
+    assert!(line_of(&w, &id).await.1.deleted);
+    assert_whole(&w).await;
 }
 
 /// Somebody copies a folder to make a new node, and forgets the id in the file.

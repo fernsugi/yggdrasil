@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
-use ygg_core::card::{CardRecord, CardStatus, Pointer};
+use ygg_core::card::{CardRecord, CardStatus, DraftStatus, Pointer};
 use ygg_core::ids::{CardId, NodeId};
 use ygg_core::policy::{POLICY_FILES, Policy, default_file};
 use ygg_core::ports::{
@@ -216,6 +216,7 @@ pub(crate) mod ns {
     pub const QUARANTINE: &str = "quarantine";
     pub const ENDED: &str = "quarantine.ended";
     pub const RETURNED: &str = "returned";
+    pub const SHOWN: &str = "shown";
     pub const OPENING: &str = "opening";
     pub const REMINDED: &str = "reminded";
     pub const CHANGED: &str = "changed";
@@ -1019,15 +1020,21 @@ impl Engine {
 
     /// Does this pointer make a card count that did not count before? Then
     /// nobody compared it with the cards that count now. That is also so for a
-    /// new card that the pipeline did not bring: an owner released it from a
-    /// hold, or a person put the pointer there.
+    /// new card, and for a proposal that is a decision now, when the pipeline
+    /// did not bring that: an owner released it from a hold, or a person put
+    /// the pointer there.
     async fn returns(&self, old: Option<&CardRecord>, new: &Pointer) -> Result<bool> {
         if !new.counts() {
             return Ok(false);
         }
-        if let Some(old) = old {
-            return Ok(!old.pointer.counts());
+        if let Some(CardRecord { pointer: old, .. }) = old {
+            let decided = |p: &Pointer| p.draft_status() == DraftStatus::Decided;
+            if !old.counts() || decided(old) || !decided(new) {
+                return Ok(!old.counts());
+            }
         }
+        // A text knows its pull request only until it is merged for the first
+        // time.
         let version = self.unchecked.get_version(&new.hash).await?;
         let from = match version.and_then(|v| v.pr) {
             Some(pr) => self.store.get_pr(&pr).await?,

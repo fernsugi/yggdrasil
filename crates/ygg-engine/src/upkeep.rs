@@ -5,7 +5,7 @@
 use crate::admin::reported_card;
 use crate::again::can_come_again;
 use crate::ask;
-use crate::asked::silence;
+use crate::asked::{lacks_text, silence};
 use crate::describe::node_name;
 use crate::engine::{Engine, MUST_RENEW, ns};
 use crate::fit::{Change, is_told};
@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use ygg_core::Result;
-use ygg_core::card::{CardRecord, CardStatus, EXPIRED};
+use ygg_core::card::{CardRecord, CardStatus, EXPIRED, Pointer};
 use ygg_core::ids::{CardId, ContentHash, NodeId, sha256_hex};
 use ygg_core::math::{cosine, split_groups};
 use ygg_core::policy::{Approver, AutoF32, TreeSettings};
@@ -442,6 +442,7 @@ impl Engine {
         self.forget_ended().await?;
         self.forget_left().await?;
         self.forget_flags(before).await?;
+        self.forget_shown(before).await?;
         self.clean_holds(report).await
     }
 
@@ -555,6 +556,19 @@ impl Engine {
         Ok(())
     }
 
+    /// Is this held only because its event was not on record, and the event is
+    /// here by now? Then it waits for the end of an open pull request, and gives
+    /// the card after that.
+    async fn goes_on_soon(&self, hold: &Hold) -> Result<bool> {
+        for key in hold.sources.iter().filter(|_| lacks_text(hold)) {
+            let here = !self.still_waits(key).await?.is_empty();
+            if here && self.store.get_source(key).await?.is_none() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Nobody decided a held item in time. Delete it and tell its owner.
     async fn expire(&self, hold: &Hold, report: &mut UpkeepReport) -> Result<()> {
         let doc = match &hold.event {
@@ -563,6 +577,9 @@ impl Engine {
         };
         if let Some((_, true)) = doc {
             // Its owner released it. It is on the queue.
+            return Ok(());
+        }
+        if self.goes_on_soon(hold).await? {
             return Ok(());
         }
         let still = doc.is_none_or(|(d, _)| matches!(d.outcome, SourceOutcome::Held { .. }));
@@ -623,6 +640,53 @@ impl Engine {
         let mut flags = BTreeSet::new();
         let nodes: Vec<NodeMeta> = l.tree.iter().cloned().collect();
 
+        // Cards above the leaves: somebody merged them by hand after their node
+        // got child nodes. Whoever walks down the tree does not come to them.
+        for node in nodes.iter().filter(|n| !l.tree.is_leaf(&n.id)) {
+            if steps >= MAX_STRUCTURE_STEPS {
+                break;
+            }
+            if astray.contains(&node.id)
+                || left.node(&node.id, l.tree.children(Some(&node.id)).count())
+                || left.failed(node.id.as_str(), self.now())
+            {
+                continue;
+            }
+            let cards: Vec<Pointer> = self
+                .pointers_of(&l, &node.id)
+                .await?
+                .iter()
+                .cloned()
+                .collect();
+            if cards.is_empty() {
+                continue;
+            }
+            let places = match self.leaves_below(&l, &l.tree, &node.id, cards).await {
+                Ok(places) => places,
+                Err(e) => {
+                    self.models_failed(node.id.as_str(), e).await?;
+                    continue;
+                }
+            };
+            self.models_answered(&left, node.id.as_str()).await?;
+            if places.iter().any(|(_, to)| astray.contains(to)) {
+                continue;
+            }
+            notes.push(format!(
+                "Moved {} cards of {} to the nodes below it.",
+                places.len(),
+                node_name(node)
+            ));
+            touched.insert(node.id.clone());
+            touched.extend(places.iter().map(|(_, to)| to.clone()));
+            ops.extend(places.into_iter().map(|(card, to)| Op::MoveCard {
+                card,
+                from: node.id.clone(),
+                to,
+            }));
+            steps += 1;
+        }
+
         // Leaves with too many cards: split by meaning.
         'leaves: for node in nodes.iter().filter(|n| l.tree.is_leaf(&n.id)) {
             if steps >= MAX_STRUCTURE_STEPS {
@@ -630,6 +694,7 @@ impl Engine {
             }
             let cards = self.store.cards_in_node(&node.id).await?;
             if cards.len() <= t.max_children
+                || touched.contains(&node.id)
                 || astray.contains(&node.id)
                 || left.node(&node.id, cards.len())
                 || left.failed(node.id.as_str(), self.now())

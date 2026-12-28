@@ -305,6 +305,18 @@ impl Run {
         done.and_then(Result::ok).unwrap_or_default()
     }
 
+    /// The pipeline reads what is new, but the store does not take the record of
+    /// this event. After that only the merge bot works, for some hours.
+    pub async fn without_the_record_of(&mut self, key: &str) {
+        *self.faults.unrecorded.lock().unwrap() = Some(key.into());
+        self.pipeline().await;
+        *self.faults.unrecorded.lock().unwrap() = None;
+        for _ in 0..4 {
+            self.review().await;
+            self.wait(3600).await;
+        }
+    }
+
     /// The workers run until nothing moves any more.
     pub async fn passes(&mut self) {
         let mut quiet = 0;

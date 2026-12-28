@@ -406,7 +406,8 @@ pub enum SourceOutcome {
 pub struct SourceDoc {
     /// `source:id` of the event.
     pub key: String,
-    /// Hash of the cleaned text. Empty when no text is kept.
+    /// Hash of the cleaned text. Empty when no text is kept, or when a card
+    /// that the text gave is not there any more.
     pub content_hash: String,
     /// The event with its text. `None` when no text is kept.
     pub event: Option<Event>,

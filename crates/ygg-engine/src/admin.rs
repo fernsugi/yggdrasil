@@ -471,8 +471,15 @@ impl Engine {
             let hash = version.hash.clone();
             let (node, pointer) = match merged {
                 Some(m) if m.pointer.hash == hash => continue,
-                // Only the text of a merged card is held, not its state.
-                Some(m) => (m.node, Pointer { hash, ..m.pointer }),
+                Some(m) => {
+                    // Only the text of a merged card is held, not its state.
+                    let mut pointer = Pointer { hash, ..m.pointer };
+                    // But that text can say that a proposal is decided.
+                    if !self.is_undecided(held).await? {
+                        pointer.decide();
+                    }
+                    (m.node, pointer)
+                }
                 None => {
                     let mut pointer = Pointer::new(held.id.clone(), hash, CardStatus::Active);
                     if self.is_undecided(held).await? {
@@ -567,7 +574,7 @@ impl Engine {
     /// Record that a held event is dropped. False when it was processed since.
     pub(crate) async fn drop_held(&self, event: &Event, reason: &str) -> Result<bool> {
         let (key, at) = (event.key(), self.now());
-        let there = self.given_before(event).await?;
+        let there = self.given_before(event, None, &BTreeSet::new()).await?;
         self.change_record(&key, |before| {
             // A stop can have come between the held item and the new record of
             // the event. Then this is the one of an earlier reading.
@@ -575,10 +582,10 @@ impl Engine {
             let before = before.map(|(doc, _)| doc);
             let held = |d: &SourceDoc| matches!(d.outcome, SourceOutcome::Held { .. });
             let held = old || before.as_ref().is_none_or(held);
-            let mut cards: Vec<_> = before.iter().flat_map(cards_of).cloned().collect();
-            if old {
-                cards.retain(|id| there.contains(id));
-            }
+            let cards: Vec<CardId> = match &before {
+                Some(doc) if !old => cards_of(doc).to_vec(),
+                _ => there.iter().cloned().collect(),
+            };
             let outcome = if cards.is_empty() {
                 SourceOutcome::Dropped {
                     reason: reason.into(),

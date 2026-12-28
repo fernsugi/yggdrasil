@@ -250,10 +250,14 @@ async fn tools_work_over_http_with_token_sign_in() {
         .unwrap();
     assert_eq!(m.status(), 200);
     let body = m.text().await.unwrap();
-    assert!(
-        body.contains("ygg_cards 1") && body.contains("ygg_stopped{switch=\"stop.ingest\"} 1"),
-        "{body}"
-    );
+    for line in [
+        "ygg_cards 1",
+        "ygg_stopped{switch=\"stop.ingest\"} 1",
+        "ygg_open_changes{level=\"L0\"} 0",
+        "ygg_open_changes{level=\"L3\"} 0",
+    ] {
+        assert!(body.lines().any(|l| l == line), "{line} is not in\n{body}");
+    }
     assert_eq!(
         http.get(format!("{}/metrics", g.url))
             .bearer_auth("member-token")

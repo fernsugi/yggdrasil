@@ -159,6 +159,8 @@ sweeps! {
     duplicate: Setup::default(), a_late_duplicate, an_upkeep;
     unverified: Setup::default(), three_cards, an_unverified_card;
     held: Setup::default(), three_cards, a_held_event;
+    late: Setup::default(), a_card_held_too_early, its_event_comes;
+    late_open: voted(), a_card_held_and_one_open, its_event_comes_before_the_vote;
     hand: with_leads(), three_voted_cards, by_hand;
     split: small_nodes(), six_cards, an_upkeep;
     quarantine: Setup::default(), three_cards, a_quarantine;

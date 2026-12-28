@@ -15,6 +15,7 @@ use chrono::{DateTime, Duration as ChronoDuration, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::time::Duration;
 use ygg_core::card::{CardContent, CardStatus, Pointer, VersionState};
 use ygg_core::event::Event;
 use ygg_core::ids::{CardId, ContentHash, NodeId};
@@ -30,7 +31,51 @@ const ELSEWHERE: usize = 3;
 /// such a card follows.
 pub(crate) const COMPARES: &str = "compares:";
 
-/// The note about a card that counts again.
+/// The mark of a pull request of the pipeline, see [`Compared`].
+const COMPARED_WITH: &str = "compared-with:";
+
+/// The counter of the cards that count again. It lives as long as the store.
+const SHOWN: &str = "shown";
+const FOR_EVER: Duration = Duration::from_secs(100 * 365 * 86_400);
+
+/// What the new cards of a pull request were compared with: all cards that
+/// counted when the comparison began.
+pub(crate) struct Compared {
+    /// The newest commit of the main branch at that time.
+    pub commit: String,
+    /// The number of the last card that counted again before that, see
+    /// [`Shown`].
+    shown: u64,
+}
+
+impl Compared {
+    /// What the pull request with these marks was compared with.
+    pub fn of(flags: &BTreeSet<String>) -> Option<Self> {
+        let mark = flags.iter().find_map(|f| f.strip_prefix(COMPARED_WITH))?;
+        let (commit, shown) = mark.split_once('#').unwrap_or((mark, ""));
+        Some(Self {
+            commit: commit.to_string(),
+            shown: shown.parse().unwrap_or(0),
+        })
+    }
+
+    /// The mark for this. It takes the place of an older one.
+    pub fn mark(&self, flags: &mut BTreeSet<String>) {
+        flags.retain(|f| !f.starts_with(COMPARED_WITH));
+        flags.insert(format!("{COMPARED_WITH}{}#{}", self.commit, self.shown));
+    }
+}
+
+/// The note about a card that counts again, for the pull requests that are open
+/// then: nobody compared their cards with this one. It stays until they end.
+#[derive(Serialize, Deserialize)]
+struct Shown {
+    /// These cards have numbers, because two machines can have two clocks.
+    number: u64,
+    at: DateTime<Utc>,
+}
+
+/// The note about a card that counts again, for the cards that are merged.
 #[derive(Serialize, Deserialize)]
 struct Returned {
     at: DateTime<Utc>,
@@ -350,9 +395,18 @@ impl Engine {
 
     /// This card counts again: its quarantine ended, or what replaced it is
     /// gone. The cards that came in the meantime did not look at it, so the
-    /// merge bot compares them in its next pass. `soon`: the store does not
-    /// have its new pointer yet.
+    /// merge bot compares them in its next pass. The cards of open pull requests
+    /// come later: each is compared right before its merge. `soon`: the store
+    /// does not have its new pointer yet.
     pub(crate) async fn compare_later(&self, card: &CardId, soon: bool) -> Result<()> {
+        if !soon {
+            // First. Without the other note nobody comes back to this one.
+            let note = json!(Shown {
+                number: self.store.incr(SHOWN, 1, FOR_EVER).await?,
+                at: self.now(),
+            });
+            self.store.kv_put(ns::SHOWN, card.as_str(), note).await?;
+        }
         let note = Returned {
             at: self.now(),
             soon,
@@ -361,6 +415,50 @@ impl Engine {
         };
         let note = json!(note);
         self.store.kv_put(ns::RETURNED, card.as_str(), note).await
+    }
+
+    /// What a comparison looks at that begins now, with this main branch.
+    pub(crate) async fn compares_with(&self, l: &Loaded) -> Result<Compared> {
+        Ok(Compared {
+            commit: l.head.clone(),
+            shown: self.store.incr(SHOWN, 0, FOR_EVER).await?,
+        })
+    }
+
+    /// The cards that count again since a comparison began. It can have missed
+    /// them. `None`: there was no comparison.
+    pub(crate) async fn shown_since(
+        &self,
+        compared: Option<&Compared>,
+    ) -> Result<BTreeSet<CardId>> {
+        let mut out = BTreeSet::new();
+        for (card, note) in self.store.kv_list(ns::SHOWN).await? {
+            let note: Shown = serde_json::from_value(note)?;
+            if compared.is_none_or(|c| c.shown < note.number) {
+                out.insert(CardId::parse(&card)?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Forget which cards count again, when each open pull request was compared
+    /// after that. One that comes now began its comparison after `before`.
+    pub(crate) async fn forget_shown(&self, before: DateTime<Utc>) -> Result<()> {
+        let notes = self.store.kv_list(ns::SHOWN).await?;
+        if notes.is_empty() {
+            return Ok(());
+        }
+        let open = self.store.list_prs(true).await?.into_iter();
+        let open = open.filter(|r| r.kind == PrKind::Ingest);
+        let seen = open.map(|r| Compared::of(&r.flags).map_or(0, |c| c.shown));
+        let seen = seen.min().unwrap_or(u64::MAX);
+        for (card, note) in notes {
+            let note: Shown = serde_json::from_value(note)?;
+            if note.number <= seen && note.at < before {
+                self.store.kv_delete(ns::SHOWN, &card).await?;
+            }
+        }
+        Ok(())
     }
 
     /// A card could not be compared. The next pass tries it once more. After
@@ -467,7 +565,15 @@ impl Engine {
             embedding: &version.embedding,
             at: self.said_at(nothing, plan, &card.content).await?,
             proposed,
-            returned: Some(card.pointer.relations().cloned().collect()),
+            // Cards that it only names (`see_also`) are not among them: one of
+            // the two can have been a proposal at that time.
+            returned: Some(
+                (card.pointer.supersedes.iter())
+                    .chain(&card.pointer.conflicts_with)
+                    .chain(&card.pointer.superseded_by)
+                    .cloned()
+                    .collect(),
+            ),
         };
         let mut related = self.relate(l, nothing, plan, &said, None, false).await?;
         // The sweep merges two decisions that say the same. A proposal that is

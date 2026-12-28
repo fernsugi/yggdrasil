@@ -29,6 +29,8 @@ const TOPICS: &[&str] = &[
     "We decided to run the nightly database backup on two servers.",
     "We decided to write all infrastructure code in modules.",
 ];
+/// It has some words in common with the decisions about the timeout.
+const RETRY: &str = "We decided to retry a payment API call once.";
 /// Another team says something else on the same topic, and does not know it.
 const OTHER_TEAM: &str = "We decided the payment API timeout is 60s.";
 
@@ -82,6 +84,25 @@ async fn delete(w: &World, card: &CardId) {
         .await
         .unwrap();
     w.settle().await;
+}
+
+/// People say yes to each change that waits, but not yet to one with this event.
+async fn say_yes(w: &World, but: Option<&str>) {
+    for _ in 0..6 {
+        w.settle().await;
+        for pr in w.engine.run_review().await.unwrap().waiting {
+            let record = w.store.get_pr(&pr).await.unwrap().unwrap();
+            if !record.sources.iter().any(|key| Some(key.as_str()) == but) {
+                vote(w, &pr).await;
+            }
+        }
+    }
+}
+
+/// A person must look at each change, also when nobody does for days.
+fn people_look() -> Setup {
+    let ask = "approve: [ai:main, human:leads]";
+    Setup::default().levels(&levels(&["L0", "L1", "L2", "L3"].map(|level| (level, ask))))
 }
 
 /// Run upkeep for some days.
@@ -1206,6 +1227,49 @@ async fn a_card_that_a_person_takes_out_of_git_leaves_the_store() {
     assert_whole(&w).await;
 }
 
+/// What a person changes in Git was compared with nothing: a card that comes
+/// back after a newer decision, and a proposal that is decided there.
+#[tokio::test]
+async fn what_a_person_makes_count_in_git_is_compared() {
+    let w = World::new().await;
+    let old = decide(&w, "t-1", "payments", &timeout("10s")).await;
+    let there = on_main(&w, &old).await;
+    let take = edit_cards(&w, &there.node, |file| {
+        file.take(&old);
+    });
+    let pr = open_by_hand(&w, "take-out", vec![take.await]).await;
+    merge_by_hand(&w, &pr).await;
+    w.settle().await;
+    w.clock.advance(Duration::hours(1));
+    let new = decide(&w, "t-2", "payments", &timeout("15s")).await;
+    let put = edit_cards(&w, &there.node, |file| file.put(there.pointer.clone()));
+    let pr = open_by_hand(&w, "put-back", vec![put.await]).await;
+    merge_by_hand(&w, &pr).await;
+    w.settle().await;
+    let by = on_main(&w, &old).await.pointer.superseded_by;
+    assert_eq!(by.as_ref(), Some(&new));
+    assert_eq!(answers(&w).await, ["15s"]);
+
+    w.clock.advance(Duration::hours(1));
+    let idea = "We propose to set the payment API timeout to 20s.";
+    let idea = decide(&w, "t-3", "payments", idea).await;
+    let there = on_main(&w, &idea).await;
+    assert_eq!(there.pointer.status, CardStatus::Proposed);
+    let yes = edit_cards(&w, &there.node, |file| {
+        file.put(Pointer {
+            review_by: None,
+            status: CardStatus::Active,
+            ..there.pointer.clone()
+        });
+    });
+    let pr = open_by_hand(&w, "decided", vec![yes.await]).await;
+    merge_by_hand(&w, &pr).await;
+    w.settle().await;
+    assert_eq!(on_main(&w, &new).await.pointer.superseded_by, Some(idea));
+    assert_eq!(answers(&w).await, ["20s"]);
+    assert_whole(&w).await;
+}
+
 // ---- quarantine
 
 #[tokio::test]
@@ -1333,34 +1397,21 @@ async fn a_released_card_is_compared_with_what_came_in_the_meantime() {
 #[tokio::test]
 async fn a_card_from_an_open_pull_request_is_compared_with_one_that_came_back() {
     for back in ["at once", "with a pull request", "off the record"] {
-        let ask = "approve: [ai:main, human:leads]";
-        let w = World::with(Setup::default().levels(&levels(&[("L0", ask), ("L1", ask)]))).await;
+        let w = World::with(people_look()).await;
         let admin = World::admin();
-        // People say yes to everything, or not yet to the newest event.
-        let yes = async |to_all: bool| {
-            for _ in 0..6 {
-                w.settle().await;
-                for pr in w.engine.run_review().await.unwrap().waiting {
-                    let record = w.store.get_pr(&pr).await.unwrap().unwrap();
-                    if to_all || !record.sources.iter().any(|key| key == "slack:t-9") {
-                        vote(&w, &pr).await;
-                    }
-                }
-            }
-        };
         w.say("slack", "t-1", "payments", &timeout("10s")).await;
-        yes(true).await;
+        say_yes(&w, None).await;
         let old = id_of(&w, "slack:t-1").await;
         if back == "off the record" {
             w.say("slack", "t-2", "payments", &changed("12s")).await;
-            yes(true).await;
+            say_yes(&w, None).await;
             let by = on_main(&w, &old).await.pointer.superseded_by;
             assert_eq!(by, Some(id_of(&w, "slack:t-2").await));
         } else {
             w.engine.quarantine(&admin, &old, "check it").await.unwrap();
         }
         if back == "with a pull request" {
-            yes(true).await;
+            say_yes(&w, None).await;
         }
         w.say("slack", "t-9", "payments", &changed("15s")).await;
         w.engine.run_pipeline().await.unwrap();
@@ -1373,18 +1424,231 @@ async fn a_card_from_an_open_pull_request_is_compared_with_one_that_came_back() 
             let end = w.engine.release_quarantine(&admin, &old, "fine").await;
             assert_eq!(end.unwrap().is_some(), back == "with a pull request");
         }
-        yes(false).await;
-        assert_eq!(answers(&w).await, ["10s"], "{back}: the older one counts");
-        let waits = carded(&w, "slack:t-9").await.1.unwrap();
-        let waits = w.store.get_pr(&waits).await.unwrap().unwrap();
-        assert_eq!(waits.state, PrState::Open, "{back}");
-        yes(true).await;
-        let new = id_of(&w, "slack:t-9").await;
-        let by = on_main(&w, &old).await.pointer.superseded_by;
-        assert_eq!(by, Some(new), "{back}");
-        assert_eq!(answers(&w).await, ["15s"], "{back}");
-        assert_whole(&w).await;
+        the_newest_waits_and_then_replaces(&w, &old, back).await;
     }
+}
+
+/// The values of the timeout that count, without the card about [`RETRY`].
+async fn timeouts(w: &World) -> Vec<String> {
+    let mut values = answers(w).await;
+    values.retain(|value| value != "once");
+    values
+}
+
+/// The older decision counts, and the newest event `t-9` waits for people. When
+/// they say yes, only the newest one counts.
+async fn the_newest_waits_and_then_replaces(w: &World, old: &CardId, case: &str) {
+    say_yes(w, Some("slack:t-9")).await;
+    assert_eq!(timeouts(w).await, ["10s"], "{case}: the older one counts");
+    let waits = carded(w, "slack:t-9").await.1.unwrap();
+    let waits = w.store.get_pr(&waits).await.unwrap().unwrap();
+    assert_eq!(waits.state, PrState::Open, "{case}");
+    say_yes(w, None).await;
+    let new = id_of(w, "slack:t-9").await;
+    let by = on_main(w, old).await.pointer.superseded_by;
+    assert_eq!(by, Some(new), "{case}");
+    assert_eq!(timeouts(w).await, ["15s"], "{case}");
+    assert_whole(w).await;
+}
+
+/// The same when the card is hidden or shown in the middle of a pass. The
+/// models can read for a long time.
+#[tokio::test]
+async fn a_card_that_was_hidden_in_the_middle_of_a_pass_is_compared_later() {
+    for hidden in ["with a pull request", "before the pass"] {
+        let mut w = World::with(people_look()).await;
+        let faults = w.with_outages().await;
+        let admin = World::admin();
+        w.say("slack", "t-0", "payments", RETRY).await;
+        w.say("slack", "t-1", "payments", &timeout("10s")).await;
+        say_yes(&w, None).await;
+        let (old, similar) = (id_of(&w, "slack:t-1").await, id_of(&w, "slack:t-0").await);
+        let merges = hidden == "with a pull request";
+        // Before the search for similar cards, or right after that.
+        let stopped = if merges {
+            faults.stop_at("find_source_by_hash")
+        } else {
+            w.engine.quarantine(&admin, &old, "check it").await.unwrap();
+            faults.stop_at(format!("get_card {similar:?}"))
+        };
+        w.say("slack", "t-9", "payments", &changed("15s")).await;
+        let engine = w.engine.clone();
+        let pass = tokio::spawn(async move { engine.run_pipeline().await.unwrap() });
+        stopped.came().await;
+        if merges {
+            w.engine.quarantine(&admin, &old, "check it").await.unwrap();
+            for _ in 0..3 {
+                for pr in w.engine.run_review().await.unwrap().waiting {
+                    vote(&w, &pr).await;
+                }
+            }
+            let status = on_main(&w, &old).await.pointer.status;
+            assert_eq!(status, CardStatus::Quarantined);
+        } else {
+            let end = w.engine.release_quarantine(&admin, &old, "fine").await;
+            assert_eq!(end.unwrap(), None);
+            w.engine.run_review().await.unwrap();
+            // It does not know that a pass works at this moment.
+            w.engine.run_upkeep().await.unwrap();
+        }
+        assert!(w.store.kv_list("quarantine").await.unwrap().is_empty());
+        stopped.go();
+        assert_eq!(pass.await.unwrap().prs.len(), 1);
+        if merges {
+            let end = w.engine.release_quarantine(&admin, &old, "fine").await;
+            assert!(end.unwrap().is_some());
+        }
+        the_newest_waits_and_then_replaces(&w, &old, hidden).await;
+    }
+}
+
+/// The last comparison before a merge does not see a card that is hidden then.
+/// The change does not merge after that: somebody pulls the emergency stop. So
+/// this comparison does not count for the card when it is shown again.
+#[tokio::test]
+async fn a_card_that_is_hidden_at_the_last_look_is_compared_later() {
+    let main = SlowWriter::new(0);
+    main.set("10s", Trouble::Unsupported);
+    let mut w = World::with(Setup {
+        reviewers: Some(reviewers(main.clone())),
+        ..people_look()
+    })
+    .await;
+    let faults = w.with_outages().await;
+    let admin = World::admin();
+    w.say("slack", "t-1", "payments", &timeout("10s")).await;
+    w.settle().await;
+    main.trouble.lock().unwrap().clear();
+    let hold = w.store.list_holds().await.unwrap().remove(0);
+    let old = hold.cards[0].id.clone();
+    w.clock.advance(Duration::hours(1));
+    w.say("slack", "t-9", "payments", &changed("15s")).await;
+    w.engine.run_pipeline().await.unwrap();
+    // The older one comes after the newer one was compared.
+    let release = w.engine.resolve_hold(&admin, &hold.id, true, "I was there");
+    release.await.unwrap();
+    say_yes(&w, Some("slack:t-9")).await;
+    assert_eq!(answers(&w).await, ["10s"]);
+    w.flaky_forge.fail_opens.store(1, Ordering::SeqCst);
+    let hidden = w.engine.quarantine(&admin, &old, "check it").await;
+    assert_eq!(hidden.unwrap(), None, "for now only a note");
+
+    let pr = carded(&w, "slack:t-9").await.1.unwrap();
+    vote(&w, &pr).await;
+    let compares = faults.stop_at("search_vector");
+    let engine = w.engine.clone();
+    let pass = tokio::spawn(async move { engine.run_review().await.unwrap() });
+    compares.came().await;
+    let stop = async |on: bool| {
+        let stop = w.engine.emergency_stop(&admin, "merge", on, "a test");
+        stop.await.unwrap();
+    };
+    stop(true).await;
+    compares.go();
+    assert_eq!(pass.await.unwrap().waiting, [pr]);
+    stop(false).await;
+    let end = w.engine.release_quarantine(&admin, &old, "fine").await;
+    assert_eq!(end.unwrap(), None);
+    say_yes(&w, None).await;
+    let new = id_of(&w, "slack:t-9").await;
+    assert_eq!(on_main(&w, &old).await.pointer.superseded_by, Some(new));
+    assert_eq!(answers(&w).await, ["15s"]);
+    assert_whole(&w).await;
+}
+
+/// The quarantine of a card ends while the last comparison before a merge goes
+/// on. This comparison began without the card, so it does not count for it.
+#[tokio::test]
+async fn a_card_that_is_shown_during_the_last_look_is_compared_later() {
+    let mut w = World::with(people_look()).await;
+    let faults = w.with_outages().await;
+    let admin = World::admin();
+    w.say("slack", "t-1", "payments", &timeout("10s")).await;
+    say_yes(&w, None).await;
+    let old = id_of(&w, "slack:t-1").await;
+    w.flaky_forge.fail_opens.store(1, Ordering::SeqCst);
+    let hidden = w.engine.quarantine(&admin, &old, "check it").await;
+    assert_eq!(hidden.unwrap(), None, "for now only a note");
+    w.say("slack", "t-9", "payments", &changed("15s")).await;
+    w.engine.run_pipeline().await.unwrap();
+    let pr = carded(&w, "slack:t-9").await.1.unwrap();
+    // Another change merges, so this one is compared once more at the end.
+    let other = "We decided to close the office on Fridays.";
+    w.say("slack", "t-5", "people", other).await;
+    w.engine.run_pipeline().await.unwrap();
+    vote(&w, &carded(&w, "slack:t-5").await.1.unwrap()).await;
+    assert_eq!(w.engine.run_review().await.unwrap().merged.len(), 1);
+
+    vote(&w, &pr).await;
+    let compares = faults.stop_at("search_vector");
+    let engine = w.engine.clone();
+    let pass = tokio::spawn(async move { engine.run_review().await.unwrap() });
+    compares.came().await;
+    let stop = async |on: bool| {
+        let stop = w.engine.emergency_stop(&admin, "merge", on, "a test");
+        stop.await.unwrap();
+    };
+    stop(true).await;
+    let end = w.engine.release_quarantine(&admin, &old, "fine").await;
+    assert_eq!(end.unwrap(), None);
+    compares.go();
+    assert!(pass.await.unwrap().waiting.contains(&pr));
+    stop(false).await;
+    say_yes(&w, None).await;
+    let new = id_of(&w, "slack:t-9").await;
+    assert_eq!(on_main(&w, &old).await.pointer.superseded_by, Some(new));
+    assert_eq!(timeouts(&w).await, ["15s"]);
+    assert_whole(&w).await;
+}
+
+/// The card counts again, but it has no vector at this moment. A comparison
+/// would miss it, so the change waits.
+#[tokio::test]
+async fn a_change_waits_for_the_vector_of_a_card_that_came_back() {
+    let mut w = World::with(people_look()).await;
+    let admin = World::admin();
+    w.say("slack", "t-1", "payments", &timeout("10s")).await;
+    say_yes(&w, None).await;
+    let old = id_of(&w, "slack:t-1").await;
+    w.engine.quarantine(&admin, &old, "check it").await.unwrap();
+    w.say("slack", "t-9", "payments", &changed("15s")).await;
+    w.engine.run_pipeline().await.unwrap();
+    let end = w.engine.release_quarantine(&admin, &old, "fine").await;
+    assert_eq!(end.unwrap(), None);
+    say_yes(&w, Some("slack:t-9")).await;
+    let text = on_main(&w, &old).await.pointer.hash;
+    w.edit_store(|all| all["versions"][text.as_str()]["embedding"] = json!([]))
+        .await;
+    let pr = carded(&w, "slack:t-9").await.1.unwrap();
+    vote(&w, &pr).await;
+    assert_eq!(w.engine.run_review().await.unwrap().waiting, [pr]);
+    say_yes(&w, None).await;
+    let new = id_of(&w, "slack:t-9").await;
+    assert_eq!(on_main(&w, &old).await.pointer.superseded_by, Some(new));
+    assert_whole(&w).await;
+}
+
+/// A change can wait for days. So long nobody forgets which cards came back in
+/// the meantime.
+#[tokio::test]
+async fn a_card_that_came_back_is_noted_until_all_older_changes_end() {
+    let w = World::with(people_look()).await;
+    let admin = World::admin();
+    w.say("slack", "t-1", "payments", &timeout("10s")).await;
+    say_yes(&w, None).await;
+    let old = id_of(&w, "slack:t-1").await;
+    w.engine.quarantine(&admin, &old, "check it").await.unwrap();
+    w.say("slack", "t-9", "payments", &changed("15s")).await;
+    w.engine.run_pipeline().await.unwrap();
+    let end = w.engine.release_quarantine(&admin, &old, "fine").await;
+    assert_eq!(end.unwrap(), None);
+    days_of_upkeep(&w, 6).await;
+    let noted = async || w.store.kv_list("shown").await.unwrap().len();
+    assert_eq!(noted().await, 1);
+    the_newest_waits_and_then_replaces(&w, &old, "after days").await;
+    assert_eq!(noted().await, 1, "a pass can have begun before that");
+    days_of_upkeep(&w, 6).await;
+    assert_eq!(noted().await, 0);
 }
 
 /// The store goes away right after it got the new pointer of a card.
@@ -1574,6 +1838,62 @@ async fn a_held_card_is_compared_when_its_owner_releases_it() {
     assert_eq!(on_main(&w, &old).await.pointer.superseded_by, Some(new));
     assert_eq!(answers(&w).await, ["15s"]);
     assert_whole(&w).await;
+}
+
+/// Somebody decides a proposal, the reviewer finds no proof for that, and the
+/// owner says that it is right. So the proposal is a decision now, also when it
+/// ran out in the meantime. As a proposal it only named the other decisions.
+/// Now one of them is the newest.
+#[tokio::test]
+async fn a_proposal_is_decided_when_its_owner_releases_the_decision() {
+    for (newer, ran_out) in [(false, false), (true, false), (false, true), (true, true)] {
+        let main = SlowWriter::new(0);
+        let short = "proposed: { review_days: 3 }";
+        let w = World::with(Setup {
+            reviewers: Some(reviewers(main.clone())),
+            ..Setup::default().settings(short)
+        })
+        .await;
+        let first = decide(&w, "t-1", "payments", &timeout("8s")).await;
+        let idea = "We propose to set the payment API timeout to 10s.";
+        let idea = decide(&w, "t-2", "payments", idea).await;
+        assert_eq!(
+            on_main(&w, &idea).await.pointer.status,
+            CardStatus::Proposed
+        );
+        main.set("10s", Trouble::Unsupported);
+        w.clock.advance(Duration::hours(1));
+        w.say("slack", "t-3", "payments", &timeout("10s")).await;
+        w.settle().await;
+        main.trouble.lock().unwrap().clear();
+        let hold = w.store.list_holds().await.unwrap().remove(0);
+        assert_eq!(hold.cards[0].id, idea);
+        w.clock.advance(Duration::hours(1));
+        let last = match newer {
+            true => Some(decide(&w, "t-4", "payments", &changed("15s")).await),
+            false => None,
+        };
+        if ran_out {
+            days_of_upkeep(&w, 5).await;
+            let out = on_main(&w, &idea).await.pointer.status;
+            assert_eq!(out, CardStatus::Superseded);
+        }
+        let admin = World::admin();
+        let release = w.engine.resolve_hold(&admin, &hold.id, true, "I was there");
+        release.await.unwrap();
+        w.settle().await;
+        let case = format!("newer: {newer}, ran out: {ran_out}");
+        let decided = on_main(&w, &idea).await;
+        assert_eq!(sources(&decided), ["slack:t-2", "slack:t-3"], "{case}");
+        assert_eq!(decided.pointer.review_by, None, "{case}");
+        assert_eq!(decided.pointer.note, None, "{case}");
+        assert_eq!(decided.pointer.superseded_by, last, "{case}");
+        let replaced = on_main(&w, &first).await.pointer.superseded_by;
+        assert_eq!(replaced, Some(last.unwrap_or(idea)), "{case}");
+        let counts = if newer { "15s" } else { "10s" };
+        assert_eq!(answers(&w).await, [counts], "{case}");
+        assert_whole(&w).await;
+    }
 }
 
 /// The card is shown again, and the merge bot closes the pull request of its

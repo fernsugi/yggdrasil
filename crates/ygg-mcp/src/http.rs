@@ -11,6 +11,7 @@ use axum::{Extension, Json, Router};
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use serde_json::json;
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
@@ -188,13 +189,16 @@ async fn metrics(
         "Held items that wait for an owner.",
         vec![(String::new(), health.holds as f64)],
     );
+    // Each level has a line. Without it a graph shows a gap, not 0.
+    let loaded = state.engine.loaded();
+    let levels = loaded.policy.levels.order().iter();
+    let mut open: BTreeMap<&String, usize> = levels.map(|level| (level, 0)).collect();
+    open.extend(health.open_prs.iter().map(|(level, n)| (level, *n)));
     gauge(
         "ygg_open_changes",
         "Open pull requests per level.",
-        health
-            .open_prs
-            .iter()
-            .map(|(l, n)| (format!("{{level=\"{l}\"}}"), *n as f64))
+        open.into_iter()
+            .map(|(level, n)| (format!("{{level=\"{level}\"}}"), n as f64))
             .collect(),
     );
     gauge(

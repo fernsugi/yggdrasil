@@ -8,7 +8,7 @@
 use crate::asked::lacks_text;
 use crate::engine::{Engine, ns};
 use crate::off_record::{cards_of, mark_of};
-use crate::review::{forget_reasons, is_pending, refused, released};
+use crate::review::{INCOMPLETE, forget_reasons, is_pending, refused, released};
 use chrono::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -46,10 +46,10 @@ pub(crate) struct Given {
     /// Held items with something of this event, only because the event was not
     /// on record. Now it is here. Each with the cards that are not among the
     /// drafts. See [`Engine::end_late_holds`].
-    pub late: Vec<(Hold, BTreeSet<CardId>)>,
-    /// One of these cards is not among the drafts: a model can have written it
-    /// in other words. So a person must look at each new card.
-    pub unsure: bool,
+    pub late: Vec<(String, BTreeSet<CardId>)>,
+    /// A card that a person decided about, or still has to, is not among the
+    /// drafts. A model can have written it in other words: as one of these.
+    pub doubts: BTreeSet<CardId>,
 }
 
 impl Again {
@@ -297,12 +297,16 @@ impl Engine {
             drafts: ids.into_iter().zip(drafts).map(Some).collect(),
             held: BTreeSet::new(),
             late: Vec::new(),
-            unsure: false,
+            doubts: BTreeSet::new(),
         };
         let holds = self.store.holds_about(slice::from_ref(&key)).await?;
         let (late, held): (Vec<_>, Vec<_>) = holds.into_iter().partition(lacks_text);
         let mut waiting: Vec<CardContent> = held.into_iter().flat_map(|h| h.cards).collect();
+        let (mut returned, mut unsure) = (BTreeSet::new(), false);
         for hold in late {
+            let is_back = |d: &Draft| hold.cards.iter().any(|c| d.is_card(&key, day, &c.id));
+            let back = given.drafts.iter().flatten().filter(|(_, d)| is_back(d));
+            returned.extend(back.map(|(id, _)| id.clone()));
             let found = |id: &CardId| {
                 let mut drafts = given.drafts.iter().flatten();
                 drafts.any(|(_, d)| d.is_card(&key, day, id))
@@ -312,7 +316,7 @@ impl Engine {
             // The event does not give them now. So their owner decides.
             let ids = missing.iter().map(|c| c.id.clone()).collect();
             waiting.extend(missing);
-            given.late.push((hold, ids));
+            given.late.push((hold.id, ids));
         }
         for record in self.store.prs_about(slice::from_ref(&key)).await? {
             if is_pending(&record) && released(&record).is_some() {
@@ -333,13 +337,17 @@ impl Engine {
             let mut found: Vec<_> = given.drafts.iter_mut().filter(is_it).collect();
             match found.as_mut_slice() {
                 [draft] => **draft = None,
-                _ => given.unsure = true,
+                _ => unsure = true,
             }
         }
         // When the store is from a backup, only the main branch tells about a
         // deletion.
         for draft in &mut given.drafts {
             draft.take_if(|(id, _)| deleted.contains(id));
+        }
+        if unsure {
+            let ids = given.drafts.iter().flatten().map(|(id, _)| id);
+            given.doubts = ids.filter(|id| !returned.contains(id)).cloned().collect();
         }
         Ok(given)
     }
@@ -354,29 +362,60 @@ impl Engine {
     }
 
     /// An event was not on record when the merge bot looked at its cards, so
-    /// they went to their owner. Now the event is here and gives them itself. So
-    /// nobody has to decide about them any more. A merged card is not among its
-    /// drafts, but the event can back it: then `backs` says so.
+    /// they went to their owner. Now it is on record. So nobody has to decide any
+    /// more about the items that this reading `found`. The same for cards that go
+    /// on with the event: an earlier try can have stopped after the record.
+    ///
+    /// The merge bot can hold such a card at this moment. It notes that it goes
+    /// on without the event, and then it looks for the record once more. Here
+    /// the record comes first. So an item never ends while its card leaves the
+    /// pull request.
     pub(crate) async fn end_late_holds(
         &self,
         event: &Event,
-        late: Vec<(Hold, BTreeSet<CardId>)>,
-        backs: impl Fn(&CardId) -> bool,
+        found: &BTreeSet<String>,
     ) -> Result<()> {
-        let known = BTreeSet::from([event.key()]);
-        for (mut hold, missing) in late {
-            if !missing.iter().all(&backs) {
+        let key = event.key();
+        let late = self.late_holds(&key).await?;
+        if late.is_empty() {
+            return Ok(());
+        }
+        let mut go_on = Vec::new();
+        for record in self.store.prs_about(slice::from_ref(&key)).await? {
+            if is_pending(&record) && !record.flags.contains(INCOMPLETE) {
+                go_on.extend(self.contents(&record).await?);
+            }
+        }
+        let known = BTreeSet::from([key.clone()]);
+        for mut hold in late {
+            if !found.contains(&hold.id) && !self.all_go_on(&hold, &key, &go_on).await? {
                 continue;
             }
             let named = hold.events();
             for card in std::mem::take(&mut hold.cards) {
                 self.again_without(&hold, &card, &known).await?;
             }
-            let why = json!({ "why": "its event came", "event": event.key() });
+            let why = json!({ "why": "its event came", "event": key });
             self.audit("pipeline", "hold.end", &hold.id, why).await;
             self.put_hold_back(hold, &named).await?;
         }
         Ok(())
+    }
+
+    /// Is each card of this item among these or merged, with this event as a
+    /// source?
+    async fn all_go_on(&self, hold: &Hold, key: &str, go_on: &[CardContent]) -> Result<bool> {
+        let has_it = |card: &CardContent| card.source_keys().any(|k| k == key);
+        for held in &hold.cards {
+            if go_on.iter().any(|card| card.id == held.id && has_it(card)) {
+                continue;
+            }
+            let merged = self.unchecked.get_card(&held.id).await?;
+            if !merged.is_some_and(|card| has_it(&card.content)) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// The pull requests with cards that this event gave when it was read
@@ -419,30 +458,60 @@ impl Engine {
     /// An event was read before. These cards of it are still there: on the main
     /// branch, in an open pull request, or held for their owner. A model does
     /// not find the same each time, and a filter can hold the event now. But its
-    /// record must lead to each card that says what the event said.
-    pub(crate) async fn given_before(&self, event: &Event) -> Result<BTreeSet<CardId>> {
+    /// record must lead to each card that says what the event said. `pr`: the
+    /// pull request with what it gives now. `ended`: the held items that this
+    /// reading ends.
+    pub(crate) async fn given_before(
+        &self,
+        event: &Event,
+        pr: Option<&str>,
+        ended: &BTreeSet<String>,
+    ) -> Result<BTreeSet<CardId>> {
         let mut there = BTreeSet::new();
-        let Some((doc, true)) = self.record_of(&event.key()).await? else {
-            return Ok(there);
+        let cards = match self.record_of(&event.key()).await? {
+            Some((_, false)) => return Ok(there),
+            Some((doc, true)) => cards_of(&doc).to_vec(),
+            None => self.given_without_record(event, pr).await?,
         };
-        let (mark, cards) = (mark_of(event), cards_of(&doc));
+        if cards.is_empty() {
+            return Ok(there);
+        }
+        let mark = mark_of(event);
         // In this order: an owner can release a card, and a pull request can
         // merge, while this looks.
         let names: Vec<String> = cards.iter().map(ToString::to_string).collect();
-        for hold in self.store.holds_about(&names).await? {
+        let holds = self.store.holds_about(&names).await?.into_iter();
+        for hold in holds.filter(|h| !ended.contains(&h.id)) {
             let its = hold.cards.into_iter().filter(|c| c.links.contains(&mark));
             there.extend(its.map(|c| c.id).filter(|id| cards.contains(id)));
         }
-        for (_, its) in self.still_open(event, cards).await? {
+        for (_, its) in self.still_open(event, &cards).await? {
             there.extend(its);
         }
         for id in cards {
-            let card = self.unchecked.get_card(id).await?;
+            let card = self.unchecked.get_card(&id).await?;
             if card.is_some_and(|c| c.content.links.contains(&mark)) {
-                there.insert(id.clone());
+                there.insert(id);
             }
         }
         Ok(there)
+    }
+
+    /// The cards of an event that is not on record. It is new, or it comes late:
+    /// then its pull request, or the owner of a held card, went on without it.
+    async fn given_without_record(&self, event: &Event, now: Option<&str>) -> Result<Vec<CardId>> {
+        let (mark, key) = (mark_of(event), event.key());
+        let mut cards = Vec::new();
+        for hold in self.store.holds_about(slice::from_ref(&key)).await? {
+            cards.extend(hold.cards);
+        }
+        for record in self.store.prs_about(slice::from_ref(&key)).await? {
+            if now != Some(record.id.as_str()) {
+                cards.extend(self.contents(&record).await?);
+            }
+        }
+        cards.retain(|c| c.links.contains(&mark));
+        Ok(cards.into_iter().map(|c| c.id).collect())
     }
 
     /// A person decided that these cards go. The event gave others too, so its

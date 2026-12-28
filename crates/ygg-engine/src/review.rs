@@ -4,16 +4,16 @@
 
 use crate::admin::{NO_CREDENTIALS, has_credential};
 use crate::again::{TRIES, changes, hold_id};
-use crate::asked::{Asked, Check, NoReview, UNREADABLE};
+use crate::asked::{Asked, Check, NOT_ALL, NoReview, UNREADABLE, lacks_text};
 use crate::checked::is_changed;
 use crate::describe::{code, parts, source_only};
 use crate::engine::{Engine, Loaded, Reviewer, ns};
 use crate::fit::{LAST_NODE, is_told};
 use crate::keep::Lease;
 use crate::off_record::{MERGED_DUPLICATE, brought, cards_of, mark_of};
-use crate::pipeline::{COMPARED_WITH, NOT_SEEN, OUR_BRANCHES, Plan, contained};
+use crate::pipeline::{OUR_BRANCHES, Plan, contained};
 use crate::quarantine::{AUDIT_FAILED, QUARANTINED};
-use crate::relate::COMPARES;
+use crate::relate::{COMPARES, Compared};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use futures::StreamExt as _;
 use serde_json::json;
@@ -43,8 +43,11 @@ const RECORDING_MINUTES: i64 = 10;
 const SILENT: u32 = 5;
 /// The name of the decision model in the notes about missing answers.
 const DECIDER: &str = "the decision model";
-/// The mark of a pull request whose events are all on record.
+/// The mark of a pull request that does not wait for the records of its events
+/// any more.
 const ON_RECORD: &str = "on-record";
+/// One of these events was not on record then, and the merge bot went on.
+pub(crate) const INCOMPLETE: &str = "incomplete";
 /// The mark of a rebuilt pull request, with the id of the one that it replaces.
 const REBUILDS: &str = "rebuilds:";
 /// The mark of a pull request of ours that got commits of somebody else.
@@ -99,6 +102,15 @@ pub(crate) struct Loaded2 {
     pub diff: PrDiff,
     pub before: BTreeMap<String, Vec<u8>>,
     pub after: BTreeMap<String, Vec<u8>>,
+}
+
+/// What an AI reviewer says about a change.
+struct Reviewed {
+    review: Review,
+    /// Per card, what the sources do not support.
+    issues: Vec<(CardId, String)>,
+    /// The sources that were not on record.
+    missing: BTreeSet<String>,
 }
 
 /// Why cards leave a pull request.
@@ -812,17 +824,25 @@ impl Engine {
                 break;
             }
         }
-        let mut waits = self.recording.lock().unwrap_or_else(|p| p.into_inner());
-        if !complete {
-            let now = self.now();
-            let since = *waits.entry(record.id.clone()).or_insert(now);
-            if now - since < self.recording_time() {
-                return Ok(true);
+        {
+            let mut waits = self.recording.lock().unwrap_or_else(|p| p.into_inner());
+            if !complete {
+                let now = self.now();
+                let since = *waits.entry(record.id.clone()).or_insert(now);
+                if now - since < self.recording_time() {
+                    return Ok(true);
+                }
             }
-            tracing::warn!(pr = %record.id, "some events of this pull request never got on record");
+            waits.remove(&record.id);
         }
-        waits.remove(&record.id);
         record.flags.insert(ON_RECORD.into());
+        if !complete {
+            tracing::warn!(pr = %record.id, "some events of this pull request never got on record");
+            // Before a card goes to its owner. The event can come at this
+            // moment, see [`Engine::end_late_holds`].
+            record.flags.insert(INCOMPLETE.into());
+            self.store.put_pr(record).await?;
+        }
         Ok(false)
     }
 
@@ -1168,7 +1188,11 @@ impl Engine {
             let reviewed = self
                 .ai_review(reviewer, approver, &record, diff, &mut asked)
                 .await;
-            let (review, card_issues) = match reviewed {
+            let Reviewed {
+                review,
+                issues,
+                missing,
+            } = match reviewed {
                 Ok(reviewed) => reviewed,
                 Err(NoReview::Broken(e)) => return Err(e),
                 Err(NoReview::Silent(e)) => {
@@ -1177,19 +1201,20 @@ impl Engine {
                     continue;
                 }
             };
-            if !card_issues.is_empty() {
+            if !issues.is_empty() {
                 if self.brings_off_record(&record, diff).await?
                     || self.lost_text(diff).await?.is_some()
+                    || self.one_on_record(&missing).await?
                 {
                     // The text of a source went away while the model read, or
-                    // a person deleted one of the cards. So the next pass looks
-                    // at what is left.
+                    // it came. Or a person deleted one of the cards. So the next
+                    // pass looks at what is there.
                     self.store.put_pr(&record).await?;
                     report.waiting.push(record.id);
                     return Ok(());
                 }
                 // Merge what is verified. Hold the rest for the owner.
-                self.drop_cards(&mut record, &files, &card_issues, Leave::Held)
+                self.drop_cards(&mut record, &files, &issues, Leave::Held)
                     .await?;
                 asked.forget_failed();
                 self.keep_asked(&record.id, &mut asked).await?;
@@ -1232,7 +1257,10 @@ impl Engine {
                         .collect();
                     // The reasons can quote another card of this change. They
                     // stay in its record only, and go when that card goes.
-                    let detail = format!("pull request {} was rejected at {level}", record.id);
+                    let detail = format!(
+                        "pull request {} was rejected at {level}. `get_change` tells why",
+                        record.id
+                    );
                     self.hold_cards(&record, diff, &detail).await?;
                     let mut note = format!("Rejected at {level}:\n\n- {}", why.join("\n- "));
                     if levels.next(&level, false).is_some() {
@@ -1610,6 +1638,16 @@ impl Engine {
         Ok(None)
     }
 
+    /// Is one of these events on record now?
+    async fn one_on_record(&self, keys: &BTreeSet<String>) -> Result<bool> {
+        for key in keys {
+            if self.store.get_source(key).await?.is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// The sources that back a card, as far as they are on record.
     pub(crate) async fn sources_of(&self, keys: impl Iterator<Item = &str>) -> Result<Vec<Event>> {
         let mut out = Vec::new();
@@ -1627,8 +1665,7 @@ impl Engine {
         })
     }
 
-    /// One AI reviewer checks a change. Gives its review and, per card, what
-    /// the sources do not support.
+    /// One AI reviewer checks a change.
     async fn ai_review(
         &self,
         reviewer: &Reviewer,
@@ -1636,7 +1673,7 @@ impl Engine {
         record: &PrRecord,
         diff: &PrDiff,
         asked: &mut Asked,
-    ) -> std::result::Result<(Review, Vec<(CardId, String)>), NoReview> {
+    ) -> std::result::Result<Reviewed, NoReview> {
         // What to check: each card with the sources that must support it.
         let mut checks: Vec<(CardContent, Option<DraftStatus>, Vec<String>)> = Vec::new();
         // The sources say nothing about the rest: the state and the relations
@@ -1691,18 +1728,26 @@ impl Engine {
             }
         }
         let checked = checks.len();
+        // Before the models read. This can take a while.
+        let mut missing = BTreeSet::new();
+        for key in checks.iter().flat_map(|(.., keys)| keys) {
+            if !missing.contains(key) && self.store.get_source(key).await?.is_none() {
+                missing.insert(key.clone());
+            }
+        }
         let mut issues: Vec<(CardId, String)> = Vec::new();
         let mut new = Vec::new();
         let mut unreadable: Vec<(CardId, Error)> = Vec::new();
         let mut stopped = None;
         {
-            let known = &*asked;
+            let (known, missing) = (&*asked, &missing);
             let mut verdicts = futures::stream::iter(checks)
                 .map(|(card, status, keys)| async move {
+                    let incomplete = keys.iter().any(|key| missing.contains(key));
                     let keys = keys.iter().map(String::as_str);
                     let sources = match self.sources_of(keys).await {
                         Ok(sources) => sources,
-                        Err(e) => return (card.id, Err(NoReview::Broken(e))),
+                        Err(e) => return (card.id, false, Err(NoReview::Broken(e))),
                     };
                     let check = Check {
                         reviewer,
@@ -1711,13 +1756,16 @@ impl Engine {
                         sources: &sources,
                     };
                     let checked = check.run(known).await;
-                    (card.id, checked)
+                    (card.id, incomplete && !sources.is_empty(), checked)
                 })
                 .buffered(self.loaded().policy.settings.batch.parallel);
-            while let Some((id, checked)) = verdicts.next().await {
+            while let Some((id, not_all, checked)) = verdicts.next().await {
                 match checked {
                     Ok((verdict, key)) => {
-                        if !verdict.ok {
+                        if !verdict.ok && not_all {
+                            // The missing source can say it.
+                            issues.push((id, NOT_ALL.into()));
+                        } else if !verdict.ok {
                             issues.push((id, verdict.issues.join("; ")));
                         }
                         new.extend(key.map(|key| (key, verdict)));
@@ -1778,7 +1826,11 @@ impl Engine {
             at: self.now(),
             level: Some(record.level.clone()),
         };
-        Ok((review, issues))
+        Ok(Reviewed {
+            review,
+            issues,
+            missing,
+        })
     }
 
     /// The cards that are hidden now, and that the new texts of this change can
@@ -1809,7 +1861,12 @@ impl Engine {
             gone.extend(self.gone_cards(key).await?);
         }
         let names: Vec<String> = new.iter().map(ToString::to_string).collect();
-        let holds = self.store.holds_about(&names).await?;
+        let mut holds = self.store.holds_about(&names).await?;
+        if !record.flags.contains(INCOMPLETE) {
+            // The events are all on record, and gave these cards. So an item that
+            // only lacks its event ends now.
+            holds.retain(|h| !lacks_text(h));
+        }
         let held: BTreeSet<&CardId> = holds.iter().flat_map(|h| &h.cards).map(|c| &c.id).collect();
         let decided = new.into_iter().filter_map(|id| match held.contains(&id) {
             true => Some((id, Decided::Later)),
@@ -2102,26 +2159,17 @@ impl Engine {
     }
 
     /// The last check before a merge: what reached the main branch since the
-    /// cards of this change were compared with it, or was hidden then? Gives
-    /// each card that has to do with something new there, and what it is. It
-    /// must be planned again.
+    /// cards of this change were `compared` with it, or counts again since then
+    /// (`shown`)? Gives each card that has to do with something new there, and
+    /// what it is. It must be planned again.
     async fn recheck(
         &self,
         l: &Loaded,
-        record: &PrRecord,
+        compared: Option<&Compared>,
+        shown: &BTreeSet<CardId>,
         diff: &PrDiff,
     ) -> Result<Vec<(CardId, CardId, Relation)>> {
         let mut out = Vec::new();
-        let compared = record
-            .flags
-            .iter()
-            .find_map(|f| f.strip_prefix(COMPARED_WITH));
-        // Somebody can have shown them again since, without a merge.
-        let marks = record.flags.iter();
-        let not_seen: BTreeSet<&str> = marks.filter_map(|f| f.strip_prefix(NOT_SEEN)).collect();
-        if compared == Some(l.head.as_str()) && not_seen.is_empty() {
-            return Ok(out);
-        }
         let nothing = Plan::default();
         let mut files = BTreeMap::new();
         // New cards, and proposals that become decisions.
@@ -2148,14 +2196,14 @@ impl Engine {
                 }
                 let idea = |p: &Pointer| p.status == CardStatus::Proposed;
                 let earlier = match compared {
-                    Some(commit) => {
-                        self.pointer_at(l, commit, &other.node, &other.content.id, &mut files)
+                    Some(c) => {
+                        self.pointer_at(l, &c.commit, &other.node, &other.content.id, &mut files)
                             .await?
                     }
                     None => None,
                 };
                 if earlier.is_some_and(|e| e.counts() && idea(&e) == idea(&other.pointer))
-                    && !not_seen.contains(other.content.id.as_str())
+                    && !shown.contains(&other.content.id)
                 {
                     // It was there when this change was planned.
                     continue;
@@ -2196,6 +2244,51 @@ impl Engine {
         Ok(files[node].get(card).cloned())
     }
 
+    /// Compare the new cards of a change with what the main branch has now, as
+    /// far as nobody did that. False when it cannot merge in this pass: the
+    /// comparison must wait, or cards left because they are planned again.
+    async fn compare_new(
+        &self,
+        l: &Loaded,
+        record: &mut PrRecord,
+        files: &Loaded2,
+    ) -> Result<bool> {
+        let now = self.compares_with(l).await?;
+        let before = Compared::of(&record.flags);
+        let before = before.as_ref();
+        let shown = self.shown_since(before).await?;
+        if shown.is_empty() && before.is_some_and(|c| c.commit == now.commit) {
+            return Ok(true);
+        }
+        if self.vectors_missing().await? {
+            // The comparison would miss cards.
+            self.store.put_pr(record).await?;
+            return Ok(false);
+        }
+        let related = self.recheck(l, before, &shown, &files.diff).await?;
+        if related.is_empty() {
+            now.mark(&mut record.flags);
+            return Ok(true);
+        }
+        let cards = related.iter().map(|(new, other, relation)| {
+            let what = match relation {
+                Relation::Same => "the same decision was merged as",
+                _ => "a decision about the same thing was merged as",
+            };
+            (new.clone(), format!("{what} `{other}` in the meantime"))
+        });
+        let cards: Vec<(CardId, String)> = cards.collect();
+        let set: BTreeSet<&CardId> = related.iter().map(|(n, ..)| n).collect();
+        let n = self.note_again(record, Some(&set)).await?;
+        let detail = json!({ "related": related, "requeued": n });
+        self.audit("merge-bot", "pr.recheck", &record.id, detail)
+            .await;
+        self.drop_cards(record, files, &cards, Leave::Again).await?;
+        self.store.put_pr(record).await?;
+        self.send_again().await?;
+        Ok(false)
+    }
+
     async fn try_merge(
         &self,
         mut record: PrRecord,
@@ -2211,44 +2304,9 @@ impl Engine {
             report.waiting.push(record.id);
             return Ok(());
         }
-        if record.kind == PrKind::Ingest {
-            let compared = record.flags.contains(&format!("{COMPARED_WITH}{}", l.head));
-            if !compared && self.vectors_missing().await? {
-                // The comparison would miss cards.
-                self.store.put_pr(&record).await?;
-                report.waiting.push(record.id);
-                return Ok(());
-            }
-            let related = self.recheck(&l, &record, &files.diff).await?;
-            if !related.is_empty() {
-                let cards: Vec<(CardId, String)> = related
-                    .iter()
-                    .map(|(new, other, relation)| {
-                        let what = match relation {
-                            Relation::Same => "the same decision was merged as",
-                            _ => "a decision about the same thing was merged as",
-                        };
-                        (new.clone(), format!("{what} `{other}` in the meantime"))
-                    })
-                    .collect();
-                let set: BTreeSet<&CardId> = related.iter().map(|(n, ..)| n).collect();
-                let n = self.note_again(&mut record, Some(&set)).await?;
-                self.audit(
-                    "merge-bot",
-                    "pr.recheck",
-                    &record.id,
-                    json!({ "related": related, "requeued": n }),
-                )
-                .await;
-                self.drop_cards(&mut record, &files, &cards, Leave::Again)
-                    .await?;
-                self.store.put_pr(&record).await?;
-                self.send_again().await?;
-                report.waiting.push(record.id);
-                return Ok(());
-            }
-            record.flags.retain(|f| !f.starts_with(COMPARED_WITH));
-            record.flags.insert(format!("{COMPARED_WITH}{}", l.head));
+        if record.kind == PrKind::Ingest && !self.compare_new(&l, &mut record, &files).await? {
+            report.waiting.push(record.id);
+            return Ok(());
         }
         let reviewers: Vec<String> = record
             .reviews
@@ -3102,6 +3160,11 @@ impl Engine {
             } else {
                 // It gave something else too.
                 let left = there(cards).await?;
+                if left.len() < cards.len() {
+                    // The text says more than what is left. So the same words
+                    // from another tool are news.
+                    doc.content_hash.clear();
+                }
                 let pr = match next {
                     // The end of this one decides about the event.
                     Some(next) if rejected && !needed => Some(next.id.clone()),

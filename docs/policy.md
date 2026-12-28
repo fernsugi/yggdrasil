@@ -107,15 +107,21 @@ card. A suggestion is no decision.
 When a card only gets one more source, the question is smaller: is this source about
 the same decision? It does not have to tell the reason or the day once more.
 
-**A held card** is one that its sources do not support, or that was refused at the
-end. Its owner decides. A released card gets a new review: at a higher level, or by
-the people who said no. When its sources still do not support it, it is held again.
-Then log the decision with a tool: what a person logs is a source too. The text of
-the sources stays until the owner decides or the hold runs out. Then it goes, unless
-another card needs it. The reason "the card has no source text" says that the event
-of the card is not on record. This can happen when the pipeline stands still for more
-than an hour. When the event comes after that, the held item goes away by itself, and
-the card goes on.
+**A held card** is one that its sources do not support, or that was refused at the end.
+Its owner decides. The item says what was wrong, or names the pull request: `get_change`
+shows who refused it, and why. A released card gets a new review: at a higher level, or
+by the people who said no. When its sources still do not support it, it is held again.
+Then log the decision with a tool: what a person logs is a source too. When the held text
+decides a proposal, the yes of the owner decides it. The text of the sources stays until
+the owner decides or the hold runs out. Then it goes, unless another card needs it.
+
+**When an event comes too late.** Three reasons only say that an event of the card was
+not on record in time: "the card has no source text", "the new source has no text" and
+"one of its sources is not on record". This can happen when the pipeline stands still
+for more than an hour. When the event comes after that, it is read, the held item goes
+away by itself, and the card goes on. When the event does not give this card any more,
+its owner still decides. And when the owner said no before, the event does not bring the
+card back.
 
 An event can be read again, for example when another event that said the same is
 deleted. First it waits for the end of each pull request that still brings a card of
@@ -380,10 +386,11 @@ chart into the tree: teams change more often than topics.
 
 Cards are only in nodes without child nodes. When you give child nodes to a node
 that holds cards, the same pull request moves each card to the child that fits it
-best. A node that you remove must be empty. Deleted cards do not count: what is
-left of them goes to another node. The last node of the tree must stay. To move a
-card yourself, open a pull request in your forge that moves its line to the
-`cards.jsonl` of the other node.
+best. A card that somebody merged by hand into a node with child nodes goes down
+too, with the next upkeep or with its next change. A node that you remove must be
+empty. Deleted cards do not count: what is left of them goes to another node. The
+last node of the tree must stay. To move a card yourself, open a pull request in
+your forge that moves its line to the `cards.jsonl` of the other node.
 
 The upkeep makes its changes with pull requests. When people or reviewers refuse
 one, it does not make the same one again:

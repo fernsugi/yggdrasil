@@ -335,6 +335,16 @@ impl Pointer {
         }
     }
 
+    /// Somebody decided what the card only proposed so far, or proposed until
+    /// it ran out. Nothing changes when it says a decision already.
+    pub fn decide(&mut self) {
+        let ran_out = self.note.take_if(|n| n == EXPIRED).is_some();
+        if ran_out || self.draft_status() == DraftStatus::Proposed {
+            self.review_by = None;
+            self.set_usual_status();
+        }
+    }
+
     /// Check the pointer. Notes must be short codes so that no free text
     /// (and no personal data) gets into Git through them.
     pub fn validate(&self) -> Result<()> {

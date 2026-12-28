@@ -6,7 +6,7 @@ still useful into `docs/`) before the implementation pull request is merged.
 
 - Last update: 2026-12-28 (twelfth session)
 - Branch: `feat/implementation`, made from `main` at `a52ad0e`
-- State of the branch: about 1,370 Rust tests and 138 Python tests pass, also
+- State of the branch: about 1,430 Rust tests and 138 Python tests pass, also
   against real PostgreSQL, NATS and Gitea servers. CI has eight jobs. One of them
   starts the whole compose stack and sends a decision through it.
 
@@ -61,7 +61,7 @@ How this is read (the owner agreed):
 | ML tools | `ml/` | done |
 | Deploy files, CI, docs | `deploy/`, `.github/`, `docs/` | done. Four readers checked every page against the code |
 
-Five reviews with fresh eyes found more than 200 gaps in all parts. All of them
+Six reviews with fresh eyes found more than 200 gaps in all parts. All of them
 are closed. Nearly every repair has a test that fails on the code before.
 
 ### Work in progress

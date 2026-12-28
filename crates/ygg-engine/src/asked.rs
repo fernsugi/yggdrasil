@@ -145,13 +145,15 @@ impl Engine {
 const NO_TEXT: &str = "the card has no source text";
 /// The same for new sources of a card that has others already.
 const NO_NEW_TEXT: &str = "the new source has no text";
+/// The same when the others alone do not say everything.
+pub(crate) const NOT_ALL: &str = "one of its sources is not on record";
 
-/// Is this held only because its event was not on record yet? Nobody has found
-/// something wrong with it.
+/// Is this held only because an event of it was not on record yet? Nobody has
+/// found something wrong with it.
 pub(crate) fn lacks_text(hold: &Hold) -> bool {
     hold.reason == HoldReason::Unverified
         && hold.level.is_none()
-        && [NO_TEXT, NO_NEW_TEXT].contains(&hold.detail.as_str())
+        && [NO_TEXT, NO_NEW_TEXT, NOT_ALL].contains(&hold.detail.as_str())
 }
 
 /// One check of a card against its sources.
