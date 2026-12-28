@@ -16,6 +16,9 @@ use ygg_core::ids::CardId;
 use ygg_core::ports::{Brief, Comparison, Relation, Usage, Verdict, Writer};
 use ygg_core::text::{estimate_tokens, normalize_ws};
 
+/// Why a card gets no yes when nothing of its sources is on record.
+const NO_TEXT: &str = "the card has no source text";
+
 /// The version of the prompts below. Change it whenever a prompt or a
 /// schema changes: it is recorded with every AI review.
 pub const PROMPT_VERSION: &str = "llm-writer-8";
@@ -296,7 +299,11 @@ fn check_verdict(v: Value) -> Check<Verdict> {
     if !ok && issues.is_empty() {
         return Err("ok is false but no issue is listed; name each issue".into());
     }
-    Ok(Verdict { ok, issues })
+    Ok(Verdict {
+        ok,
+        issues,
+        order: false,
+    })
 }
 
 fn check_review(v: Value) -> Check<Verdict> {
@@ -357,6 +364,40 @@ fn claims(c: &CardContent, status: DraftStatus, sources: &[Event]) -> Value {
     card
 }
 
+/// All words of a card that come from outside, to look for orders to an AI system. All
+/// fields are named here, so that a new one cannot be forgotten.
+fn words_of(c: &CardContent) -> Value {
+    let CardContent {
+        id: _,
+        kind: _,
+        title,
+        lang: _,
+        what,
+        why,
+        decided: _,
+        context,
+        owner,
+        people,
+        links,
+        created: _,
+    } = c;
+    let text = [what, why].into_iter().chain(context);
+    let text = text.filter(|part| !part.is_empty()).map(String::as_str);
+    let mut words = json!({
+        "title": title,
+        "text": text.collect::<Vec<_>>().join("\n"),
+        "owner": owner,
+    });
+    let links = links.iter().filter(|link| !link.is_own());
+    let links: Vec<String> = links.map(|l| format!("{}: {}", l.kind, l.target)).collect();
+    for (name, more) in [("people", people), ("links", &links)] {
+        if !more.is_empty() {
+            words[name] = json!(more);
+        }
+    }
+    words
+}
+
 /// A source as a reviewer reads it: all that the writer read. The writer can
 /// use each fact in a card, and a claim that nobody can check is refused.
 fn source_value(e: &Event) -> Value {
@@ -403,6 +444,42 @@ impl LlmWriter {
     /// Use this chat model.
     pub fn new(chat: Arc<dyn ChatModel>) -> Self {
         Self { chat }
+    }
+
+    /// Check each claim of a card against these sources.
+    async fn check_claims(&self, claims: &Value, sources: &[Value]) -> Result<Verdict> {
+        let user = format!(
+            "The card:\n{}\n\nThe sources:\n{}",
+            data_block("card", claims),
+            data_block("sources", &json!(sources))
+        );
+        self.ask(
+            REVIEWER_SYSTEM,
+            "verify",
+            VERIFY_TASK,
+            user,
+            verdict_schema(),
+            |v, _| check_verdict(v),
+        )
+        .await
+    }
+
+    /// The orders to an AI system in a text and in its sources.
+    async fn find_orders(&self, text: &Value, sources: &[Value], marked: bool) -> Result<Found> {
+        let user = format!(
+            "The text:\n{}\n\nIts sources:\n{}",
+            data_block("text", text),
+            data_block("sources", &json!(sources))
+        );
+        self.ask(
+            REVIEWER_SYSTEM,
+            "find_orders",
+            &orders::find_task(marked),
+            user,
+            orders::find_schema(marked),
+            |v, last| orders::check_found(&v, text, sources, marked, last),
+        )
+        .await
     }
 
     /// Ask one task. See [`ask_json`] for the check and the retry.
@@ -637,23 +714,11 @@ impl Writer for LlmWriter {
         sources: &[Event],
     ) -> Result<Verdict> {
         if sources.is_empty() {
-            return Ok(Verdict::fail("the card has no source text"));
+            return Ok(Verdict::fail(NO_TEXT));
         }
         let texts: Vec<Value> = sources.iter().map(source_value).collect();
-        let user = format!(
-            "The card:\n{}\n\nThe sources:\n{}",
-            data_block("card", &claims(card, status, sources)),
-            data_block("sources", &json!(texts))
-        );
-        self.ask(
-            REVIEWER_SYSTEM,
-            "verify",
-            VERIFY_TASK,
-            user,
-            verdict_schema(),
-            |v, _| check_verdict(v),
-        )
-        .await
+        self.check_claims(&claims(card, status, sources), &texts)
+            .await
     }
 
     async fn verify_link(&self, card: &CardContent, sources: &[Event]) -> Result<Verdict> {
@@ -677,44 +742,49 @@ impl Writer for LlmWriter {
         .await
     }
 
-    async fn check_orders(&self, text: &Brief, sources: &[Event]) -> Result<Verdict> {
-        let text = json!({ "title": text.title, "text": text.summary });
-        let mut sources: Vec<Value> = sources.iter().map(source_value).collect();
-        let user = format!(
-            "The text:\n{}\n\nIts sources:\n{}",
-            data_block("text", &text),
-            data_block("sources", &json!(sources))
-        );
-        let found = self.ask(
-            REVIEWER_SYSTEM,
-            "find_orders",
-            orders::FIND_TASK,
-            user,
-            orders::find_schema(),
-            |v, last| orders::check_found(&v, &text, &sources, last),
-        );
-        let found = match found.await? {
-            Found::Nothing => return Ok(Verdict::ok()),
-            Found::InText => return Ok(orders::passes_on()),
-            Found::InSources(words) => orders::cut(&mut sources, &words),
-        };
-        if orders::repeats(&text, &found, &sources) {
-            return Ok(orders::passes_on());
+    async fn check_orders(
+        &self,
+        card: &CardContent,
+        status: DraftStatus,
+        sources: &[Event],
+        marked: bool,
+    ) -> Result<Verdict> {
+        if sources.is_empty() {
+            return Ok(Verdict::fail(NO_TEXT));
         }
-        let user = format!(
-            "The text:\n{}\n\nIts sources:\n{}",
-            data_block("text", &text),
-            data_block("sources", &json!(sources))
-        );
-        self.ask(
-            REVIEWER_SYSTEM,
-            "check_orders",
-            orders::TOLD_TASK,
-            user,
-            orders::told_schema(),
-            |v, last| orders::check_told(&v, &sources, last),
-        )
-        .await
+        let claims = claims(card, status, sources);
+        let text = words_of(card);
+        let sources: Vec<Value> = sources.iter().map(source_value).collect();
+        let mut rest = sources.clone();
+        match self.find_orders(&text, &sources, marked).await? {
+            Found::Nothing => {}
+            Found::InText => return Ok(orders::passes_on()),
+            Found::InSources(words) => {
+                let orders = orders::cut(&mut rest, &words);
+                // The id of a source is in a link of the card, and it comes from the
+                // sender.
+                let mut ids = sources.iter().zip(&rest);
+                let in_link = ids.any(|(all, rest)| all["id"] != rest["id"]);
+                if in_link || orders::repeats(&text, &orders, &rest) {
+                    return Ok(orders::passes_on());
+                }
+                let verdict = self.check_claims(&claims, &rest).await?;
+                if !verdict.ok {
+                    return Ok(orders::without_orders(verdict));
+                }
+                // The words that were cut support nothing. But they can show that the
+                // card is wrong. So the usual check comes too.
+            }
+        }
+        self.check_claims(&claims, &sources).await
+    }
+
+    async fn check_text(&self, text: &Brief, marked: bool) -> Result<Verdict> {
+        let text = json!({ "title": text.title, "text": text.summary });
+        Ok(match self.find_orders(&text, &[], marked).await? {
+            Found::Nothing => Verdict::ok(),
+            _ => orders::passes_on(),
+        })
     }
 
     async fn summarize(
@@ -889,8 +959,8 @@ mod tests {
             extract_schema(),
             compare_schema(),
             verdict_schema(),
-            orders::find_schema(),
-            orders::told_schema(),
+            orders::find_schema(true),
+            orders::find_schema(false),
             review_schema(),
             brief_schema(),
             crate::decider::decide_schema(),

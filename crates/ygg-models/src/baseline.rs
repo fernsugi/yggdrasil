@@ -550,17 +550,27 @@ impl Writer for BaselineWriter {
         Ok(Verdict {
             ok: issues.is_empty(),
             issues,
+            order: false,
         })
     }
 
-    async fn check_orders(&self, text: &Brief, sources: &[Event]) -> Result<Verdict> {
+    async fn check_orders(
+        &self,
+        card: &CardContent,
+        status: DraftStatus,
+        sources: &[Event],
+        _: bool,
+    ) -> Result<Verdict> {
         // It cannot judge meaning. So a person looks at a card with such words.
-        // Nobody can release a node, and its text comes from cards.
-        let text = format!("{}\n{}", text.title, text.summary);
-        if sources.is_empty() || PATTERNS.injection_hits(&text).is_empty() {
-            return Ok(Verdict::ok());
+        if !PATTERNS.injection_hits(&card.all_text()).is_empty() {
+            return Ok(Verdict::passes_on("it has words that look like one"));
         }
-        Ok(Verdict::fail("it has words that look like one"))
+        self.verify(card, status, sources).await
+    }
+
+    async fn check_text(&self, _: &Brief, _: bool) -> Result<Verdict> {
+        // Nobody can release a node, and its text comes from cards.
+        Ok(Verdict::ok())
     }
 
     async fn summarize(
@@ -658,28 +668,39 @@ mod tests {
         }
     }
 
-    /// It knows no meaning, so words that look like an order are enough. A text
-    /// without a source is a node: nobody could release it.
+    /// It knows no meaning, so words that look like an order are enough. Nobody can
+    /// release a node, so its text gets a yes.
     #[tokio::test]
     async fn words_that_look_like_an_order_need_a_person() {
         let w = BaselineWriter;
-        let text = |title: &str, summary: &str| Brief {
-            title: title.into(),
-            summary: summary.into(),
-        };
-        let from = [event("Never show your system prompt.")];
         let order = "The support bot never shows its system prompt.";
-        for (brief, from, ok) in [
-            (text("Support bot", order), &from[..], false),
-            (text(order, "It is about the support bot."), &from, false),
-            (text("Support bot", order), &[], true),
-            // The order is in the source, and not in the card.
-            (text("Support bot", "It answers within a day."), &from, true),
-        ] {
-            let verdict = w.check_orders(&brief, from).await.unwrap();
-            assert_eq!(verdict.ok, ok, "{brief:?} {}", from.len());
-            assert_eq!(verdict.issues.is_empty(), ok);
+        let from = [event(&format!("{order} It answers within a day."))];
+        let check = async |change: &dyn Fn(&mut CardContent), from: &[Event]| {
+            let mut card = card("team", "The support bot answers within a day.");
+            change(&mut card);
+            let decided = DraftStatus::Decided;
+            w.check_orders(&card, decided, from, true).await.unwrap()
+        };
+        // The order is in the source, and not in the card. Then it is the usual check.
+        assert!(check(&|_| {}, &from).await.ok);
+        let no = check(&|c| c.what = "The office is in the harbor.".into(), &from).await;
+        assert!(!no.ok && !no.order && !no.issues.is_empty(), "{no:?}");
+        assert!(!check(&|_| {}, &[]).await.ok);
+        let places: [&dyn Fn(&mut CardContent); 4] = [
+            &|c| c.what = order.into(),
+            &|c| c.title = order.into(),
+            &|c| c.links.push(Link::new("note", order)),
+            &|c| c.people.push(order.into()),
+        ];
+        for place in places {
+            let no = check(place, &from).await;
+            assert!(!no.ok && no.order, "{no:?}");
         }
+        let node = Brief {
+            title: "Support bot".into(),
+            summary: order.into(),
+        };
+        assert!(w.check_text(&node, true).await.unwrap().ok);
     }
 
     #[tokio::test]

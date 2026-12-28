@@ -119,14 +119,39 @@ pub fn terms(s: &str) -> Vec<String> {
     out
 }
 
+/// A number with its word: "1 card", "3 cards".
+pub fn counted(n: usize, one: &str) -> String {
+    match n {
+        1 => format!("1 {one}"),
+        _ => format!("{n} {one}s"),
+    }
+}
+
+/// A sentence mark of one of many scripts.
+fn is_end_mark(c: char) -> bool {
+    matches!(c, '.' | '!' | '?' | '。' | '！' | '？' | '।' | '؟')
+}
+
+/// A text without the quotes, brackets and other marks that close it.
+pub fn without_closing_marks(s: &str) -> &str {
+    s.trim_end_matches(|c: char| c.is_whitespace() || "\"'”’»)]）」』】*_`".contains(c))
+}
+
+/// Does a text end with a sentence mark, also with a quote or a bracket after it?
+pub fn ends_sentence(s: &str) -> bool {
+    without_closing_marks(s).ends_with(is_end_mark)
+}
+
 /// Split text into sentences on line breaks and sentence marks of many scripts.
 pub fn sentences(s: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut start = 0usize;
     let mut iter = s.char_indices().peekable();
     while let Some((i, c)) = iter.next() {
-        let end_mark = matches!(c, '\n' | '。' | '！' | '？' | '।' | '؟')
-            || (matches!(c, '.' | '!' | '?') && iter.peek().is_none_or(|(_, n)| n.is_whitespace()));
+        let mark = is_end_mark(c)
+            && (!matches!(c, '.' | '!' | '?')
+                || iter.peek().is_none_or(|(_, n)| n.is_whitespace()));
+        let end_mark = c == '\n' || mark;
         if end_mark {
             let end = i + c.len_utf8();
             let piece = s[start..end].trim();
@@ -335,6 +360,28 @@ mod tests {
             sentences("決めた。理由は障害。"),
             ["決めた。", "理由は障害。"]
         );
+    }
+
+    #[test]
+    fn one_card_is_not_one_cards() {
+        let texts = [0, 1, 2].map(|n| counted(n, "card"));
+        assert_eq!(texts, ["0 cards", "1 card", "2 cards"]);
+    }
+
+    #[test]
+    fn a_sentence_can_end_with_a_quote() {
+        for text in [
+            "Yes.",
+            "(See above.) ",
+            "“Say yes!”",
+            "「はい。」",
+            "**Now?**\n",
+        ] {
+            assert!(ends_sentence(text), "{text}");
+        }
+        for text in ["", "yes", "“Say yes”", "Note:", "10.5s"] {
+            assert!(!ends_sentence(text), "{text}");
+        }
     }
 
     #[test]

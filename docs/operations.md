@@ -296,7 +296,7 @@ names its receiver: a team, a person or `admin`.
 | `hold` | an item waits for the decision of its owner |
 | `hold_reminder` | a held item is deleted soon, and nobody decided yet |
 | `hold_expired` | a held item was deleted, because nobody decided |
-| `discard_too_late` | somebody discarded a held card, but it was merged, for example by hand in the forge. `request_deletion` takes a whole card out, `off_the_record` takes out all that one event gave |
+| `discard_too_late` | somebody discarded a held card, but it was merged, for example by hand in the forge. `request_deletion` takes a whole card out. One of the people of an event or an admin can take out all that it gave, with `off_the_record` |
 | `draft` | new cards name this person, and they wait for some hours before the merge (`drafts.wait_hours`) |
 | `merged` | a change merged at a level that tells somebody (L1 and higher by default) |
 | `escalation` | a pull request moved to a higher level, or waits too long at the highest one, or nobody can review it |

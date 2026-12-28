@@ -979,6 +979,7 @@ async fn holds(s: &dyn Store) {
         sources: vec!["harness:confirm-held".into()],
         cards: vec![content(&t, "held", "held text")],
         level: Some("L1".into()),
+        order_read: false,
         created: now + ChronoDuration::milliseconds(i),
         expires: now + ChronoDuration::hours(72),
     };
@@ -1030,6 +1031,7 @@ async fn holds(s: &dyn Store) {
         event: Some(event.clone()),
         sources: vec![format!("chat:q-{t}")],
         cards: vec![card.clone()],
+        order_read: true,
         ..mk(3)
     };
     s.put_hold(other.clone()).await.unwrap();

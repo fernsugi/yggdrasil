@@ -2,10 +2,10 @@
 //! proposals, clean up, audit a sample of AI merges, and run the red team.
 //! Every change these jobs make is a pull request, like any other change.
 
-use crate::admin::reported_card;
+use crate::admin::noted_card;
 use crate::again::can_come_again;
 use crate::ask;
-use crate::asked::{ORDER, lacks_text, said, silence};
+use crate::asked::{lacks_text, silence, wrong};
 use crate::describe::node_name;
 use crate::engine::{Engine, LONGEST_WORK, MUST_RENEW, Reviewer, ns};
 use crate::fit::{Change, is_told};
@@ -32,7 +32,7 @@ use ygg_core::ports::{
     SourceOutcome, Verdict,
 };
 use ygg_core::repo::{CardsFile, Op};
-use ygg_core::text::{contains_phrase, has_address, sentences, truncate_chars};
+use ygg_core::text::{contains_phrase, counted, has_address, sentences, truncate_chars};
 use ygg_core::tree::{NodeMeta, cards_file};
 
 /// Most structure changes in one upkeep pull request.
@@ -215,17 +215,12 @@ async fn audit_card(
     status: DraftStatus,
     sources: &[Event],
 ) -> Result<Verdict> {
-    let writer = &auditor.writer;
-    let verdict = writer.verify(&card.content, status, sources).await?;
+    let (writer, card) = (&auditor.writer, &card.content);
     let is_new = |key: &str| record.sources.iter().any(|k| k == key);
-    if !verdict.ok || !card.content.source_keys().all(is_new) {
-        return Ok(verdict);
+    match card.source_keys().all(is_new) {
+        true => writer.check_orders(card, status, sources, false).await,
+        false => writer.verify(card, status, sources).await,
     }
-    let mut verdict = writer.check_orders(&said(&card.content), sources).await?;
-    for issue in &mut verdict.issues {
-        *issue = format!("{ORDER}: {issue}");
-    }
-    Ok(verdict)
 }
 
 impl Engine {
@@ -321,7 +316,7 @@ impl Engine {
             };
             checked += 1;
             if !verdict.ok {
-                failed.push((card, verdict.issues.join("; ")));
+                failed.push((card, wrong(&verdict)));
             }
         }
         let systems: BTreeSet<&str> = record
@@ -350,8 +345,8 @@ impl Engine {
                 kind: "audit_failed".into(),
                 to: record.team.clone().unwrap_or_else(|| "admin".into()),
                 title: format!(
-                    "{} cards go into quarantine after a failed audit of pull request {}",
-                    failed.len(),
+                    "Quarantine for {} after a failed audit of pull request {}",
+                    counted(failed.len(), "card"),
                     record.id
                 ),
                 detail: json!({ "audited_pr": record.id, "cards": cards, "strict_until": until }),
@@ -517,7 +512,7 @@ impl Engine {
             if at.is_ok_and(|at| at >= before) {
                 continue;
             }
-            let gone = match CardId::parse(reported_card(&key)) {
+            let gone = match CardId::parse(noted_card(&key)) {
                 Ok(id) => self.unchecked.get_card(&id).await?.is_none() && !self.waits(&id).await?,
                 Err(_) => true,
             };
@@ -677,9 +672,9 @@ impl Engine {
             let why = "the hold ran out without a decision";
             self.drop_held(event, why).await?;
         }
-        if hold.reason == HoldReason::Disputed {
-            // A person in the card said that it is wrong, and nobody said no to
-            // that. So its events must not bring it back.
+        if hold.reason == HoldReason::Disputed || hold.level.is_some() {
+            // A person in the card said that it is wrong, or people refused it. And
+            // nobody said no to that. So its events must not bring it back.
             self.note_refused(&hold.cards).await?;
         }
         self.end_hold(hold).await?;
@@ -745,8 +740,8 @@ impl Engine {
                 continue;
             }
             notes.push(format!(
-                "Moved {} cards of {} to the nodes below it.",
-                places.len(),
+                "Moved {} of {} to the nodes below it.",
+                counted(places.len(), "card"),
                 node_name(node)
             ));
             touched.insert(node.id.clone());
@@ -996,9 +991,9 @@ impl Engine {
                 id: node.id.clone(),
             });
             notes.push(format!(
-                "Merged the small node {} with {} cards into {}.",
+                "Merged the small node {} with {} into {}.",
                 node_name(node),
-                cards.len(),
+                counted(cards.len(), "card"),
                 node_name(target)
             ));
             touched.insert(node.id.clone());

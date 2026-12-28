@@ -4,7 +4,7 @@
 //! again, with its events and texts, and nobody else's is taken for ours: the
 //! name of a branch is no proof.
 
-use crate::admin::Refused;
+use crate::admin::{Refused, noted_card};
 use crate::again::hold_id;
 use crate::engine::{Engine, ns};
 use crate::off_record::forget_event;
@@ -257,11 +257,11 @@ impl Engine {
                 self.store.kv_delete(ns::TAKEN_BACK, &hold).await?;
             }
         }
-        for (card, note) in self.store.kv_list(ns::REFUSED).await? {
+        for (key, note) in self.store.kv_list(ns::REFUSED).await? {
             let new = serde_json::from_value::<Refused>(note).is_ok_and(|r| r.at >= before);
-            let has_it = |r: &PrRecord| r.names().contains(&card);
+            let has_it = |r: &PrRecord| r.names().contains(noted_card(&key));
             if !new && !open.iter().any(has_it) {
-                self.store.kv_delete(ns::REFUSED, &card).await?;
+                self.store.kv_delete(ns::REFUSED, &key).await?;
             }
         }
         Ok(())

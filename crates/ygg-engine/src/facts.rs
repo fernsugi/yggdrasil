@@ -51,6 +51,27 @@ pub(crate) enum TextOf {
     Node(NodeId),
 }
 
+/// The texts of a change that can have an order to an AI system.
+#[derive(Default)]
+pub(crate) struct Suspects {
+    /// The scanner or the decision model marked these.
+    marked: BTreeSet<TextOf>,
+    /// The decision model could not look. Then each other text can have one too.
+    others: bool,
+}
+
+impl Suspects {
+    /// Is one of these texts marked?
+    pub(crate) fn marked(&self, texts: impl IntoIterator<Item = TextOf>) -> bool {
+        texts.into_iter().any(|text| self.marked.contains(&text))
+    }
+
+    /// Must a reviewer look for an order, when these texts are `marked` or not?
+    pub(crate) fn asks(&self, marked: bool) -> bool {
+        marked || self.others
+    }
+}
+
 impl fmt::Display for TextOf {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -78,6 +99,13 @@ impl Look {
     fn count(&mut self, fact: &'static str, yes: bool) {
         *self.counts.entry(fact).or_default() += usize::from(yes);
     }
+}
+
+/// The lines of a text that the old one does not have.
+fn new_lines(text: &str, old: &str) -> String {
+    let old: BTreeSet<&str> = old.lines().collect();
+    let new = text.lines().filter(|line| !old.contains(line));
+    new.collect::<Vec<_>>().join("\n")
 }
 
 fn or_nobody(names: &Names) -> impl Iterator<Item = &str> {
@@ -125,11 +153,11 @@ impl Engine {
         record: &PrRecord,
         diff: &PrDiff,
         asked: &mut Asked,
-    ) -> std::result::Result<(LevelDecision, BTreeSet<TextOf>), NoReview> {
+    ) -> std::result::Result<(LevelDecision, Suspects), NoReview> {
         let look = self.look_at(l, record, diff).await?;
         let found = self.instructions(l, &look.texts, asked).await?;
-        let (suspects, notes): (BTreeSet<_>, Vec<_>) = found.into_iter().unzip();
-        let facts = self.facts(record, diff, &look, &suspects).await?;
+        let (marked, notes): (BTreeSet<_>, Vec<_>) = found.into_iter().unzip();
+        let facts = self.facts(record, diff, &look, &marked).await?;
         let mut decision = l.policy.levels.evaluate(&facts)?;
         decision.reasons.extend(notes);
         if let Some(level) = self.raised(l, diff, &decision.level, asked).await? {
@@ -137,7 +165,24 @@ impl Engine {
             decision.reasons.push(why);
             decision.level = level;
         }
-        Ok((decision, suspects))
+        let others = false;
+        Ok((decision, Suspects { marked, others }))
+    }
+
+    /// The same texts when the decision model cannot read the change: what the
+    /// scanner finds, and all others can have an order too.
+    pub(crate) async fn suspects(
+        &self,
+        l: &Loaded,
+        record: &PrRecord,
+        diff: &PrDiff,
+    ) -> Result<Suspects> {
+        let texts = self.look_at(l, record, diff).await?.texts.into_iter();
+        let found = texts.filter(|(_, text)| !l.scanner.injection_hits(text).is_empty());
+        Ok(Suspects {
+            marked: found.map(|(what, _)| what).collect(),
+            others: true,
+        })
     }
 
     /// The level above `level` that the decision model gives a change.
@@ -221,11 +266,30 @@ impl Engine {
             look.count("duplicates", more.is_some());
             look.count("updates", other_text || replaces);
             if let Some(new) = new {
-                let what = TextOf::Card(after.id.clone());
-                look.texts.push((what, new.all_text()));
-                // A new text needs all of its sources. A text that was there
-                // before needs the new ones.
-                let known = more.map(|old| old.links).unwrap_or_default();
+                // A new text needs all of its sources. A text that was there before
+                // needs the new ones. But when they decide a proposal, it says more
+                // than before, and all of them together must support that.
+                let decides = before.is_some_and(|b| b.draft_status() != after.draft_status());
+                let known = more.filter(|_| !decides);
+                let text = match &known {
+                    Some(old) => {
+                        // Links that come from a merged card, because this change
+                        // joins the two, are not new either.
+                        let mut before = old.all_text();
+                        for c in &diff.cards_changed {
+                            if c.after.superseded_by.as_ref() == Some(&after.id)
+                                && c.before.counts()
+                                && let Some(joined) = self.text_of(&c.before).await?
+                            {
+                                before = format!("{before}\n{}", joined.all_text());
+                            }
+                        }
+                        new_lines(&new.all_text(), &before)
+                    }
+                    None => new.all_text(),
+                };
+                look.texts.push((TextOf::Card(after.id.clone()), text));
+                let known = known.map(|old| old.links).unwrap_or_default();
                 for link in new.links.iter().filter(|link| !known.contains(link)) {
                     let target = &link.target;
                     part.authors.extend(match link.kind.as_str() {

@@ -30,6 +30,7 @@ use ygg_core::ports::{
     Applied, AuditEntry, AuditQuery, Clock, Embedder, Hit, Hold, Notice, PrRecord, SearchScope,
     SourceDoc, Store,
 };
+use ygg_core::text::counted;
 use ygg_core::tree::NodeMeta;
 use ygg_core::{Error, Result};
 
@@ -274,8 +275,8 @@ impl Engine {
                 kind: "changed_content".into(),
                 to: "admin".into(),
                 title: format!(
-                    "{} cards have a text that does not fit its hash: somebody changed it in the database",
-                    cards.len()
+                    "The text of {} does not fit its hash: somebody changed it in the database",
+                    counted(cards.len(), "card")
                 ),
                 detail: json!({ "cards": cards }),
             })

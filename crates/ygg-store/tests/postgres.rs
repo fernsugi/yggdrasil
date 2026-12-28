@@ -1558,6 +1558,7 @@ async fn direct_readers_see_only_merged_and_visible_text() {
             sources: vec![],
             cards: vec![],
             level: None,
+            order_read: false,
             created: start(),
             expires: start(),
         })

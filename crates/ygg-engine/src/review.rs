@@ -4,11 +4,11 @@
 
 use crate::admin::{NO_CREDENTIALS, has_credential};
 use crate::again::{TRIES, changes, hold_id, is_discarded};
-use crate::asked::{Ask, Asked, Check, NOT_ALL, NoReview, ORDER, UNREADABLE, lacks_text};
+use crate::asked::{Ask, Asked, Check, NOT_ALL, NoReview, ORDER, UNREADABLE, lacks_text, wrong};
 use crate::checked::is_changed;
 use crate::describe::{Reader, code, parts, source_only};
 use crate::engine::{Engine, Loaded, Reviewer, ns};
-use crate::facts::TextOf;
+use crate::facts::{Suspects, TextOf};
 use crate::fit::{LAST_NODE, is_told};
 use crate::keep::Lease;
 use crate::off_record::{MERGED_DUPLICATE, brought, cards_of, mark_of, names_event};
@@ -31,6 +31,7 @@ use ygg_core::ports::{
     SourceOutcome,
 };
 use ygg_core::repo::{CardsFile, FileChange, Op, PrDiff, is_file, only_moved};
+use ygg_core::text::counted;
 use ygg_core::tree::{RepoPath, Tree, cards_file, classify};
 use ygg_core::{Error, Result};
 
@@ -75,6 +76,8 @@ pub(crate) const RELEASES: &str = "releases:";
 /// Prefix of the flag for a released card. Its owner has read that it can pass on
 /// an order to an AI, and wants it all the same.
 pub(crate) const ORDER_READ: &str = "order-read:";
+/// Why a card with the same words as before can pass on such an order.
+const NEW_LINK: &str = "a new link or a new name looks like one";
 /// How many characters of a change a reviewer reads at once.
 const REVIEW_CHARS: usize = 24_000;
 /// The mark of a pull request that no longer fits to the main branch, or that
@@ -222,6 +225,16 @@ fn refused_before(record: &PrRecord) -> Option<&str> {
 /// The hold whose cards this change brings.
 pub(crate) fn released(record: &PrRecord) -> Option<&str> {
     record.flags.iter().find_map(|f| f.strip_prefix(RELEASES))
+}
+
+/// The flag of a pull request that replaces this one.
+pub(crate) fn rebuilds(record: &PrRecord) -> String {
+    format!("{REBUILDS}{}", record.id)
+}
+
+/// Did the owner of this card read that it can pass on an order to an AI, and say yes?
+fn is_order_read(record: &PrRecord, card: &CardId) -> bool {
+    record.flags.contains(&format!("{ORDER_READ}{card}"))
 }
 
 /// The level where people refused this, as long as nobody overruled them.
@@ -1159,11 +1172,12 @@ impl Engine {
         let unreadable = asked.cannot_read(DECIDER, &record.head);
         let at_top = levels.rank(&record.level) == levels.rank(levels.top());
         let (mut level, mut reasons, suspects) = match assessed {
-            Some((decision, suspects)) => (decision.level, decision.reasons, Some(suspects)),
+            Some((decision, suspects)) => (decision.level, decision.reasons, suspects),
             // No answer can move it higher.
             None if unreadable && at_top => {
                 let why = format!("{DECIDER} cannot read it, so it has the highest level");
-                (record.level.clone(), vec![why], None)
+                let suspects = self.suspects(&l, &record, diff).await?;
+                (record.level.clone(), vec![why], suspects)
             }
             // Nobody knows who must approve. So the level stays, unless the
             // model is there all the time and only cannot read this change.
@@ -1220,9 +1234,8 @@ impl Engine {
                 record.reasons.push(silent);
                 continue;
             }
-            let texts = suspects.as_ref();
             let reviewed = self
-                .ai_review(reviewer, approver, &record, diff, texts, &mut asked)
+                .ai_review(reviewer, approver, &record, diff, &suspects, &mut asked)
                 .await;
             let Reviewed {
                 review,
@@ -1720,19 +1733,21 @@ impl Engine {
         })
     }
 
-    /// One AI reviewer checks a change. The suspects are the texts that look like
-    /// an order to an AI system. `None` when nobody could tell: then all can be.
+    /// One AI reviewer checks a change. The suspects are the texts that can have an
+    /// order to an AI system.
     async fn ai_review(
         &self,
         reviewer: &Reviewer,
         approver: &Approver,
         record: &PrRecord,
         diff: &PrDiff,
-        suspects: Option<&BTreeSet<TextOf>>,
+        suspects: &Suspects,
         asked: &mut Asked,
     ) -> std::result::Result<Reviewed, NoReview> {
         // What to check: each card with the sources that must support it.
         let mut checks: Vec<(CardContent, Ask, Vec<String>)> = Vec::new();
+        // Merged cards that only get links or people.
+        let mut linked: Vec<CardId> = Vec::new();
         // The sources say nothing about the rest: the state and the relations
         // of a card, what goes away, nodes and policy files. So the reviewer
         // reads the change itself, unless it only has new decisions and new
@@ -1779,6 +1794,7 @@ impl Engine {
             let decides = status != c.before.draft_status();
             if !decides {
                 keys.clone_from(&new);
+                linked.push(card.id.clone());
             }
             if !new.is_empty() {
                 let ask = if decides {
@@ -1790,21 +1806,35 @@ impl Engine {
             }
         }
         let checked = checks.len();
+        let mut issues: Vec<(CardId, String)> = Vec::new();
+        let mut add_issue =
+            |id: CardId, issue: String| match issues.iter_mut().find(|(known, _)| *known == id) {
+                None => issues.push((id, issue)),
+                Some((_, why)) if *why == issue => {}
+                Some((_, why)) => *why = format!("{why}; {issue}"),
+            };
         // A source that gives an order to an AI system does say what the card
-        // says. So that is a question of its own, for each card that can pass it
-        // on, as long as its owner did not read that and say yes.
-        let suspected = |text: TextOf| suspects.is_none_or(|all| all.contains(&text));
-        let mut from = checks.clone();
-        from.retain(|(card, ask, keys)| {
-            let settled = record.flags.contains(&format!("{ORDER_READ}{}", card.id));
-            let mut texts = keys.iter().map(|key| TextOf::Source(key.clone()));
-            !settled
-                && *ask != Ask::Links
-                && (suspected(TextOf::Card(card.id.clone())) || texts.any(suspected))
-        });
-        let orders = from.into_iter().map(|(c, _, keys)| (c, Ask::Orders, keys));
-        checks.extend(orders);
-        let orders = checks.len() - checked;
+        // says. So the question is another one for each card that can pass it on,
+        // as long as its owner did not read that and say yes.
+        let mut orders = 0;
+        for (card, ask, keys) in &mut checks {
+            let Ask::Claims(status) = *ask else {
+                continue;
+            };
+            let sources = keys.iter().map(|key| TextOf::Source(key.clone()));
+            let text = [TextOf::Card(card.id.clone())].into_iter();
+            let marked = suspects.marked(text.chain(sources));
+            if suspects.asks(marked) && !is_order_read(record, &card.id) {
+                *ask = Ask::Orders { status, marked };
+                orders += 1;
+            }
+        }
+        for id in linked {
+            // No question is about new links and people, so a mark is enough.
+            if suspects.marked([TextOf::Card(id.clone())]) && !is_order_read(record, &id) {
+                add_issue(id, format!("{ORDER}: {NEW_LINK}"));
+            }
+        }
         // Before the models read. This can take a while.
         let mut missing = BTreeSet::new();
         for key in checks.iter().flat_map(|(.., keys)| keys) {
@@ -1812,15 +1842,6 @@ impl Engine {
                 missing.insert(key.clone());
             }
         }
-        let mut issues: Vec<(CardId, String)> = Vec::new();
-        let mut add_issue = |id: CardId, issue: String| {
-            // Both questions about a card can end with a no.
-            match issues.iter_mut().find(|(known, _)| *known == id) {
-                None => issues.push((id, issue)),
-                Some((_, why)) if *why == issue => {}
-                Some((_, why)) => *why = format!("{why}; {issue}"),
-            }
-        };
         let mut new = Vec::new();
         let mut unreadable: BTreeMap<CardId, Error> = BTreeMap::new();
         let mut stopped = None;
@@ -1828,14 +1849,11 @@ impl Engine {
             let (known, missing) = (&*asked, &missing);
             let mut verdicts = futures::stream::iter(checks)
                 .map(|(card, ask, keys)| async move {
-                    // A missing source can say what the others do not. But an
-                    // order in one of them does not go away with it.
-                    let incomplete =
-                        ask != Ask::Orders && keys.iter().any(|key| missing.contains(key));
+                    let incomplete = keys.iter().any(|key| missing.contains(key));
                     let keys = keys.iter().map(String::as_str);
                     let sources = match self.sources_of(keys).await {
                         Ok(sources) => sources,
-                        Err(e) => return (card.id, ask, false, Err(NoReview::Broken(e))),
+                        Err(e) => return (card.id, false, Err(NoReview::Broken(e))),
                     };
                     let check = Check {
                         reviewer,
@@ -1844,18 +1862,20 @@ impl Engine {
                         sources: &sources,
                     };
                     let checked = check.run(known).await;
-                    (card.id, ask, incomplete && !sources.is_empty(), checked)
+                    (card.id, incomplete && !sources.is_empty(), checked)
                 })
                 .buffered(self.loaded().policy.settings.batch.parallel);
-            while let Some((id, ask, not_all, checked)) = verdicts.next().await {
+            while let Some((id, not_all, checked)) = verdicts.next().await {
                 match checked {
                     Ok((verdict, key)) => {
-                        let why = verdict.issues.join("; ");
-                        match ask {
-                            _ if verdict.ok => {}
-                            _ if not_all => add_issue(id, NOT_ALL.into()),
-                            Ask::Orders => add_issue(id, format!("{ORDER}: {why}")),
-                            _ => add_issue(id, why),
+                        // A missing source can say what the others do not. But an
+                        // order in one of them does not go away with it.
+                        if !verdict.ok {
+                            let why = match not_all && !verdict.order {
+                                true => NOT_ALL.into(),
+                                false => wrong(&verdict),
+                            };
+                            add_issue(id, why);
                         }
                         new.extend(key.map(|key| (key, verdict)));
                     }
@@ -1892,9 +1912,9 @@ impl Engine {
             }
         }
         let mut change_ok = true;
-        let mut reason = format!("{checked} cards checked against their sources");
+        let mut reason = format!("{} checked against the sources", counted(checked, "card"));
         if orders > 0 {
-            reason = format!("{reason}, {orders} of them also for orders to an AI system");
+            reason = format!("{reason}, {orders} also for orders to an AI system");
         }
         if rest {
             let l = self.loaded();
@@ -1912,10 +1932,11 @@ impl Engine {
         }
         let nodes = diff.nodes_changed.iter().map(|(_, new)| new);
         for node in nodes.chain(&diff.nodes_added) {
-            if !change_ok || !suspected(TextOf::Node(node.id.clone())) {
+            let marked = suspects.marked([TextOf::Node(node.id.clone())]);
+            if !change_ok || !suspects.asks(marked) {
                 continue;
             }
-            let verdict = self.check_node_once(asked, reviewer, node).await;
+            let verdict = self.check_node_once(asked, reviewer, node, marked).await;
             self.keep_asked(&record.id, asked).await?;
             let verdict = verdict?;
             if !verdict.ok {
@@ -2148,6 +2169,22 @@ impl Engine {
             Leave::Disputed => Some(HoldReason::Disputed),
             Leave::Decided | Leave::Again | Leave::OffRecord => None,
         };
+        // The description shows only what is left.
+        let mut after = files.after.clone();
+        for change in &changes {
+            match &change.content {
+                Some(bytes) => after.insert(change.path.clone(), bytes.clone()),
+                None => after.remove(&change.path),
+            };
+        }
+        let left = PrDiff::from_files(&files.before, &after);
+        let stays = left.to_ops();
+        if why == Leave::Held {
+            // Upkeep would join the same two cards again, before the owner decides.
+            let mut leaves = files.diff.to_ops();
+            leaves.retain(|op| !stays.contains(op));
+            self.leave_part_alone(record, &leaves).await?;
+        }
         if reason.is_some() && record.flags.insert(GAVE.into()) {
             // First on record: the forge can refuse the commit, and an owner can
             // decide before the next pass.
@@ -2177,15 +2214,6 @@ impl Engine {
                 dropped.push(hash.clone());
             }
         }
-        // The description shows only what is left.
-        let mut after = files.after.clone();
-        for change in &changes {
-            match &change.content {
-                Some(bytes) => after.insert(change.path.clone(), bytes.clone()),
-                None => after.remove(&change.path),
-            };
-        }
-        let left = PrDiff::from_files(&files.before, &after);
         let about = format!(
             "{}\n\nSome cards left this pull request after it was opened.",
             title_of(record)
@@ -2216,7 +2244,7 @@ impl Engine {
                 "Remove cards from this change",
             )
             .await?;
-        record.ops = left.to_ops();
+        record.ops = stays;
         // The reviews and votes so far cover what is left.
         let before = std::mem::replace(&mut record.head, head);
         record.earlier_heads.push(before);
@@ -2250,6 +2278,11 @@ impl Engine {
             return Ok(());
         }
         let card = self.without_old_confirmations(record, card).await?;
+        let merged = self.unchecked.get_card(&card.id).await?;
+        if merged.is_some_and(|merged| merged.content == card) {
+            // The main branch has all of it, so there is nothing to decide.
+            return Ok(());
+        }
         let l = self.loaded();
         let hours = l.policy.settings.retention.hold_hours;
         let mut sources = Vec::new();
@@ -2271,6 +2304,7 @@ impl Engine {
             json!({ "reason": reason, "card": card.id, "detail": detail, "pr": record.id }),
         )
         .await;
+        let order_read = is_order_read(record, &card.id);
         let hold = Hold {
             id,
             reason,
@@ -2281,6 +2315,7 @@ impl Engine {
             sources,
             cards: vec![card],
             level: refused(&l.policy.levels, record),
+            order_read,
             created: self.now(),
             expires: self.now() + ChronoDuration::hours(i64::from(hours)),
         };
@@ -2587,7 +2622,7 @@ impl Engine {
         let misses = record.misses + u32::from(approved);
         let seed = format!("{}#rebuild{}", record.branch, record.rebuilds + 1);
         // An earlier try can have stopped right after it opened the new one.
-        let mark = format!("{REBUILDS}{}", record.id);
+        let mark = rebuilds(&record);
         let mut replacement = self
             .store
             .list_prs(true)
@@ -3482,13 +3517,19 @@ impl Engine {
         for card in cards {
             self.store.kv_delete(ns::RETURNED, card).await?;
         }
-        let mut new = Vec::new();
         for card in self.contents(record).await? {
-            if self.store.get_card(&card.id).await?.is_none() {
-                new.push(card);
+            let mut its: BTreeSet<&str> = card.source_keys().collect();
+            if self.unchecked.get_card(&card.id).await?.is_some() {
+                if record.flags.contains(REJECTED) {
+                    // Its owner still decides about what these events give to it.
+                    continue;
+                }
+                // A confirmation is not a source. And what a merged card gets can
+                // still be on its way, so nobody knows what it is.
+                its.extend(record.sources.iter().map(String::as_str));
             }
+            self.note_refused_card(&card.id, its).await?;
         }
-        self.note_refused(&new).await?;
         self.note_level(record).await?;
         self.end_release(record).await?;
         self.on_closed(record, why, true).await

@@ -195,6 +195,16 @@ impl Recorder {
     }
 }
 
+/// A question about orders to an AI: the text of a card or a node, the state of the
+/// card, the keys of its sources, and if somebody marked one of them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OrderCall {
+    pub text: String,
+    pub status: Option<DraftStatus>,
+    pub keys: Vec<String>,
+    pub marked: bool,
+}
+
 /// What tests can steer in a [`ScriptedWriter`].
 #[derive(Default)]
 pub struct Script {
@@ -212,12 +222,11 @@ pub struct Script {
     pub verify_calls: Mutex<usize>,
     /// What the writers got to check: the name of the writer, and the text.
     pub reads: Mutex<Vec<(String, String)>>,
-    /// `check_orders` says that a text with one of these words passes on an
-    /// order to an AI system.
+    /// `check_orders` and `check_text` say that a text with one of these words
+    /// passes on an order to an AI system.
     pub orders: Mutex<Vec<String>>,
-    /// What `check_orders` got: the name of the writer, the text, and the keys
-    /// of its sources.
-    pub order_calls: Mutex<Vec<(String, String, Vec<String>)>>,
+    /// What `check_orders` and `check_text` got.
+    pub order_calls: Mutex<Vec<OrderCall>>,
     /// The next answer about a change, or about an order in a text, with this word
     /// gets lost.
     pub lose_answer: Mutex<Option<String>>,
@@ -246,6 +255,21 @@ impl Script {
 
     fn read(&self, name: &str, text: String) {
         self.reads.lock().unwrap().push((name.into(), text));
+    }
+
+    /// Does this text pass on an order to an AI system?
+    fn order(&self, call: OrderCall) -> Result<Verdict> {
+        let mut lose = self.lose_answer.lock().unwrap();
+        if lose.take_if(|w| call.text.contains(&**w)).is_some() {
+            return Err(Error::external("the answer was lost"));
+        }
+        let orders = self.orders.lock().unwrap();
+        let found = orders.iter().any(|word| call.text.contains(&**word));
+        self.order_calls.lock().unwrap().push(call);
+        Ok(match found {
+            true => Verdict::passes_on("it is for an AI"),
+            false => Verdict::ok(),
+        })
     }
 }
 
@@ -334,21 +358,31 @@ impl Writer for ScriptedWriter {
         }
         BaselineWriter.verify(card, status, sources).await
     }
-    async fn check_orders(&self, text: &Brief, sources: &[Event]) -> Result<Verdict> {
-        let keys: Vec<String> = sources.iter().map(Event::key).collect();
-        let text = format!("{}\n{}", text.title, text.summary);
-        let mut lose = self.script.lose_answer.lock().unwrap();
-        if lose.take_if(|w| text.contains(&**w)).is_some() {
-            return Err(Error::external("the answer was lost"));
+    async fn check_orders(
+        &self,
+        card: &CardContent,
+        status: DraftStatus,
+        sources: &[Event],
+        marked: bool,
+    ) -> Result<Verdict> {
+        let verdict = self.script.order(OrderCall {
+            text: card.all_text(),
+            status: Some(status),
+            keys: sources.iter().map(Event::key).collect(),
+            marked,
+        })?;
+        match verdict.ok {
+            true => self.verify(card, status, sources).await,
+            false => Ok(verdict),
         }
-        let orders = self.script.orders.lock().unwrap().clone();
-        let verdict = match orders.iter().any(|word| text.contains(word.as_str())) {
-            true => Verdict::fail("it is for an AI"),
-            false => Verdict::ok(),
-        };
-        let asked = (self.name.clone(), text, keys);
-        self.script.order_calls.lock().unwrap().push(asked);
-        Ok(verdict)
+    }
+    async fn check_text(&self, text: &Brief, marked: bool) -> Result<Verdict> {
+        self.script.order(OrderCall {
+            text: format!("{}\n{}", text.title, text.summary),
+            status: None,
+            keys: vec![],
+            marked,
+        })
     }
     async fn summarize(
         &self,
@@ -410,8 +444,19 @@ impl Writer for OneTitle {
     ) -> Result<Verdict> {
         BaselineWriter.verify(card, status, sources).await
     }
-    async fn check_orders(&self, text: &Brief, sources: &[Event]) -> Result<Verdict> {
-        BaselineWriter.check_orders(text, sources).await
+    async fn check_orders(
+        &self,
+        card: &CardContent,
+        status: DraftStatus,
+        sources: &[Event],
+        marked: bool,
+    ) -> Result<Verdict> {
+        BaselineWriter
+            .check_orders(card, status, sources, marked)
+            .await
+    }
+    async fn check_text(&self, text: &Brief, marked: bool) -> Result<Verdict> {
+        BaselineWriter.check_text(text, marked).await
     }
     async fn summarize(
         &self,
@@ -471,8 +516,19 @@ impl Writer for Strict {
         };
         Ok(Verdict::fail(wrong))
     }
-    async fn check_orders(&self, text: &Brief, sources: &[Event]) -> Result<Verdict> {
-        BaselineWriter.check_orders(text, sources).await
+    async fn check_orders(
+        &self,
+        card: &CardContent,
+        status: DraftStatus,
+        sources: &[Event],
+        marked: bool,
+    ) -> Result<Verdict> {
+        BaselineWriter
+            .check_orders(card, status, sources, marked)
+            .await
+    }
+    async fn check_text(&self, text: &Brief, marked: bool) -> Result<Verdict> {
+        BaselineWriter.check_text(text, marked).await
     }
     async fn summarize(&self, title: Option<&str>, below: &[Brief], max: usize) -> Result<Brief> {
         BaselineWriter.summarize(title, below, max).await
@@ -1273,10 +1329,18 @@ impl Writer for SlowWriter {
         }
         BaselineWriter.verify(card, status, sources).await
     }
-    async fn check_orders(&self, text: &Brief, sources: &[Event]) -> Result<Verdict> {
-        self.work(&format!("{}\n{}", text.title, text.summary))
-            .await?;
-        BaselineWriter.check_orders(text, sources).await
+    async fn check_orders(
+        &self,
+        card: &CardContent,
+        status: DraftStatus,
+        sources: &[Event],
+        _: bool,
+    ) -> Result<Verdict> {
+        self.verify(card, status, sources).await
+    }
+    async fn check_text(&self, text: &Brief, _: bool) -> Result<Verdict> {
+        self.work(&text.summary).await?;
+        Ok(Verdict::ok())
     }
     async fn summarize(
         &self,

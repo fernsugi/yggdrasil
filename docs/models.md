@@ -166,6 +166,10 @@ With the real one, half of the answers took at most 0.15 seconds and the longest
 0.24 seconds, on a machine with 4 cores and no graphics card. No decision model was
 used here: the built-in stand-in chose the way through the tree by comparing words.
 
+When Qwen3 4B chose the way, the right card came first for 14 of the 14 questions. But it
+needed about 10 seconds for each one on two CPU cores, and `find` waits 0.8 seconds. So a
+decision model for this needs a faster machine: see [Cost and speed](#cost-and-speed).
+
 A `transcriber` uses `/audio/transcriptions` of such a server, for example vLLM,
 LocalAI or whisper.cpp. Start the server of whisper.cpp with these options:
 
@@ -296,6 +300,15 @@ the change as a whole. The same model kept all of 13 right changes. It found 5 o
 wrong ones. It did not see that two cards tell different values, and that a card
 moved to a wrong branch.
 
+A text that can be an order to an AI gets a [stricter check](policy.md#levels): the
+reviewer copies the order, and the program cuts it out of the source. We tried this
+step with the same model, in seven languages. It found the order in all of 32 texts
+that have one, and no order in 20 normal texts. 13 cards repeated such an order: 12
+were found by these words alone, and the last one is a question for the usual check
+against the rest. Of 17 right cards, 6 went to their owner. In 5 cases the model took a
+rule about a bot, or an instruction to people, for an order. Once the words of the card
+stood in the same line as the order. A question took 8 to 81 seconds on two CPU cores.
+
 A change cannot merge while a reviewer of its level is missing in the config.
 `health` warns about that too.
 
@@ -355,9 +368,11 @@ model of that slot: do not give real confidential texts to a hosted model.
   at the same time (default 8). Lower it for a small server or a low rate limit.
 - The search waits 0.8 seconds for a model, then it answers without it. So a
   search stays under a second. The walk through the tree asks the decision model
-  once for each level of the tree. A small model on your own server is fast
-  enough. A large hosted model is often not: then the answers say
-  `unavailable: ["tree walk"]`. Give it more time (`find.model_timeout_ms` in
-  `config/settings.yaml`), for example 3000.
+  once for each level of the tree. When all of this takes longer, the answers say
+  `unavailable: ["tree walk"]`, and only the search by words and by meaning counts.
+  Then give the model more time (`find.model_timeout_ms` in `config/settings.yaml`),
+  for example 3000, or take a faster one. A model on a CPU is too slow: Qwen3 4B
+  took 9.6 to 11.2 seconds for one question on two cores. We did not measure a model
+  on a graphics card or a hosted one.
 - What happens when a model is slow or away:
   [Architecture](architecture.md#when-something-does-not-work).

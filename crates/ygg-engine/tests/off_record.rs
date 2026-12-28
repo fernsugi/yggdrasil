@@ -82,7 +82,7 @@ async fn a_request_takes_a_card_out_of_an_open_pull_request() {
     let denied = ask(&w, "emp-9", KEY).await;
     assert!(matches!(denied, Err(Error::Denied(_))), "{denied:?}");
     let answer = ask(&w, "emp-2", KEY).await.unwrap();
-    assert!(answer.contains("1 cards"), "{answer}");
+    assert!(answer.contains("out of 1 card."), "{answer}");
     assert!(doc(&w, KEY).await.event.is_none(), "the text goes at once");
 
     // The vote was for both cards, so it covers the one that is left.
@@ -275,7 +275,7 @@ async fn a_refused_removal_stays_refused_until_a_person_asks_again() {
     assert!(doc(&w, KEY).await.event.is_none());
 
     let answer = ask(&w, "emp-1", KEY).await.unwrap();
-    assert!(answer.contains("1 cards"), "{answer}");
+    assert!(answer.contains("out of 1 card."), "{answer}");
     let pr = w.engine.run_review().await.unwrap().waiting.remove(0);
     vote(&w, &pr).await;
     w.settle().await;

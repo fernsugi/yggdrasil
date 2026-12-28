@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use ygg_core::card::{CardContent, DraftStatus};
 use ygg_core::event::Event;
 use ygg_core::ids::sha256_hex;
-use ygg_core::ports::{Answer, Brief, Hold, HoldReason, Question, Verdict};
+use ygg_core::ports::{Answer, Brief, Hold, HoldReason, Question, Verdict, Writer};
 use ygg_core::tree::NodeMeta;
 use ygg_core::{Error, Result};
 
@@ -69,6 +69,11 @@ pub(crate) fn silence(times: u32) -> Duration {
 
 fn key(parts: &impl Serialize) -> Result<String> {
     Ok(sha256_hex(&serde_json::to_vec(parts)?)[..32].to_string())
+}
+
+/// The key of an answer about the text of a node.
+fn text_key(w: &dyn Writer, text: &Brief, marked: bool) -> Result<String> {
+    key(&(w.id(), w.prompt_version(), marked, text))
 }
 
 impl Engine {
@@ -141,23 +146,26 @@ impl Engine {
         Ok(verdict)
     }
 
-    /// The same about a node: does its text pass on an order to an AI system?
+    /// The same about a node: does its text have an order to an AI system? See
+    /// [`Ask::Orders`] for `marked`.
     pub(crate) async fn check_node_once(
         &self,
         asked: &mut Asked,
         reviewer: &Reviewer,
         node: &NodeMeta,
+        marked: bool,
     ) -> std::result::Result<Verdict, NoReview> {
         let w = &reviewer.writer;
         let text = Brief {
             title: node.title.clone(),
             summary: node.summary.clone(),
         };
-        let key = key(&(w.id(), w.prompt_version(), Ask::Orders, &text))?;
+        let key = text_key(w.as_ref(), &text, marked)?;
         if let Some(verdict) = asked.verdicts.get(&key) {
             return Ok(verdict.clone());
         }
-        let verdict = w.check_orders(&text, &[]).await.map_err(NoReview::Silent)?;
+        let verdict = w.check_text(&text, marked).await;
+        let verdict = verdict.map_err(NoReview::Silent)?;
         asked.add_verdict(key, verdict.clone());
         Ok(verdict)
     }
@@ -187,19 +195,20 @@ pub(crate) enum Ask {
     /// Do the sources support every claim? It is a claim, too, that this was
     /// decided, or only proposed.
     Claims(DraftStatus),
+    /// The same for a card that can pass on an order to an AI system. Such an order
+    /// in a source supports nothing. A marked card or source looks like it. When the
+    /// decision model could not read the change, nobody knows.
+    Orders { status: DraftStatus, marked: bool },
     /// Other sources support the card already. Do these tell the same?
     Links,
-    /// Does the card pass on an order to an AI system?
-    Orders,
 }
 
-/// The text of a card, for [`Ask::Orders`].
-pub(crate) fn said(card: &CardContent) -> Brief {
-    let parts = [&card.what, &card.why].into_iter().chain(&card.context);
-    let parts = parts.filter(|part| !part.is_empty()).map(String::as_str);
-    Brief {
-        title: card.title.clone(),
-        summary: parts.collect::<Vec<_>>().join("\n"),
+/// What is wrong with a card, in words for its owner.
+pub(crate) fn wrong(verdict: &Verdict) -> String {
+    let why = verdict.issues.join("; ");
+    match verdict.order {
+        true => format!("{ORDER}: {why}"),
+        false => why,
     }
 }
 
@@ -225,12 +234,11 @@ impl Check<'_> {
     ) -> std::result::Result<(Verdict, Option<String>), NoReview> {
         if self.sources.is_empty() {
             // No source, no merge. That is not a question for a model.
-            let verdict = match self.ask {
-                Ask::Claims(_) => Verdict::fail(NO_TEXT),
-                Ask::Links => Verdict::fail(NO_NEW_TEXT),
-                Ask::Orders => Verdict::ok(),
+            let why = match self.ask {
+                Ask::Claims(_) | Ask::Orders { .. } => NO_TEXT,
+                Ask::Links => NO_NEW_TEXT,
             };
-            return Ok((verdict, None));
+            return Ok((Verdict::fail(why), None));
         }
         let key = self.key()?;
         if let Some(verdict) = asked.verdicts.get(&key) {
@@ -240,7 +248,10 @@ impl Check<'_> {
         let verdict = match self.ask {
             Ask::Claims(status) => w.verify(self.card, status, self.sources).await,
             Ask::Links => w.verify_link(self.card, self.sources).await,
-            Ask::Orders => w.check_orders(&said(self.card), self.sources).await,
+            Ask::Orders { status, marked } => {
+                w.check_orders(self.card, status, self.sources, marked)
+                    .await
+            }
         };
         Ok((verdict.map_err(NoReview::Silent)?, Some(key)))
     }
@@ -307,5 +318,48 @@ impl Asked {
     pub fn forget_failed(&mut self) {
         self.verdicts.retain(|_, v| v.ok);
         self.changed = true;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+    use ygg_models::BaselineWriter;
+    use ygg_store::testkit::content;
+
+    /// The state of a card can change, and somebody can mark a text later. Then the
+    /// answer to the question before is no answer to the new one.
+    #[test]
+    fn each_question_has_its_own_answer() {
+        let reviewer = Reviewer {
+            name: "main".into(),
+            vendor: "test".into(),
+            writer: Arc::new(BaselineWriter),
+        };
+        let mut asks = vec![Ask::Links];
+        for status in [DraftStatus::Decided, DraftStatus::Proposed] {
+            asks.push(Ask::Claims(status));
+            asks.extend([true, false].map(|marked| Ask::Orders { status, marked }));
+        }
+        let card = content("1", "Timeout", "The timeout is 10s.");
+        let key = |ask: &Ask| {
+            let check = Check {
+                reviewer: &reviewer,
+                card: &card,
+                ask: *ask,
+                sources: &[],
+            };
+            check.key().unwrap()
+        };
+        let keys: BTreeSet<String> = asks.iter().map(key).collect();
+        assert_eq!(keys.len(), asks.len());
+        let node = Brief {
+            title: "Payments".into(),
+            summary: "All about payments.".into(),
+        };
+        let key = |marked: bool| text_key(&BaselineWriter, &node, marked).unwrap();
+        assert_ne!(key(true), key(false));
     }
 }

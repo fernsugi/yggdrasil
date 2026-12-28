@@ -483,7 +483,10 @@ async fn one_bad_event_does_not_block_the_others() {
     let s = state(&r, "acme-chat").await;
     assert_eq!((s.state, s.refused_events), (RunState::Ok, 4));
     let error = s.last_error.unwrap();
-    assert!(error.starts_with("4 events are too large or"), "{error}");
+    assert!(
+        error.starts_with("events that are too large or have bad fields were not submitted (4);"),
+        "{error}"
+    );
     assert!(error.contains("not in RFC 3339"), "{error}");
     // One line in the audit log, not one for each event.
     assert_eq!(w.audits("error.connector").await.len(), 1);

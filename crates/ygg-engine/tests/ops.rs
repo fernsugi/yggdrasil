@@ -927,7 +927,8 @@ async fn the_sample_audit_looks_for_orders_that_nobody_marked() {
     assert_eq!(queue.quarantined.len(), 1);
     // The second event gave no new card.
     let calls = script.order_calls.lock().unwrap().clone();
-    let from: Vec<_> = calls.into_iter().map(|(_, _, keys)| keys).collect();
+    assert!(calls.iter().all(|c| !c.marked));
+    let from: Vec<_> = calls.into_iter().map(|c| c.keys).collect();
     assert_eq!(from, [["slack:t-1"], ["slack:t-2"]]);
 }
 

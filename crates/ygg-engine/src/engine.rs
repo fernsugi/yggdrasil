@@ -27,6 +27,7 @@ use ygg_core::ports::{
 };
 use ygg_core::repo::{CardsFile, FileChange, is_file, node_bytes, parse_node};
 use ygg_core::scan::Scanner;
+use ygg_core::text::counted;
 use ygg_core::tree::{MARKER_FILE, NodeMeta, RepoPath, Tree, classify, config_file, node_file};
 use ygg_core::{Error, Result};
 
@@ -944,8 +945,8 @@ impl Engine {
                     kind: "cards_removed".into(),
                     to: "admin".into(),
                     title: format!(
-                        "{} cards left the main branch without a deletion. Their text is deleted in {hours} hours, unless they come back",
-                        ids.len()
+                        "{} left the main branch without a deletion. The text of a card is deleted in {hours} hours, unless it comes back",
+                        counted(ids.len(), "card")
                     ),
                     detail: json!({ "commit": commit, "cards": ids }),
                 })
@@ -981,8 +982,8 @@ impl Engine {
                     kind: "missing_content".into(),
                     to: "admin".into(),
                     title: format!(
-                        "{} cards on the main branch have no content in the store",
-                        ids.len()
+                        "The store has no content for {} on the main branch",
+                        counted(ids.len(), "card")
                     ),
                     detail: json!({ "commit": commit, "cards": ids }),
                 })

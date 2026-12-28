@@ -98,7 +98,7 @@ impl Engine {
                     kind: "misplaced_files".into(),
                     to: "admin".into(),
                     title: format!(
-                        "{} files on the main branch are in the wrong folder. Changes of their cards wait. The tool health says where they belong. Move them there in the forge",
+                        "Files in a wrong folder on the main branch: {}. Changes of their cards wait. The tool health says where they belong. Move them there in the forge",
                         new.len()
                     ),
                     detail,

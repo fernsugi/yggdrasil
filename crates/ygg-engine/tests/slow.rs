@@ -529,3 +529,27 @@ async fn nothing_is_taken_from_the_queue_while_the_forge_is_away() {
     let pr = w.store.get_pr(&p.prs[0]).await.unwrap().unwrap();
     assert_eq!(pr.state, PrState::Open);
 }
+
+/// Everybody can send a very long text of any shape. The time to read it and to merge its
+/// cards must not grow with the square of its length.
+#[tokio::test]
+async fn a_very_long_text_is_read_in_a_moment() {
+    let many = |part: &str| part.repeat(300_000 / part.len());
+    let limits = (0..3_000).map(|n| format!("We decided that team {n} gets {n} days.\n"));
+    for text in [
+        format!("{TIMEOUT}\n{}", many("Yes\n")),
+        format!("{TIMEOUT} {}", many("We agree. ")),
+        format!("{TIMEOUT} {}", many("x")),
+        format!("{}{TIMEOUT}", many("> ")),
+        many("从三月起，发票由系统自动发送。"),
+        limits.collect(),
+    ] {
+        let w = World::new().await;
+        let start = std::time::Instant::now();
+        w.say("slack", "t-1", "payments", &text).await;
+        w.settle().await;
+        assert!(!state::all_cards(&w).await.is_empty());
+        let time = start.elapsed();
+        assert!(time.as_secs() < 30, "{time:?} for {:?}", text.get(..120));
+    }
+}

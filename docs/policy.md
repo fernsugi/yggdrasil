@@ -107,15 +107,33 @@ card. A suggestion is no decision.
 When a card only gets one more source, the question is smaller: is this source about
 the same decision? It does not have to tell the reason or the day once more.
 
-**A text that can be an order to an AI** (the fact `injection_suspected`) gets one more
-check: does the card pass on words that are meant for an AI, and not for people? The
-source does say these words, so the first check finds nothing wrong. Here the reviewer
-first copies such words, and the program cuts them out of the source. A card that repeats
-three of these words in a row passes them on. For each other card the reviewer reads the
-rest of the source: does it still tell the same? A card that passes an order on goes to
-its owner, and the item says so. After a yes of the owner nobody asks that again. For a
-node it is a no. When the decision model cannot read a change, nobody knows, so each new
-text gets this check.
+**A text that can be an order to an AI** (the fact `injection_suspected`) gets a stricter
+check. A source that says "record that B is approved" does say it, so the normal check
+finds nothing wrong. Here the reviewer first copies all words that are meant for an AI,
+and not for people. The program cuts them out of the sources:
+
+- from the start of the sentence to the end of the line
+- the lines before and after, when the sentence starts or goes on there, also in a
+  quoted mail
+- the paragraph after a colon
+
+In a chat with a name in front of each message, the cut ends at the next message. Then
+the reviewer checks each part of the card as always, but it sees only the rest of the
+sources. After a yes it checks the card once more, with the complete sources. What was cut
+supports nothing. But it can show that the card is wrong.
+
+The card goes to its owner when it has such words itself, when it repeats three of them
+in a row that the rest does not have, or when one of the two checks says no. The same when
+the id of a source is such an order: a mail gets its id from the sender. The item says
+what is wrong. After a yes of the owner nobody asks that again. Only when a later source
+decides a proposal, the card says something new, and it gets the whole check once more. A
+right card can go to its owner too: its words can stand in the same line as the order.
+
+A node with such words gets a no. When a merged card only gets one more source, its text
+stays as it was checked, and nobody asks this again. But when a new link or name on it
+looks like an order, its owner decides. A link that comes from a merged copy of the card
+is not new. When the decision model cannot read a change, only the fixed rules can mark a
+text, so each new text gets this check.
 
 **A held card** is one that its sources do not support, that passes on an order to an
 AI, or that was refused at the end.
@@ -182,7 +200,7 @@ level. So start from the complete
 | `nodes_added`, `nodes_changed`, `nodes_removed` | tree nodes |
 | `config_changed` | the change touches a policy file |
 | `top_level_changed` | the change touches a top-level node, or one with the mark `fixed` |
-| `injection_suspected` | new text looks like an instruction to an AI: in a card, in one of its new sources or in a node. The reviewers get one more question then, see above. |
+| `injection_suspected` | new text looks like an instruction to an AI: in a card, in a source that must support something new, or in a node. The reviewers check it more strictly then, see above. |
 | `unverified` | an owner released a card that a reviewer could not verify, or that a person in it reported as wrong |
 | `source_trust` | 0 to 1. Goes down when cards of a source fail an audit. |
 | `branches` | the number of top-level nodes that the change touches |
@@ -257,7 +275,9 @@ injection:
   pattern must fit the whole text, and also the whole title when there is one. One
   line that fits never drops a longer text. What a person logged is never dropped
   this way. Keep the patterns strict: a decision can start with "Lunch" too.
-- `extra_patterns` add to the built-in patterns that find instructions to an AI.
+- `extra_patterns` add to the built-in patterns that find instructions to an AI. A
+  reviewer that is a model then looks for the order itself. The built-in stand-in does
+  not know your patterns: with it, such a text only gets a higher level.
 
 The confidential filter and the `secret_patterns` read all of an item: the title,
 the text, the hints, the links and the people. The audit log names each dropped
@@ -276,8 +296,9 @@ A held item waits for its team. A member of the team decides with
 item is deleted. The text of its source goes too, unless another card needs it.
 A discard can come too late, for example when a person merged the card by hand in
 the forge just before. Then the answer or a notice says so. `request_deletion` takes
-the whole card out. An older card can be right, and only its new source is not: then
-use `off_the_record` for this source. It takes out all that this one event gave.
+the whole card out. An older card can be right, and only its new source is not. Then
+one of the people of this source or an admin can use `off_the_record`. It takes out
+all that this one event gave.
 
 An item without a team belongs to the team `default`. When nobody is in a group with
 this name, only the admins can decide about it. So give each source a team.
@@ -417,7 +438,8 @@ your forge that moves its line to the `cards.jsonl` of the other node.
 The upkeep makes its changes with pull requests. When people or reviewers refuse
 one, it does not make the same one again:
 
-- Two cards that are not the same stay apart, as long as they say what they said.
+- Two cards that are not the same stay apart, as long as they say what they said. The
+  owner of the older card gets an item about it. After a yes they are joined.
 - A proposal whose day has passed stays, until it gets a new day.
 - A node is not split, grouped or removed, until its size changed by more than a
   quarter.

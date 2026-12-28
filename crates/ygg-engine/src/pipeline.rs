@@ -13,7 +13,7 @@ use crate::fit::Change;
 use crate::keep::InWork;
 use crate::off_record::{MERGED_DUPLICATE, cards_of};
 use crate::relate::{Compared, Related, Said, said_when, still_newest};
-use crate::review::{Ended, INCOMPLETE, REFUSED};
+use crate::review::{Ended, INCOMPLETE, REFUSED, is_pending, released};
 use crate::walk::chunks;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use futures::stream::FuturesOrdered;
@@ -21,7 +21,6 @@ use futures::{FutureExt as _, StreamExt as _};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::panic::AssertUnwindSafe;
-use std::slice;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::Duration;
@@ -35,7 +34,7 @@ use ygg_core::ports::{
     SourceOutcome,
 };
 use ygg_core::repo::{Op, PrDiff, Workspace};
-use ygg_core::text::detect_lang;
+use ygg_core::text::{counted, detect_lang};
 use ygg_core::{Error, Result};
 
 /// Failures of an event itself, after which its owner gets it.
@@ -845,7 +844,7 @@ impl Engine {
         // another event. Nothing is wrong with what this event said. So it is
         // read again after the end of the pull request.
         if record.flags.contains(INCOMPLETE)
-            && (self.is_noted(&key, &pr).await? || !self.late_holds(&key).await?.is_empty())
+            && (self.is_noted(&key, &record).await? || !self.late_holds(&key).await?.is_empty())
         {
             return Ok(Outcome::WaitsFor([pr].into()));
         }
@@ -1006,6 +1005,14 @@ impl Engine {
                 Outcome::Held(hold)
             }
             Read::Confirm(id) => match self.kept(batch, &plan, &id).await? {
+                // People refused it before it was on record.
+                Some(cur)
+                    if self
+                        .is_refused(&event.key(), &[&id, &cur.content.id])
+                        .await? =>
+                {
+                    Outcome::Empty
+                }
                 Some(cur) => {
                     self.plan_link(&mut plan, &cur, event).await?;
                     Outcome::Carded(vec![cur.content.id])
@@ -1293,7 +1300,8 @@ impl Engine {
             "[{team}] {} new, {} updated, {} linked, {} in conflict",
             plan.new, plan.updated, plan.linked, plan.conflicts
         );
-        let mut about = format!("Batch of {} events for team `{team}`.", keys.len());
+        let events = counted(keys.len(), "event");
+        let mut about = format!("Batch of {events} for team `{team}`.");
         let mut marks = BTreeSet::new();
         pass.compares.mark(&mut marks);
         if let Some(level) = &refused {
@@ -1669,6 +1677,7 @@ impl Engine {
             sources: vec![],
             cards: vec![],
             level: refused.map(str::to_string),
+            order_read: false,
             created: self.now(),
             expires: self.now()
                 + ChronoDuration::hours(i64::from(l.policy.settings.retention.hold_hours)),
@@ -1717,12 +1726,38 @@ impl Engine {
     /// They could decide that before the event was on record.
     async fn is_refused_link(&self, card: &Planned, key: &str) -> Result<bool> {
         let has_it = card.content.source_keys().any(|k| k == key);
-        Ok(!has_it && self.gone_cards(key).await?.contains(&card.content.id))
+        Ok(!has_it && self.is_refused(key, &[&card.content.id]).await?)
+    }
+
+    /// Did people say no to what this event gives one of these cards?
+    async fn is_refused(&self, key: &str, cards: &[&CardId]) -> Result<bool> {
+        let gone = self.gone_cards(key).await?;
+        Ok(cards.iter().any(|id| gone.contains(*id)))
+    }
+
+    /// Does what this event gave a card wait for its owner? Or did they say yes, and
+    /// the pull request with it is still open?
+    async fn waits_with(&self, card: &CardId, key: &str) -> Result<bool> {
+        let key = [key.to_string()];
+        let is_it = |c: &CardContent| c.id == *card;
+        let held = |h: &Hold| h.sources.contains(&key[0]) && h.cards.iter().any(is_it);
+        let holds = self.store.holds_about(&key).await?;
+        if holds.iter().any(|h| !lacks_text(h) && held(h)) {
+            return Ok(true);
+        }
+        let mut releases = self.store.prs_about(&key).await?;
+        releases.retain(|r| is_pending(r) && released(r).is_some() && r.sources.contains(&key[0]));
+        for record in releases {
+            if self.contents(&record).await?.iter().any(is_it) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Add the links and people of an event to an existing card (no new card).
-    /// False when the event comes again, and what it gave this card is held.
-    /// Then only its owner decides about that.
+    /// False when the event comes again, and what it gave this card is held or
+    /// released. Then only its owner decides about that.
     async fn plan_link(&self, plan: &mut Plan, cur: &Planned, event: &Event) -> Result<bool> {
         let mut content = cur.content.clone();
         content.links.extend(event.links.iter().cloned());
@@ -1747,13 +1782,7 @@ impl Engine {
         if content == cur.content {
             return Ok(true);
         }
-        let key = event.key();
-        let held = |h: &Hold| {
-            let has_it = h.cards.iter().any(|c| c.id == cur.content.id);
-            has_it && h.sources.contains(&key) && !lacks_text(h)
-        };
-        let holds = self.store.holds_about(slice::from_ref(&key)).await?;
-        if holds.iter().any(held) {
+        if self.waits_with(&cur.content.id, &event.key()).await? {
             return Ok(false);
         }
         // The search text did not change, so the embedding stays the same.

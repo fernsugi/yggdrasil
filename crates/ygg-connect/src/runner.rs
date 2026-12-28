@@ -1050,7 +1050,7 @@ impl Runner {
     async fn note_refused_events(&self, name: &str, submitted: &Submitted) -> Option<String> {
         let (id, reason) = submitted.refused.first()?;
         let text = short(&format!(
-            "{} events are too large or have bad fields and were not submitted; the first is {id:?}: {reason}",
+            "events that are too large or have bad fields were not submitted ({}); the first is {id:?}: {reason}",
             submitted.refused_count
         ));
         self.note_error(name, EVENTS, &Error::Invalid(text.clone()))

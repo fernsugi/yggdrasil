@@ -81,6 +81,12 @@ impl Link {
         Self::new("source", key)
     }
 
+    /// Does Yggdrasil write links of this kind itself? Each one stands for an event: a
+    /// source of the card, or a confirmation.
+    pub fn is_own(&self) -> bool {
+        OWN_LINKS.contains(&self.kind.as_str())
+    }
+
     /// Is it short enough for a card? The answers of `find` have a limit, and a
     /// very long link would take the place of whole cards.
     pub fn fits(&self) -> bool {

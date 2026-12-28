@@ -32,8 +32,14 @@ What is built, how it is tested, and what is missing. The
   with Qwen3 4B in every role. 12 cards were merged. 9 of them were right. One kept a
   private talk about lunch. Two came from an order to an AI that was hidden in a page.
   12 others waited for a person: a confidential chat, and 11 cards that the small model
-  refused, most of them right ones. After this run the reviewers got a question of their
-  own about such orders.
+  refused, most of them right ones. After this run the reviewers got a
+  [stricter check](policy.md#levels) for such orders. The same page went through once
+  more, with the same model: the right card was merged, and the two false ones wait for
+  their owner.
+- **The walk through the tree with a model.** `find` waits 0.8 seconds for it. The small
+  model needed about 10 seconds on two CPU cores, so we saw this work only with more time
+  ([how good](models.md#openai-compatible), [how fast](models.md#cost-and-speed)). No
+  faster machine and no hosted model was measured.
 - **GitHub.** The GitHub forge and the example connector for GitHub are tested
   against a copy of the GitHub API only.
 - **Speech to text.** Tried by hand with a small open model (Whisper base on

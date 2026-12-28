@@ -61,16 +61,30 @@ pub(crate) fn longer(times: u32) -> ChronoDuration {
     ChronoDuration::minutes(15 << times.min(7)).min(DAY)
 }
 
-/// What two cards say, without the links and people that others add to them.
-fn both_say(a: &CardContent, b: &CardContent) -> Result<Value> {
-    let (a, b) = if a.id <= b.id { (a, b) } else { (b, a) };
-    let says = |c: &CardContent| {
-        let mut c = c.clone();
-        c.links.clear();
-        c.people.clear();
-        ContentHash::of(&c)
-    };
-    Ok(json!([says(a)?, says(b)?]))
+/// Two cards that must not become one.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct Pair {
+    /// What the two say, without the links and people that others add to them.
+    says: [ContentHash; 2],
+    /// The join gives links or people to the card that stays.
+    adds: bool,
+}
+
+impl Pair {
+    fn new(kept: &CardContent, joined: &CardContent) -> Result<Self> {
+        let says = |c: &CardContent| {
+            let mut c = c.clone();
+            c.links.clear();
+            c.people.clear();
+            ContentHash::of(&c)
+        };
+        let has_all = joined.links.iter().all(|link| kept.links.contains(link))
+            && joined.people.iter().all(|who| kept.people.contains(who));
+        Ok(Self {
+            says: [says(kept)?, says(joined)?],
+            adds: !has_all,
+        })
+    }
 }
 
 impl Left {
@@ -96,10 +110,14 @@ impl Left {
     }
 
     /// Somebody said that these two are not the same, and they say what they
-    /// said then.
-    pub(crate) fn pair(&self, a: &CardContent, b: &CardContent) -> bool {
-        let note = self.0.get(&pair_key(&a.id, &b.id));
-        note.is_some_and(|note| both_say(a, b).is_ok_and(|now| *note == now))
+    /// said then. It is different when the card that stays has all sources of the
+    /// other one since: then a person said yes to the held text.
+    pub(crate) fn pair(&self, kept: &CardContent, joined: &CardContent) -> bool {
+        let note = self.0.get(&pair_key(&kept.id, &joined.id)).cloned();
+        let then = note.and_then(|note| serde_json::from_value::<Pair>(note).ok());
+        let now = Pair::new(kept, joined).ok();
+        let both = then.zip(now);
+        both.is_some_and(|(then, now)| then.says == now.says && (now.adds || !then.adds))
     }
 
     /// The models could not do this a short time ago.
@@ -128,13 +146,24 @@ impl Engine {
 
     /// Reviewers or people refused a change of upkeep: note what it was about.
     pub(crate) async fn leave_alone(&self, record: &PrRecord) -> Result<()> {
+        self.leave_part_alone(record, &record.ops).await?;
+        for node in record.flags.iter().filter_map(|f| f.strip_prefix(RENEWS)) {
+            let key = text_key(&NodeId::parse(node)?);
+            let now = json!(self.now());
+            self.store.kv_put(ns::LEFT, &key, now).await?;
+        }
+        Ok(())
+    }
+
+    /// The same for a part of a change.
+    pub(crate) async fn leave_part_alone(&self, record: &PrRecord, part: &[Op]) -> Result<()> {
         if !matches!(record.kind, PrKind::Sweep | PrKind::Upkeep) {
             return Ok(());
         }
         let l = self.loaded();
         let mut notes: BTreeMap<String, Value> = BTreeMap::new();
         let mut nodes: BTreeSet<&NodeId> = BTreeSet::new();
-        for op in &record.ops {
+        for op in part {
             match op {
                 Op::PutCard { pointer, .. } => {
                     let Some(card) = self.store.get_card(&pointer.id).await? else {
@@ -144,7 +173,8 @@ impl Engine {
                         (Some(MERGED_DUPLICATE), Some(kept)) => {
                             if let Some(kept) = self.store.get_card(kept).await? {
                                 let key = pair_key(&pointer.id, &kept.content.id);
-                                notes.insert(key, both_say(&card.content, &kept.content)?);
+                                let pair = Pair::new(&kept.content, &card.content)?;
+                                notes.insert(key, json!(pair));
                             }
                         }
                         (Some(EXPIRED), _) => {
@@ -168,9 +198,6 @@ impl Engine {
         }
         for node in nodes {
             notes.insert(node_key(node), json!(self.size_of(&l, node).await?));
-        }
-        for node in record.flags.iter().filter_map(|f| f.strip_prefix(RENEWS)) {
-            notes.insert(text_key(&NodeId::parse(node)?), json!(self.now()));
         }
         for (key, note) in notes {
             self.store.kv_put(ns::LEFT, &key, note).await?;
@@ -232,5 +259,54 @@ impl Engine {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ygg_core::event::Link;
+
+    /// A no to a join counts, until the card that stays has all that the other one has. That
+    /// can only be a yes to the held text, when something was missing before.
+    #[test]
+    fn a_no_to_a_join_counts_as_long_as_it_gives_something() {
+        let link = |target: &str| Link::new("source", target);
+        let card = |tag: &str, links: &[&str], people: &[&str]| {
+            let mut card = ygg_store::testkit::content(tag, tag, "The timeout is 10s.");
+            card.links = links.iter().map(|target| link(target)).collect();
+            card.people = people.iter().map(ToString::to_string).collect();
+            card
+        };
+        let kept = card("a", &["slack:t-1"], &["emp-1"]);
+        let mut all = kept.clone();
+        all.links.push(link("slack:t-2"));
+        all.people.push("emp-2".into());
+        for joined in [
+            card("b", &["slack:t-2"], &["emp-1"]),
+            card("b", &["slack:t-1"], &["emp-2"]),
+        ] {
+            let pair = Pair::new(&kept, &joined).unwrap();
+            assert!(pair.adds);
+            let key = pair_key(&joined.id, &kept.id);
+            let left = Left([(key.clone(), json!(pair))].into());
+            assert!(left.pair(&kept, &joined));
+            assert!(!left.pair(&all, &joined), "it has everything now");
+            // New sources and people are no news about what they say.
+            let mut more = joined.clone();
+            more.links.push(link("slack:t-3"));
+            assert!(left.pair(&kept, &more) && left.pair(&all, &more));
+            more.what = "The timeout is 20s.".into();
+            assert!(!left.pair(&kept, &more));
+
+            // The join gave nothing but the state of the other card.
+            let pair = Pair::new(&all, &joined).unwrap();
+            assert!(!pair.adds);
+            let left = Left([(key, json!(pair))].into());
+            assert!(left.pair(&all, &joined));
+            let mut more = joined.clone();
+            more.people.push("emp-3".into());
+            assert!(left.pair(&all, &more));
+        }
     }
 }

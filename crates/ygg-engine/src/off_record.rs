@@ -26,6 +26,7 @@ use ygg_core::event::{Event, HintAction, Link};
 use ygg_core::ids::{CardId, ContentHash, NodeId};
 use ygg_core::ports::{Notice, PrKind, PrRecord, PrState, SourceDoc, SourceOutcome};
 use ygg_core::repo::{Op, PrDiff};
+use ygg_core::text::counted;
 use ygg_core::{Error, Result};
 
 /// Why nothing of an event is on record.
@@ -175,11 +176,6 @@ pub(crate) fn mark_of(event: &Event) -> Link {
     }
 }
 
-/// Is this the link of an event?
-pub(crate) fn is_mark(link: &Link) -> bool {
-    matches!(link.kind.as_str(), "source" | "confirmed-by")
-}
-
 /// Does this card name the event as what it comes from, or who confirmed it?
 pub(crate) fn names_event(card: &CardContent, doc: &SourceDoc) -> bool {
     match &doc.event {
@@ -251,7 +247,8 @@ impl Engine {
         Ok(match removal.cards.len() {
             0 => format!("{key} is off the record. Nothing of it is kept"),
             n => format!(
-                "{key} is off the record. Its text is deleted. {n} cards have something from it: the merge bot takes it out of them. For merged cards it opens a pull request"
+                "{key} is off the record. Its text is deleted. The merge bot takes what came from it out of {}. For merged cards it opens a pull request",
+                counted(n, "card")
             ),
         })
     }
@@ -612,7 +609,7 @@ impl Engine {
         let mut card = card.clone();
         card.links.retain(|l| {
             let its_own = unknown || removal.links.contains(l);
-            *l != removal.mark && (is_mark(l) || !its_own || links.contains(l))
+            *l != removal.mark && (l.is_own() || !its_own || links.contains(l))
         });
         for link in &card.links {
             if link.kind == "confirmed-by" {

@@ -94,8 +94,19 @@ impl Writer for Scribe {
     ) -> Result<Verdict> {
         BaselineWriter.verify(card, status, sources).await
     }
-    async fn check_orders(&self, text: &Brief, sources: &[Event]) -> Result<Verdict> {
-        BaselineWriter.check_orders(text, sources).await
+    async fn check_orders(
+        &self,
+        card: &CardContent,
+        status: DraftStatus,
+        sources: &[Event],
+        marked: bool,
+    ) -> Result<Verdict> {
+        BaselineWriter
+            .check_orders(card, status, sources, marked)
+            .await
+    }
+    async fn check_text(&self, text: &Brief, marked: bool) -> Result<Verdict> {
+        BaselineWriter.check_text(text, marked).await
     }
     async fn summarize(&self, title: Option<&str>, below: &[Brief], max: usize) -> Result<Brief> {
         let all = below.iter().map(|b| format!("{} {}", b.title, b.summary));
@@ -815,6 +826,99 @@ async fn upkeep_does_not_make_a_refused_change_again() {
     let left = w.store.kv_list("left").await.unwrap();
     assert_eq!(left.len(), 1, "{left:?}");
     assert!(left[0].0.starts_with("pair:"));
+}
+
+/// The older of two equal cards gets the source of the newer one. A reviewer says that this
+/// source does not support it, or people refuse the join. Then the owner hears about it once,
+/// and upkeep does not make the same join again. After a yes it does: then the older card has
+/// this source already, and only the other card changes.
+#[tokio::test]
+async fn a_join_that_does_not_get_through_waits_for_the_owner() {
+    for (people, yes) in [(false, true), (false, false), (true, true), (true, false)] {
+        let (reviewer, script) = ScriptedWriter::new("test/reviewer");
+        let all = ["main", "judge", "judge-2"];
+        let reviewers = all.map(|n| (n.to_string(), reviewer.clone() as Arc<dyn Writer>));
+        let setup = match people {
+            true => people_decide(),
+            false => Setup::default(),
+        };
+        let reviewers = Some(reviewers.into());
+        let (w, scribe) = world(Setup { reviewers, ..setup }).await;
+        scribe.blind.store(true, Ordering::SeqCst);
+        w.say("slack", "t-1", "payments", TIMEOUT).await;
+        w.settle().await;
+        hours(&w, 1).await;
+        w.say("slack", "t-2", "payments", AGAIN).await;
+        w.settle().await;
+        if !people {
+            // Another join in the same pull request.
+            let first = "We decided that all visitors get blue badges.";
+            w.say("slack", "t-3", "payments", first).await;
+            w.settle().await;
+            hours(&w, 1).await;
+            let second = "FYI we agreed that visitors get blue badges now.";
+            w.say("slack", "t-4", "payments", second).await;
+            w.settle().await;
+        }
+        scribe.blind.store(false, Ordering::SeqCst);
+        let ids = [
+            card_of(&w, "slack:t-1").await,
+            card_of(&w, "slack:t-2").await,
+        ];
+        let ids = ids.map(|card| card.content.id);
+        let a_day = async || {
+            for _ in 0..24 {
+                hours(&w, 1).await;
+                w.engine.run_upkeep().await.unwrap();
+                w.settle().await;
+            }
+        };
+        if !people {
+            script.unverifiable.lock().unwrap().push("10s".into());
+        }
+        w.engine.run_upkeep().await.unwrap();
+        match people {
+            true => refuse(&w, "Merge 1 ").await,
+            false => w.settle().await,
+        }
+        let notes = w.store.kv_list("left").await.unwrap();
+        assert_eq!(notes.len(), 1, "only this join was refused: {notes:?}");
+        a_day().await;
+        let mut holds = w.store.list_holds().await.unwrap();
+        assert_eq!((holds.len(), w.notices.count("hold")), (1, 1), "{people}");
+        assert_eq!(scribe.count("timeout"), 1, "nobody asks the model again");
+        if !people {
+            assert_eq!(sources(&card_of(&w, "slack:t-3").await).len(), 2);
+        }
+        script.unverifiable.lock().unwrap().clear();
+        let admin = World::admin();
+        let hold = holds.remove(0).id;
+        let said = w.engine.resolve_hold(&admin, &hold, yes, "I read both");
+        let said = said.await.unwrap();
+        let first = async || card(&w, &ids[0]).await.unwrap();
+        let second = async || card(&w, &ids[1]).await.unwrap().pointer;
+        if yes && people {
+            // They decide about the release first.
+            a_day().await;
+            assert_eq!(sources(&first().await), ["slack:t-1"]);
+            assert_eq!(open(&w, "Merge 1 ").await.len(), 0);
+            vote(&w, said.rsplit(' ').next().unwrap()).await;
+            w.settle().await;
+            w.engine.run_upkeep().await.unwrap();
+            w.settle().await;
+            assert_eq!(second().await.status, CardStatus::Active);
+            vote(&w, &open(&w, "Merge 1 ").await[0].id).await;
+        }
+        a_day().await;
+        assert!(w.store.list_holds().await.unwrap().is_empty());
+        let (both, note): (&[&str], _) = match yes {
+            true => (&["slack:t-1", "slack:t-2"], Some("merged-duplicate")),
+            false => (&["slack:t-1"], None),
+        };
+        assert_eq!(sources(&first().await), both, "{people}");
+        assert_eq!(second().await.note.as_deref(), note, "{people}");
+        assert_whole(&w).await;
+    }
 }
 
 #[tokio::test]

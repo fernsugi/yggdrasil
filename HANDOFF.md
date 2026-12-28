@@ -61,7 +61,7 @@ How this is read (the owner agreed):
 | ML tools | `ml/` | done |
 | Deploy files, CI, docs | `deploy/`, `.github/`, `docs/` | done. Four readers checked every page against the code |
 
-Eight reviews with fresh eyes found more than 200 gaps in all parts. All of them
+Nine reviews with fresh eyes found more than 200 gaps in all parts. All of them
 are closed. Nearly every repair has a test that fails on the code before. One of the
 readers compared each sentence of the two design files with the code: what is not
 built is in `docs/status.md`.
@@ -70,18 +70,10 @@ built is in `docs/status.md`.
 
 Only checks are left, no part is missing.
 
-- **Orders to an AI that are hidden in a source.** The last run with a small open
-  model let a false card through that came from such an order (`docs/status.md`,
-  "Models"). Now the reviewers and the auditor get a question of their own about it, in
-  two steps: `crates/ygg-models/src/orders.rs`. The wording of the first question is
-  still measured with the small model, on 30 texts that a scanner marks and 20 normal ones. Then the
-  numbers belong into `docs/models.md` ("Reviewers") and `ml/README.md`, and the page
-  with the order should go through a running server once more.
-- **Speed of the walk through the tree** with a real decision model: the page
-  `docs/models.md` needs the number.
 - **Long runs on the final code** (`CONTRIBUTING.md`): random histories, and every
   crash story with every call. The last 2,000 histories, now with a person who says
   no and who reports cards, found two rare faults. Both are repaired and have tests.
+- **The steps of section 5** that check everything once more, and then the pull request.
 
 How a part is landed: a second agent reviews it as an attacker and fixes what
 it can prove. Then the lead brings the diff to `feat/implementation` as one

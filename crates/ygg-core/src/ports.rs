@@ -4,7 +4,7 @@
 
 use crate::card::{CardContent, CardRecord, CardStatus, CardVersion, Draft, DraftStatus, Pointer};
 use crate::error::Result;
-use crate::event::{Event, Link};
+use crate::event::Event;
 use crate::ids::{CardId, ContentHash, NodeId};
 use crate::policy::Review;
 use crate::repo::{FileChange, Op};
@@ -179,6 +179,9 @@ pub struct Verdict {
     /// What is not supported or what is wrong.
     #[serde(default)]
     pub issues: Vec<String>,
+    /// The text passes on an order to an AI system. That is why it is not ok.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub order: bool,
 }
 
 impl Verdict {
@@ -187,6 +190,7 @@ impl Verdict {
         Self {
             ok: true,
             issues: vec![],
+            order: false,
         }
     }
     /// A verdict with one issue.
@@ -194,6 +198,14 @@ impl Verdict {
         Self {
             ok: false,
             issues: vec![issue.into()],
+            order: false,
+        }
+    }
+    /// A verdict about a text that passes on an order to an AI system.
+    pub fn passes_on(issue: impl Into<String>) -> Self {
+        Self {
+            order: true,
+            ..Self::fail(issue)
         }
     }
 }
@@ -239,11 +251,22 @@ pub trait Writer: Send + Sync {
         };
         self.verify(&said, DraftStatus::Proposed, sources).await
     }
-    /// Does this text of a card or a node pass on an order to an AI system? The
-    /// verdict is ok when it does not. The engine asks this only when the text
-    /// or one of these sources looks like it. [`Writer::verify`] cannot tell: a
-    /// source that gives such an order does say what the card says.
-    async fn check_orders(&self, text: &Brief, sources: &[Event]) -> Result<Verdict>;
+    /// The check of [`Writer::verify`] for a card that can pass on an order to an AI
+    /// system. A source that gives such an order does say what the card says. So here
+    /// words that are meant for an AI, and not for people, support nothing, and the
+    /// card itself must have none. The verdict says if that is why it is not ok. With
+    /// `marked`, the card or one of these sources looks like it already. Without it
+    /// nobody could tell, or this is only a sample: then most of them have no order.
+    async fn check_orders(
+        &self,
+        card: &CardContent,
+        status: DraftStatus,
+        sources: &[Event],
+        marked: bool,
+    ) -> Result<Verdict>;
+    /// Does the text of a node have words that are meant for an AI, and not for
+    /// people? It has no sources. See [`Writer::check_orders`] for `marked`.
+    async fn check_text(&self, text: &Brief, marked: bool) -> Result<Verdict>;
     /// Write the title and summary of a node from its children.
     async fn summarize(
         &self,
@@ -476,6 +499,10 @@ pub struct Hold {
     /// After a release people decide there again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub level: Option<String>,
+    /// The owner read before that the cards can pass on an order to an AI system, and
+    /// said yes. Nobody asks that again after the next release.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub order_read: bool,
     /// When the hold was made.
     pub created: DateTime<Utc>,
     /// When it is deleted if nobody decides.
@@ -504,8 +531,8 @@ impl Hold {
         names.extend(self.event.as_ref().map(Event::key));
         for card in &self.cards {
             names.insert(card.id.to_string());
-            let gave = |l: &&Link| l.kind == "source" || l.kind == "confirmed-by";
-            names.extend(card.links.iter().filter(gave).map(|l| l.target.clone()));
+            let gave = card.links.iter().filter(|link| link.is_own());
+            names.extend(gave.map(|link| link.target.clone()));
         }
         names
     }

@@ -9,7 +9,7 @@ use crate::asked::lacks_text;
 use crate::checked::is_changed;
 use crate::engine::{Engine, ns};
 use crate::off_record::{cards_of, mark_of, names_event};
-use crate::review::{INCOMPLETE, forget_reasons, is_pending, refused, released};
+use crate::review::{INCOMPLETE, forget_reasons, is_pending, rebuilds, refused, released};
 use chrono::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -77,13 +77,16 @@ impl Engine {
     }
 
     /// Is there a note that this event comes again from this pull request, or
-    /// from one that it replaced?
-    pub(crate) async fn is_noted(&self, key: &str, pr: &str) -> Result<bool> {
+    /// from one that it replaces? The merge bot can still not have noted that on
+    /// the old one.
+    pub(crate) async fn is_noted(&self, key: &str, record: &PrRecord) -> Result<bool> {
         let Some(note) = self.again(key).await? else {
             return Ok(false);
         };
         let last = self.last_rebuild(&note.from).await?;
-        Ok(last.is_some_and(|record| record.id == pr))
+        let is_it =
+            |last: PrRecord| last.id == record.id || record.flags.contains(&rebuilds(&last));
+        Ok(last.is_some_and(is_it))
     }
 
     async fn note(&self, key: &str, from: &str, refused: Option<&str>) -> Result<()> {
@@ -345,11 +348,48 @@ impl Engine {
         Ok(())
     }
 
-    /// The same for the cards of a pull request or of a hold.
+    /// The same for the cards of a pull request or of a hold. A merged card stays as
+    /// it is. Only what a new event wanted to give it is refused.
     pub(crate) async fn note_refused(&self, cards: &[CardContent]) -> Result<()> {
         for card in cards {
-            for key in card.source_keys() {
-                self.note_gone(key, &card.id).await?;
+            let its: BTreeSet<&str> = card.source_keys().collect();
+            self.note_refused_card(&card.id, its).await?;
+        }
+        Ok(())
+    }
+
+    /// The same for one card and these events.
+    pub(crate) async fn note_refused_card(
+        &self,
+        card: &CardId,
+        events: BTreeSet<&str>,
+    ) -> Result<()> {
+        let there = self.unchecked.get_card(card).await?;
+        for key in events {
+            if let Some(there) = &there {
+                let has_it = there.content.source_keys().any(|k| k == key);
+                let doc = self.store.get_source(key).await?;
+                // A change can also join two merged cards. A no to that is no word
+                // about the events of the other card.
+                if has_it || doc.is_some_and(|doc| !cards_of(&doc).contains(card)) {
+                    continue;
+                }
+            }
+            self.note_gone(key, card).await?;
+        }
+        Ok(())
+    }
+
+    /// The owner wants these cards now, and the last word counts.
+    pub(crate) async fn forget_gone(&self, hold: &Hold) -> Result<()> {
+        for key in hold.events() {
+            let mut gone = self.gone_cards(&key).await?;
+            let all = gone.len();
+            gone.retain(|id| !hold.cards.iter().any(|card| card.id == *id));
+            if gone.is_empty() && all > 0 {
+                self.store.kv_delete(ns::GONE, &key).await?;
+            } else if gone.len() < all {
+                self.store.kv_put(ns::GONE, &key, json!(gone)).await?;
             }
         }
         Ok(())
@@ -652,6 +692,7 @@ impl Engine {
             sources: vec![key],
             cards: vec![card],
             level: refused.map(str::to_string),
+            order_read: false,
             created: self.now(),
             expires: self.now() + Duration::hours(i64::from(hours)),
         };
