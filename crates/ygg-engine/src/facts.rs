@@ -7,7 +7,7 @@ use crate::ask;
 use crate::asked::{Asked, NoReview};
 use crate::describe::{parts, source_only};
 use crate::engine::{Engine, Loaded};
-use crate::review::by_hand;
+use crate::review::{brought_by, by_hand};
 use crate::walk::chunks;
 use chrono::Duration as ChronoDuration;
 use std::collections::{BTreeMap, BTreeSet};
@@ -17,7 +17,7 @@ use ygg_core::card::{CardStatus, Pointer};
 use ygg_core::ids::{CardId, NodeId};
 use ygg_core::policy::LevelDecision;
 use ygg_core::ports::{PrKind, PrRecord, SourceOutcome};
-use ygg_core::repo::{Op, PrDiff};
+use ygg_core::repo::{Op, PrDiff, only_moved};
 use ygg_core::rules::{Facts, Value, known_facts};
 use ygg_core::tree::{NodeMeta, Tree};
 
@@ -134,8 +134,8 @@ impl Engine {
         let mut open = 0;
         for part in parts(&self.sections(&l.tree, diff).await?, LEVEL_CHARS) {
             // After a yes, only the levels above it can still change something.
-            let questions = &questions[open..];
-            let answers = self.decide_once(asked, &part, questions).await?;
+            let left = &questions[open..];
+            let answers = self.decide_once(asked, &part, left).await?;
             let yes = answers.iter().rposition(|a| a.yes() >= ask::RISK_MIN);
             open += yes.map_or(0, |i| i + 1);
             if open == questions.len() {
@@ -154,15 +154,17 @@ impl Engine {
                 tree.upsert(node)?;
             }
         }
-        let top = |node: &NodeId| {
+        let old = self.old_branches().await?;
+        let branches = |node: &NodeId| {
             let top = tree.top_of(node).or_else(|| l.tree.top_of(node));
-            top.map(ToString::to_string)
+            let all = top.into_iter().flat_map(|top| old.with(top));
+            all.map(ToString::to_string).collect::<Names>()
         };
         // Who asked for it. In a batch, each source tells who said it.
         let caller = record.author.clone().unwrap_or_default();
         let batch = record.kind == PrKind::Ingest;
         let part = |nodes: &[&NodeId], owners: Names| Part {
-            branches: nodes.iter().filter_map(|n| top(n)).collect(),
+            branches: nodes.iter().flat_map(|n| branches(n)).collect(),
             teams: owners.into_iter().chain(record.team.clone()).collect(),
             authors: (!batch).then(|| caller.clone()).into_iter().collect(),
         };
@@ -380,6 +382,8 @@ impl Engine {
     pub(crate) async fn count_cards(&self, record: &PrRecord) -> Result<()> {
         let mut written: BTreeMap<String, BTreeSet<CardId>> = BTreeMap::new();
         if record.kind == PrKind::Ingest {
+            // An event that was read again names the cards of both times.
+            let brought = brought_by(record);
             for key in &record.sources {
                 let Some(doc) = self.store.get_source(key).await? else {
                     continue;
@@ -388,15 +392,18 @@ impl Engine {
                     && let SourceOutcome::Carded { cards, pr } = doc.outcome
                     && pr.as_ref() == Some(&record.id)
                 {
+                    let cards = cards.into_iter().filter(|c| brought.contains(c));
                     written.entry(author).or_default().extend(cards);
                 }
             }
         } else if let Some(author) = &record.author {
+            let moved = only_moved(&record.ops);
             let cards = record.ops.iter().filter_map(|op| match op {
-                Op::PutCard { pointer, .. } => Some(pointer.id.clone()),
+                Op::PutCard { pointer, .. } => Some(&pointer.id),
                 _ => None,
             });
-            written.insert(author.clone(), cards.collect());
+            let cards = cards.filter(|id| !moved.contains(id));
+            written.insert(author.clone(), cards.cloned().collect());
         }
         for (author, cards) in written {
             let day = self.author_day(&author, 0);

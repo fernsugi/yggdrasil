@@ -38,9 +38,10 @@ the work through the queue and through leases in the store.
 | Content store (PostgreSQL) | the text of cards and sources, the search index, holds, the audit log | fast search; text can really be deleted |
 | Queue (NATS JetStream) | events that are not processed yet | no event is lost in a crash |
 
-Git never holds the text of a card. A pointer holds the SHA-256 of the text, and
-`yggd` checks it each time it reads the text. If someone changes the text in the
-store without a pull request, nobody gets it, and the admins get a notice.
+Git never holds the text of a card. A pointer holds the SHA-256 of the text. The store
+has a copy of the pointers, and `yggd` compares the two each time it reads a text. If
+someone changes the text in the store without a pull request, nobody gets it, and the
+admins get a notice.
 
 The files in the tree repository:
 
@@ -112,9 +113,9 @@ before it.
 
 - **A model is slow.** `yggd` tells the queue that it still works on its events.
   So no other process gets them.
-- **A model does not answer, or its answers are not usable.** The event waits and
-  is tried again: after 30 seconds, then after twice as long each time, up to one
-  hour. After five failures in a row, a pass leaves its other events for later.
+- **A model does not answer, or its answers are not usable.** The event waits 30
+  seconds, then twice as long each time, up to one hour. The first pass after that
+  tries it again. After five failures in a row, a pass leaves its other events for later.
   The admins get the notice `pipeline_stuck`, once an hour at most.
 - **A reviewer does not answer.** The pull request waits. The model is asked again
   after 30 seconds, then after twice as long each time, up to one hour. The admins
@@ -128,10 +129,11 @@ before it.
   failures. When the model works but refuses the text of this change three times, more
   waiting does not help. After the waiting time the change gets the highest level.
 - **The key of a model is wrong.** The same as no answer: events and pull requests
-  wait until you correct it. Nothing is lost.
+  wait until you correct it.
 - **One event fails while others work.** After three failures its team gets it as
-  a held item. Nothing is lost, and the other events do not wait.
-- **Nothing works for about three days.** Then each event becomes a held item.
+  a held item. The other events do not wait.
+- **Nothing works for about three days.** Then each event becomes a held item. An
+  item that nobody releases within 7 days is deleted (`retention.hold_hours`).
 - **The forge does not answer.** The pipeline takes no events until it does.
 - **Emergency stop.** It also counts in the middle of a pass. Events that are not
   done go back to the queue, and no change merges.
@@ -143,7 +145,8 @@ Or it stands still for some minutes and then goes on, while another one has done
 the work already. These rules keep the memory right:
 
 - **First tell, then do.** The entry in the audit log and the notice come before
-  the change. After a crash one of them can be there twice. None is missing.
+  the change. After a crash one of them can be there twice. None is missing. Only the
+  entry about a new event comes right after it.
 - **The newest pass counts.** Each pass of the merge bot and of the upkeep takes a
   turn. Before each write it looks if a newer pass took over, and then it stops.
 - **No process writes over something that it did not read.** The record of an event
@@ -178,8 +181,9 @@ For each open pull request the merge bot:
    and policy files. A long change is read in parts, and each part must pass.
 5. waits for people, if the level names a group.
 6. looks at everything that reached the main branch since the change was planned.
-   If that changes the answer, the change is planned again and opened as a new
-   pull request. The old one is closed and names the new one.
+   A new card that has to do with something there leaves the pull request, and its
+   event is read again. When the change does not fit on the main branch any more, it
+   is built again as a new pull request. The old one is closed and names the new one.
 7. merges, and makes the text active in the store.
 
 If a reviewer says no, or nobody answers in time, the change moves one level up.
@@ -195,9 +199,11 @@ stricter level for some days.
 Git shows only a hash of each card. So the description of a pull request tells
 everything that merges, in the same words that the reviewers read. After a push,
 and for a pull request that somebody opened by hand, the merge bot writes it again.
-A person votes for the commits that the description tells about. Only the title
-and the summary that a model wrote for a node are not in the description. People
-read them in the file of the node.
+A person votes for the commits that the description tells about. Two things are not
+in it: the title and the summary that a model wrote for a node (people read them in
+the file of the node), and the text of a card that is deleted or goes into
+quarantine. GitHub takes 65,536 characters. A longer description is cut, and its
+last line says so.
 
 A person can also merge or close a pull request in the forge. The store follows
 the main branch. This is also true for a card that somebody takes out of a file:
@@ -213,10 +219,27 @@ the store until the change is merged or closed.
 
 ## The read path
 
-`find` does three things at the same time and joins the results: a search by
-meaning, a search by words, and a walk through the tree. The answer has the
-cards, their place in the tree and their sources. It fits in a token budget.
-Decided cards come before proposed ones. Replaced cards lead to the new card.
+`find` joins the results of three things: a search by meaning, a search by words,
+and a walk through the tree. A card that only one of the searches found is looked up
+in the other one too. So each card gets its whole score:
+
+- how near its meaning is to the question,
+- how many words of the question it has: a few common words count little, all of
+  them count as much as the same meaning, so a ticket number or a name finds its
+  card,
+- a small bonus when the walk went to its place in the tree. The walk can take a
+  wrong turn, so it does not decide alone.
+
+Only the cards that you can find count for how rare a word is. So a score does not
+tell that a hidden card has a word of the question.
+
+The better half of the answer are the cards with the best scores, in whatever state
+they are: perhaps nothing else answers the question. The other places go to decided
+cards first. The answer shows decided cards first, then cards in conflict, then
+proposed ones. A replaced card leads to the card that replaced it.
+
+The answer has the cards, their place in the tree and their sources. It fits in a
+token budget: long texts are cut first, then the cards with the lowest scores go.
 
 In a store with many thousand cards, the search by words looks only at the most
 promising ones. [Operations](operations.md#word-search-in-postgresql) says what it
@@ -257,6 +280,7 @@ You can replace each one.
 | choices | `Decider` | word overlap, any LLM, an HTTP decision server |
 | writing and review | `Writer` | word overlap, any LLM |
 | search vectors | `Embedder` | word hashes, an OpenAI-compatible server |
+| speech to text | `Transcriber` | an OpenAI-compatible server |
 | notices | `Notifier` | log, webhook |
 | time | `Clock` | the system clock |
 

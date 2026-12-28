@@ -353,7 +353,8 @@ pub struct Hit {
     pub id: CardId,
     /// The version that matched.
     pub hash: ContentHash,
-    /// Higher is better. Vector search: cosine similarity.
+    /// Higher is better. Search by meaning: the cosine similarity. Search by
+    /// words: see [`Store::search_text`].
     pub score: f32,
     /// True when the match is a staged version.
     pub staged: bool,
@@ -390,6 +391,9 @@ pub enum SourceOutcome {
     Held {
         /// Id of the hold.
         hold: String,
+        /// The event was read before, and these cards of it are still there.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        cards: Vec<CardId>,
     },
     /// It held no work information.
     Empty,
@@ -589,6 +593,10 @@ pub struct PrRecord {
     /// How often this change was rebuilt on a newer main branch.
     #[serde(default)]
     pub rebuilds: u32,
+    /// How often it was rebuilt although it had all approvals: something else
+    /// merged first.
+    #[serde(default)]
+    pub misses: u32,
     /// The newest commit of the branch that the reviews are for.
     #[serde(default)]
     pub head: String,
@@ -718,6 +726,10 @@ pub trait Store: Send + Sync {
     /// Read several merged cards at once, in any order. A card that
     /// [`Self::get_card`] does not find is not in the answer.
     async fn get_cards(&self, ids: &[CardId]) -> Result<Vec<CardRecord>>;
+    /// Which of these cards did the main branch mark as deleted? In any order.
+    /// [`Self::get_card`] finds neither such a card nor one that never was
+    /// there.
+    async fn deleted_cards(&self, ids: &[CardId]) -> Result<Vec<CardId>>;
     /// The merged cards of one node.
     async fn cards_in_node(&self, node: &NodeId) -> Result<Vec<CardRecord>>;
     /// The merged cards that name this card as the one that replaced them.
@@ -728,13 +740,30 @@ pub trait Store: Send + Sync {
     async fn set_hidden(&self, id: &CardId, hidden: bool) -> Result<()>;
     /// Search by meaning. Best first. Versions without a vector are not in the
     /// answer, and an empty query finds nothing. The same counts for
-    /// [`Self::search_nodes`].
+    /// [`Self::search_nodes`] and [`Self::search_cards`].
     async fn search_vector(&self, query: &[f32], k: usize, scope: SearchScope) -> Result<Vec<Hit>>;
     /// Compare every merged card of these nodes with a query, by meaning. Best
     /// first. Cards that an emergency quarantine hides are not in the answer.
     async fn search_nodes(&self, query: &[f32], nodes: &[NodeId]) -> Result<Vec<Hit>>;
-    /// Search by words. Best first.
-    async fn search_text(&self, query: &str, k: usize, scope: SearchScope) -> Result<Vec<Hit>>;
+    /// The same for these cards.
+    async fn search_cards(&self, query: &[f32], cards: &[CardId]) -> Result<Vec<Hit>>;
+    /// Search by words. Best first. The score is the share of the question's
+    /// words that a text has, where a rare word counts more. It is about 1 for a
+    /// text with all of them: a bit more when the text is short, less when it is
+    /// long. A word that no text has counts as the rarest one.
+    ///
+    /// Only texts that this search can give count for the score. It must not
+    /// tell which words are in a hidden text.
+    ///
+    /// The answer has the best `k` texts, and also the merged cards of `also`
+    /// that have a word of the question.
+    async fn search_text(
+        &self,
+        query: &str,
+        k: usize,
+        also: &[CardId],
+        scope: SearchScope,
+    ) -> Result<Vec<Hit>>;
 
     // -- source documents
     /// Save or replace a source document.

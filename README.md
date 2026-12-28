@@ -5,7 +5,8 @@ Every work decision — from meetings, chat, hallway talk, code and infra change
 
 > Status: **first implementation, no stable release yet.** It runs, and it is
 > tested with real PostgreSQL, NATS, Gitea and Forgejo servers. It has not been
-> used in a real organization, and it has not been measured with real models.
+> used in a real organization. With real models there were only small tests by hand,
+> with small open ones.
 > What is built, what is tested and what is missing: [Status](docs/status.md).
 
 ---

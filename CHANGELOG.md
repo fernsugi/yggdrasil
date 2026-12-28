@@ -14,19 +14,21 @@ is missing.
 
 - **Decision cards in Git.** Work events become cards. Each change is a pull
   request, and a merge bot checks and merges it by the levels of your policy.
-- **Filters before every model.** Text with secrets is held, text that is
-  confidential or not about work never becomes a card. The filter for
-  confidential text always runs inside your organization.
+- **Filters before every model.** Text with secrets, and text that can be
+  confidential, waits until its owner decides. Text that is not about work is
+  dropped. The filter for confidential text always runs inside your organization.
 - **Duplicates and conflicts.** Four checks against repeated cards. Cards that
-  contradict each other are marked and explained.
+  contradict each other stay, are marked, and name each other.
 - **30 MCP tools** over HTTP and standard input and output: find, read, log,
   update, review and administration. Sign-in with tokens or OpenID Connect.
 - **Drafts.** The people in a meeting or a thread can read what becomes a card
   before it merges, and stop what is wrong.
 - **"Off the record", deletion, quarantine and an emergency stop.** They reach
-  every copy of a text. The log of who read what ends after 180 days.
-- **Upkeep:** splits and merges branches of the tree, writes summaries, finds
-  stale cards, and tests the filters with a red team.
+  every copy of a text that Yggdrasil has. [Security](docs/security.md#what-stays)
+  says what stays in other places. The log of who read what ends after 180 days.
+- **Upkeep:** splits and merges branches of the tree, writes summaries, joins
+  duplicates, ends proposals that nobody decided in time, and tests with a red team
+  if hidden orders to an AI are found.
 - **Stores:** memory with a snapshot file, PostgreSQL with pgvector and PGroonga
   or pg_trgm. **Queues:** a file, NATS JetStream. **Forges:** a local Git
   repository, Gitea, Forgejo, GitHub.

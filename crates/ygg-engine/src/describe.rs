@@ -3,6 +3,7 @@
 //! request, and the models that review the change read the same.
 
 use crate::engine::Engine;
+use std::collections::{BTreeMap, BTreeSet};
 use ygg_core::Result;
 use ygg_core::card::{CardContent, CardStatus, Pointer};
 use ygg_core::ids::{CardId, NodeId};
@@ -217,8 +218,11 @@ fn text_lines(c: &CardContent) -> String {
     out
 }
 
-/// What Git says about a card. All fields are named here too.
-fn state_lines(p: &Pointer) -> String {
+/// Titles of cards that a change names, see [`Engine::titles`].
+type Titles = BTreeMap<CardId, String>;
+
+/// What Git says about a card, in plain words. All fields are named here too.
+fn state_lines(p: &Pointer, titles: &Titles) -> String {
     let Pointer {
         id: _,
         // The text itself is shown instead.
@@ -236,20 +240,25 @@ fn state_lines(p: &Pointer) -> String {
     let mut add = |name: &str, value: &str| {
         out.push_str(&format!("{name}: {}\n", normalize_ws(value)));
     };
+    // Nobody knows a card by its id.
+    let card = |id: &CardId| match titles.get(id) {
+        Some(title) => format!("{title} ({id})"),
+        None => id.to_string(),
+    };
     for id in supersedes {
-        add("supersedes", id.as_str());
+        add("replaces", &card(id));
     }
     if let Some(id) = superseded_by {
-        add("superseded_by", id.as_str());
+        add("replaced by", &card(id));
     }
     for id in conflicts_with {
-        add("conflicts_with", id.as_str());
+        add("in conflict with", &card(id));
     }
     for id in see_also {
-        add("see_also", id.as_str());
+        add("see also", &card(id));
     }
     if let Some(day) = review_by {
-        add("review_by", &day.to_string());
+        add("review by", &day.to_string());
     }
     if *deleted {
         add("deleted", "true");
@@ -280,8 +289,8 @@ fn said(changes: &[String]) -> Option<Section> {
     })
 }
 
-fn card_lines(p: &Pointer, c: Option<&CardContent>) -> String {
-    c.map(text_lines).unwrap_or_default() + &state_lines(p)
+fn card_lines(p: &Pointer, c: Option<&CardContent>, titles: &Titles) -> String {
+    c.map(text_lines).unwrap_or_default() + &state_lines(p, titles)
 }
 
 impl Engine {
@@ -310,6 +319,7 @@ impl Engine {
     /// of a card is only shown when the change names this card: a deletion
     /// cleans the descriptions by the cards that they name.
     pub(crate) async fn sections(&self, tree: &Tree, diff: &PrDiff) -> Result<Vec<Section>> {
+        let titles = self.titles(diff).await?;
         let mut out = Vec::new();
         for (node, p) in &diff.cards_added {
             let card = self.text_of(p).await?;
@@ -332,9 +342,11 @@ impl Engine {
             if let Some(id) = p.supersedes.first()
                 && let Some(c) = diff.cards_changed.iter().find(|c| c.before.id == *id)
             {
-                old = card_lines(&c.before, self.text_of(&c.before).await?.as_ref());
+                let text = self.text_of(&c.before).await?;
+                old = card_lines(&c.before, text.as_ref(), &titles);
             }
-            out.push(Section::new(head, &old, &card_lines(p, card.as_ref())));
+            let new = card_lines(p, card.as_ref(), &titles);
+            out.push(Section::new(head, &old, &new));
         }
         for c in &diff.cards_changed {
             // A text that goes, or that must not be seen, is not told here.
@@ -344,8 +356,8 @@ impl Engine {
                 old = self.text_of(&c.before).await?;
                 new = self.text_of(&c.after).await?;
             }
-            let mut before = card_lines(&c.before, old.as_ref());
-            let mut after = card_lines(&c.after, new.as_ref());
+            let mut before = card_lines(&c.before, old.as_ref(), &titles);
+            let mut after = card_lines(&c.after, new.as_ref(), &titles);
             if c.content_changed() && old.as_ref().map(text_lines) == new.as_ref().map(text_lines) {
                 // It is hidden, or only spaces differ.
                 before += &format!("text: {}\n", c.before.hash);
@@ -398,6 +410,31 @@ impl Engine {
             ));
         }
         Ok(out)
+    }
+
+    /// The titles of the other cards that the new lines of a change name. An old
+    /// line can name a card that no new one names. That one has only its id: a
+    /// deletion would not find this description.
+    async fn titles(&self, diff: &PrDiff) -> Result<Titles> {
+        let new = diff.cards_added.iter().map(|(_, p)| p);
+        let new = new.chain(diff.cards_changed.iter().map(|c| &c.after));
+        let new: BTreeMap<&CardId, &Pointer> = new.map(|p| (&p.id, p)).collect();
+        let named: BTreeSet<&CardId> = new.values().flat_map(|p| p.relations()).collect();
+        let mut titles = Titles::new();
+        for id in named {
+            let pointer = match new.get(id) {
+                Some(p) => Some((*p).clone()),
+                None => self.store.get_card(id).await?.map(|card| card.pointer),
+            };
+            // A text that goes, or that must not be seen, is not told here.
+            let shown = |p: &Pointer| !p.deleted && p.status != CardStatus::Quarantined;
+            if let Some(p) = pointer.filter(shown)
+                && let Some(text) = self.text_of(&p).await?
+            {
+                titles.insert(id.clone(), text.title);
+            }
+        }
+        Ok(titles)
     }
 
     /// The text that a pointer names, when the store still has it.

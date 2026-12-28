@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use ygg_core::Error;
-use ygg_core::card::{CardContent, CardKind, DraftStatus};
+use ygg_core::card::{CardContent, CardKind, Draft, DraftStatus};
 use ygg_core::event::{Event, EventKind, Hints, Link};
 use ygg_core::ids::CardId;
 use ygg_core::ports::{Brief, Question, Relation, Usage, Writer};
@@ -753,27 +753,63 @@ async fn a_draft_goes_on_without_what_stays_wrong() {
     }
 }
 
-/// A small model gives one decision to each person who spoke about it.
+/// A small model gives one decision to each person who spoke about it. Or it
+/// writes the same words about two different things. Only the model can tell.
 #[tokio::test]
-async fn drafts_that_say_the_same_are_one_draft() {
-    let draft = |title: &str, what: &str, status: &str| json!({"kind": "decision", "title": title, "what": what, "why": "", "status": status, "decided": null, "context": null, "owner": null, "lang": "en"});
-    let answer = json!({"drafts": [
-        draft("Timeout, says Ann", "The timeout is 10s.", "proposed"),
-        draft("Retries", "There are two retries.", "decided"),
-        draft("Timeout, says Ben", "The  timeout is 10s. ", "decided"),
-        draft("Timeout, says Cara", "The timeout is 10s.", "proposed"),
-    ]});
-    let (base, m) = mock(move |_, _| (200, oa_answer(&answer.to_string()))).await;
-    let w = openai_writer(&base, "");
-    let drafts = w.extract(&event("All of it.")).await.unwrap();
-    let got: Vec<_> = drafts
-        .iter()
-        .map(|d| (d.title.as_str(), d.status))
-        .collect();
-    let decided = DraftStatus::Decided;
-    let expected = [("Timeout, says Ben", decided), ("Retries", decided)];
-    assert_eq!(got, expected);
-    assert_eq!(m.hits().len(), 1);
+async fn drafts_that_say_the_same_are_joined_only_with_one_title() {
+    let draft = |title: &str, what: &str, status: &str, kind: &str| json!({"kind": kind, "title": title, "what": what, "why": "", "status": status, "decided": null, "context": null, "owner": null, "lang": "en"});
+    let what = "The timeout is 10s.";
+    let two = [
+        draft("Card service", what, "proposed", "decision"),
+        draft("Retries", "There are two retries.", "decided", "decision"),
+        draft(
+            "Mail service",
+            " The  timeout is 10s.",
+            "decided",
+            "decision",
+        ),
+    ];
+    // The same draft again says more, or less.
+    let info = |title: &str| draft(title, what, "decided", "info");
+    let again = [
+        info("Retries again"),
+        draft("retries  AGAIN", what, "proposed", "decision"),
+        draft("Retries again", what, "decided", "decision"),
+        draft("Retries again", what, "proposed", "decision"),
+        info("Retries again"),
+    ];
+    let ask = async |answers: [&[Value]; 2]| {
+        let answers = answers.map(|drafts| json!({ "drafts": drafts }).to_string());
+        let (base, m) = mock(move |n, _| (200, oa_answer(&answers[n.min(1)]))).await;
+        let writer = openai_writer(&base, "");
+        let drafts = writer.extract(&event("All of it.")).await.unwrap();
+        let said = |d: &Draft| (d.title.clone(), d.kind, d.status);
+        (drafts.iter().map(said).collect::<Vec<_>>(), m.hits())
+    };
+    let is = |title: &str, status| (title.to_string(), CardKind::Decision, status);
+    let (proposed, decided) = (DraftStatus::Proposed, DraftStatus::Decided);
+
+    // One title: that is one draft, and no question.
+    let (got, hits) = ask([&again, &[]]).await;
+    assert_eq!(got, [is("Retries again", decided)]);
+    assert_eq!(hits.len(), 1);
+    // Two titles: the model hears it, and what it says then counts.
+    let (got, hits) = ask([&two, &two[1..]]).await;
+    assert_eq!(got, [is("Retries", decided), is("Mail service", decided)]);
+    assert_eq!(hits.len(), 2);
+    let told = hits[1].body.to_string();
+    assert!(
+        told.contains("draft 2: an earlier draft says the same"),
+        "{told}"
+    );
+    // It says the same again, so these are two. The engine compares them.
+    let (got, _) = ask([&two, &two]).await;
+    let all = [
+        ("Card service", proposed),
+        ("Retries", decided),
+        ("Mail service", decided),
+    ];
+    assert_eq!(got, all.map(|(title, status)| is(title, status)));
 }
 
 #[tokio::test]

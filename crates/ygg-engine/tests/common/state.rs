@@ -10,8 +10,8 @@ use ygg_core::card::{CardRecord, CardStatus, Pointer};
 use ygg_core::event::{Event, HintAction, Hints};
 use ygg_core::ids::NodeId;
 use ygg_core::ports::{AuditEntry, AuditQuery, Forge, Merged, NewPr, Queue, SourceOutcome, Store};
-use ygg_core::repo::{CardsFile, FileChange, parse_node};
-use ygg_core::tree::{NodeMeta, RepoPath, Tree, cards_file, classify};
+use ygg_core::repo::{CardsFile, FileChange, node_bytes, parse_node};
+use ygg_core::tree::{NodeMeta, RepoPath, Tree, cards_file, classify, node_file};
 use ygg_engine::{Actor, Engine, FindOptions};
 use ygg_store::MemoryStore;
 
@@ -19,6 +19,8 @@ use ygg_store::MemoryStore;
 pub struct Main {
     pub head: String,
     pub nodes: BTreeMap<NodeId, NodeMeta>,
+    /// The file of each node.
+    pub files: BTreeMap<NodeId, String>,
     /// Every pointer with the node that holds it.
     pub cards: Vec<(NodeId, Pointer)>,
 }
@@ -26,12 +28,14 @@ pub struct Main {
 pub async fn main_branch(w: &World) -> Main {
     let head = w.forge.head().await.unwrap().unwrap();
     let mut nodes = BTreeMap::new();
+    let mut files = BTreeMap::new();
     let mut cards = Vec::new();
     for (path, _) in w.forge.list(&head).await.unwrap() {
         let bytes = w.forge.read(&head, &path).await.unwrap().unwrap();
         match classify(&path) {
             RepoPath::Node { id, .. } => {
-                nodes.insert(id, parse_node(&bytes).unwrap());
+                nodes.insert(id.clone(), parse_node(&bytes).unwrap());
+                files.insert(id, path);
             }
             RepoPath::Cards { id, .. } => {
                 let file = CardsFile::parse(&bytes).unwrap();
@@ -40,7 +44,63 @@ pub async fn main_branch(w: &World) -> Main {
             _ => {}
         }
     }
-    Main { head, nodes, cards }
+    Main {
+        head,
+        nodes,
+        files,
+        cards,
+    }
+}
+
+/// A person does what `health` asks for after a merge by hand: each file goes
+/// where it belongs, and a node without its parent is a top-level node now.
+/// False when everything is in its place.
+pub async fn tidy(w: &World) -> bool {
+    let main = main_branch(w).await;
+    let (tree, _) = Tree::mended(main.nodes.into_values());
+    let mut gone = Vec::new();
+    let mut nodes = BTreeMap::new();
+    let mut cards: BTreeMap<String, CardsFile> = BTreeMap::new();
+    let mut files = w.forge.list(&main.head).await.unwrap();
+    // What is in the right place already counts, so it comes last.
+    let place = |path: &str| match classify(path) {
+        RepoPath::Node { id, .. } => Some(node_file(tree.top_of(&id)?, &id)),
+        RepoPath::Cards { id, .. } => Some(cards_file(tree.top_of(&id)?, &id)),
+        _ => None,
+    };
+    files.sort_by_key(|(path, _)| place(path).as_ref() == Some(path));
+    for (path, _) in files {
+        let Some(place) = place(&path) else {
+            continue;
+        };
+        let old = w.forge.read(&main.head, &path).await.unwrap().unwrap();
+        if let RepoPath::Node { id, .. } = classify(&path) {
+            let new = node_bytes(tree.get(&id).unwrap());
+            if place != path || new != old {
+                nodes.insert(place.clone(), new);
+            }
+        } else {
+            let lines = CardsFile::parse(&old).unwrap();
+            let all = cards.entry(place.clone()).or_default();
+            lines.iter().for_each(|p| all.put(p.clone()));
+        }
+        if place != path {
+            gone.push(path);
+        }
+    }
+    if gone.is_empty() && nodes.is_empty() {
+        return false;
+    }
+    let new = cards.into_iter().map(|(path, all)| (path, all.to_bytes()));
+    let new = nodes.into_iter().chain(new);
+    let put = new.map(|(path, text)| (path, Some(text)));
+    let drop = gone.into_iter().map(|path| (path, None));
+    let changes = drop.chain(put);
+    let changes = changes.map(|(path, content)| FileChange { path, content });
+    let name = format!("tidy-{}", main.head);
+    let pr = open_by_hand(w, &name, changes.collect()).await;
+    merge_by_hand(w, &pr).await;
+    true
 }
 
 /// Everything that was done, for a person who looks for the reason of a
@@ -247,7 +307,12 @@ async fn sources(w: &World, main: &Main, bad: &mut Vec<String>) {
         };
         for key in card.content.source_keys() {
             let doc = w.store.get_source(key).await.unwrap();
-            let Some(SourceOutcome::Carded { cards, .. }) = doc.as_ref().map(|d| &d.outcome) else {
+            let Some(
+                SourceOutcome::Carded { cards, .. }
+                // It was read again, and is held now.
+                | SourceOutcome::Held { cards, .. },
+            ) = doc.as_ref().map(|d| &d.outcome)
+            else {
                 let now = doc.map(|d| d.outcome);
                 bad.push(format!("source: {} has {key}, which is {now:?}", p.id));
                 continue;
@@ -282,9 +347,14 @@ async fn sources(w: &World, main: &Main, bad: &mut Vec<String>) {
             bad.push(format!("source: {key} got lost"));
             continue;
         };
-        let SourceOutcome::Carded { cards, .. } = &doc.outcome else {
+        let (SourceOutcome::Carded { cards, .. } | SourceOutcome::Held { cards, .. }) =
+            &doc.outcome
+        else {
             continue;
         };
+        if cards.iter().collect::<BTreeSet<_>>().len() < cards.len() {
+            bad.push(format!("source: {key} names a card twice: {cards:?}"));
+        }
         let hints = doc.event.as_ref().and_then(|e| e.hints.as_ref());
         let confirms = hints.is_some_and(|h| h.action == HintAction::Confirm);
         for c in cards {

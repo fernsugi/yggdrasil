@@ -20,7 +20,8 @@ yggd check --config config.yaml   # finds mistakes, calls nothing, shows no secr
 - **An unknown field is an error.** So a typing mistake does not go unseen.
 - **A relative path** starts at the folder of the config file.
 - **A change needs a restart.**
-- Every section can be left out. Then its defaults count.
+- Every section can be left out. Then its defaults count. Only `yggd serve` needs
+  one: without a way to sign in ([`auth`](#auth)) it does not start.
 
 ## Top level
 
@@ -28,7 +29,7 @@ yggd check --config config.yaml   # finds mistakes, calls nothing, shows no secr
 |---|---|---|
 | `listen` | `127.0.0.1:7878` | Address and port of the gateway. |
 | `public_url` | | The address that clients use. It is in the sign-in metadata. |
-| `allowed_hosts` | this machine only | Host names that clients use. The gateway refuses other `Host` headers. A public `listen` address needs it. `*` turns the check off. |
+| `allowed_hosts` | this machine only | Host names that clients use. `/mcp` refuses other `Host` headers. A public `listen` address needs it. `*` turns the check off. |
 | `data_dir` | `.ygg` | Folder for local files. One process at a time can use it. It is not made when store, queue and forge are all servers. |
 
 ## `store`
@@ -50,7 +51,7 @@ yggd check --config config.yaml   # finds mistakes, calls nothing, shows no secr
 |---|---|---|
 | `url_env` | | The variable with the address: `postgres://user:password@host:5432/name`. Add `?sslmode=verify-full` for a server on another machine. Write special characters of the password as `%XX`. |
 | `max_connections` | 10 | The most connections of this process. |
-| `schema` | the schema of the user | Where the tables are. It is made when it is missing. |
+| `schema` | the default schema of the user, mostly `public` | Where the tables are. It is made when it is missing. |
 | `word_search` | `auto` | `auto` takes PGroonga when the server has it, else pg_trgm. `pgroonga` and `trgm` insist on one. |
 
 ## `queue`
@@ -216,4 +217,5 @@ Besides the names that you choose for your secrets:
 | Variable | Meaning |
 |---|---|
 | `RUST_LOG` | the log filter |
-| `SSL_CERT_FILE` | a file with the certificate authorities to trust, for example your own |
+| `SSL_CERT_FILE` | a file with the certificate authorities to trust. It takes the place of the list of the system. So for an authority of your own, put the public ones into the file too. |
+| `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, `NO_PROXY` | the proxy for all HTTP calls, also those to the forge. Put your own servers into `NO_PROXY`. A model with `self_hosted: true` is always asked directly. |

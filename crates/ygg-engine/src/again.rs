@@ -7,15 +7,19 @@
 
 use crate::engine::{Engine, ns};
 use crate::off_record::{cards_of, mark_of};
-use crate::review::{forget_reasons, refused};
+use crate::review::{forget_reasons, refused, released};
 use chrono::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
+use std::slice;
 use ygg_core::card::{CardContent, Draft};
 use ygg_core::event::Event;
 use ygg_core::ids::{CardId, sha256_hex};
-use ygg_core::ports::{Hold, HoldReason, Notice, PrKind, PrRecord, SourceDoc, SourceOutcome};
+use ygg_core::ports::{
+    Hold, HoldReason, Notice, PrKind, PrRecord, PrState, SourceDoc, SourceOutcome,
+};
+use ygg_core::repo::Op;
 use ygg_core::{Error, Result};
 
 /// The note that an event must go through the pipeline once more. It counts
@@ -32,11 +36,24 @@ struct Again {
     refused: Option<String>,
 }
 
+/// What an event gives when it is read again.
+pub(crate) struct Given {
+    /// Its drafts, each with the id of its card. `None`: a person deleted or
+    /// refused this card, or it waits for its owner.
+    pub drafts: Vec<Option<(CardId, Draft)>>,
+    /// The cards that wait for their owner, or that the owner released into
+    /// another pull request. They still need the event.
+    pub held: BTreeSet<CardId>,
+    /// One of these cards is not among the drafts: a model can have written it
+    /// in other words. So a person must look at each new card.
+    pub unsure: bool,
+}
+
 impl Again {
     fn fits(&self, doc: &SourceDoc) -> bool {
         match &doc.outcome {
             SourceOutcome::Carded { pr: Some(pr), .. } => *pr == self.from,
-            SourceOutcome::Held { hold } => *hold == self.from,
+            SourceOutcome::Held { hold, .. } => *hold == self.from,
             _ => false,
         }
     }
@@ -46,10 +63,21 @@ impl Engine {
     /// True when the pipeline must process this event again, although it is
     /// on record.
     pub(crate) async fn comes_again(&self, doc: &SourceDoc) -> Result<bool> {
-        let note = self.store.kv_get(ns::AGAIN, &doc.key).await?;
-        Ok(note
-            .and_then(|v| serde_json::from_value::<Again>(v).ok())
-            .is_some_and(|note| note.fits(doc)))
+        let note = self.again(&doc.key).await?;
+        Ok(note.is_some_and(|note| note.fits(doc)))
+    }
+
+    async fn again(&self, key: &str) -> Result<Option<Again>> {
+        let note = self.store.kv_get(ns::AGAIN, key).await?;
+        Ok(note.and_then(|v| serde_json::from_value(v).ok()))
+    }
+
+    /// The id for a hold of this event. The same id again when an earlier try
+    /// stopped half way, so its owner sees one item. When the event comes back
+    /// from there, the next hold is another one.
+    pub(crate) async fn event_hold_id(&self, key: &str) -> Result<String> {
+        let from = self.again(key).await?.map(|note| note.from);
+        Ok(hold_id(key, &from.unwrap_or_default()))
     }
 
     /// The record of an event, and if the pipeline must process the event again.
@@ -97,6 +125,10 @@ impl Engine {
         record: &mut PrRecord,
         only_cards: Option<&BTreeSet<&CardId>>,
     ) -> Result<usize> {
+        if record.kind == PrKind::Sweep {
+            // It only joins merged cards. Their events have given them already.
+            return Ok(0);
+        }
         // The last word of the people comes along.
         self.take_votes(record).await?;
         let refused = refused(&self.loaded().policy.levels, record);
@@ -245,40 +277,138 @@ impl Engine {
         Ok(())
     }
 
-    async fn gone_cards(&self, key: &str) -> Result<BTreeSet<CardId>> {
+    /// The cards of this event that a person deleted or refused.
+    pub(crate) async fn gone_cards(&self, key: &str) -> Result<BTreeSet<CardId>> {
         let note = self.store.kv_get(ns::GONE, key).await?;
         Ok(note
             .and_then(|v| serde_json::from_value(v).ok())
             .unwrap_or_default())
     }
 
-    /// The drafts of an event. `None`: a person deleted or refused this card.
-    /// True when such a card is not among the drafts: a model can have written
-    /// it in other words. So a person must look at each new card.
-    pub(crate) async fn without_gone(
-        &self,
-        event: &Event,
-        drafts: Vec<Draft>,
-    ) -> Result<(Vec<Option<Draft>>, bool)> {
+    /// What an event gives when it is read again, without the cards that a
+    /// person decided about, or still has to.
+    pub(crate) async fn without_gone(&self, event: &Event, drafts: Vec<Draft>) -> Result<Given> {
         let (key, day) = (event.key(), event.time.date_naive());
-        let mut drafts: Vec<Option<Draft>> = drafts.into_iter().map(Some).collect();
-        let mut unsure = false;
-        for id in self.gone_cards(&key).await? {
-            if self.store.get_card(&id).await?.is_some() {
-                // A person released it since.
-                continue;
-            }
-            let is_it = |d: &&mut Option<Draft>| {
-                let title = d.as_ref().map(|d| &d.title);
-                title.is_some_and(|t| CardContent::id_from(&key, day, t, None) == id)
-            };
-            let mut found: Vec<_> = drafts.iter_mut().filter(is_it).collect();
-            match found.as_mut_slice() {
-                [draft] => **draft = None,
-                _ => unsure = true,
+        let ids = Draft::ids(&drafts, &key, day);
+        let deleted = self.store.deleted_cards(&ids).await?;
+        let mut given = Given {
+            drafts: ids.into_iter().zip(drafts).map(Some).collect(),
+            held: BTreeSet::new(),
+            unsure: false,
+        };
+        let mut waiting = Vec::new();
+        for hold in self.store.holds_about(slice::from_ref(&key)).await? {
+            waiting.extend(hold.cards);
+        }
+        for record in self.store.prs_about(slice::from_ref(&key)).await? {
+            if record.state == PrState::Open && released(&record).is_some() {
+                waiting.extend(self.contents(&record).await?);
             }
         }
-        Ok((drafts, unsure))
+        let its = waiting.into_iter().filter(|c| c.is_from(&key));
+        given.held.extend(its.map(|c| c.id));
+        let gone = self.gone_cards(&key).await?;
+        for id in gone.into_iter().chain(given.held.clone()) {
+            if self.store.get_card(&id).await?.is_some() {
+                // A person released it since, or only a change of it is held.
+                continue;
+            }
+            let is_it = |d: &&mut Option<(CardId, Draft)>| {
+                d.as_ref().is_some_and(|(_, d)| d.is_card(&key, day, &id))
+            };
+            let mut found: Vec<_> = given.drafts.iter_mut().filter(is_it).collect();
+            match found.as_mut_slice() {
+                [draft] => **draft = None,
+                _ => given.unsure = true,
+            }
+        }
+        // When the store is from a backup, only the main branch tells about a
+        // deletion.
+        for draft in &mut given.drafts {
+            draft.take_if(|(id, _)| deleted.contains(id));
+        }
+        Ok(given)
+    }
+
+    /// The open pull requests with cards that this event gave when it was read
+    /// before, and these cards.
+    async fn still_open(
+        &self,
+        event: &Event,
+        cards: &[CardId],
+    ) -> Result<Vec<(PrRecord, BTreeSet<CardId>)>> {
+        let mark = mark_of(event);
+        let names: Vec<String> = cards.iter().map(ToString::to_string).collect();
+        let mut out = Vec::new();
+        for record in self.store.prs_about(&names).await? {
+            if record.state == PrState::Open {
+                let texts = self.contents(&record).await?.into_iter();
+                let its = texts.filter(|c| c.links.contains(&mark)).map(|c| c.id);
+                let its: BTreeSet<CardId> = its.filter(|id| cards.contains(id)).collect();
+                if !its.is_empty() {
+                    out.push((record, its));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// An event comes again, but another card of it goes on in an open pull
+    /// request. A model may not find this card a second time. So the event
+    /// waits for the end of these pull requests: then the card is merged, or
+    /// this reading is the one that counts.
+    pub(crate) async fn goes_on_in(&self, event: &Event) -> Result<BTreeSet<String>> {
+        let Some((doc, true)) = self.record_of(&event.key()).await? else {
+            return Ok(BTreeSet::new());
+        };
+        let open = self.still_open(event, cards_of(&doc)).await?.into_iter();
+        let open = open.filter(|(record, _)| record.kind == PrKind::Ingest);
+        Ok(open.map(|(record, _)| record.id).collect())
+    }
+
+    /// An event was read before. These cards of it are still there: on the main
+    /// branch, in an open pull request, or held for their owner. A model does
+    /// not find the same each time, and a filter can hold the event now. But its
+    /// record must lead to each card that says what the event said.
+    pub(crate) async fn given_before(&self, event: &Event) -> Result<BTreeSet<CardId>> {
+        let mut there = BTreeSet::new();
+        let Some((doc, true)) = self.record_of(&event.key()).await? else {
+            return Ok(there);
+        };
+        let (mark, cards) = (mark_of(event), cards_of(&doc));
+        // In this order: an owner can release a card, and a pull request can
+        // merge, while this looks.
+        let names: Vec<String> = cards.iter().map(ToString::to_string).collect();
+        for hold in self.store.holds_about(&names).await? {
+            let its = hold.cards.into_iter().filter(|c| c.links.contains(&mark));
+            there.extend(its.map(|c| c.id).filter(|id| cards.contains(id)));
+        }
+        for (_, its) in self.still_open(event, cards).await? {
+            there.extend(its);
+        }
+        for id in cards {
+            let card = self.unchecked.get_card(id).await?;
+            if card.is_some_and(|c| c.content.links.contains(&mark)) {
+                there.insert(id.clone());
+            }
+        }
+        Ok(there)
+    }
+
+    /// A person decided that these cards go. The event gave others too, so its
+    /// record stays, and names only what is there.
+    pub(crate) async fn unname(&self, key: &str, gone: &BTreeSet<&CardId>) -> Result<()> {
+        self.change_record(key, |before| {
+            let (mut doc, _) = before?;
+            let SourceOutcome::Carded { cards, .. } = &mut doc.outcome else {
+                return None;
+            };
+            let all = cards.len();
+            cards.retain(|card| !gone.contains(card));
+            (cards.len() < all).then_some(doc)
+        })
+        .await?;
+        Ok(())
     }
 
     /// Hold one new card of an event. The event and its other cards go on.
@@ -290,15 +420,21 @@ impl Engine {
         refused: Option<&str>,
     ) -> Result<()> {
         let (key, owner) = (event.key(), card.owner.clone());
-        // The same id again when the event is tried again.
-        let id = format!("hold-{}", &sha256_hex(format!("{key}#{}", card.id))[..32]);
+        let id = hold_id(&key, card.id.as_str());
         let hours = self.loaded().policy.settings.retention.hold_hours;
         let reason = HoldReason::RemovedBefore;
+        self.audit(
+            "pipeline",
+            "hold.create",
+            &id,
+            json!({ "reason": reason, "card": card.id, "event": key }),
+        )
+        .await;
         self.store
             .put_hold(Hold {
                 id: id.clone(),
                 reason,
-                detail: "a person deleted or refused a card of the same event. This can be that card in other words".into(),
+                detail: "a card of the same event waits for its owner, or a person deleted or refused it. This can be that card in other words".into(),
                 owner: owner.clone(),
                 team: event.team_or_default().to_string(),
                 event: None,
@@ -309,19 +445,13 @@ impl Engine {
                 expires: self.now() + Duration::hours(i64::from(hours)),
             })
             .await?;
-        self.audit(
-            "pipeline",
-            "hold.create",
-            &id,
-            json!({ "reason": reason, "card": card.id, "event": key }),
-        )
-        .await;
         self.notifier
             .notify(Notice {
                 kind: "hold".into(),
                 to: owner,
-                title: "A card can be one that was removed before, and waits for your decision"
-                    .into(),
+                title:
+                    "A card can be one that was held or removed before, and waits for your decision"
+                        .into(),
                 detail: json!({ "hold": id, "reason": reason, "card": card.id }),
             })
             .await;
@@ -339,7 +469,12 @@ impl Engine {
                 continue;
             };
             if !note.fits(&doc) {
-                // The pipeline processed it. The note has done its work.
+                // The pipeline processed it. The note has done its work, and so
+                // has the hold that the event was released from.
+                let hold = self.store.get_hold(&note.from).await?;
+                if hold.is_some_and(|h| h.event.is_some_and(|e| e.key() == key)) {
+                    self.store.remove_hold(&note.from).await?;
+                }
                 self.store.kv_delete(ns::AGAIN, &key).await?;
             } else if let Some(event) = doc.event.filter(|_| !note.sent) {
                 self.leave_open(&key).await?;
@@ -367,13 +502,15 @@ impl Engine {
         // The document can name another hold of the same event, or be missing
         // after a crash.
         let change = |before: Option<(SourceDoc, bool)>| {
-            let done = matches!(before, Some((doc, _)) if is_carded(&doc));
+            let before = before.map(|(doc, _)| doc);
+            let done = before.as_ref().is_some_and(is_carded);
             (!done).then(|| SourceDoc {
                 key: key.clone(),
                 content_hash: String::new(),
                 event: None,
                 outcome: SourceOutcome::Held {
                     hold: hold.id.clone(),
+                    cards: before.iter().flat_map(cards_of).cloned().collect(),
                 },
                 at,
             })
@@ -407,13 +544,23 @@ impl Engine {
     /// their cards were held, and this pull request brings them. An event that
     /// comes again stays: the pipeline must still process it.
     pub(crate) async fn move_sources(&self, old: Option<&str>, new: &PrRecord) -> Result<()> {
+        let brings = |card: &CardId| {
+            let mut ops = new.ops.iter();
+            ops.any(|op| matches!(op, Op::PutCard { pointer, .. } if pointer.id == *card))
+        };
         for key in &new.sources {
             self.change_record(key, |before| {
                 let (mut doc, _) = before.filter(|(_, again)| !again)?;
-                let SourceOutcome::Carded { pr, .. } = &mut doc.outcome else {
+                let SourceOutcome::Carded { pr, cards } = &mut doc.outcome else {
                     return None;
                 };
-                if old.is_some() && pr.as_deref() != old {
+                // The held text can join two cards. The event of the other one
+                // came with an earlier pull request.
+                let its = match old {
+                    Some(old) => pr.as_deref() == Some(old),
+                    None => cards.iter().any(brings),
+                };
+                if !its {
                     return None;
                 }
                 *pr = Some(new.id.clone());
@@ -431,6 +578,12 @@ pub(crate) const TRIES: usize = 10;
 /// The error after all these tries.
 pub(crate) fn changes(key: &str) -> Error {
     Error::Conflict(format!("others change the record of {key}"))
+}
+
+/// The id of a hold. It comes from what is held and from where, so another try
+/// gives the same one.
+pub(crate) fn hold_id(from: &str, what: &str) -> String {
+    format!("hold-{}", &sha256_hex(format!("{from}#{what}"))[..32])
 }
 
 pub(crate) fn is_carded(doc: &SourceDoc) -> bool {

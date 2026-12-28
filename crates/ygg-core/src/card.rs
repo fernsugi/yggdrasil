@@ -129,7 +129,7 @@ pub struct CardContent {
 impl CardContent {
     /// The id of a card that an event gives. The same event gives the same id
     /// again, so a second try makes no second card. `what` tells two decisions
-    /// with the same title apart.
+    /// with the same title apart, see [`Draft::ids`].
     pub fn id_from(event_key: &str, day: NaiveDate, title: &str, what: Option<&str>) -> CardId {
         let title = truncate_chars(&normalize_ws(title), MAX_TITLE_CHARS).to_lowercase();
         let mut seed = format!("{event_key}#{title}");
@@ -144,11 +144,15 @@ impl CardContent {
     /// said the same later is a source of the card too, but its text did not
     /// come from there.
     pub fn is_from(&self, event_key: &str) -> bool {
-        self.id.day().is_some_and(|day| {
-            [None, Some(self.what.as_str())]
-                .iter()
-                .any(|what| Self::id_from(event_key, day, &self.title, *what) == self.id)
-        })
+        let day = self.id.day();
+        day.is_some_and(|day| Self::gives(event_key, day, &self.title, &self.what, &self.id))
+    }
+
+    /// Does an event that says this give the card with this id? It can have the
+    /// title for itself, or share it with others.
+    fn gives(event_key: &str, day: NaiveDate, title: &str, what: &str, id: &CardId) -> bool {
+        let mut ways = [None, Some(what)].into_iter();
+        ways.any(|what| Self::id_from(event_key, day, title, what) == *id)
     }
 
     /// The hash of this version. Git keeps it for ever. So a new field must
@@ -442,9 +446,34 @@ pub struct Draft {
     pub lang: Option<String>,
 }
 
+impl Draft {
+    /// The ids of the cards that the drafts of one event give. Where several
+    /// have the same title, what they say tells them apart. That depends only on
+    /// the drafts: not on what the event gave before.
+    pub fn ids(drafts: &[Draft], event_key: &str, day: NaiveDate) -> Vec<CardId> {
+        let id = |d: &Draft, what| CardContent::id_from(event_key, day, &d.title, what);
+        let short: Vec<CardId> = drafts.iter().map(|d| id(d, None)).collect();
+        let ids = drafts.iter().zip(&short).map(|(d, one)| {
+            let alone = short.iter().filter(|other| *other == one).count() == 1;
+            if alone {
+                one.clone()
+            } else {
+                id(d, Some(&d.what))
+            }
+        });
+        ids.collect()
+    }
+
+    /// Can this be the card with this id, which the event gave before?
+    pub fn is_card(&self, event_key: &str, day: NaiveDate, id: &CardId) -> bool {
+        CardContent::gives(event_key, day, &self.title, &self.what, id)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
 
     pub(crate) fn content(title: &str, what: &str) -> CardContent {
         CardContent {
@@ -530,6 +559,40 @@ mod tests {
         let (a, b) = (card("Decision", "A", false), card("decision ", "B", true));
         assert_ne!(a.id, b.id);
         assert!(a.is_from("slack:1") && b.is_from("slack:1"));
+    }
+
+    #[test]
+    fn drafts_with_one_title_get_ids_of_their_own() {
+        let day = NaiveDate::from_ymd_opt(2026, 12, 3).unwrap();
+        let draft = |(title, what): (&str, &str)| Draft {
+            title: title.into(),
+            what: what.into(),
+            ..Draft::default()
+        };
+        let ids = |drafts: &[(&str, &str)]| {
+            let drafts: Vec<Draft> = drafts.iter().copied().map(draft).collect();
+            Draft::ids(&drafts, "slack:1", day)
+        };
+        let alone = |title| CardContent::id_from("slack:1", day, title, None);
+        let (a, b, c) = (("Decision", "A"), (" decision", "B"), ("Retries", "C"));
+        let all = ids(&[a, b, c]);
+        assert_eq!(all[2], alone("Retries"));
+        let distinct: BTreeSet<&CardId> = all.iter().collect();
+        assert_eq!(distinct.len(), 3);
+        assert!(!distinct.contains(&alone("Decision")));
+        // In any order.
+        let other: BTreeSet<CardId> = ids(&[c, b, a]).into_iter().collect();
+        assert_eq!(other.iter().collect::<BTreeSet<_>>(), distinct);
+        // Alone, a title is enough. Then a new text gives the same card.
+        assert_eq!(ids(&[a]), [alone("Decision")]);
+        assert_eq!(ids(&[("Decision", "B")]), [alone("Decision")]);
+
+        // An earlier card of the event, whether it had its title alone or not.
+        let is = |of: (&str, &str), id: &CardId| draft(of).is_card("slack:1", day, id);
+        let first = alone("Decision");
+        assert!(is(a, &all[0]) && is(a, &first));
+        assert!(!is(a, &all[1]) && !is(b, &all[0]) && !is(a, &all[2]));
+        assert!(!draft(a).is_card("slack:2", day, &all[0]));
     }
 
     #[test]

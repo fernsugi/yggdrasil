@@ -551,6 +551,36 @@ async fn find_fits_the_answer_into_the_token_budget() {
     assert!(tokens <= 600, "{tokens} tokens");
 }
 
+/// Decided cards go first. But what fits best is in the answer also when nobody
+/// decided it: the reader would think that there is nothing about it.
+#[tokio::test]
+async fn the_best_card_is_in_the_answer_also_when_it_is_only_proposed() {
+    let w = World::new().await;
+    for i in 0..8 {
+        let text = topic_card(i, "deploy plan API");
+        w.say("slack", &format!("t-{i}"), "payments", &text).await;
+    }
+    let proposal = "Maybe we should freeze every API on Tuesday.";
+    w.say("slack", "t-9", "payments", proposal).await;
+    w.settle().await;
+    assert_eq!(w.store.card_count().await.unwrap(), 9);
+
+    let question = "Do we freeze every API on Tuesday?";
+    let small = FindOptions {
+        max_tokens: Some(200),
+        ..Default::default()
+    };
+    for (options, most) in [(FindOptions::default(), 5), (small, 2)] {
+        let found = w.engine.find(&reader(), question, &options).await.unwrap();
+        let states: Vec<CardStatus> = found.results.iter().map(|c| c.status).collect();
+        assert!((1..=most).contains(&states.len()), "{states:?}");
+        let (last, others) = states.split_last().unwrap();
+        assert_eq!(*last, CardStatus::Proposed, "{states:?}");
+        assert!(others.iter().all(|s| *s == CardStatus::Active));
+        assert!(found.results.last().unwrap().what.contains("Tuesday"));
+    }
+}
+
 #[tokio::test]
 async fn a_card_with_very_long_links_does_not_push_the_others_out() {
     let w = World::new().await;

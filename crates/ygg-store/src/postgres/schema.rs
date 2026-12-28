@@ -220,6 +220,14 @@ alter table ygg_holds
 alter table ygg_card_versions alter column embedding drop not null;
 "#,
     },
+    Migration {
+        version: 10,
+        name: "find the hidden cards",
+        // Each search leaves them out. They are few, and the cards are many.
+        sql: r#"
+create index ygg_cards_hidden on ygg_cards (id) where hidden;
+"#,
+    },
 ];
 
 /// Is there a text?

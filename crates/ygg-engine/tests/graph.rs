@@ -12,12 +12,14 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 use ygg_core::CardId;
-use ygg_core::card::CardStatus;
+use ygg_core::card::{CardStatus, Pointer};
 use ygg_core::event::HintAction;
 use ygg_core::ids::NodeId;
-use ygg_core::ports::{Forge as _, PrKind, PrState, Relation, SourceOutcome, Store};
+use ygg_core::ports::{
+    Clock as _, Forge as _, NewPr, PrKind, PrRecord, PrState, Relation, SourceOutcome, Store,
+};
 use ygg_core::repo::{CardsFile, FileChange, Op, node_bytes};
-use ygg_core::tree::{cards_file, node_file};
+use ygg_core::tree::{NodeMeta, cards_file, config_file, node_file};
 use ygg_engine::{Actor, FindOptions};
 
 const TOPICS: &[&str] = &[
@@ -368,6 +370,40 @@ async fn no_card_names_a_deleted_one() {
     }
 }
 
+/// Nobody knows a card by its id. So the description of a change names the other
+/// cards by their titles too, until one of them is deleted.
+#[tokio::test]
+async fn a_description_names_other_cards_by_their_titles() {
+    let w = World::new().await;
+    let old = decide(&w, "t-1", "payments", &timeout("10s")).await;
+    let idea = "Maybe we should change the payment API timeout to 20s.";
+    decide(&w, "t-2", "payments", idea).await;
+    let new = decide(&w, "t-3", "payments", &timeout("15s")).await;
+    decide(&w, "t-4", "ops", &timeout("30s")).await;
+    let title = async |id| on_main(&w, id).await.content.title;
+    let (first, second) = (title(&old).await, title(&new).await);
+    let text = async |key| w.forge.body(&carded(&w, key).await.1.unwrap()).unwrap();
+    for (key, line) in [
+        ("slack:t-2", format!("+ see also: {first} ({old})\n")),
+        ("slack:t-3", format!("+ replaces: {first} ({old})\n")),
+        ("slack:t-3", format!("+ replaced by: {second} ({new})\n")),
+        (
+            "slack:t-4",
+            format!("+ in conflict with: {second} ({new})\n"),
+        ),
+    ] {
+        let text = text(key).await;
+        assert!(text.contains(&line), "{line}{text}");
+    }
+
+    delete(&w, &old).await;
+    for pr in w.store.list_prs(false).await.unwrap() {
+        let text = w.forge.body(&pr.id).unwrap();
+        assert!(!text.contains(&first), "{} {text}", pr.id);
+    }
+    assert_whole(&w).await;
+}
+
 #[tokio::test]
 async fn an_update_of_a_deleted_card_stands_for_itself() {
     let w = World::new().await;
@@ -588,12 +624,25 @@ async fn node_in_git(w: &World, id: &CardId) -> NodeId {
     cards.find(|(_, p)| p.id == *id).expect("it is there").0
 }
 
+/// People decide about the tree.
+fn people_divide() -> Setup {
+    let people = "approve: [ai:main, human:leads]";
+    Setup::default().levels(&levels(&[("L1", people), ("L3", people)]))
+}
+
+/// The pull request that goes on with this change.
+async fn newest(w: &World, pr: &str) -> PrRecord {
+    let mut record = w.store.get_pr(pr).await.unwrap().unwrap();
+    while let Some(next) = &record.replaced_by {
+        record = w.store.get_pr(next).await.unwrap().unwrap();
+    }
+    record
+}
+
 /// An admin adds the second level of the tree when there are cards already.
 #[tokio::test]
 async fn cards_go_along_when_their_node_gets_child_nodes() {
-    let people = "approve: [ai:main, human:leads]";
-    let people = levels(&[("L1", people), ("L3", people)]);
-    let w = World::with(Setup::default().levels(&people)).await;
+    let w = World::with(people_divide()).await;
     let yes = async |pr: &str| {
         w.engine.run_review().await.unwrap();
         let lead = lead();
@@ -635,14 +684,9 @@ async fn cards_go_along_when_their_node_gets_child_nodes() {
     let (gone_late, _) = cards.remove(1);
     let delete = w.engine.request_deletion(&admin, &gone_late, "privacy");
     yes(&delete.await.unwrap()).await;
-    let newest = async |mut pr: String| {
-        while let Some(next) = w.store.get_pr(&pr).await.unwrap().unwrap().replaced_by {
-            pr = next;
-        }
-        pr
-    };
-    yes(&newest(first.clone()).await).await;
-    let last = newest(first.clone()).await;
+    yes(&newest(&w, &first).await.id).await;
+    let record = newest(&w, &first).await;
+    let last = record.id.clone();
     assert_ne!(last, first, "it was built again");
 
     for (id, node) in &cards {
@@ -653,10 +697,308 @@ async fn cards_go_along_when_their_node_gets_child_nodes() {
     assert_eq!(node_in_git(&w, &gone).await, nid("eng-db"));
     let below = [nid("eng-db"), nid("eng-web")];
     assert!(below.contains(&node_in_git(&w, &gone_late).await));
-    let record = w.store.get_pr(&last).await.unwrap().unwrap();
     assert_eq!(record.state, PrState::Merged);
     let moves = |op: &&Op| matches!(op, Op::MoveCard { .. });
     assert_eq!(record.ops.iter().filter(moves).count(), 7);
+    assert_whole(&w).await;
+
+    // The lines of the deleted cards moved too. That deletes nothing: the
+    // change still says what it did, and the admin wrote no cards.
+    let text = w.forge.body(&last).unwrap();
+    assert!(
+        text.contains("eng-db") && text.contains("Browsers"),
+        "{text}"
+    );
+    let day = w.clock.now().format("%Y%m%d");
+    let day = format!("authorcards:{}:{day}", admin.id);
+    let hour = std::time::Duration::from_secs(3600);
+    let written = w.store.incr(&day, 0, hour).await.unwrap();
+    assert_eq!(written, 2, "the two deletions");
+}
+
+/// The line of a deleted card comes along when its node is divided. The texts of
+/// the new nodes never had a word of that card, so nobody writes them again.
+#[tokio::test]
+async fn new_nodes_keep_their_titles_when_a_deleted_card_comes_along() {
+    let w = World::with(people_divide()).await;
+    let topics = ["database storage", "frontend browser"];
+    let mut cards = Vec::new();
+    for i in 0..8 {
+        let text = topic_card(i, topics[i % 2]);
+        cards.push(decide(&w, &format!("t-{i}"), "platform", &text).await);
+    }
+    let gone = cards.remove(2);
+    delete(&w, &gone).await;
+    for deletion in w.forge.open_prs().await.unwrap() {
+        vote(&w, &deletion.id).await;
+    }
+    w.settle().await;
+    // The deletion itself counts for the old node.
+    days_of_upkeep(&w, 1).await;
+
+    let new = [("eng-db", "Databases"), ("eng-web", "Browsers")];
+    let children = [0, 1].map(|i| NodeMeta {
+        fixed: false,
+        ..node(
+            new[i].0,
+            Some("engineering"),
+            new[i].1,
+            &topic_card(i, topics[i]),
+        )
+    });
+    let admin = World::admin();
+    let new = w
+        .engine
+        .propose_nodes(&admin, children.into(), vec![], "two parts");
+    let pr = new.await.unwrap();
+    // The merge bot reads it and waits. Then a lead merges it by hand, and
+    // something else.
+    w.settle().await;
+    assert_eq!(newest(&w, &pr).await.state, PrState::Open);
+    merge_by_hand(&w, &pr).await;
+    let settings = FileChange {
+        path: config_file("settings"),
+        content: Some(b"find: { results: 2 }\n".to_vec()),
+    };
+    let other = open_by_hand(&w, "settings", vec![settings]).await;
+    merge_by_hand(&w, &other).await;
+    w.settle().await;
+    let place = node_in_git(&w, &gone).await;
+    assert_ne!(place, nid("engineering"));
+    // This deleted no text, so the change still says what it did.
+    let text = w.forge.body(&pr).unwrap();
+    assert!(
+        text.contains("two parts") && text.contains("eng-web"),
+        "{text}"
+    );
+    w.engine.run_upkeep().await.unwrap();
+    w.settle().await;
+    for change in w.forge.open_prs().await.unwrap() {
+        vote(&w, &change.id).await;
+    }
+    w.settle().await;
+    let tree = &w.engine.loaded().tree;
+    let titles = ["eng-db", "eng-web"].map(|id| tree.get(&nid(id)).unwrap().title.clone());
+    assert_eq!(titles, ["Databases", "Browsers"], "the card is in {place}");
+}
+
+/// A change has all approvals, but each time something else changes the same
+/// file right before it merges.
+#[tokio::test]
+async fn a_change_that_always_comes_second_ends() {
+    for times in [3, 4] {
+        let w = World::new().await;
+        let card = decide(&w, "t-1", "platform", TOPICS[0]).await;
+        let first = nid("engineering");
+        for n in 0..times {
+            let file = edit_cards(&w, &first, |file| {
+                let mut pointer = file.get(&card).unwrap().clone();
+                pointer.note = Some(format!("checked-{n}"));
+                file.put(pointer);
+            });
+            let other = NewPr {
+                branch: format!("by-hand/note-{n}"),
+                base: String::new(),
+                title: "A note".into(),
+                body: String::new(),
+                message: "A note".into(),
+                author: None,
+                changes: vec![file.await],
+            };
+            w.flaky_forge.merged_before.lock().unwrap().push(other);
+        }
+        let child = node("eng-api", Some("engineering"), "APIs", TOPICS[0]);
+        let admin = World::admin();
+        let pr = w
+            .engine
+            .propose_nodes(&admin, vec![child], vec![], "more detail");
+        let pr = pr.await.unwrap();
+        w.settle().await;
+        let last = newest(&w, &pr).await;
+        assert!(w.flaky_forge.merged_before.lock().unwrap().is_empty());
+        let place = node_in_git(&w, &card).await;
+        if times == 3 {
+            assert_eq!((last.state, last.misses), (PrState::Merged, 3));
+            assert_eq!(place, nid("eng-api"));
+            continue;
+        }
+        assert_eq!((last.state, last.misses), (PrState::Closed, 3));
+        assert_eq!(place, first);
+        // Its author hears of it, and the admins.
+        assert_eq!(w.notices.count("change_dropped"), 2);
+        assert!(w.forge.open_prs().await.unwrap().is_empty());
+    }
+}
+
+/// A node with two topics, and a person divides it. A lead must look at that.
+async fn a_division_waits() -> (World, String) {
+    let w = World::with(people_divide()).await;
+    let topics = ["database storage", "frontend browser"];
+    for i in 0..4 {
+        let text = topic_card(i, topics[i % 2]);
+        decide(&w, &format!("t-{i}"), "platform", &text).await;
+    }
+    let child = |id, title, i: usize| {
+        let text = topic_card(i, topics[i]);
+        node(id, Some("engineering"), title, &text)
+    };
+    let children = vec![
+        child("eng-db", "Databases", 0),
+        child("eng-web", "Browsers", 1),
+    ];
+    let admin = World::admin();
+    let pr = w
+        .engine
+        .propose_nodes(&admin, children, vec![], "two parts");
+    let pr = pr.await.unwrap();
+    w.settle().await;
+    (w, pr)
+}
+
+/// A yes is for what the person has seen. When one more card came into the
+/// node, the division moves that one too.
+#[tokio::test]
+async fn a_division_that_moves_more_cards_needs_a_new_yes() {
+    let (w, first) = a_division_waits().await;
+    let text = topic_card(6, "frontend browser");
+    let late = w.say("slack", "late", "platform", &text).await;
+    w.engine.run_pipeline().await.unwrap();
+    // It merges the card after its look at the division. Now the lead votes.
+    w.engine.run_review().await.unwrap();
+    let late = id_of(&w, &late).await;
+    vote(&w, &first).await;
+    w.settle().await;
+    let second = newest(&w, &first).await;
+    assert_ne!(second.id, first);
+    assert_eq!(second.state, PrState::Open, "nobody approved the new card");
+    let why = w.forge.comments(&first).join("\n");
+    assert!(why.contains("it needs new approvals"), "{why}");
+
+    // Another line of the file changes after the second yes. The division is
+    // built again, and it does what the lead has seen.
+    vote(&w, &second.id).await;
+    let other = id_of(&w, "slack:t-0").await;
+    let line = on_main(&w, &late).await.pointer;
+    let old_node = nid("engineering");
+    let edit = edit_cards(&w, &old_node, |file| {
+        let see_also = vec![other];
+        file.put(Pointer { see_also, ..line });
+    });
+    let edit = open_by_hand(&w, "see-also", vec![edit.await]).await;
+    merge_by_hand(&w, &edit).await;
+    w.settle().await;
+    let third = newest(&w, &first).await;
+    assert_ne!(third.id, second.id);
+    assert_eq!(third.state, PrState::Merged);
+    let why = w.forge.comments(&second.id).join("\n");
+    assert!(
+        why.contains("continues in") && !why.contains("approvals"),
+        "{why}"
+    );
+    assert_eq!(node_in_git(&w, &late).await, nid("eng-web"));
+    assert_whole(&w).await;
+}
+
+/// A lead can need some days. Each card that comes into the node builds the
+/// division again. That is no reason to drop it, and its time goes on.
+#[tokio::test]
+async fn a_division_waits_while_cards_come_into_its_node() {
+    let (w, first) = a_division_waits().await;
+    let more = async |i: usize| {
+        let text = topic_card(i, "database storage");
+        decide(&w, &format!("late-{i}"), "platform", &text).await;
+    };
+    for i in 4..9 {
+        more(i).await;
+    }
+    let last = newest(&w, &first).await;
+    assert_eq!((last.state, last.rebuilds), (PrState::Open, 5));
+    assert_eq!(w.notices.count("change_dropped"), 0);
+
+    w.clock.advance(Duration::hours(20));
+    more(9).await;
+    w.clock.advance(Duration::hours(5));
+    let report = w.engine.run_review().await.unwrap();
+    let last = newest(&w, &first).await;
+    assert_eq!(last.rebuilds, 6);
+    assert_eq!(report.escalated, [last.id]);
+}
+
+/// A lead says yes to a division and to the deletion of one of its cards. The
+/// division merges first, so the card is in another node then. The same card
+/// still goes, and that is what the lead has seen.
+#[tokio::test]
+async fn a_yes_to_a_deletion_counts_when_its_card_moved() {
+    let (w, division) = a_division_waits().await;
+    let id = id_of(&w, "slack:t-0").await;
+    let admin = World::admin();
+    let gone = w.engine.request_deletion(&admin, &id, "privacy request");
+    let gone = gone.await.unwrap();
+    w.settle().await;
+    vote(&w, &division).await;
+    vote(&w, &gone).await;
+    w.settle().await;
+    let last = newest(&w, &gone).await;
+    assert_ne!(last.id, gone, "it was built again");
+    assert_eq!(last.state, PrState::Merged);
+    assert!(card(&w, &id).await.is_none());
+    let why = w.forge.comments(&gone).join("\n");
+    assert!(!why.contains("new approvals"), "{why}");
+    assert_whole(&w).await;
+}
+
+/// Two people add a child to the same node, and it only holds the line of a
+/// deleted card. The line goes along with the first change. That is no reason
+/// to drop the second one.
+#[tokio::test]
+async fn two_changes_can_both_take_a_deleted_card_along() {
+    let w = World::new().await;
+    let id = decide(&w, "t-1", "platform", TOPICS[0]).await;
+    delete(&w, &id).await;
+    let admin = World::admin();
+    let mut prs = Vec::new();
+    for (id, title) in [("eng-db", "Databases"), ("eng-web", "Browsers")] {
+        let child = node(id, Some("engineering"), title, title);
+        let pr = w
+            .engine
+            .propose_nodes(&admin, vec![child], vec![], "more detail");
+        prs.push(pr.await.unwrap());
+    }
+    w.settle().await;
+    for pr in &prs {
+        assert_eq!(newest(&w, pr).await.state, PrState::Merged);
+    }
+    assert_eq!(w.notices.count("change_dropped"), 0);
+    assert_eq!(node_in_git(&w, &id).await, nid("eng-db"));
+    assert_whole(&w).await;
+}
+
+/// A card moves to another node, and its line changes too. The other node gets
+/// a new card before that merges.
+#[tokio::test]
+async fn a_card_that_moves_and_changes_is_built_again() {
+    let w = World::new().await;
+    let id = decide(&w, "t-1", "payments", &timeout("10s")).await;
+    let other = decide(&w, "t-2", "platform", TOPICS[0]).await;
+    let (from, to) = (nid("engineering"), nid("finance"));
+    let invoices = "We agreed to pay vendor invoices within 30 days.";
+    let invoices = w.say("slack", "t-3", "payments", invoices).await;
+    w.engine.run_pipeline().await.unwrap();
+
+    let mut line = on_main(&w, &id).await.pointer;
+    line.see_also = vec![other];
+    let take = edit_cards(&w, &from, |file| drop(file.take(&id)));
+    let put = edit_cards(&w, &to, |file| file.put(line.clone()));
+    let changes = vec![take.await, put.await];
+    let first = open_by_hand(&w, "move-and-change", changes).await;
+    w.settle().await;
+    assert_eq!(node_in_git(&w, &id_of(&w, &invoices).await).await, to);
+    let last = newest(&w, &first).await;
+    let why = w.forge.comments(&first);
+    assert_ne!(last.id, first, "it was built again: {why:?}");
+    assert_eq!(last.state, PrState::Merged);
+    let now = on_main(&w, &id).await;
+    assert_eq!((now.node, now.pointer), (to, line));
     assert_whole(&w).await;
 }
 
@@ -785,6 +1127,45 @@ async fn a_node_can_go_when_its_last_card_is_deleted() {
     assert_eq!(node_in_git(&w, &api).await, nid("fin-taxes"));
     change(vec![], vec![nid("legal")]).await.unwrap();
     assert_eq!(node_in_git(&w, &contract).await, nid("engineering"));
+}
+
+/// Two nodes go at the same time. The line of a deleted card goes from each of
+/// them to the other one, because that is the nearest place.
+#[tokio::test]
+async fn two_nodes_with_deleted_cards_can_go_at_the_same_time() {
+    let mut nodes = seed();
+    let apis = node("eng-apis", Some("engineering"), "APIs", "The payment API.");
+    let gate = "Deploy the gateway service, canary releases.";
+    let deploys = node("eng-deploys", Some("engineering"), "Deploys", gate);
+    nodes.extend([apis, deploys]);
+    let w = World::with(Setup {
+        nodes: Some(nodes),
+        ..Setup::default()
+    })
+    .await;
+    let api = decide(&w, "t-1", "payments", &timeout("10s")).await;
+    let deploy = decide(&w, "t-2", "platform", TOPICS[0]).await;
+    let places = [(&api, "eng-apis"), (&deploy, "eng-deploys")];
+    for (card, node) in places {
+        assert_eq!(node_in_git(&w, card).await, nid(node));
+        delete(&w, card).await;
+    }
+    let admin = World::admin();
+    let mut prs = Vec::new();
+    for (_, id) in places {
+        let gone = vec![nid(id)];
+        let pr = w.engine.propose_nodes(&admin, vec![], gone, "tidy up");
+        prs.push(pr.await.unwrap());
+    }
+    w.settle().await;
+    for pr in &prs {
+        let why = w.forge.comments(pr);
+        assert_eq!(newest(&w, pr).await.state, PrState::Merged, "{why:?}");
+    }
+    assert_eq!(w.notices.count("change_dropped"), 0);
+    let tree = main_branch(&w).await.nodes;
+    assert_eq!(tree.len(), seed().len());
+    assert_whole(&w).await;
 }
 
 #[tokio::test]

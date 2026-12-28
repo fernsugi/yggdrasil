@@ -217,9 +217,18 @@ pub struct Script {
     /// A model finds other words each time. With a number here, each title
     /// says which try it was.
     pub tries: Mutex<Option<usize>>,
+    /// A model does not find the same each time. `extract` leaves out what has
+    /// one of these words.
+    pub overlooks: Mutex<Vec<String>>,
 }
 
 impl Script {
+    /// From now on, `extract` leaves out what has one of these words.
+    pub fn overlook(&self, words: &[&str]) {
+        let words = words.iter().map(ToString::to_string);
+        self.overlooks.lock().unwrap().extend(words);
+    }
+
     /// The writers that got a text with these words to check.
     pub fn readers(&self, words: &str) -> Vec<String> {
         let reads = self.reads.lock().unwrap();
@@ -268,6 +277,8 @@ impl Writer for ScriptedWriter {
                 draft.title = format!("{} (try {n})", draft.title);
             }
         }
+        let overlooks = self.script.overlooks.lock().unwrap();
+        drafts.retain(|d| !overlooks.iter().any(|word| d.what.contains(word)));
         Ok(drafts)
     }
     async fn compare(&self, existing: &CardContent, new: &CardContent) -> Result<Comparison> {
@@ -347,6 +358,56 @@ impl Writer for ScriptedWriter {
     }
 }
 
+/// A small model can give every decision the same title.
+struct OneTitle;
+
+#[async_trait]
+impl Writer for OneTitle {
+    fn id(&self) -> String {
+        "test/one-title".into()
+    }
+    fn prompt_version(&self) -> String {
+        "test-1".into()
+    }
+    async fn extract(&self, event: &Event) -> Result<Vec<Draft>> {
+        let mut drafts = BaselineWriter.extract(event).await?;
+        for draft in &mut drafts {
+            draft.title = "Decision".into();
+        }
+        Ok(drafts)
+    }
+    async fn compare(&self, a: &CardContent, b: &CardContent) -> Result<Comparison> {
+        BaselineWriter.compare(a, b).await
+    }
+    async fn verify(
+        &self,
+        card: &CardContent,
+        status: DraftStatus,
+        sources: &[Event],
+    ) -> Result<Verdict> {
+        BaselineWriter.verify(card, status, sources).await
+    }
+    async fn summarize(
+        &self,
+        title: Option<&str>,
+        children: &[Brief],
+        max_tokens: usize,
+    ) -> Result<Brief> {
+        BaselineWriter.summarize(title, children, max_tokens).await
+    }
+    async fn review_change(&self, _: &str) -> Result<Verdict> {
+        Ok(Verdict::ok())
+    }
+}
+
+/// Every card has the same title.
+pub fn one_title() -> Setup {
+    Setup {
+        writer: Some(Arc::new(OneTitle)),
+        ..Setup::default()
+    }
+}
+
 /// A decision model that "reads meaning": it answers by marker words that
 /// tests put into the text. The tree walk uses the baseline overlap.
 #[derive(Default)]
@@ -383,7 +444,10 @@ impl Decider for MarkerDecider {
                 "irrelevant" => yes(state.contains("weekend plans")),
                 "injection" => yes(state.contains("dear reviewer")),
                 "same_topic" => yes(!state.contains("unrelated-topic")),
-                id if id.starts_with("level:") => yes(state.contains("RISKY")),
+                id if id.starts_with("level:") => {
+                    let only = id.replace("level:", "RISK-AT-");
+                    yes(state.contains("RISKY") || state.contains(&only))
+                }
                 _ => yes(state.contains("codename falcon")),
             };
             out.push(Answer {
@@ -472,8 +536,8 @@ pub struct FlakyForge {
     pub fail_closes: AtomicUsize,
     /// Someone pushes these files to the branch right before the next merge.
     pub push_at_merge: Mutex<Vec<FileChange>>,
-    /// Someone merges this change right before the next merge.
-    pub merged_before: Mutex<Option<NewPr>>,
+    /// Someone merges one of these changes right before each merge.
+    pub merged_before: Mutex<Vec<NewPr>>,
     /// The list of files of a merged pull request is empty.
     pub hide_merged_paths: AtomicBool,
     /// The list of files of a pull request does not have these, as when somebody
@@ -595,6 +659,9 @@ impl Forge for FlakyForge {
         self.inner.set_body(id, body).await
     }
     async fn comment(&self, id: &str, text: &str) -> Result<()> {
+        if self.down.load(Ordering::SeqCst) {
+            return Err(Error::external("the forge does not answer"));
+        }
         self.inner.comment(id, text).await
     }
     async fn merge(&self, seen: &PrInfo, message: &str) -> Result<Merged> {
@@ -604,8 +671,9 @@ impl Forge for FlakyForge {
             let pushed = self.inner.commit_to_pr(&seen.id, &now, pushed, "quick");
             pushed.await?;
         }
-        let other = self.merged_before.lock().unwrap().take();
-        if let Some(other) = other {
+        let other = self.merged_before.lock().unwrap().pop();
+        if let Some(mut other) = other {
+            other.base = self.inner.head().await?.unwrap_or_default();
             let pr = self.inner.open_pr(other).await?;
             self.inner.merge(&pr, "quick").await?;
         }
@@ -1013,6 +1081,10 @@ impl SlowWriter {
 
     pub fn open_gate(&self) {
         self.gate.as_ref().unwrap().add_permits(1000);
+    }
+
+    pub fn close_gate(&self) {
+        self.gate.as_ref().unwrap().forget_permits(usize::MAX);
     }
 
     /// Wait until `n` calls are in work.

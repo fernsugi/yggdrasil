@@ -89,8 +89,8 @@ needs longer than `workers.shutdown_seconds` is cut.
 `yggd` speaks plain HTTP. Put a reverse proxy in front of it that ends TLS.
 
 - Set `public_url` to the address that people use, and put its host name into
-  `allowed_hosts`. The gateway refuses every other `Host` header. So the proxy
-  must pass the header on.
+  `allowed_hosts`. `/mcp` refuses every other `Host` header. So the proxy must pass
+  the header on.
 - Allow request bodies of 5 MB.
 - Limit the rate for `/ingest/` and `/connectors/`. These two addresses have no
   sign-in. They check a signature, but only after they have read the body.
@@ -110,7 +110,7 @@ location / {
 |---|---|
 | `/mcp` | a token or single sign-on |
 | `/metrics` | the same, with the permission `admin` |
-| `/healthz` | none. Says only that the process runs. |
+| `/healthz` | none. Says that the process runs, and which commit of the main branch it has loaded. |
 | `/.well-known/oauth-protected-resource` | none. Tells MCP clients where to sign in. |
 | `/ingest/<source>` | a signature: [connector-sdk.md](connector-sdk.md) |
 | `/connectors/<name>/webhook` | the connector checks it |
@@ -146,8 +146,8 @@ does not.
   library that it needs, Groonga, has the LGPL 2.1. Both run only inside your
   database server.
 - The user must be able to make the schema and the extensions. If it may not,
-  let an admin make them before the first start. The log then shows the SQL that
-  an admin must run once, to keep readers away from the text.
+  let an admin make them before the first start. With PGroonga, the log then shows
+  the SQL that an admin must run once, to keep readers away from the text.
 - `yggd` also makes the role `ygg_reader` on the database server, without a login, and
   gives it to nobody. Who gets it can read the text of all merged cards directly in
   the database, except hidden ones and those in quarantine. No limit counts there,
@@ -309,10 +309,11 @@ names its receiver: a team, a person or `admin`.
 | `redteam` | attack texts got past the checks |
 | `emergency_stop` | somebody turned a switch |
 
-A notice names the item: a hold, a card, an event or a pull request. It does not
-quote its text, because nobody can take a notice back. `flagged` and
+A notice names the item in `detail`: a hold, a card, an event or a pull request. It
+does not quote its text, because nobody can take a notice back. `flagged` and
 `emergency_stop` also hold the reason that a person typed. The tools show the
-text to the people who may read it.
+text to the people who may read it. Only a webhook gets `detail`. The log shows
+`kind`, `to` and `title`.
 
 A webhook notice is a JSON body `{id, at, kind, to, title, detail}`. It is signed
 in the same way as `/ingest`: `X-Ygg-Signature` is `v1=` and the HMAC-SHA256 of
@@ -321,13 +322,15 @@ message or a mail. After a crash the same notice can come again, with another
 `id`. Notices wait while the receiver is away, but only in memory: when `yggd` ends
 in that time, they are lost. See [Configuration](configuration.md#notifier).
 
-**When a model has trouble with one text**, the upkeep goes on with the others. It
-tries this node, or this pair of cards, again after 30 minutes, then after twice as
-long each time, up to one day. `health` shows the error (`upkeep.models`).
+**When a model has trouble with one text**, the upkeep goes on with the others. This
+node, or this pair of cards, waits 30 minutes, then twice as long each time, up to one
+day. The first run after that tries it again. By default there is one run an hour
+(`workers.upkeep_seconds`). `health` shows the error (`upkeep.models`).
 
-**Logs** go to standard error, as text or JSON. They hold no card text and no
-secrets. The level `trace` is different: a library then writes whole questions and
-answers into the log. Do not use it with real data.
+**Logs** go to standard error, as text or JSON. `yggd` writes no card text and no
+secrets into them. A connector can write its own lines there, and only its secrets are
+cut out of them. The level `trace` is different: a library then writes whole questions
+and answers into the log. Do not use it with real data.
 
 ## Backup
 
@@ -375,6 +378,9 @@ with 300,000 cards:
 ```sql
 reindex index ygg_card_versions_pgroonga;
 ```
+
+With `schema` in the config, write this name before the one of the index:
+`yggdrasil.ygg_card_versions_pgroonga`.
 
 yggd also looks at every start: it searches for the 30 newest texts and for 70
 others. When one is missing, it makes the index again and says so in the log. An
@@ -444,9 +450,16 @@ again. Each run tries the refused texts again.
 
 Some model servers do not say that a text is too long. They fail with it, and work
 with all others. Then the job makes the other vectors, and ends with an error that
-names the card. `yggd serve` tries such a text 30 times, about once a minute. After
-that the text counts as refused, and the events go on. A new decision does not wait
-that long: after three tries it becomes a card that the search finds by words.
+names some of these texts. With ten or more of them it ends before all others are done:
+run it again. `yggd serve` tries such a text 30 times, about once a
+minute. After that the text counts as refused. All other texts get their vectors
+first, but the events wait until each text has a vector or counts as refused. One
+pass tries ten such texts at most, so 100 of them need about five hours. It takes
+longer when a text takes the server down, because that ends the pass. Set
+`max_input_chars` before you start, then no text is too long.
+
+A new decision does not wait that long. After three tries it becomes a card that the
+search finds by words, also when its text takes the model server down.
 
 **How long it takes.** The switch itself takes seconds. Then the job sends 64 texts
 at a time to the model. So 10,000 cards are about 160 requests. How long one takes
@@ -495,11 +508,13 @@ again to get new vectors:
 | Wrong or dangerous things get merged | `emergency_stop` with `merge` or `all`. Then look at `audit_log`. |
 | One card is wrong | `quarantine` hides it at once. `propose_update` corrects it. |
 | Nothing merges | `health`: is a switch on? Do reviews wait for a person? Does the model answer? |
-| New decisions do not show up | By default the pipeline runs once an hour (`batch.window_minutes`). Then `health` and `ygg_queue_depth`. An event that fails is tried again after 30 seconds, then after twice as long each time, up to an hour. |
+| New decisions do not show up | By default the pipeline runs once an hour (`batch.window_minutes`). Then `health` and `ygg_queue_depth`. An event that fails waits 30 seconds, then twice as long each time, up to an hour. The first run after that tries it again, so by default that is about one try an hour. |
 | HTTP 403 for everyone after a change of the proxy | `allowed_hosts` and the `Host` header |
 | A connector is `refused` | its `last_error` in `health` says why |
 | The store and the main branch do not match | `yggd job sync`. It compares the store with every file of the main branch. |
-| `health` names files in the wrong folder | Move them in the forge to the place that it names. Until then their cards can be read, and new cards come in, but changes of their cards wait. |
+| `health` names files in the wrong folder | Move them in the forge to the place that it names, and merge that by hand: the merge bot takes no change that moves files. Until then their cards can be read, and new cards come in, but changes of their cards wait. |
+| `health` names nodes in a node that does not exist | Somebody merged by hand, for example two changes that do not fit together. These nodes count as top-level nodes, and all goes on. Policy rules for the top-level node that they were in still count for them. Write another parent into their files in the forge, move the files into the folder of the new top-level node, and merge that by hand. |
+| The log and the notice `worker_failing` say that a file on the main branch cannot be read | Repair the file in the forge, and merge that by hand. Until then nothing new from the main branch reaches the store, and nothing merges. |
 | `health` says that texts have no search vector | The embedding model has changed, and the pipeline makes the vectors. When the number does not go down, look for errors of the `embedder` in the log, and look if `emergency_stop` holds `ingest`. |
 | `health` says that the embedding model does not read some texts | Set `max_input_chars` or a longer `timeout_secs` for the `embedder`: see [Models](models.md#openai-compatible). Then run `yggd job reembed`. It tries them again. |
 | `health` names cards whose text does not fit its hash | Somebody changed the database by hand. Find out who. Restore the rows of these cards in `ygg_card_versions` from a backup, with null as `embedding`, so that they get new search vectors. Or delete the cards with `request_deletion`. |
@@ -507,10 +522,12 @@ again to get new vectors:
 ## How big, how fast
 
 Measured on one machine with 4 cores that was busy with other work. Your numbers
-will be different: measure them with `deploy/smoke_test.py`.
+will be different: measure them with `deploy/smoke_test.py` on a test installation,
+because it writes a card.
 
-- A connector can use 256 MiB of memory, and four run at a time. Plan 2 GB for
-  them in the worst case.
+- One call into a connector can use 256 MiB of memory. Four polls run at a time, and
+  four webhook calls for each connector. In the worst case, plan 1 GB for the polls and
+  1 GB for each connector with a webhook.
 - The models need the most. See [models.md](models.md).
 
 ### Word search in PostgreSQL

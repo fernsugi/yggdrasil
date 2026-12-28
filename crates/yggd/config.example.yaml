@@ -14,7 +14,7 @@
 listen: 0.0.0.0:7878
 # The address that clients use. Used in sign-in metadata.
 public_url: https://ygg.example.com
-# Host names that clients use. The gateway refuses other Host headers.
+# Host names that clients use. /mcp refuses other Host headers.
 allowed_hosts: [ygg.example.com]
 # Folder for local files. A relative path starts at the folder of this file.
 # Only one process can use it at a time. When the store, the queue and the
@@ -66,7 +66,7 @@ forge:
 #   # user then needs only USAGE and CREATE on the schema.
 #   url_env: YGG_POSTGRES_URL
 #   max_connections: 10            # the most connections of this process
-#   schema: yggdrasil              # made when it is missing; default: the schema of the user
+#   schema: yggdrasil              # made when it is missing; default: the default schema of the user, mostly public
 #   word_search: auto              # PGroonga when the server has it, else pg_trgm.
 #                                  # Or insist on one: pgroonga, trgm
 # queue:
@@ -175,8 +175,9 @@ models:
 #     model: example-writer
 #     json_mode: json_schema       # or json_object, or none
 #     max_tokens: 4000
-#     # More fields for each request. This turns off the thinking of many open models:
-#     extra_body: { chat_template_kwargs: { enable_thinking: false } }
+#     # More fields for each request. This gives the same answer to the same question,
+#     # and turns off the thinking of many open models:
+#     extra_body: { temperature: 0, chat_template_kwargs: { enable_thinking: false } }
 #     timeout_secs: 300
 #     self_hosted: true
 #   embedder:

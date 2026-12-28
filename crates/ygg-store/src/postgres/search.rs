@@ -1,7 +1,7 @@
 //! The word search: which texts it looks at, and how it scores them.
 //!
-//! The score is BM25 with one count per text. A match inside a longer word
-//! counts half.
+//! The score is BM25 with one count per text, as a share of what the question
+//! can give. A match inside a longer word counts half.
 //!
 //! To look for a word in a text takes about a microsecond. There is no time to
 //! do that for each text with a word of the question, for nearly every text has
@@ -64,7 +64,7 @@ const TEXT: &str = "cross join lateral (select v.search_text || '' as text offse
 /// Card, version, status of a merged card, and score.
 type Row = (String, String, Option<String>, f64);
 
-/// What a sample of the store tells.
+/// What a sample of the store tells. A store that fits into one gives none.
 struct Sample {
     /// About how many texts the store has.
     texts: f64,
@@ -83,32 +83,29 @@ struct Arm {
     part: f64,
 }
 
-/// The texts with the best scores, best first.
+/// The `k` texts with the best scores and the merged cards of `also`, best first.
 pub(super) async fn by_words(
     pool: &PgPool,
     index: WordSearch,
     terms: &[Term],
     k: i64,
+    also: &[&str],
     scope: SearchScope,
 ) -> Result<Vec<Row>> {
     let mut tx = pool.begin_with(BEGIN).answer().await?;
+    let sample = sample(&mut tx, terms, scope).await?;
     // pg_trgm has no index for fewer than three characters. For one such term
     // the server reads all texts, and it is faster to look at them only once.
-    let sample = if index == WordSearch::Trgm && terms.iter().any(|t| t.needle.chars().count() < 3)
-    {
-        None
+    let short = |t: &Term| t.needle.chars().count() < 3;
+    let once = index == WordSearch::Trgm && terms.iter().any(short);
+    let all = once || sample.time(1.0, terms.len()) <= TIME;
+    let arms = if all {
+        (0..terms.len()).map(Arm::one).collect()
     } else {
-        Some(sample(&mut tx, terms, scope).await?)
-            .filter(|sample| sample.time(1.0, terms.len()) > TIME)
+        sqlx::raw_sql(FEW).execute(&mut *tx).answer().await?;
+        choose(&sample, terms.len(), ENOUGH.max(30.0 * k as f64))
     };
-    let arms = match &sample {
-        Some(sample) => {
-            sqlx::raw_sql(FEW).execute(&mut *tx).answer().await?;
-            choose(sample, terms.len(), ENOUGH.max(30.0 * k as f64))
-        }
-        None => (0..terms.len()).map(Arm::one).collect(),
-    };
-    let rows = statement(terms, &arms, sample.as_ref(), k, scope)
+    let rows = statement(terms, &arms, &sample, all, k, also, scope)
         .build_query_as()
         // The text differs per query, so a cached plan has no use.
         .persistent(false)
@@ -119,7 +116,7 @@ pub(super) async fn by_words(
     Ok(rows)
 }
 
-/// Read some pages of the store. A store that fits into the sample gives none.
+/// Read some pages of the store.
 async fn sample(conn: &mut PgConnection, terms: &[Term], scope: SearchScope) -> Result<Sample> {
     // The size comes from the file, so old statistics of the server do no harm.
     let mut q: QueryBuilder<Postgres> = QueryBuilder::new(
@@ -276,18 +273,21 @@ fn choose(sample: &Sample, terms: usize, enough: f64) -> Vec<Arm> {
 }
 
 /// The statement for the hits: the texts to look at with their terms (`cand`),
-/// the rarity of the terms (`stat`), and the cards of the best texts.
+/// how many texts there are (`store`) and how many have each term (`number`), the
+/// weight of the terms (`stat`), the scores (`rated`), and the cards of the best
+/// texts.
 ///
 /// Both backends get the same `like` conditions, and the server checks each
 /// index hit against the text. So they give the same hits and scores.
 ///
-/// Without a sample, the rarity of a term is measured on the texts that the
-/// search looks at. With one it is the rarity in the whole store.
+/// With `all`, the arms find each text that has a term.
 fn statement(
     terms: &[Term],
     arms: &[Arm],
-    sample: Option<&Sample>,
+    sample: &Sample,
+    all: bool,
     k: i64,
+    also: &[&str],
     scope: SearchScope,
 ) -> QueryBuilder<Postgres> {
     let mut q = QueryBuilder::new(
@@ -303,7 +303,7 @@ fn statement(
         }
         q.push("else 1 end)::float8 as w").push(i);
     }
-    if sample.is_none() {
+    if all {
         q.push(format_args!(" from ygg_card_versions v {TEXT}"));
         visible(&mut q, scope);
         for (n, arm) in arms.iter().enumerate() {
@@ -314,72 +314,91 @@ fn statement(
     } else {
         // Each arm finds its texts in a step of its own. With one condition for
         // all arms, the server would look for the terms of all arms in each text.
+        // And with the condition for hidden cards in the join, it would read the
+        // whole table for each text (`offset 0` keeps it out).
+        q.push(" from (select v.card_id, v.hash, v.state, text");
         for (n, arm) in arms.iter().enumerate() {
             q.push(if n == 0 { " from (" } else { " union " });
             q.push("select v.ctid as place from ygg_card_versions v where ");
             condition(&mut q, terms, arm);
         }
+        if !also.is_empty() {
+            q.push(" union select v.ctid from ygg_card_versions v where v.card_id = any(");
+            q.push_bind(also).push(")");
+        }
         q.push(format_args!(
-            ") chosen join ygg_card_versions v on v.ctid = chosen.place {TEXT} where {}",
+            ") chosen join ygg_card_versions v on v.ctid = chosen.place {TEXT} offset 0) v where {}",
             states(scope)
         ));
+    }
+    q.push("), store as materialized (select ");
+    if sample.seen.is_empty() {
+        // The texts with a word of the question do not tell how rare it is.
+        q.push(
+            "count(*)::float8 as texts, coalesce(avg(char_length(v.search_text)), 1)::float8 as len \
+             from ygg_card_versions v",
+        );
+        visible(&mut q, scope);
+    } else {
+        q.push_bind(sample.texts).push("::float8 as texts, ");
+        q.push_bind(sample.len).push("::float8 as len");
     }
     // `materialized`: the planner expects one candidate and would compute
     // the statistics again for each one.
     // `count(*)` makes it one row also when the sample gives all numbers.
-    q.push("), stat as materialized (select count(*), ");
-    match sample {
-        None => q.push("greatest(avg(len), 1)"),
-        Some(s) => q.push_bind(s.len),
-    };
-    q.push(" as avg_len");
+    q.push("), number as materialized (select count(*)");
     for i in 0..terms.len() {
         // A term that chose alone has all its texts here, so they are counted.
-        let counted = arms.contains(&Arm::one(i));
-        let known = sample.filter(|_| !counted).map(|s| s.texts * s.share(i));
-        let number = |q: &mut QueryBuilder<Postgres>| {
-            match known {
-                None => q.push(format_args!("count(*) filter (where w{i} > 0)")),
-                Some(n) => q.push_bind(n),
-            };
-        };
-        q.push(", ln(1 + greatest(");
-        match sample {
-            None => q.push("count(*)"),
-            Some(s) => q.push_bind(s.texts),
-        };
-        q.push(" - ");
-        number(&mut q);
-        q.push(" + 0.5, 0.5)::float8 / (");
-        number(&mut q);
-        q.push(" + 0.5)::float8) as r").push(i);
+        if arms.contains(&Arm::one(i)) {
+            q.push(format_args!(", count(*) filter (where w{i} > 0)"));
+        } else {
+            q.push(", ").push_bind(sample.texts * sample.share(i));
+        }
+        q.push("::float8 as n").push(i);
     }
-    q.push(
-        " from cand) select v.card_id, v.hash, c.status, v.score from ( \
-           select card_id, hash, state, (0",
-    );
+    q.push(" from cand), stat as materialized (select greatest(len, 1) as avg_len");
+    for i in 0..terms.len() {
+        q.push(format_args!(
+            ", ln(1 + greatest(texts - n{i} + 0.5, 0.5) / (n{i} + 0.5)) as r{i}"
+        ));
+    }
+    q.push(" from store cross join number), rated as (select card_id, hash, state, (0");
     for i in 0..terms.len() {
         q.push(format_args!(" + w{i} * r{i}"));
+    }
+    q.push(") * 2.2 / (1 + 1.2 * (0.25 + 0.75 * len / avg_len)) / (0");
+    for i in 0..terms.len() {
+        q.push(format_args!(" + r{i}"));
     }
     // To look up a card takes as long as to look for some terms. So this comes
     // last, best text first, until there are enough hits.
     q.push(
-        ") * 2.2 / (1 + 1.2 * (0.25 + 0.75 * len / avg_len)) as score \
-         from cand cross join stat order by score desc, card_id, hash) v",
+        ") as score from cand cross join stat) (select v.card_id, v.hash, c.status, v.score \
+         from (select * from rated order by score desc, card_id, hash) v",
     );
     visible(&mut q, scope);
-    q.push(" order by v.score desc, v.card_id, v.hash limit ");
-    q.push_bind(k);
+    q.push(" and v.score > 0 order by v.score desc, v.card_id, v.hash limit ");
+    q.push_bind(k).push(")");
+    if !also.is_empty() {
+        q.push(" union select v.card_id, v.hash, c.status, v.score from rated v");
+        visible(&mut q, scope);
+        q.push(" and v.score > 0 and v.state = 'active' and v.card_id = any(");
+        q.push_bind(also).push(") order by 4 desc, 1, 2");
+    }
     q
 }
 
-/// The states of the versions that a search can find.
-fn states(scope: SearchScope) -> &'static str {
-    if scope.staged {
-        "v.state in ('active', 'staged')"
-    } else {
-        "v.state = 'active'"
+/// The versions `v` that a search can find, without a look at the card of each.
+/// Few cards are hidden, and they have an index of their own.
+fn states(scope: SearchScope) -> String {
+    let mut found = String::from("(v.state = 'active'");
+    if !scope.hidden {
+        found += " and v.card_id not in (select id from ygg_cards where hidden)";
     }
+    if scope.staged {
+        found += " or v.state = 'staged'";
+    }
+    found + ")"
 }
 
 /// Of the versions `v`, those that a search can find, with their card `c`.

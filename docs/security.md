@@ -13,7 +13,7 @@ protects, how, and what you must do yourself. To report a problem, see
 | Someone writes "ignore your rules" into a chat, and an AI obeys | Text is data, never an instruction. A scanner marks such text and the change moves to a higher level. MCP answers wrap stored text in a data block that the text cannot close. |
 | An AI merges something false | Each card is compared with its source text. Higher levels need more than one model. With an `auditor` model in the config, a random sample is checked again. By default there is none. |
 | An AI changes its own rules | A change to a policy file is reviewed at the top level. |
-| Someone changes the text of a card in the database | Git holds the hash of the text, and each read compares the two. Nobody gets a changed text, and the admins get a notice. |
+| Someone changes the text of a card in the database | Git holds the hash of the text, and the database has a copy of this hash. Each read compares the text with the copy. Nobody gets a changed text, and the admins get a notice. [What this does not stop](#what-is-not-solved). |
 | Someone reads everything | Reads go only through the gateway: sign-in, a limit per minute and per day, an audit log, and a notice to the admins. |
 | A connector does harm | It runs in a sandbox. It reaches only the hosts and reads only the secrets that the policy lists. Its package is pinned by hash and signature. |
 
@@ -27,7 +27,11 @@ Each caller has permissions. The gateway checks them on each call.
 | `write` | log decisions, confirm, flag, answer for a team, take back what you said | everyone who signs in |
 | `ingest` | send events for a source system | service tokens, `auth.oidc.ingest_ids` |
 | `admin` | policy, tree, audit log, health, jobs | `auth.oidc.admin_groups` |
-| `emergency` | stop at once | `auth.oidc.emergency_groups` |
+| `emergency` | stop at once, `quarantine` | `auth.oidc.emergency_groups` |
+
+The last column is about sign-in with OpenID Connect. A token in `auth.tokens` has
+exactly the permissions that its entry names (`scopes`), also `admin` and `emergency`.
+The Docker stack makes one token that has all of them (`YGG_ADMIN_TOKEN`).
 
 People sign in with OpenID Connect. The gateway checks the signature, the issuer,
 the audience, the start time and the end time of each token. It accepts only
@@ -65,9 +69,11 @@ your own computer. The program refuses it on a public address.
   In the queue each event waits as it came: the filters have not read it yet. So
   the queue must be inside your organization, like the database.
 - **One service account for the forge.** People do not need access to the tree
-  repository. The files there hold titles and summaries only. But the pull
-  request descriptions show the text of the cards, so that a reviewer can read it.
-  What a model wrote about a node is only in the file of the node.
+  repository. No file there has the text of a card: only ids, hashes, the titles and
+  summaries of the nodes, and the policy files. `filters.yaml` names your confidential
+  topics. And the pull request descriptions show the text of the cards, so that a
+  reviewer can read it. What a model wrote about a node is only in the file of the
+  node.
   Everyone who can push a branch to the tree repository can propose a change by
   hand. It goes through the same checks. Yggdrasil ignores pull requests from
   forks, because everyone who can read the repository can make one.
@@ -125,6 +131,13 @@ When it merges, Yggdrasil deletes:
 - the problem reports of a card (`flag`)
 - the card in the summary of its node. The next upkeep writes a new summary. A card
   that is hidden or in quarantine is not in a summary either.
+
+Somebody can also mark a card as deleted in Git by hand. Then the text of this card
+and of its sources goes. A card that somebody only takes out of its file is not shown
+any more, and its text goes after 72 hours (`retention.staged_gc_hours`). In both cases
+the next upkeep writes new summaries. But duplicates that were merged with the card
+keep their text, and nobody writes the descriptions of old pull requests again. So use
+the tool.
 
 A decision that the card replaced does not come back: it is old.
 
@@ -197,18 +210,23 @@ Some places can keep an old text, and you must clean them yourself:
 
 ## The audit log
 
-The audit log says who did what and when: each read, each event that came in,
-each decision of a person, each merge with its reviews, and each deletion. Admins
-read it with the tool `audit_log`.
+The audit log says who did what and when: each read of a card, a draft, a source, a
+held item, a pull request or of this log, each event that came in, each decision of a
+person, each merge with its reviews, and each deletion. Admins read it with the tool
+`audit_log`.
 
 - An entry about a change is written before the change. So after a crash an
   entry can be there twice, or it tells about a change that did not get through.
-- A tool that asks for a change of the tree, the policy or a card writes an entry
-  `admin.…`. Its pull request has the entry `pr.open`, with the same person.
+  Only the entry about a new event (`ingest.submit`) comes right after it. After a
+  crash it can be missing, but the event itself says who sent it.
+- A tool that asks for a change of the tree or the policy, for a deletion or for a
+  quarantine writes an entry `admin.…`. Its pull request has the entry `pr.open`, with
+  the same person. `log_decision`, `propose_update` and `confirm` send an event, so
+  their entry is `ingest.submit`.
 - Who read what is personal data too. So the entries about reads and questions end
   after 180 days (`retention.read_log_days`). All other entries stay.
-- In PostgreSQL nobody can change an entry with normal commands, or delete one that
-  is not an old entry about a read. Only the owner of the table can switch that off.
+- In PostgreSQL nobody can change an entry with normal commands. Only entries about
+  reads can be deleted, also new ones. The owner of the table can switch that off.
 - When the database does not take an entry, the work goes on, and the log of the
   process says so. An audit log that is away must not stop the work.
 
@@ -227,9 +245,11 @@ request. These tools do their work at once:
 - `resolve_hold` deletes a held item, or sends it on. What it sends on gets a
   normal review.
 - `map_identity` says which person an account belongs to.
-- `flag` and `clear_flag` set and remove a mark on a card. It changes nothing in
-  the card.
-- `run_job` runs a job now that also runs by itself.
+- `flag` and `clear_flag` set and remove a mark on a merged card. It changes nothing
+  in the card. When a person in a new card flags it before the merge, the card leaves
+  its pull request and waits for its owner.
+- `run_job` runs a job now that also runs by itself. Only `sync` does not: it compares
+  the store with every file of the main branch.
 
 All of them are in the audit log. For `run_job` it is what the job did.
 
@@ -259,8 +279,9 @@ person who asked and the admins get a notice.
 - **An admin of the database or of the machine can read everything.** Yggdrasil
   does not encrypt the text itself.
 - **Somebody who can write to the database can still do harm.** Each read compares
-  only the text of a card with Git. The state of all cards is compared, and
-  repaired, when you run `yggd job sync`. The text of a source and the audit log
-  are never compared.
+  the text of a card with the hash in the database. Who changes both gives everybody a
+  false text. Run `yggd job sync` when you are not sure: it compares all cards with
+  Git. It repairs them, or it reports `missing_content` when the right text is gone.
+  The text of a source and the audit log are never compared.
 - **All members can read all cards.** There are no read permissions per team.
   Do not connect sources that not everyone may see.

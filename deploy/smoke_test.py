@@ -5,10 +5,11 @@ It logs one decision, waits until the workers turn it into a merged card,
 finds and reads the card, and measures the speed and the size of `find`.
 
     pip install "mcp>=2.4,<3"
-    python deploy/smoke_test.py --url http://127.0.0.1:7878/mcp --token-env YGG_ADMIN_TOKEN
+    python deploy/smoke_test.py --url http://127.0.0.1:7878/mcp --token-env YGG_ADMIN_TOKEN --timeout 180
     python deploy/smoke_test.py --stdio "yggd stdio --data-dir /tmp/ygg --as dev"
 
-Exit code 0 means every step worked. The test writes one real card: run it
+The stack of bootstrap.sh looks for new events once a minute, so it needs the longer
+time. Exit code 0 means every step worked. The test writes one real card: run it
 against a test installation, not against your organization's memory.
 """
 

@@ -345,6 +345,32 @@ impl PgStore {
             .collect()
     }
 
+    /// Compare the merged cards of these nodes, or these cards, with a query by
+    /// meaning. They are few, so no index of vectors is needed.
+    async fn nearest_of(&self, query: &[f32], nodes: &[&str], cards: &[&str]) -> Result<Vec<Hit>> {
+        if query.is_empty() || (nodes.is_empty() && cards.is_empty()) {
+            return Ok(vec![]);
+        }
+        self.check_vector(query)?;
+        let rows: Vec<(String, String, String, f64)> = sqlx::query_as(
+            "select v.card_id, v.hash, c.status, \
+               coalesce(nullif(v.embedding <=> $1::real[]::vector, 'NaN'), 1) as distance \
+             from ygg_cards c join ygg_card_versions v on v.hash = c.hash and v.card_id = c.id \
+             where (c.node = any($2) or c.id = any($3)) and not c.deleted and not c.hidden \
+               and v.state = 'active' and v.embedding is not null \
+             order by distance, v.card_id",
+        )
+        .bind(query)
+        .bind(nodes)
+        .bind(cards)
+        .fetch_all(&self.pool)
+        .answer()
+        .await?;
+        rows.into_iter()
+            .map(|(id, hash, status, distance)| hit(id, hash, similarity(distance), Some(status)))
+            .collect()
+    }
+
     async fn doc<T: DeserializeOwned>(&self, sql: &'static str, id: &str) -> Result<Option<T>> {
         let doc: Option<String> = sqlx::query_scalar(sql)
             .bind(id)
@@ -853,6 +879,17 @@ impl Store for PgStore {
         rows.into_iter().map(record).collect()
     }
 
+    async fn deleted_cards(&self, ids: &[CardId]) -> Result<Vec<CardId>> {
+        let ids: Vec<&str> = ids.iter().map(CardId::as_str).collect();
+        let deleted: Vec<String> =
+            sqlx::query_scalar("select id from ygg_cards where id = any($1) and deleted")
+                .bind(ids)
+                .fetch_all(&self.pool)
+                .answer()
+                .await?;
+        deleted.iter().map(|id| CardId::parse(id)).collect()
+    }
+
     async fn cards_in_node(&self, node: &NodeId) -> Result<Vec<CardRecord>> {
         let rows: Vec<CardRow> = sqlx::query_as(
             "select v.content::text, c.pointer::text, c.node, c.hidden \
@@ -942,36 +979,28 @@ impl Store for PgStore {
     }
 
     async fn search_nodes(&self, query: &[f32], nodes: &[NodeId]) -> Result<Vec<Hit>> {
-        if query.is_empty() {
-            return Ok(vec![]);
-        }
-        self.check_vector(query)?;
         let nodes: Vec<&str> = nodes.iter().map(NodeId::as_str).collect();
-        // Few cards are in a node, so no index of vectors is needed.
-        let rows: Vec<(String, String, String, f64)> = sqlx::query_as(
-            "select v.card_id, v.hash, c.status, \
-               coalesce(nullif(v.embedding <=> $1::real[]::vector, 'NaN'), 1) as distance \
-             from ygg_cards c join ygg_card_versions v on v.hash = c.hash and v.card_id = c.id \
-             where c.node = any($2) and not c.deleted and not c.hidden and v.state = 'active' \
-               and v.embedding is not null \
-             order by distance, v.card_id",
-        )
-        .bind(query)
-        .bind(nodes)
-        .fetch_all(&self.pool)
-        .answer()
-        .await?;
-        rows.into_iter()
-            .map(|(id, hash, status, distance)| hit(id, hash, similarity(distance), Some(status)))
-            .collect()
+        self.nearest_of(query, &nodes, &[]).await
     }
 
-    async fn search_text(&self, query: &str, k: usize, scope: SearchScope) -> Result<Vec<Hit>> {
+    async fn search_cards(&self, query: &[f32], cards: &[CardId]) -> Result<Vec<Hit>> {
+        let cards: Vec<&str> = cards.iter().map(CardId::as_str).collect();
+        self.nearest_of(query, &[], &cards).await
+    }
+
+    async fn search_text(
+        &self,
+        query: &str,
+        k: usize,
+        also: &[CardId],
+        scope: SearchScope,
+    ) -> Result<Vec<Hit>> {
         let terms = words::query_terms(query);
-        if terms.is_empty() || k == 0 {
+        if terms.is_empty() || (k == 0 && also.is_empty()) {
             return Ok(vec![]);
         }
-        let rows = search::by_words(&self.pool, self.words, &terms, limit(k), scope).await?;
+        let also: Vec<&str> = also.iter().map(CardId::as_str).collect();
+        let rows = search::by_words(&self.pool, self.words, &terms, limit(k), &also, scope).await?;
         rows.into_iter()
             .map(|(id, hash, status, score)| hit(id, hash, score as f32, status))
             .collect()

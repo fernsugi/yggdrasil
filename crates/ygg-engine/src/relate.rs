@@ -157,7 +157,7 @@ impl Engine {
         hits.retain(|h| h.score >= threshold);
         for h in self
             .store
-            .search_text(&content.title, dedup.max_candidates, scope)
+            .search_text(&content.title, dedup.max_candidates, &[], scope)
             .await?
         {
             if hits.iter().any(|x| x.hash == h.hash) {

@@ -6,7 +6,7 @@
 
 use crate::engine::{Engine, ns};
 use crate::off_record::forget_event;
-use crate::review::described;
+use crate::review::{described, released};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -126,7 +126,14 @@ impl Engine {
             return Ok(None);
         }
         if known.is_none() && self.has_files(&info, &files).await? {
-            return self.put_opened(name, record, &info).await.map(Some);
+            let record = self.put_opened(name, record, &info).await?;
+            if let Some(hold) = released(&record) {
+                // Its owner heard only that something went wrong. But the
+                // release worked, so there is nothing left to decide.
+                self.move_sources(None, &record).await?;
+                self.store.remove_hold(hold).await?;
+            }
+            return Ok(Some(record));
         }
         self.store.kv_delete(ns::OPENING, name).await?;
         match known {
@@ -227,6 +234,14 @@ impl Engine {
         for (name, note) in self.store.kv_list(ns::OPENING).await? {
             if Opening::read(note).is_none_or(|o| o.record.created < before) {
                 self.store.kv_delete(ns::OPENING, &name).await?;
+            }
+        }
+        // So a release that nobody heard of is not found any more either.
+        let open = self.store.list_prs(true).await?;
+        for (hold, at) in self.store.kv_list(ns::TAKEN_BACK).await? {
+            let new = serde_json::from_value(at).is_ok_and(|at: DateTime<Utc>| at >= before);
+            if !new && !open.iter().any(|r| released(r) == Some(&hold)) {
+                self.store.kv_delete(ns::TAKEN_BACK, &hold).await?;
             }
         }
         Ok(())

@@ -334,6 +334,39 @@ async fn the_decision_model_hears_only_about_higher_levels() {
     }
 }
 
+/// The decision model reads a long change in parts. A yes in the first part
+/// does not end the questions about the levels above it.
+#[tokio::test]
+async fn each_part_of_a_long_change_can_raise_its_level() {
+    let people = "approve: human:leads";
+    let told = format!("for: a test\n{people}");
+    let levels = levels(&[("L1", people), ("L2", &told), ("L3", &told)]);
+    let setup = Setup {
+        semantic: true,
+        ..Setup::default()
+    };
+    let w = World::with(setup.levels(&levels)).await;
+    let texts = [
+        "deploy the gateway with canary releases RISK-AT-L2",
+        "pay vendor invoices within 30 days",
+        "hire two engineers in spring RISK-AT-L3",
+    ];
+    for (day, text) in (1..).zip(texts) {
+        let text = format!("We decided to {text} {}.", "and so on ".repeat(400));
+        let mut event = w.event("slack", &format!("t-{day}"), "payments", &text);
+        // The ids of the cards begin with the day, so they stay in this order.
+        event.time -= chrono::Duration::days(9 - day);
+        w.send(event).await;
+    }
+    let (p, _) = w.cycle().await;
+    assert_eq!(p.prs.len(), 1);
+    let record = w.store.get_pr(&p.prs[0]).await.unwrap().unwrap();
+    assert_eq!(record.level, "L3", "{:?}", record.reasons);
+    // After the yes for L2, only L3 can still change something.
+    let calls = w.decider.as_ref().unwrap().calls.lock().unwrap().clone();
+    assert_eq!((calls["level:L2"], calls["level:L3"]), (1, 3));
+}
+
 #[tokio::test]
 async fn a_policy_change_is_a_pull_request_at_the_top_level() {
     let w = World::new().await;

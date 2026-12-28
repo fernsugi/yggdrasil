@@ -782,6 +782,54 @@ async fn a_card_names_cards_about_the_same_in_other_branches() {
     state::assert_whole(&w).await;
 }
 
+/// The line of a deleted card stays in its file, and it names another card that
+/// is deleted later. The node of that line can still be divided.
+#[tokio::test]
+async fn a_node_can_be_divided_when_a_deleted_card_names_another_one() {
+    let (writer, script) = ScriptedWriter::new("test/writer");
+    *script.relation.lock().unwrap() = Some(Relation::Different);
+    let w = World::with(Setup {
+        semantic: true,
+        writer: Some(writer),
+        ..Setup::default().settings("dedup: { similarity_threshold: 0.5 }")
+    })
+    .await;
+    let code = "We decided to set the payment API timeout to 10s after the outage.";
+    let money = "We decided to set the payment budget for vendors and contracts after the outage.";
+    for (id, text) in [("t-1", code), ("t-2", money)] {
+        w.say("slack", id, "payments", text).await;
+        w.settle().await;
+    }
+    let [first, second] = ["slack:t-1", "slack:t-2"].map(|key| card_of(&w, key));
+    let (first, second) = (first.await.content.id, second.await);
+    assert_eq!(second.pointer.see_also, [first.clone()]);
+    let admin = World::admin();
+    for card in [&second.content.id, &first] {
+        let gone = w.engine.request_deletion(&admin, card, "privacy request");
+        gone.await.unwrap();
+        w.settle().await;
+        assert!(common::card(&w, card).await.is_none());
+    }
+    let main = state::main_branch(&w).await;
+    let mut lines = main.cards.iter().map(|(_, p)| p);
+    let line = lines.find(|p| p.id == second.content.id).unwrap();
+    assert!(line.deleted && line.see_also == [first], "{line:?}");
+
+    let child = node(
+        "vendors",
+        Some(second.node.as_str()),
+        "Vendors",
+        "Contracts.",
+    );
+    let divide = w
+        .engine
+        .propose_nodes(&admin, vec![child], vec![], "more detail");
+    let divide = divide.await.unwrap();
+    w.settle().await;
+    assert_eq!(record(&w, &divide).await.state, PrState::Merged);
+    state::assert_whole(&w).await;
+}
+
 // ---- what is kept
 
 #[tokio::test]

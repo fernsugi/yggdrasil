@@ -372,6 +372,22 @@ pub struct PrDiff {
     pub violations: Vec<String>,
 }
 
+/// The cards that these operations move, and nothing else: their lines stay as
+/// they are. When the line of a card changes too, it is there twice.
+pub fn only_moved(ops: &[Op]) -> BTreeSet<&CardId> {
+    let mut lines: BTreeMap<&CardId, usize> = BTreeMap::new();
+    let mut moved = BTreeSet::new();
+    for op in ops {
+        match op {
+            Op::MoveCard { card, .. } => drop(moved.insert(card)),
+            Op::PutCard { pointer, .. } => *lines.entry(&pointer.id).or_default() += 1,
+            _ => {}
+        }
+    }
+    moved.retain(|card| lines.get(card).is_none_or(|n| *n < 2));
+    moved
+}
+
 impl PrDiff {
     /// Read the before and after content of every changed path.
     /// A path that is missing on one side was added or deleted.
@@ -508,7 +524,8 @@ impl PrDiff {
         }
     }
 
-    /// The operations that give the same result as this diff.
+    /// The operations that give the same result as this diff. A card that moves
+    /// gets its line in the new node too, see [`only_moved`].
     pub fn to_ops(&self) -> Vec<Op> {
         let mut ops = Vec::new();
         // Nodes first (parents before children), then cards, then removals.
@@ -748,6 +765,50 @@ mod tests {
         assert_eq!(d.cards_changed.len(), 1);
         assert!(d.cards_changed[0].status_changed() && !d.cards_changed[0].content_changed());
         assert!(d.cards_added.is_empty());
+    }
+
+    /// A card that moves has its line in the operations too. It says that the
+    /// card changed only when it did.
+    #[test]
+    fn a_card_that_only_moves_has_no_new_line() {
+        let t = tree();
+        let [pay, ops_path] = ["pay", "ops"].map(|n| cards_file(&nid("eng"), &nid(n)));
+        let mut lines = CardsFile::default();
+        let mut gone = pointer(1);
+        gone.deleted = true;
+        for p in [gone.clone(), pointer(2), pointer(3), pointer(4)] {
+            lines.put(p);
+        }
+        let before: BTreeMap<String, Vec<u8>> = [(pay.clone(), lines.to_bytes())].into();
+        let mut ws = Workspace::new(t.clone());
+        ws.load(pay.clone(), before.get(&pay).cloned());
+        ws.load(ops_path, None);
+        let to_ops = |n| Op::MoveCard {
+            card: pointer(n).id,
+            from: nid("pay"),
+            to: nid("ops"),
+        };
+        // The second card gets another line in its new node, the third one is
+        // deleted there, and the fourth one stays.
+        let put = |node: &str, n, change: fn(&mut Pointer)| {
+            let mut pointer = pointer(n);
+            change(&mut pointer);
+            let node = nid(node);
+            Op::PutCard { node, pointer }
+        };
+        let changes = [
+            to_ops(1),
+            to_ops(2),
+            to_ops(3),
+            put("ops", 2, |p| p.status = CardStatus::Superseded),
+            put("ops", 3, |p| p.deleted = true),
+            put("pay", 4, |p| p.deleted = true),
+        ];
+        ws.apply_all(&changes).unwrap();
+        let ops = PrDiff::from_files(&before, &files(&ws)).to_ops();
+        assert_eq!(only_moved(&ops), [&gone.id].into());
+        assert_eq!(only_moved(&changes[..3]).len(), 3);
+        assert!(only_moved(&changes[3..]).is_empty());
     }
 
     #[test]

@@ -364,6 +364,13 @@ fn without<T>(last: bool, problem: &str) -> Check<Option<T>> {
     }
 }
 
+/// How much a draft says: a decision says more than information, and one that is
+/// made says more than a proposal.
+fn weight(draft: &Draft) -> (bool, bool) {
+    let decision = draft.kind != CardKind::Info;
+    (decision, draft.status == DraftStatus::Decided)
+}
+
 /// Check one draft of an extract answer, the `last` one or not. The error names
 /// the field and never quotes its value (see [`ask_json`]).
 fn check_draft(v: &Value, event: &Event, owners: &BTreeSet<String>, last: bool) -> Check<Draft> {
@@ -490,22 +497,29 @@ impl Writer for LlmWriter {
                 for (i, d) in list.iter().enumerate() {
                     let draft = check_draft(d, event, &owners, last)
                         .map_err(|e| format!("draft {i}: {e}"))?;
-                    // The same decision twice, maybe once as the proposal that it
-                    // was before.
-                    if let Some(earlier) = drafts.iter_mut().find(|d| same(&d.what, &draft.what)) {
-                        if earlier.status == DraftStatus::Proposed {
+                    let title = |d: &Draft| same(&d.title, &draft.title);
+                    let what = |d: &Draft| same(&d.what, &draft.what);
+                    // The same twice, maybe once as the proposal that it was
+                    // before.
+                    if let Some(earlier) = drafts.iter_mut().find(|d| title(d) && what(d)) {
+                        if weight(&draft) > weight(earlier) {
                             *earlier = draft;
                         }
                         continue;
                     }
-                    // Nobody can tell two cards with one title apart. The engine
-                    // can, so it takes them when the model gives no better titles.
-                    let new = !drafts.iter().any(|d| same(&d.title, &draft.title));
-                    if !new && !last {
-                        return Err(format!(
-                            "draft {i}: an earlier draft has the same title; \
-                         give each draft its own title or join them"
-                        ));
+                    // Nobody can tell two cards with one title apart. And the
+                    // same words can be about two things. The engine compares
+                    // all of them, so it takes them when the model says no more.
+                    let why = if drafts.iter().any(title) {
+                        "has the same title; give each draft its own title or join them"
+                    } else if drafts.iter().any(what) {
+                        "says the same; join them when they are one decision, or else say in \
+                         each \"what\" what it is about"
+                    } else {
+                        ""
+                    };
+                    if !why.is_empty() && !last {
+                        return Err(format!("draft {i}: an earlier draft {why}"));
                     }
                     drafts.push(draft);
                 }

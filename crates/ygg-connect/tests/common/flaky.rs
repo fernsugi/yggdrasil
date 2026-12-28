@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::Value;
+use tokio::sync::{Barrier, Notify};
 use ygg_core::card::{CardContent, CardRecord, CardVersion, Pointer};
 use ygg_core::ids::{CardId, ContentHash, NodeId};
 use ygg_core::ports::*;
@@ -16,13 +17,68 @@ use ygg_store::MemoryStore;
 
 type Rule = Box<dyn FnMut(&str) -> Option<Error> + Send>;
 
+/// One call that stands still until the test lets it go.
+#[derive(Default)]
+pub struct Stopped {
+    came: Notify,
+    go: Notify,
+}
+
+#[allow(dead_code)]
+impl Stopped {
+    /// Wait until the call is there.
+    pub async fn came(&self) {
+        self.came.notified().await;
+    }
+
+    pub fn go(&self) {
+        self.go.notify_one();
+    }
+}
+
 /// Decides which calls fail. The rule sees each call as text: the name and
 /// the arguments, for example `kv_put "connector.cursor" "acme-chat" ...`.
 /// A published event is `publish <source>:<id>`.
 #[derive(Clone, Default)]
-pub struct Faults(Arc<Mutex<Option<Rule>>>);
+pub struct Faults {
+    rule: Arc<Mutex<Option<Rule>>>,
+    meeting: Arc<Mutex<Option<(&'static str, Arc<Barrier>)>>>,
+    stop: Arc<Mutex<Option<(String, Arc<Stopped>)>>>,
+}
 
 impl Faults {
+    /// Calls that start with this text wait for each other, until there are
+    /// `count` of them. So work of several callers happens at one moment.
+    #[allow(dead_code)]
+    pub fn meet(&self, start: &'static str, count: usize) {
+        let meeting = (start, Arc::new(Barrier::new(count)));
+        *self.meeting.lock().unwrap() = Some(meeting);
+    }
+
+    /// The next call that starts with this text stands still. So a test can do
+    /// something else at exactly this moment.
+    #[allow(dead_code)]
+    pub fn stop_at(&self, start: impl Into<String>) -> Arc<Stopped> {
+        let stopped = Arc::new(Stopped::default());
+        *self.stop.lock().unwrap() = Some((start.into(), stopped.clone()));
+        stopped
+    }
+
+    async fn wait(&self, call: &str) {
+        let here = |stop: &mut (String, _)| call.starts_with(&stop.0);
+        let stopped = self.stop.lock().unwrap().take_if(here);
+        if let Some((_, stopped)) = stopped {
+            stopped.came.notify_one();
+            stopped.go.notified().await;
+        }
+        let meeting = self.meeting.lock().unwrap().clone();
+        if let Some((start, all)) = meeting
+            && call.starts_with(start)
+        {
+            all.wait().await;
+        }
+    }
+
     /// Use a rule from now on.
     pub fn set(&self, rule: impl FnMut(&str) -> Option<Error> + Send + 'static) {
         *self.rule() = Some(Box::new(rule));
@@ -43,7 +99,7 @@ impl Faults {
 
     /// A rule can also panic: the next call finds it as it was.
     fn rule(&self) -> std::sync::MutexGuard<'_, Option<Rule>> {
-        self.0.lock().unwrap_or_else(|p| p.into_inner())
+        self.rule.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     fn check(&self, call: &str) -> Result<()> {
@@ -101,6 +157,7 @@ macro_rules! store {
                 #[allow(unused_mut)]
                 let mut call = String::from(stringify!($name));
                 $(call.push_str(&format!(" {:?}", $arg));)*
+                self.faults.wait(&call).await;
                 self.faults.check(&call)?;
                 self.inner.$name($($arg),*).await
             })*
@@ -126,13 +183,15 @@ store! {
     remove_card(id: &CardId, at: chrono::DateTime<chrono::Utc>) -> ();
     get_card(id: &CardId) -> Option<CardRecord>;
     get_cards(ids: &[CardId]) -> Vec<CardRecord>;
+    deleted_cards(ids: &[CardId]) -> Vec<CardId>;
     cards_in_node(node: &NodeId) -> Vec<CardRecord>;
     replaced_by(id: &CardId) -> Vec<CardRecord>;
     card_count() -> u64;
     set_hidden(id: &CardId, hidden: bool) -> ();
     search_vector(query: &[f32], k: usize, scope: SearchScope) -> Vec<Hit>;
     search_nodes(query: &[f32], nodes: &[NodeId]) -> Vec<Hit>;
-    search_text(query: &str, k: usize, scope: SearchScope) -> Vec<Hit>;
+    search_cards(query: &[f32], cards: &[CardId]) -> Vec<Hit>;
+    search_text(query: &str, k: usize, also: &[CardId], scope: SearchScope) -> Vec<Hit>;
     put_source(doc: SourceDoc) -> ();
     replace_source(doc: SourceDoc, known: Option<&SourceDoc>) -> bool;
     get_source(key: &str) -> Option<SourceDoc>;

@@ -6,10 +6,12 @@ use crate::actor::Actor;
 use crate::astray::NodeFile;
 use crate::checked::Checked;
 use crate::keep::{Lease, MAIN};
-use crate::off_record::REMOVED;
+use crate::off_record::{MERGED_DUPLICATE, REMOVED};
+use crate::review::Ended;
 use crate::turn::{InTurn, still_ours};
 use crate::vectors::VECTORS;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
@@ -102,6 +104,10 @@ pub struct Loaded {
     pub scanner: Scanner,
     /// The tree index.
     pub tree: Tree,
+    /// The nodes that somebody left without their parent, by a merge in the
+    /// forge, each with the parent that its file names. They are top-level
+    /// nodes in `tree`.
+    pub lost: BTreeMap<NodeId, NodeId>,
     /// The commit of the main branch this was loaded from.
     pub head: String,
 }
@@ -115,6 +121,18 @@ pub struct ApplyReport {
     pub removed: Vec<CardId>,
     /// Pointers that were applied.
     pub applied: usize,
+    /// The notes about the events of the cards that were deleted.
+    freed: BTreeSet<String>,
+}
+
+/// A note about events: something that needs them goes now. Each piece of work
+/// has its own note. Another one can be about the same event, and end before.
+#[derive(Deserialize, Serialize)]
+pub(crate) struct Freed {
+    #[serde(skip)]
+    id: String,
+    events: BTreeSet<String>,
+    at: DateTime<Utc>,
 }
 
 /// The engine.
@@ -177,6 +195,8 @@ pub(crate) mod ns {
     pub const STRICT: &str = "strict";
     pub const OTR: &str = "otr";
     pub const CLEARED: &str = "cleared";
+    /// Holds that their owner discarded: when, by hold id.
+    pub const TAKEN_BACK: &str = "taken-back";
     pub const CONFLICT: &str = "idx.conflict";
     pub const QUARANTINED: &str = "idx.quarantined";
     pub const PROPOSED: &str = "idx.proposed";
@@ -214,30 +234,17 @@ pub(crate) const MUST_RENEW: u64 = u32::MAX as u64;
 /// some minutes when every file is read again.
 const PATIENCE: Duration = Duration::from_secs(600);
 
+/// No process needs longer from its note about [`Freed`] events to the end of
+/// that work. So an older note is from a process that stopped.
+const LONGEST_WORK: TimeDelta = TimeDelta::minutes(10);
+
 /// Key-value namespace in the store where connector runners keep the state
 /// of each connector, by name. [`Engine::health`] shows it.
 pub const CONNECTOR_STATE: &str = "connector.state";
 
-/// A node and all nodes above it, from the bottom up.
-fn path_up<'a>(
-    nodes: &'a BTreeMap<NodeId, NodeMeta>,
-    id: &NodeId,
-) -> impl Iterator<Item = &'a NodeMeta> {
-    let above = |n: &&NodeMeta| nodes.get(n.parent.as_ref()?);
-    // When somebody wrote nodes that are above each other, it has no end.
-    std::iter::successors(nodes.get(id), above).take(nodes.len())
-}
-
-/// How deep each node is.
-fn depths(nodes: &BTreeMap<NodeId, NodeMeta>) -> BTreeMap<NodeId, usize> {
-    let depth = |id: &NodeId| (id.clone(), path_up(nodes, id).count());
-    nodes.keys().map(depth).collect()
-}
-
 /// Is a file in the folder where we write the files of its node?
-fn in_place(nodes: &BTreeMap<NodeId, NodeMeta>, path: &str) -> bool {
-    let right = |file: NodeFile| Some(path_up(nodes, &file.id).last()?.id == file.top);
-    NodeFile::of(path).and_then(right).unwrap_or_default()
+fn in_place(tree: &Tree, path: &str) -> bool {
+    NodeFile::of(path).is_some_and(|file| tree.top_of(&file.id) == Some(&file.top))
 }
 
 /// Somebody must repair this file in the forge.
@@ -348,6 +355,7 @@ impl Engine {
                 policy_files: None,
                 scanner,
                 tree: Tree::default(),
+                lost: BTreeMap::new(),
                 head: String::new(),
             })),
             following: tokio::sync::Mutex::default(),
@@ -597,7 +605,7 @@ impl Engine {
         };
         let done = {
             let mut failed = self.following.lock().await;
-            let done = lease.run(self.follow_main(all)).await;
+            let done = lease.run(Box::pin(self.follow_main(all))).await;
             if done.is_ok() {
                 *failed = None;
             }
@@ -673,7 +681,7 @@ impl Engine {
                 "{path} on the main branch is a link or something else without a text: put the file back"
             )));
         }
-        let report = self.apply_paths(&head, &paths).await?;
+        let report = Box::pin(self.apply_paths(&head, &paths)).await?;
         for p in paths
             .iter()
             .filter(|(_, changed)| **changed)
@@ -695,25 +703,55 @@ impl Engine {
         for (key, _) in &late {
             self.store.kv_delete(ns::REDO, key).await?;
         }
-        self.forget_freed().await?;
+        // The events of cards that a sync deleted, and what a stop left here. The
+        // merge bot looks at them after its own deletions. But a restored backup
+        // can be older than a deletion, and a person can write one by hand.
+        let mut events = BTreeSet::new();
+        let mut done = Vec::new();
+        for (id, note) in self.store.kv_list(ns::FREED).await? {
+            let note: Option<Freed> = serde_json::from_value(note).ok();
+            // Another process can be in the middle of its work. When it stops
+            // after its next step, somebody must look again.
+            let goes_on = note
+                .as_ref()
+                .is_some_and(|n| !report.freed.contains(&id) && self.now() - n.at < LONGEST_WORK);
+            if !goes_on {
+                done.push(id);
+            }
+            events.extend(note.into_iter().flat_map(|n| n.events));
+        }
+        self.forget_unused(&events, Ended::Other).await?;
+        for id in &done {
+            self.store.kv_delete(ns::FREED, id).await?;
+        }
         if !paths.is_empty() {
             tracing::info!(head = %head, files = paths.len(), applied = report.applied, "synced the store with the main branch");
         }
         Ok(report)
     }
 
-    /// The events of cards that a sync deleted: delete their text, when nothing
-    /// else needs it. The merge bot does this for its own deletions. But a
-    /// restored backup can be older than a deletion, and a person can write one
-    /// by hand.
-    async fn forget_freed(&self) -> Result<()> {
-        let freed = self.store.kv_list(ns::FREED).await?;
-        let events: BTreeSet<String> = freed.into_iter().map(|(key, _)| key).collect();
-        self.forget_unused(&events, "").await?;
-        for key in &events {
-            self.store.kv_delete(ns::FREED, key).await?;
+    /// Something that needs these events is about to go, and nothing names them
+    /// after that. So they are on record first. When this process stops before
+    /// [`Self::forget_freed`], the next sync does it.
+    pub(crate) async fn note_freed(&self, events: &BTreeSet<String>) -> Result<Freed> {
+        let note = Freed {
+            id: uuid::Uuid::now_v7().simple().to_string(),
+            events: events.clone(),
+            at: self.now(),
+        };
+        if !events.is_empty() {
+            self.store.kv_put(ns::FREED, &note.id, json!(note)).await?;
         }
-        Ok(())
+        Ok(note)
+    }
+
+    /// It is gone. Delete the text of its events, when nothing else needs it.
+    pub(crate) async fn forget_freed(&self, note: Freed, ended: Ended<'_>) -> Result<()> {
+        if note.events.is_empty() {
+            return Ok(());
+        }
+        self.forget_unused(&note.events, ended).await?;
+        self.store.kv_delete(ns::FREED, &note.id).await
     }
 
     /// Apply files of a commit to the store: nodes and pointers. Each path says
@@ -726,7 +764,8 @@ impl Engine {
         // When a node has more than one file, the one in the right folder comes
         // last and counts.
         let mut order: Vec<(&str, bool)> = paths.iter().map(|(p, c)| (*p, *c)).collect();
-        order.sort_by_key(|(path, _)| in_place(&nodes, path));
+        let (known, _) = Tree::mended(nodes.values().cloned());
+        order.sort_by_key(|(path, _)| in_place(&known, path));
         let mut found: BTreeMap<NodeId, (bool, Option<NodeMeta>)> = BTreeMap::new();
         for (path, changed) in &order {
             if let RepoPath::Node { id, .. } = classify(path) {
@@ -755,9 +794,9 @@ impl Engine {
         // cards. When the cards have their new place, old nodes go from the
         // bottom up.
         nodes.extend(put.iter().map(|n| (n.id.clone(), n.clone())));
-        let depths = depths(&nodes);
-        put.sort_by_key(|n| depths.get(&n.id));
-        gone.sort_by_key(|id| Reverse(depths.get(id)));
+        let (tree, _) = Tree::mended(nodes.into_values());
+        put.sort_by_key(|n| tree.depth(&n.id));
+        gone.sort_by_key(|id| Reverse(tree.depth(id)));
         for node in put {
             if let Some(parent) = &node.parent {
                 self.mark_dirty(parent).await?;
@@ -774,7 +813,7 @@ impl Engine {
                 let file = file.map_err(|e| broken(path, &e))?;
                 let (new, all) = files.entry(id.clone()).or_default();
                 *new |= *changed;
-                if !in_place(&nodes, path) {
+                if !in_place(&tree, path) {
                     misplaced.push((id, file));
                     continue;
                 }
@@ -798,6 +837,9 @@ impl Engine {
                 }
             }
         }
+        let mut never_here = BTreeSet::new();
+        // Nodes that lost a card here. Their summaries can tell about it.
+        let mut lost_in = BTreeSet::new();
         for (id, (changed, file)) in &files {
             let before = self.unchecked.cards_in_node(id).await?;
             let before: BTreeMap<&CardId, &CardRecord> =
@@ -805,22 +847,34 @@ impl Engine {
             let live = file.iter().filter(|p| !p.deleted).count();
             let mut new = *changed || before.len() != live;
             for pointer in file.iter() {
-                if pointer.deleted
-                    && let Some(card) = self.unchecked.get_card(&pointer.id).await?
-                {
-                    // On record before the card goes: after that, nothing names
-                    // these events any more.
-                    for key in &self.events_of(&card).await? {
+                let old = before.get(&pointer.id).copied();
+                let elsewhere = match old {
+                    Some(_) => None,
+                    None => self.unchecked.get_card(&pointer.id).await?,
+                };
+                let there = old.or(elsewhere.as_ref());
+                if let Some(card) = there {
+                    self.pass_on(card, Some(pointer), &files).await?;
+                } else if pointer.deleted {
+                    never_here.insert(&pointer.id);
+                }
+                if let Some(card) = there.filter(|_| pointer.deleted) {
+                    let mut events = self.events_of(card).await?;
+                    self.drop_held_cards(&[&pointer.id].into(), Some(&events))
+                        .await?;
+                    for key in &events {
                         if pointer.note.as_deref() != Some(REMOVED) {
                             self.note_gone(key, &pointer.id).await?;
                         }
-                        let at = json!(self.now());
-                        self.store.kv_put(ns::FREED, key, at).await?;
                     }
+                    events.extend(self.staged_events(&pointer.id).await?);
+                    report.freed.insert(self.note_freed(&events).await?.id);
+                    // First, because the new pointer does not tell it.
+                    self.renew_above(&known, &card.node).await?;
+                    lost_in.insert(card.node.clone());
                 }
-                let old = before.get(&pointer.id).copied();
                 new |= !pointer.deleted && old.is_none_or(|c| c.pointer != *pointer);
-                let returns = self.returns(old, pointer).await?;
+                let returns = self.returns(there, pointer).await?;
                 if returns {
                     // First, because the new pointer does not tell it.
                     self.compare_later(&pointer.id, true).await?;
@@ -839,6 +893,11 @@ impl Engine {
             if new {
                 self.mark_dirty(id).await?;
             }
+        }
+        if !never_here.is_empty() {
+            // The store can come from a backup that is older than such a card.
+            // Then a held item can still have its text.
+            self.drop_held_cards(&never_here, None).await?;
         }
         for id in &gone {
             self.store.remove_node(id).await?;
@@ -874,10 +933,19 @@ impl Engine {
                 .await;
         }
         for id in &report.removed {
+            if let Some(card) = self.unchecked.get_card(id).await? {
+                self.pass_on(&card, None, &files).await?;
+                self.renew_above(&known, &card.node).await?;
+                lost_in.insert(card.node);
+            }
             self.store.remove_card(id, self.now()).await?;
             for index in [ns::CONFLICT, ns::QUARANTINED, ns::PROPOSED] {
                 self.store.kv_delete(index, id.as_str()).await?;
             }
+        }
+        // Upkeep can have written them while the card was still there.
+        for node in &lost_in {
+            self.renew_above(&known, node).await?;
         }
         if !report.missing.is_empty() {
             let ids: Vec<&str> = report.missing.iter().map(CardId::as_str).collect();
@@ -904,6 +972,51 @@ impl Engine {
         Ok(report)
     }
 
+    /// The sweep merged this card into an older one, which has the events of
+    /// both since then. Now the card goes or counts again (`new`: its line, if
+    /// it has one). Then nothing leads from its events to the older one.
+    async fn pass_on(
+        &self,
+        card: &CardRecord,
+        new: Option<&Pointer>,
+        files: &BTreeMap<NodeId, (bool, CardsFile)>,
+    ) -> Result<()> {
+        let old = &card.pointer;
+        let joined = old.note.as_deref() == Some(MERGED_DUPLICATE);
+        let (goes, stays): (Vec<_>, Vec<_>) = new.into_iter().partition(|p| p.deleted);
+        let by = match joined {
+            true => old.superseded_by.as_ref(),
+            // The merge and the deletion can come at the same time.
+            false => goes.iter().find_map(|p| p.superseded_by.as_ref()),
+        };
+        let Some(older) = by.filter(|_| stays.iter().all(|p| p.superseded_by.as_ref() != by))
+        else {
+            return Ok(());
+        };
+        let mut lines = files.values().filter_map(|(_, file)| file.get(older));
+        let text = match lines.next() {
+            Some(line) if line.deleted => None,
+            Some(line) => self
+                .unchecked
+                .get_version(&line.hash)
+                .await?
+                .map(|v| v.content),
+            None => self.unchecked.get_card(older).await?.map(|c| c.content),
+        };
+        let Some(text) = text else {
+            return Ok(());
+        };
+        // A newer decision replaces a card too. It does not have its sources.
+        let mut sources = card.content.links.iter().filter(|l| l.kind == "source");
+        if !joined && !sources.all(|l| text.links.contains(l)) {
+            return Ok(());
+        }
+        for key in self.events_of(card).await? {
+            self.lead_to(&key, &text, Some(&old.id)).await?;
+        }
+        Ok(())
+    }
+
     /// Does this pointer make a card count that did not count before? Then
     /// nobody compared it with the cards that count now. That is also so for a
     /// new card that the pipeline did not bring: an owner released it from a
@@ -914,9 +1027,6 @@ impl Engine {
         }
         if let Some(old) = old {
             return Ok(!old.pointer.counts());
-        }
-        if let Some(moved) = self.unchecked.get_card(&new.id).await? {
-            return Ok(!moved.pointer.counts());
         }
         let version = self.unchecked.get_version(&new.hash).await?;
         let from = match version.and_then(|v| v.pr) {
@@ -981,13 +1091,17 @@ impl Engine {
 
     /// Count a change below a node, so that its summary gets refreshed.
     async fn mark_dirty(&self, node: &NodeId) -> Result<()> {
-        self.count_change(node, 0).await
+        self.count_change(node, 0).await.map(drop)
     }
 
     /// The summaries of a node and of all nodes above it can tell about a card
     /// that is deleted or hidden now. The next upkeep writes them again.
     pub(crate) async fn renew_summaries(&self, node: &NodeId) -> Result<()> {
-        for above in self.loaded().tree.path(node) {
+        self.renew_above(&self.loaded().tree, node).await
+    }
+
+    async fn renew_above(&self, tree: &Tree, node: &NodeId) -> Result<()> {
+        for above in tree.path(node) {
             self.count_change(&above.id, MUST_RENEW).await?;
         }
         Ok(())
@@ -995,18 +1109,20 @@ impl Engine {
 
     /// Each change gives a new count. So upkeep sees when something came while
     /// it wrote a summary.
-    async fn count_change(&self, node: &NodeId, least: u64) -> Result<()> {
+    pub(crate) async fn count_change(&self, node: &NodeId, least: u64) -> Result<Value> {
         let count = self.store.kv_get(ns::DIRTY, node.as_str()).await?;
         let count = count.and_then(|v| v.as_u64()).unwrap_or(0).max(least);
+        let count = json!(count + 1);
         self.store
-            .kv_put(ns::DIRTY, node.as_str(), json!(count + 1))
-            .await
+            .kv_put(ns::DIRTY, node.as_str(), count.clone())
+            .await?;
+        Ok(count)
     }
 
     /// Rebuild the loaded tree from the store. Reads the policy from the
     /// forge, unless this process has read the same `files` already.
     async fn reload(&self, commit: &str, files: Option<BTreeMap<String, String>>) -> Result<()> {
-        let tree = Tree::build(self.store.nodes().await?)?;
+        let (tree, lost) = Tree::mended(self.store.nodes().await?);
         let old = self.loaded();
         let read = files.is_none() || files != old.policy_files;
         let mut new = Loaded {
@@ -1016,6 +1132,7 @@ impl Engine {
             policy_files: files,
             scanner: old.scanner.clone(),
             tree,
+            lost,
             head: commit.to_string(),
         };
         if read || !old.has_policy {

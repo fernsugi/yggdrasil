@@ -10,9 +10,9 @@ What is built, how it is tested, and what is missing. The
 | Part | Tested with |
 |---|---|
 | Engine: filters, extraction, four duplicate checks, conflicts, placement, merge bot with levels, votes, audit samples, quarantine, trust, "off the record", deletion, upkeep of the tree, red team | several hundred tests, with slots that fail on purpose and processes that stop in the middle |
-| MCP gateway: 30 tools, tokens, OpenID Connect, limits, audit, metrics | an MCP client in Rust, the official Python client by hand |
+| MCP gateway: 30 tools, tokens, OpenID Connect, limits, audit, metrics | an MCP client in Rust, the official Python client |
 | Content store: memory, PostgreSQL with pgvector, PGroonga or pg_trgm | real server (PostgreSQL 17; version 16 by hand) |
-| Change of the embedding model (`yggd job reembed`) | real PostgreSQL, processes that stop at every step, models that fail on purpose; not with a real model |
+| Change of the embedding model (`yggd job reembed`) | real PostgreSQL, processes that stop at every step, models that fail on purpose; with a real small model by hand |
 | Queue: file, NATS JetStream | real server |
 | Forge: local Git, Gitea, Forgejo | real server |
 | Connectors: WASM sandbox, signed packages, signed webhooks, drop folders | real components in Rust and Python |
@@ -22,10 +22,11 @@ What is built, how it is tested, and what is missing. The
 
 ## Built, but not proven
 
-- **Models.** The clients (OpenAI-compatible, Anthropic, HTTP decide) are tested
-  against copies of these APIs, not against the real ones. The thresholds and
-  prompts are not tuned. Measure your models on your own texts before you trust
-  them: [`ml/README.md`](../ml/README.md).
+- **Models.** In CI the clients (OpenAI-compatible, Anthropic, HTTP decide) are tested
+  against copies of these APIs. By hand there were only small tests, with small open
+  models on our own machine: [Models](models.md) and [`ml/README.md`](../ml/README.md)
+  have the numbers. No hosted API was tried. Only the two thresholds of the embedder
+  were measured. Measure your models on your own texts before you trust them.
 - **GitHub.** The GitHub forge and the example connector for GitHub are tested
   against a copy of the GitHub API only.
 - **Speech to text.** Tried by hand with a small open model (Whisper base on
@@ -64,6 +65,18 @@ Everything that the design wants and the code does not do.
 | One repository for each top-level branch | One repository for all. |
 | Instances in several regions that are linked | Each region can run its own instance. They do not know each other. |
 
+**Events and review**
+
+| From the design | Now |
+|---|---|
+| Entries about one topic are put together before a model reads them | Events are sorted by team only, and a model reads each one alone. The duplicate checks join what says the same. |
+| Another person confirms hallway talk | The tool `confirm` adds a person to a card. No change waits for it. |
+| The owner must merge at least a part of new information | An owner can discard a held item. One that nobody decides is deleted after 7 days. |
+| The changes of an author are added up for each topic | Only for each author (`author_cards_7d`). |
+| A trust score for each team, meeting series or bot | One for each source system. |
+| Reviewers and an auditor from different vendors | Your config chooses them. `health` only warns when two reviewers of a level are the same model. |
+| Every change with an admin tool is a pull request | A few tools work at once, for example `map_identity`: see [Security](security.md#what-works-without-a-pull-request). |
+
 **People and permissions**
 
 | From the design | Now |
@@ -87,5 +100,5 @@ Everything that the design wants and the code does not do.
 |---|---|
 | Two fixed levels | The default tree has one. Your own seed file can fix more. |
 | 4 to 16 children everywhere | More than 16 top-level nodes are never grouped. A node with fewer than 4 child nodes stays. |
-| Change the top levels later | An admin can add, rename and divide nodes, and the cards go along. A node with cards cannot be removed with a tool: first move its cards with a pull request by hand. |
+| Change the top levels later | An admin can add, rename and divide nodes, and the cards go along. No tool moves a node to another top-level node, or removes a node with cards. A person can do that in the forge: move the files of the node, write the new parent into them and merge it by hand; or first move the cards with a pull request. |
 | Links to related cards in other branches (`see_also`) | A new card names up to 3 cards about the same topic that are merged by then. An older card does not get a link to a newer one. |

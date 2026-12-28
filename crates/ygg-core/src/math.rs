@@ -1,7 +1,6 @@
-//! Vector math, rank fusion, grouping and a line diff.
+//! Vector math, grouping and a line diff.
 
 use similar::{ChangeTag, TextDiff};
-use std::collections::BTreeMap;
 
 /// Cosine similarity. 0 for empty or zero vectors.
 pub fn cosine(a: &[f32], b: &[f32]) -> f32 {
@@ -29,25 +28,33 @@ pub fn normalize(v: &mut [f32]) {
     }
 }
 
-/// Reciprocal rank fusion of several ranked lists. Items found by more lists,
-/// and nearer the top, get a higher score. Returns items by score, best first.
-pub fn rrf<T: Ord + Clone>(lists: &[Vec<T>]) -> Vec<(T, f32)> {
-    const K: f32 = 60.0;
-    let mut scores: BTreeMap<T, f32> = BTreeMap::new();
-    for list in lists {
-        for (rank, item) in list.iter().enumerate() {
-            *scores.entry(item.clone()).or_default() += 1.0 / (K + rank as f32 + 1.0);
-        }
-    }
-    let mut out: Vec<(T, f32)> = scores.into_iter().collect();
-    out.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    out
-}
-
 /// Split items into `groups` groups of similar vectors, each with at least
 /// `min_size` items when that is possible. Returns the item indexes of each
 /// group. The result depends only on the input (no randomness).
+///
+/// A vector of zeros is like no other: a model did not read that text. Such
+/// items go to the smallest groups of the others.
 pub fn split_groups(vectors: &[Vec<f32>], groups: usize, min_size: usize) -> Vec<Vec<usize>> {
+    let known = |i: &usize| vectors[*i].iter().any(|x| *x != 0.0);
+    let (known, unknown): (Vec<_>, Vec<_>) = (0..vectors.len()).partition(known);
+    if unknown.is_empty() || known.len() < groups * min_size {
+        return groups_of(vectors, groups, min_size);
+    }
+    let vectors: Vec<Vec<f32>> = known.iter().map(|&i| vectors[i].clone()).collect();
+    let mut out = groups_of(&vectors, groups, min_size);
+    for i in out.iter_mut().flatten() {
+        *i = known[*i];
+    }
+    for i in unknown {
+        if let Some(group) = out.iter_mut().min_by_key(|g| g.len()) {
+            group.push(i);
+        }
+    }
+    out.iter_mut().for_each(|g| g.sort_unstable());
+    out
+}
+
+fn groups_of(vectors: &[Vec<f32>], groups: usize, min_size: usize) -> Vec<Vec<usize>> {
     let n = vectors.len();
     let k = groups.clamp(1, n.max(1));
     if n == 0 {
@@ -147,6 +154,7 @@ pub fn line_diff(old: &str, new: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
 
     #[test]
     fn cosine_basics() {
@@ -154,13 +162,6 @@ mod tests {
         assert!(cosine(&[1.0, 0.0], &[0.0, 1.0]).abs() < 1e-6);
         assert_eq!(cosine(&[], &[]), 0.0);
         assert_eq!(cosine(&[0.0, 0.0], &[1.0, 0.0]), 0.0);
-    }
-
-    #[test]
-    fn rrf_prefers_items_in_both_lists() {
-        let fused = rrf(&[vec!["a", "b", "c"], vec!["c", "d"]]);
-        assert_eq!(fused[0].0, "c");
-        assert_eq!(fused.len(), 4);
     }
 
     #[test]
@@ -184,6 +185,42 @@ mod tests {
         }
         // The same input gives the same output.
         assert_eq!(g, split_groups(&v, 2, 4));
+    }
+
+    /// The model did not read some of the texts, so their vectors say nothing.
+    #[test]
+    fn vectors_of_zeros_do_not_change_the_groups() {
+        // Real models find something in common in all texts.
+        let one = |i: usize| vec![1.0, 0.01 * i as f32, 0.5];
+        let other = |i: usize| vec![0.5, 0.01 * i as f32, 1.0];
+        for zeros in 1..4 {
+            let mut v: Vec<Vec<f32>> = (0..zeros).map(|_| vec![0.0; 3]).collect();
+            v.extend((0..9).map(one).chain((0..8).map(other)));
+            let groups = split_groups(&v, 2, 4);
+            let mut all = groups.concat();
+            all.sort();
+            assert_eq!(all, (0..17 + zeros).collect::<Vec<_>>());
+            for group in &groups {
+                assert!(group.is_sorted());
+                let known = group.iter().filter(|i| **i >= zeros);
+                let kinds: BTreeSet<bool> = known.map(|i| *i < zeros + 9).collect();
+                assert_eq!(kinds.len(), 1, "{groups:?}");
+            }
+            // They go where there is most room.
+            let sizes = groups.iter().map(Vec::len);
+            assert_eq!(
+                sizes.clone().max().unwrap() - sizes.min().unwrap(),
+                (zeros + 1) % 2
+            );
+        }
+        // Too few texts with a meaning, or none. The node is still too large.
+        for known in [0, 1, 5] {
+            let mut v = vec![vec![0.0; 3]; 17 - known];
+            v.extend((0..known).map(one));
+            let groups = split_groups(&v, 2, 4);
+            assert!(groups.len() == 2 && groups.iter().all(|g| g.len() >= 4));
+            assert_eq!(groups.concat().len(), 17);
+        }
     }
 
     #[test]

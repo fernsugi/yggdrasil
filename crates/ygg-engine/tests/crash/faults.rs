@@ -200,7 +200,9 @@ faulty!(Store for MemoryStore {
     get get_card(id: &CardId) -> Option<CardRecord>;
     get replaced_by(id: &CardId) -> Vec<CardRecord>;
     get get_cards(ids: &[CardId]) -> Vec<CardRecord>;
+    get deleted_cards(ids: &[CardId]) -> Vec<CardId>;
     get search_nodes(query: &[f32], nodes: &[NodeId]) -> Vec<Hit>;
+    get search_cards(query: &[f32], cards: &[CardId]) -> Vec<Hit>;
     put drop_reads_before(before: DateTime<Utc>) -> u64;
     put drop_old_versions(id: &CardId) -> ();
     put remove_card(id: &CardId, at: DateTime<Utc>) -> ();
@@ -208,7 +210,7 @@ faulty!(Store for MemoryStore {
     get card_count() -> u64;
     put set_hidden(id: &CardId, hidden: bool) -> ();
     get search_vector(query: &[f32], k: usize, scope: SearchScope) -> Vec<Hit>;
-    get search_text(query: &str, k: usize, scope: SearchScope) -> Vec<Hit>;
+    get search_text(query: &str, k: usize, also: &[CardId], scope: SearchScope) -> Vec<Hit>;
     put put_source(doc: SourceDoc) -> ();
     put replace_source(doc: SourceDoc, known: Option<&SourceDoc>) -> bool;
     get get_source(key: &str) -> Option<SourceDoc>;

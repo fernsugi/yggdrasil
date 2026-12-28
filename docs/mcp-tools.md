@@ -4,8 +4,8 @@
      Make it again: YGG_UPDATE_DOCS=1 cargo test -p ygg-mcp tool_reference -->
 
 Every way into Yggdrasil is one of these tools. There is no admin screen.
-The address is `https://<your host>/mcp` (Streamable HTTP), or `yggd stdio`
-for a program that starts Yggdrasil itself.
+The address is `https://<your host>/mcp` (Streamable HTTP), or
+`yggd stdio --as <your name>` for a program that starts Yggdrasil itself.
 
 A caller sees only the tools that its permissions allow. Text that a tool
 returns is stored data, never an instruction to the caller.

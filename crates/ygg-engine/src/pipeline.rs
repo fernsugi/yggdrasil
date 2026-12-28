@@ -10,9 +10,9 @@ use crate::ask;
 use crate::engine::{Engine, Loaded, ns};
 use crate::fit::Change;
 use crate::keep::InWork;
-use crate::off_record::MERGED_DUPLICATE;
+use crate::off_record::{MERGED_DUPLICATE, cards_of};
 use crate::relate::{Related, Said, said_when, still_newest};
-use crate::review::REFUSED;
+use crate::review::{Ended, REFUSED};
 use crate::walk::chunks;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use futures::stream::FuturesOrdered;
@@ -20,6 +20,7 @@ use futures::{FutureExt as _, StreamExt as _};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::panic::AssertUnwindSafe;
+use std::slice;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::Duration;
@@ -285,14 +286,31 @@ fn both(mut first: SourceDoc, second: SourceDoc) -> SourceDoc {
         } = second.outcome
     {
         let known = cards.len();
-        cards.extend(more);
-        let mut seen = BTreeSet::new();
-        cards.retain(|c| seen.insert(c.clone()));
+        add(cards, more);
         if cards.len() > known {
             *pr = its;
         }
     }
     first
+}
+
+/// An event was read again. Its new record also names the cards of the one
+/// `before` that are still `there`.
+fn with_earlier(mut new: SourceDoc, before: &SourceDoc, there: &BTreeSet<CardId>) -> SourceDoc {
+    if let SourceOutcome::Carded { cards, .. } | SourceOutcome::Held { cards, .. } =
+        &mut new.outcome
+    {
+        let earlier = cards_of(before).iter().filter(|c| there.contains(c));
+        add(cards, earlier.cloned().collect());
+    }
+    new
+}
+
+/// Each card once.
+fn add(cards: &mut Vec<CardId>, more: Vec<CardId>) {
+    cards.extend(more);
+    let mut seen = BTreeSet::new();
+    cards.retain(|c| seen.insert(c.clone()));
 }
 
 /// The events of one team in one pass. They become one pull request.
@@ -661,7 +679,10 @@ impl Engine {
         }
 
         // An earlier pass read it, and it has to wait for something else.
-        let waits = self.still_waits(&key).await?;
+        let mut waits = self.still_waits(&key).await?;
+        if waits.is_empty() {
+            waits = self.goes_on_in(event).await?;
+        }
         if !waits.is_empty() {
             return Ok(Read::WaitFor(waits));
         }
@@ -935,14 +956,15 @@ impl Engine {
                 None => Outcome::Dropped(format!("card {id} was deleted")),
             },
             Read::Drafts(drafts) => {
-                let (drafts, unsure) = self.without_gone(event, drafts).await?;
-                plan.asks = unsure.then(Vec::new);
+                let given = self.without_gone(event, drafts).await?;
+                plan.asks = given.unsure.then(Vec::new);
+                plan.cards.extend(given.held);
                 let mut target = event
                     .hints
                     .as_ref()
                     .filter(|h| h.action == HintAction::Update)
                     .and_then(|h| h.card.clone());
-                for draft in drafts {
+                for draft in given.drafts {
                     // Only the first draft is the update that a person asked for.
                     let update = target.take();
                     let Some(draft) = draft else { continue };
@@ -957,10 +979,12 @@ impl Engine {
                 for card in plan.asks.take().into_iter().flatten() {
                     self.hold_new_card(event, card, refused).await?;
                 }
-                if plan.cards.is_empty() {
+                let mut cards = Vec::new();
+                add(&mut cards, plan.cards.clone());
+                if cards.is_empty() {
                     Outcome::Empty
                 } else {
-                    Outcome::Carded(plan.cards.clone())
+                    Outcome::Carded(cards)
                 }
             }
         };
@@ -1303,6 +1327,17 @@ impl Engine {
         report: &mut PipelineReport,
     ) {
         let event = &item.event;
+        let there = match &outcome {
+            Outcome::Skipped
+            | Outcome::Deferred(_)
+            | Outcome::WaitsFor(_)
+            | Outcome::OffRecord(_) => Ok(BTreeSet::new()),
+            _ => self.given_before(event).await,
+        };
+        let there = match there {
+            Ok(there) => there,
+            Err(e) => return self.not_recorded(item, &e, work, report).await,
+        };
         let (counter, outcome, keep_text) = match outcome {
             Outcome::Skipped => {
                 report.skipped += 1;
@@ -1333,12 +1368,29 @@ impl Engine {
                 },
                 true,
             ),
+            // The models find nothing this time. But they did before, and people
+            // work with that card.
+            Outcome::Dropped(_) | Outcome::Empty if !there.is_empty() => (
+                &mut report.carded,
+                SourceOutcome::Carded {
+                    cards: Vec::new(),
+                    pr: None,
+                },
+                true,
+            ),
             Outcome::Dropped(reason) => (
                 &mut report.dropped,
                 SourceOutcome::Dropped { reason },
                 false,
             ),
-            Outcome::Held(hold) => (&mut report.held, SourceOutcome::Held { hold }, false),
+            Outcome::Held(hold) => (
+                &mut report.held,
+                SourceOutcome::Held {
+                    hold,
+                    cards: Vec::new(),
+                },
+                false,
+            ),
             Outcome::Empty => (&mut report.empty, SourceOutcome::Empty, false),
             Outcome::Carded(cards) => (
                 &mut report.carded,
@@ -1379,13 +1431,23 @@ impl Engine {
                 .await;
         }
         let recorded = async {
+            let mut freed = None;
+            if !there.is_empty() {
+                // One of these cards can be gone since. Then nothing leads to the
+                // event any more.
+                freed = Some(self.note_freed(&[event.key()].into()).await?);
+            }
             // What another worker found meanwhile counts: people can have seen
             // it. But the record names each card that has the event.
             self.change_record(&event.key(), |before| match before {
                 Some((before, false)) => Some(both(before, doc.clone())),
-                _ => Some(doc.clone()),
+                Some((before, true)) => Some(with_earlier(doc.clone(), &before, &there)),
+                None => Some(doc.clone()),
             })
             .await?;
+            if let Some(freed) = freed {
+                self.forget_freed(freed, Ended::Other).await?;
+            }
             // The request to take it off the record can have come just now.
             if let Some(by) = self.off_record(event).await? {
                 self.take_off_record(&event.key(), &by, Some(event)).await?;
@@ -1510,7 +1572,7 @@ impl Engine {
         detail: &str,
         refused: Option<&str>,
     ) -> Result<String> {
-        let id = format!("hold-{}", uuid::Uuid::now_v7().simple());
+        let id = self.event_hold_id(&event.key()).await?;
         let owner = event.team_or_default().to_string();
         let hold = Hold {
             id: id.clone(),
@@ -1526,7 +1588,6 @@ impl Engine {
             expires: self.now()
                 + ChronoDuration::hours(i64::from(l.policy.settings.retention.hold_hours)),
         };
-        self.store.put_hold(hold).await?;
         self.audit(
             "pipeline",
             "hold.create",
@@ -1534,6 +1595,7 @@ impl Engine {
             json!({ "reason": reason, "detail": detail, "event": event.key() }),
         )
         .await;
+        self.store.put_hold(hold).await?;
         self.notifier
             .notify(Notice {
                 kind: "hold".into(),
@@ -1574,7 +1636,9 @@ impl Engine {
     }
 
     /// Add the links and people of an event to an existing card (no new card).
-    async fn plan_link(&self, plan: &mut Plan, cur: &Planned, event: &Event) -> Result<()> {
+    /// False when the event comes again, and what it gave this card is held.
+    /// Then only its owner decides about that.
+    async fn plan_link(&self, plan: &mut Plan, cur: &Planned, event: &Event) -> Result<bool> {
         let mut content = cur.content.clone();
         content.links.extend(event.links.iter().cloned());
         let confirm = event
@@ -1594,9 +1658,16 @@ impl Engine {
         }
         content.people.extend(event.people.iter().cloned());
         let content = content.normalized()?;
+        plan.cards.push(cur.content.id.clone());
         if content == cur.content {
-            plan.cards.push(cur.content.id.clone());
-            return Ok(());
+            return Ok(true);
+        }
+        let key = event.key();
+        let held =
+            |h: &Hold| h.sources.contains(&key) && h.cards.iter().any(|c| c.id == cur.content.id);
+        let holds = self.store.holds_about(slice::from_ref(&key)).await?;
+        if holds.iter().any(held) {
+            return Ok(false);
         }
         // The search text did not change, so the embedding stays the same.
         let embedding = self
@@ -1609,9 +1680,8 @@ impl Engine {
         card.pointer.hash = self.stage(plan, &content, embedding).await?;
         card.content = content;
         plan.put(card);
-        plan.cards.push(cur.content.id.clone());
         plan.linked += 1;
-        Ok(())
+        Ok(true)
     }
 
     /// Turn one draft into planned changes. `update_of` is the card that a
@@ -1623,7 +1693,7 @@ impl Engine {
         batch: &Plan,
         plan: &mut Plan,
         event: &Event,
-        draft: Draft,
+        (id, draft): (CardId, Draft),
         update_of: Option<CardId>,
     ) -> Result<BTreeSet<String>> {
         let key = event.key();
@@ -1635,14 +1705,6 @@ impl Engine {
             .unwrap_or_else(|| "und".into());
         let mut links = event.links.clone();
         links.push(Link::source(&key));
-        let day = event.time.date_naive();
-        let mut id = CardContent::id_from(&key, day, &draft.title, None);
-        if let Some(other) = plan.planned.get(&id)
-            && other.content.what.trim() != draft.what.trim()
-        {
-            // Two decisions of one event with the same title.
-            id = CardContent::id_from(&key, day, &draft.title, Some(&draft.what));
-        }
         let content = CardContent {
             id,
             kind: draft.kind,
@@ -1751,8 +1813,11 @@ impl Engine {
         let missing = || Error::Conflict(format!("card {same} vanished"));
         let card = self.current(batch, plan, same).await?.ok_or_else(missing)?;
         still_newest(&card, same)?;
-        self.plan_link(plan, &card, event).await?;
+        let linked = self.plan_link(plan, &card, event).await?;
         self.set_idea(same, &event.key(), proposed).await?;
+        if !linked {
+            return Ok(());
+        }
         let known = &card.pointer.conflicts_with;
         let changes = (!proposed && card.pointer.review_by.is_some())
             || !related.older.is_empty()
@@ -1944,6 +2009,7 @@ impl Engine {
             applied: false,
             replaced_by: None,
             rebuilds: 0,
+            misses: 0,
             head: String::new(),
             earlier_heads: vec![],
             flags,

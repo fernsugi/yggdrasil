@@ -13,6 +13,8 @@ use crate::left::RENEWS;
 use crate::off_record::MERGED_DUPLICATE;
 use crate::pipeline::{Plan, Planned};
 use crate::quarantine::Quarantine;
+use crate::review::Ended;
+use crate::review::UNTOLD;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -329,8 +331,10 @@ impl Engine {
                 detail: json!({ "audited_pr": record.id, "cards": cards, "strict_until": until }),
             })
             .await;
+        let old = self.old_branches().await?;
         for (card, why) in &failed {
-            if let Some(top) = l.tree.top_of(&card.node) {
+            let top = l.tree.top_of(&card.node);
+            for top in top.into_iter().flat_map(|top| old.with(top)) {
                 self.store
                     .kv_put(ns::STRICT, top.as_str(), json!(until))
                     .await?;
@@ -409,13 +413,21 @@ impl Engine {
             // pull request when a process stopped right after it opened that.
             let pending = self.store.list_prs(true).await?;
             let needed: BTreeSet<&ContentHash> = pending.iter().flat_map(texts_of).collect();
-            for (hash, _) in old.iter().filter(|(hash, _)| !needed.contains(hash)) {
-                // A person can have taken the card out of Git. Then the text
-                // of its sources goes too.
+            let unused = old.iter().map(|(hash, _)| hash);
+            let unused: Vec<&ContentHash> = unused.filter(|hash| !needed.contains(hash)).collect();
+            // A person can have taken a card out of Git. Then the text of its
+            // events goes too. They are on record first: the text of a source
+            // takes all texts of the card along, and only these name the events.
+            let mut events = BTreeSet::new();
+            for hash in &unused {
                 if let Some(version) = self.unchecked.get_version(hash).await? {
-                    let keys = version.content.source_keys().map(str::to_string);
-                    self.forget_unused(&keys.collect(), "").await?;
+                    let changed = version.content.hash() != **hash;
+                    events.extend(self.events_in(&version.content, changed).await?);
                 }
+            }
+            let freed = self.note_freed(&events).await?;
+            self.forget_freed(freed, Ended::Other).await?;
+            for hash in unused {
                 self.store.discard_version(hash).await?;
                 report.staged_deleted += 1;
             }
@@ -576,8 +588,7 @@ impl Engine {
             let why = "the hold ran out without a decision";
             self.drop_held(event, why).await?;
         }
-        self.forget_unused(&hold.events(), &hold.id).await?;
-        self.store.remove_hold(&hold.id).await?;
+        self.end_hold(hold).await?;
         self.store.kv_delete(ns::REMINDED, &hold.id).await
     }
 
@@ -603,6 +614,7 @@ impl Engine {
         let mut touched: BTreeSet<NodeId> = BTreeSet::new();
         // The cards that the new texts tell about.
         let mut told: BTreeSet<CardId> = BTreeSet::new();
+        let mut flags = BTreeSet::new();
         let nodes: Vec<NodeMeta> = l.tree.iter().cloned().collect();
 
         // Leaves with too many cards: split by meaning.
@@ -681,7 +693,12 @@ impl Engine {
                 }
             }
             self.models_answered(&left, node.id.as_str()).await?;
-            told.extend(cards.iter().filter(|c| is_told(c)).map(card_id));
+            for card in &cards {
+                match is_told(card) {
+                    true => drop(told.insert(card_id(card))),
+                    false => drop(flags.insert(format!("{UNTOLD}{}", card_id(card)))),
+                }
+            }
             ops.extend(split);
             notes.push(format!(
                 "Split {}: {} cards into {} groups by meaning.",
@@ -854,29 +871,50 @@ impl Engine {
         let mut renewed: BTreeMap<NodeId, NodeMeta> = BTreeMap::new();
         let mut empty: BTreeSet<NodeId> = BTreeSet::new();
         let mut done: Vec<(String, Value)> = Vec::new();
-        let mut flags = BTreeSet::new();
-        let mut dirty = self.store.kv_list(ns::DIRTY).await?;
-        dirty.sort_by_key(|(key, _)| Reverse(NodeId::parse(key).map_or(0, |id| l.tree.depth(&id))));
-        for (key, count) in dirty {
-            if refreshed >= MAX_SUMMARY_STEPS {
-                break;
-            }
-            let Ok(id) = NodeId::parse(&key) else {
-                continue;
-            };
-            let Some(node) = l.tree.get(&id) else {
-                self.store.kv_delete(ns::DIRTY, &key).await?;
-                continue;
-            };
-            if fixed(node) || touched.contains(&id) {
-                // Fixed nodes keep the text that the organization gave them.
-                if fixed(node) {
-                    self.store.kv_delete(ns::DIRTY, &key).await?;
+        let place = |id: &NodeId| (Reverse(l.tree.depth(id)), id.clone());
+        let mut dirty = BTreeMap::new();
+        for (key, count) in self.store.kv_list(ns::DIRTY).await? {
+            match NodeId::parse(&key) {
+                Ok(id) if l.tree.get(&id).is_some() => {
+                    dirty.insert(place(&id), count);
                 }
+                Ok(_) => self.store.kv_delete(ns::DIRTY, &key).await?,
+                Err(_) => {}
+            }
+        }
+        // These wait for a new text of a node below them.
+        let mut wait: BTreeSet<NodeId> = BTreeSet::new();
+        while refreshed < MAX_SUMMARY_STEPS
+            && let Some(((_, id), count)) = dirty.pop_first()
+        {
+            let Some(node) = l.tree.get(&id).filter(|_| !l.lost.contains_key(&id)) else {
+                // It has no parent now, but it is no top-level node that people
+                // chose. It keeps its mark until somebody repairs the tree.
                 continue;
+            };
+            if fixed(node) {
+                // Fixed nodes keep the text that the organization gave them.
+                self.store.kv_delete(ns::DIRTY, id.as_str()).await?;
+                continue;
+            }
+            if left.text(&id, self.now()) {
+                continue;
+            }
+            let changes = count.as_u64().unwrap_or(0);
+            let must = changes >= MUST_RENEW;
+            // What this text must not tell can be in those above it too. They got
+            // the mark together with it, but not when the parent was missing.
+            let mut above: Vec<&NodeMeta> = l.tree.path(&id);
+            above.retain(|n| must && n.id != id && !fixed(n));
+            for node in &above {
+                let mark = dirty.entry(place(&node.id)).or_default();
+                if mark.as_u64().is_none_or(|n| n < MUST_RENEW) {
+                    *mark = self.count_change(&node.id, MUST_RENEW).await?;
+                }
             }
             let what = format!("text of {id}");
-            if left.text(&id, self.now()) || left.failed(&what, self.now()) {
+            if touched.contains(&id) || wait.contains(&id) || left.failed(&what, self.now()) {
+                wait.extend(above.iter().map(|n| n.id.clone()));
                 continue;
             }
             let mut people = BTreeSet::new();
@@ -901,8 +939,6 @@ impl Engine {
             if briefs.is_empty() {
                 empty.insert(id.clone());
             }
-            let changes = count.as_u64().unwrap_or(0);
-            let must = changes >= MUST_RENEW;
             let enough = unnamed(node) || changes as usize >= (briefs.len() / 4).max(2);
             if !must && (briefs.is_empty() || !enough) {
                 continue;
@@ -913,12 +949,13 @@ impl Engine {
                 Ok(next) => next,
                 Err(e) => {
                     self.models_failed(&what, e).await?;
+                    wait.extend(above.iter().map(|n| n.id.clone()));
                     continue;
                 }
             };
             self.models_answered(&left, &what).await?;
             told.extend(cards.iter().filter(|c| is_told(c)).map(card_id));
-            done.push((key, count));
+            done.push((id.to_string(), count));
             if next != *node {
                 renewed.insert(id.clone(), next.clone());
                 ops.push(Op::PutNode { node: next });
@@ -1152,6 +1189,7 @@ impl Engine {
         let left = self.left().await?;
         let astray = self.nodes_astray().await?;
         let mut plan = Plan::default();
+        let mut events = BTreeSet::new();
         let mut lines = Vec::new();
         let mut visited = 0usize;
         let mut failed = None;
@@ -1217,6 +1255,9 @@ impl Engine {
                         "- `{}` {} stays; `{}` {} is merged into it",
                         keep.content.id, keep.content.title, dup.content.id, dup.content.title
                     ));
+                    if let Some(card) = self.unchecked.get_card(&dup.content.id).await? {
+                        events.extend(self.events_of(&card).await?);
+                    }
                     self.merge_duplicate(&mut plan, keep, dup).await?;
                 }
             }
@@ -1249,7 +1290,8 @@ impl Engine {
                 title,
                 body,
                 change,
-                vec![],
+                // The older cards get what these events gave to the newer ones.
+                events.into_iter().collect(),
                 &seed,
                 BTreeSet::new(),
             )

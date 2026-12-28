@@ -94,6 +94,14 @@ vLLM, SGLang and llama.cpp this does it for the Qwen3 models:
 extra_body: { chat_template_kwargs: { enable_thinking: false } }
 ```
 
+`yggd` sends no temperature, because some hosted models refuse one. Then your own
+server takes its default, and that is often a random choice: the same reviewer says
+yes to a card today and no to it tomorrow. Turn that off too:
+
+```yaml
+extra_body: { temperature: 0, chat_template_kwargs: { enable_thinking: false } }
+```
+
 An `embedder` has `base_url`, `model`, `api_key_env` and `self_hosted` as above, and
 these fields:
 
@@ -103,7 +111,7 @@ these fields:
 | `batch_size` | 64 | Most texts in one call. |
 | `max_input_chars` | no limit | A longer text is cut. Set it when the model has a small input limit: the search finds a text that the model does not read by words only. |
 | `duplicate_threshold` | 0.6 | From this similarity on, two cards are compared. |
-| `relevance_floor` | 0.35 | Below this similarity, a card is not an answer. |
+| `relevance_floor` | 0.35 | Below this similarity, the search by meaning does not give a card. The search by words still can. |
 | `send_dimensions` | `false` | Ask the model for shorter vectors of length `dim`. |
 | `timeout_secs` | 60 | Longest wait for one answer. |
 
@@ -121,8 +129,8 @@ So the default compares a few cards too many, and that costs only a short questi
 to the decision model. With a higher number you pay less, but some cards that
 contradict each other stay side by side and nobody sees it.
 
-A right answer had a similarity of 0.48 or more to its question, so the default for
-`relevance_floor` lost none.
+A right answer had a similarity of 0.40 or more to its question (66 questions, 462
+decisions), so the default for `relevance_floor` lost none.
 
 A `transcriber` uses `/audio/transcriptions` of such a server, for example vLLM,
 LocalAI or whisper.cpp. Start the server of whisper.cpp with these options:
@@ -238,7 +246,16 @@ The file `config/levels.yaml` says which reviewers look at a change. By default:
 | L3 | `main`, `judge` and `judge-2` |
 
 Use different models, best from different vendors. A model often does not see its
-own mistakes. `health` warns when two reviewers of a level are the same model.
+own mistakes. `health` warns when two reviewers of a level are the same model. The
+field `vendor` of a reviewer and of the `auditor` is only a name that `yggd check`
+shows.
+
+Give the reviewers your best models. This question is the hardest one: does the
+source really say what the card says, on this day, from these people? We put 48 cards
+in five languages to a small open model (Qwen3 4B, 4 bits, temperature 0). It kept 12
+of the 21 right cards, and it found 20 of the 27 wrong ones. A right card that it
+refuses is not lost: it waits for its owner. A wrong card that it lets through is on
+the main branch. So a small model is no guard, and it makes much work for the owners.
 
 A change cannot merge while a reviewer of its level is missing in the config.
 `health` warns about that too.
@@ -262,7 +279,9 @@ yggd ask --config config.yaml --slot confidential \
 cd ml && python -m eval run --cases eval/cases/confidential.jsonl --replies ../replies.jsonl
 ```
 
-Use `--slot decider` with the other case files. The texts of the cases go to the
+Use `--slot decider` with the other case files. Ask `relevance.jsonl` with
+`--slot confidential` too: when a text can be confidential, this model also says if it
+is only private talk, and then the text is dropped. The texts of the cases go to the
 model of that slot: do not give real confidential texts to a hosted model.
 
 [`ml/README.md`](../ml/README.md) has the gates and the thresholds.

@@ -93,6 +93,34 @@ impl Tree {
         Ok(tree)
     }
 
+    /// The index of nodes that a person can have changed by hand. A node whose
+    /// parent does not exist, or is below the node itself, counts as a
+    /// top-level node: one wrong file must not stop the whole tree. Gives these
+    /// nodes too, each with the parent that its file names.
+    pub fn mended(nodes: impl IntoIterator<Item = NodeMeta>) -> (Self, BTreeMap<NodeId, NodeId>) {
+        let mut nodes: BTreeMap<NodeId, NodeMeta> =
+            nodes.into_iter().map(|n| (n.id.clone(), n)).collect();
+        let mut cut = BTreeMap::new();
+        for id in nodes.keys().cloned().collect::<Vec<_>>() {
+            let Some(parent) = nodes[&id].parent.clone() else {
+                continue;
+            };
+            let up = |id: &NodeId| nodes.get(id)?.parent.clone();
+            let mut above = std::iter::successors(Some(parent.clone()), up).take(nodes.len());
+            if !nodes.contains_key(&parent) || above.any(|n| n == id) {
+                cut.insert(id.clone(), parent);
+                nodes.entry(id).and_modify(|n| n.parent = None);
+            }
+        }
+        let mut tree = Self::default();
+        for (id, node) in nodes {
+            let below = tree.children.entry(node.parent.clone()).or_default();
+            below.insert(id.clone());
+            tree.nodes.insert(id, node);
+        }
+        (tree, cut)
+    }
+
     fn check(&self) -> Result<()> {
         for n in self.nodes.values() {
             if let Some(p) = &n.parent
@@ -415,6 +443,38 @@ mod tests {
         assert!(Tree::build([node("a", Some("missing"))]).is_err());
         assert!(Tree::build([node("a", None), node("a", None)]).is_err());
         assert!(Tree::build([node("a", Some("b")), node("b", Some("a"))]).is_err());
+    }
+
+    #[test]
+    fn a_wrong_parent_makes_a_top_level_node() {
+        let (t, cut) = Tree::mended([
+            node("a", None),
+            node("b", Some("gone")),
+            node("c", Some("b")),
+            node("own", Some("own")),
+            // Below a circle, and the circle.
+            node("sub", Some("y")),
+            node("x", Some("z")),
+            node("y", Some("x")),
+            node("z", Some("y")),
+        ]);
+        let named = [("b", "gone"), ("own", "own"), ("x", "z")];
+        assert_eq!(cut, named.map(|(n, p)| (id(n), id(p))).into());
+        let top: Vec<_> = t.children(None).map(NodeId::as_str).collect();
+        assert_eq!(top, ["a", "b", "own", "x"]);
+        assert_eq!(t.path_titles(&id("c")), ["B", "C"]);
+        assert_eq!(t.path_titles(&id("sub")), ["X", "Y", "SUB"]);
+        assert_eq!(t.path_titles(&id("z")), ["X", "Y", "Z"]);
+        assert_eq!(t.get(&id("b")).unwrap().parent, None);
+        assert_eq!(t.len(), 8);
+        t.check().unwrap();
+
+        // Nothing changes in a tree that is right.
+        let right = [node("a", None), node("b", Some("a")), node("c", Some("b"))];
+        let (t, cut) = Tree::mended(right.clone());
+        assert!(cut.is_empty());
+        assert!(t.iter().eq(Tree::build(right).unwrap().iter()));
+        assert_eq!(t.path_titles(&id("c")), ["A", "B", "C"]);
     }
 
     #[test]

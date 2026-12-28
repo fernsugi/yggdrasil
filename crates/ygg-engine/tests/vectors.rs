@@ -487,22 +487,119 @@ async fn a_text_that_takes_the_server_down_does_not_stop_the_work() {
     let new = process(&w, &model).await;
     new.check_embedder(true).await.unwrap();
     w.say("slack", "t-1", "payments", TIMEOUT).await;
-    let clock = w.clock.clone();
-    let mut back = clock.now();
-    model.set(move |texts| {
-        if clock.now() < back {
-            return Err(Error::external("connection refused"));
-        }
-        if texts.iter().any(|t| t.contains("Text 041")) {
-            back = clock.now() + chrono::Duration::seconds(20);
-            return Err(Error::external("the connection was closed"));
-        }
-        Ok(())
-    });
+    model.set(down_after(&w, &["Text 041"]));
     assert_eq!(minutes(&w, &new, 35).await, 1);
     assert_eq!(w.store.count_without_vector().await.unwrap(), 0);
     assert_eq!(refused(&w).await, 1);
     assert_eq!(errors(&w, "error.embed").await, 1);
+}
+
+/// The model server is away for 20 seconds after each text with one of these
+/// words. It answers nothing then.
+fn down_after(
+    w: &World,
+    words: &'static [&str],
+) -> impl FnMut(&[String]) -> Result<()> + Send + use<> {
+    let clock = w.clock.clone();
+    let mut back = clock.now();
+    move |texts| {
+        if clock.now() < back {
+            return Err(Error::external("connection refused"));
+        }
+        if texts.iter().any(|t| words.iter().any(|w| t.contains(w))) {
+            back = clock.now() + chrono::Duration::seconds(20);
+            return Err(Error::external("the connection was closed"));
+        }
+        Ok(())
+    }
+}
+
+/// The same with the text of a new decision. No try gets an answer, so only
+/// their number tells that the text is the reason. A model can find other words
+/// for the decision each time.
+#[tokio::test]
+async fn a_new_text_that_takes_the_server_down_becomes_a_card() {
+    let (main, script) = ScriptedWriter::new("test/other-words");
+    *script.tries.lock().unwrap() = Some(0);
+    let mut w = World::with(Setup {
+        writer: Some(main),
+        ..Setup::default()
+    })
+    .await;
+    let model = Model::new();
+    let new = process(&w, &model).await;
+    new.check_embedder(false).await.unwrap();
+    w.engine.release_leases().await;
+    w.engine = new;
+    let again = async || {
+        w.clock.advance(chrono::Duration::minutes(1));
+        for _ in 0..10 {
+            w.redeliver().await;
+        }
+        w.engine.run_pipeline().await.unwrap()
+    };
+    // The event has a second decision, and the model reads that one.
+    let text = format!("{CANARY} {TIMEOUT}");
+    w.say("slack", "t-1", "payments", &text).await;
+    model.set(down_after(&w, &[ONLY_THERE]));
+    assert_eq!(again().await.failed, 1);
+    // An outage is not the fault of the text, however long it is.
+    model.set(DOWN);
+    for _ in 0..10 {
+        assert_eq!(again().await.failed, 1);
+    }
+    model.set(down_after(&w, &[ONLY_THERE]));
+    assert_eq!(again().await.failed, 1);
+    assert_eq!(errors(&w, "error.embed").await, 0);
+    let report = again().await;
+    assert_eq!((report.failed, report.carded), (0, 1), "{report:?}");
+    assert_eq!(refused(&w).await, 1);
+    assert_eq!(errors(&w, "error.embed").await, 1);
+    w.settle().await;
+    assert_eq!(w.store.card_count().await.unwrap(), 2);
+}
+
+/// The model does not read more texts than one pass tries, or each of them
+/// takes the server down. All others get their vectors before these come again.
+#[tokio::test]
+async fn no_text_waits_for_the_tries_of_others() {
+    const BAD: &[&str] = &["Text 00", "Text 01"];
+    for down in [false, true] {
+        let w = world(200).await;
+        let model = Model::new();
+        let new = process(&w, &model).await;
+        new.check_embedder(true).await.unwrap();
+        w.say("slack", "t-1", "payments", TIMEOUT).await;
+        if down {
+            model.set(down_after(&w, BAD));
+        } else {
+            model.set(
+                |texts| match texts.iter().any(|t| BAD.iter().any(|b| t.contains(b))) {
+                    true => Err(broken()),
+                    false => Ok(()),
+                },
+            );
+        }
+        let mut passes = 0;
+        while w.store.count_without_vector().await.unwrap() > 20 {
+            passes += 1;
+            assert!(passes < if down { 45 } else { 5 }, "{passes} passes");
+            assert_eq!(minutes(&w, &new, 1).await, 0);
+        }
+        assert_eq!(refused(&w).await, 0);
+        // They come again, and then the events go on.
+        model.set(|_| Ok(()));
+        assert_eq!(minutes(&w, &new, 1).await, 1);
+        assert_eq!(w.store.count_without_vector().await.unwrap(), 0);
+        // Nothing is left of them.
+        assert!(
+            w.store
+                .kv_get("yggd", "embedder.trouble")
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
 }
 
 /// A server can be too busy for the text of a card, but not for one word. That

@@ -16,7 +16,7 @@ use ygg_core::card::{CardRecord, CardStatus};
 use ygg_core::event::{Event, HintAction};
 use ygg_core::ports::{Forge, PrState, Queue, SourceOutcome, Store};
 use ygg_core::repo::{FileChange, node_bytes};
-use ygg_core::tree::{NodeMeta, Tree, node_file};
+use ygg_core::tree::NodeMeta;
 use ygg_engine::{Actor, Engine};
 
 const SUBJECTS: &[&str] = &[
@@ -322,7 +322,8 @@ impl History {
 
     async fn change_the_tree(&mut self) -> String {
         let admin = World::admin();
-        let nodes: Vec<NodeMeta> = main_branch(&self.w).await.nodes.into_values().collect();
+        let main = main_branch(&self.w).await;
+        let nodes: Vec<NodeMeta> = main.nodes.into_values().collect();
         let mut one = self.dice.pick(&nodes).unwrap();
         let n = self.dice.roll(10);
         let about = format!("All about the {}.", SUBJECTS[n]);
@@ -348,10 +349,9 @@ impl History {
             _ => {
                 // Somebody does it in the forge.
                 let id = one.id.clone();
-                let tree = Tree::build(nodes).unwrap();
                 one.summary = about;
                 let change = FileChange {
-                    path: node_file(tree.top_of(&id).unwrap(), &id),
+                    path: main.files[&id].clone(),
                     content: Some(node_bytes(&one)),
                 };
                 let name = format!("node-{}", self.story.len());
@@ -463,6 +463,9 @@ impl History {
         ] {
             count.store(0, Ordering::SeqCst);
         }
+        if tidy(&self.w).await {
+            self.story.push("a person tidies the tree".into());
+        }
         let engine = &self.w.engine;
         let mut quiet = 0;
         for _ in 0..60 {
@@ -541,7 +544,7 @@ impl History {
                         .push(format!("{key} is rejected, but nobody refused it"));
                 }
                 // The owner decides about a hint on a card that is gone.
-                SourceOutcome::Held { hold } => {
+                SourceOutcome::Held { hold, .. } => {
                     let hold = store.get_hold(&hold).await.unwrap();
                     let why = hold.map(|h| h.detail).unwrap_or_default();
                     if said.event.hints.is_none() || !why.contains("not found: card") {

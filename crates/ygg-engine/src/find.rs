@@ -13,8 +13,7 @@ use std::time::{Duration, Instant};
 use ygg_core::card::{CardKind, CardRecord, CardStatus};
 use ygg_core::event::{Event, Link};
 use ygg_core::ids::{CardId, NodeId};
-use ygg_core::math::rrf;
-use ygg_core::ports::{Notice, SearchScope};
+use ygg_core::ports::{Hit, Notice, SearchScope};
 use ygg_core::text::{estimate_tokens, part, truncate_chars};
 use ygg_core::tree::{NodeMeta, Tree};
 use ygg_core::{Error, Result};
@@ -27,6 +26,61 @@ const WALK: &str = "tree walk";
 const MAX_REPLACED: usize = 8;
 /// Longest link in an answer that is over its budget, in characters.
 const LONG_LINK: usize = 300;
+/// What a card gets when the tree walk went to its node. The walk can take a
+/// wrong turn, so this is less than a clear difference in meaning.
+const REACHED: f32 = 0.1;
+
+/// Cards with their scores.
+type Scored = Vec<(CardId, f32)>;
+
+/// The vector of a question, and the cards near it. Both are empty when the
+/// embedding model does not answer.
+type Meaning = (Vec<f32>, Scored);
+
+/// What speaks for a card.
+#[derive(Default)]
+struct Signs {
+    /// How near its meaning is to the question: 0 at the relevance floor, 1 for
+    /// the same text.
+    meaning: f32,
+    /// The share of the question's words that it has, see
+    /// [`ygg_core::ports::Store::search_text`].
+    words: f32,
+    /// The tree walk went to its node.
+    reached: bool,
+}
+
+impl Signs {
+    /// The square of the words: a card with a few common words of the question
+    /// stays below one with the right meaning, and a card with all the words
+    /// goes above it. That is how somebody finds a ticket number or a name.
+    fn score(&self) -> f32 {
+        self.meaning + self.words.min(1.0).powi(2) + if self.reached { REACHED } else { 0.0 }
+    }
+}
+
+/// Join the results of the searches, best card first. All similarities in
+/// `near` and `reached` are at least the `floor`.
+///
+/// The places in the lists do not count. Each list has a first card, also when
+/// nothing in it answers the question.
+fn join(floor: f32, near: Scored, words: Scored, reached: Scored) -> Scored {
+    let meaning = |similarity: f32| (similarity - floor) / (1.0 - floor).max(f32::EPSILON);
+    let mut cards: BTreeMap<CardId, Signs> = BTreeMap::new();
+    for (id, similarity) in near {
+        cards.entry(id).or_default().meaning = meaning(similarity);
+    }
+    for (id, share) in words {
+        cards.entry(id).or_default().words = share;
+    }
+    for (id, similarity) in reached {
+        let card = cards.entry(id).or_default();
+        (card.meaning, card.reached) = (meaning(similarity), true);
+    }
+    let mut out: Scored = cards.into_iter().map(|(id, s)| (id, s.score())).collect();
+    out.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    out
+}
 
 /// Options of a find call.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -392,7 +446,7 @@ impl Engine {
     async fn answer(
         &self,
         tree: &Tree,
-        ranked: Vec<(CardId, f32)>,
+        ranked: Scored,
         opts: &FindOptions,
     ) -> Result<(Vec<Found>, bool)> {
         let l = self.loaded();
@@ -428,14 +482,16 @@ impl Engine {
             }
         }
         out.truncate(limit * 2);
-        // Among the relevant cards: decided first, then proposed.
-        out.sort_by(|a, b| {
-            a.status
-                .rank()
-                .cmp(&b.status.rank())
-                .then(b.score.total_cmp(&a.score))
-        });
+        // Decided cards go first. But the best cards are in the answer also when
+        // they are only proposed or in conflict: nothing else may answer it.
+        let decided_first = |a: &Found, b: &Found| {
+            let rank = a.status.rank().cmp(&b.status.rank());
+            rank.then(b.score.total_cmp(&a.score))
+        };
+        let best = limit.div_ceil(2).min(out.len());
+        out[best..].sort_by(decided_first);
         out.truncate(limit);
+        out.sort_by(decided_first);
 
         let size =
             |cards: &[Found]| estimate_tokens(&serde_json::to_string(cards).unwrap_or_default());
@@ -456,7 +512,11 @@ impl Engine {
                     }
                 }
             } else if out.len() > 1 {
-                out.pop();
+                // Of equal ones the last goes: the decided ones are in front.
+                let score = |i: &usize| out[*i].score;
+                let places = (0..out.len()).rev();
+                let worst = places.min_by(|a, b| score(a).total_cmp(&score(b)));
+                out.remove(worst.unwrap_or_default());
             } else {
                 // A bit too long is better than no answer.
                 out[0].links.clear();
@@ -482,7 +542,7 @@ impl Engine {
 
     /// The vector of a query and the cards near it. `None` when the embedding
     /// model does not answer, or when the store has the vectors of another one.
-    async fn by_meaning(&self, query: &str, k: usize) -> Result<Option<(Vec<f32>, Vec<CardId>)>> {
+    async fn by_meaning(&self, query: &str, k: usize) -> Result<Option<Meaning>> {
         let embedder = &self.models.embedder;
         let texts = [query.to_string()];
         let vectors = async {
@@ -493,30 +553,43 @@ impl Engine {
             return Ok(None);
         };
         let vector = vectors.pop().unwrap_or_default();
-        // Nearest neighbours that are not near at all are not answers.
-        let floor = embedder.relevance_floor();
-        let near = self
-            .store
-            .search_vector(&vector, k, SearchScope::default())
-            .await?
-            .into_iter()
-            .filter(|h| h.score >= floor)
-            .map(|h| h.id)
-            .collect();
-        Ok(Some((vector, near)))
+        let scope = SearchScope::default();
+        let near = self.store.search_vector(&vector, k, scope).await?;
+        Ok(Some((vector, self.relevant(near))))
     }
 
-    /// The cards that hold the words of a query.
-    async fn by_words(&self, query: &str, k: usize) -> Result<Vec<CardId>> {
-        let hits = self
-            .store
-            .search_text(query, k, SearchScope::default())
-            .await?;
-        Ok(hits.into_iter().map(|h| h.id).collect())
+    /// Nearest neighbours that are not near at all are not answers.
+    fn relevant(&self, near: Vec<Hit>) -> Scored {
+        let floor = self.models.embedder.relevance_floor();
+        let near = near.into_iter().filter(|h| h.score >= floor);
+        near.map(|h| (h.id, h.score)).collect()
+    }
+
+    /// Search by words, and join the result with the cards that the search by
+    /// meaning and the tree walk gave.
+    ///
+    /// Each search gives only its best cards, but another card has a value
+    /// there too. So the cards of one search are looked up in the other one.
+    async fn ranked(&self, query: &str, meaning: Meaning, reached: Scored) -> Result<Scored> {
+        let (vector, mut near) = meaning;
+        let known = near.iter().chain(&reached).map(|(id, _)| id.clone());
+        let known: Vec<CardId> = known.collect();
+        let k = self.loaded().policy.settings.find.search_k;
+        let scope = SearchScope::default();
+        let words = self.store.search_text(query, k, &known, scope).await?;
+        let words: Scored = words.into_iter().map(|h| (h.id, h.score)).collect();
+
+        let known: BTreeSet<CardId> = known.into_iter().collect();
+        let others = words.iter().map(|(id, _)| id.clone());
+        let others: Vec<CardId> = others.filter(|id| !known.contains(id)).collect();
+        near.extend(self.relevant(self.store.search_cards(&vector, &others).await?));
+
+        let floor = self.models.embedder.relevance_floor();
+        Ok(join(floor, near, words, reached))
     }
 
     /// Find the cards that answer a question: search by meaning, search by
-    /// words and a tree walk, fused into one ranking.
+    /// words and a tree walk, joined into one ranking.
     pub async fn find(&self, actor: &Actor, query: &str, opts: &FindOptions) -> Result<FindResult> {
         let started = Instant::now();
         self.read_start(actor).await?;
@@ -532,12 +605,8 @@ impl Engine {
             }
             self.in_time(WALK, self.walk(&l.tree, query, f.beam)).await
         };
-        let (meaning, words, walk) = futures::join!(
-            self.by_meaning(query, f.search_k),
-            self.by_words(query, f.search_k),
-            walk
-        );
-        let (meaning, by_words) = (meaning?, words?);
+        let (meaning, walk) = futures::join!(self.by_meaning(query, f.search_k), walk);
+        let meaning = meaning?;
         let mut unavailable = Vec::new();
         if meaning.is_none() {
             unavailable.push(MEANING.to_string());
@@ -545,21 +614,15 @@ impl Engine {
         if walk.is_none() {
             unavailable.push(WALK.to_string());
         }
-        let (embedding, by_meaning) = meaning.unwrap_or_default();
+        let meaning = meaning.unwrap_or_default();
 
-        let floor = self.models.embedder.relevance_floor();
         let reached = walk.unwrap_or_default();
         let hops = reached.iter().map(|r| r.hops).max().unwrap_or(0);
         let leaves: Vec<NodeId> = reached.into_iter().map(|r| r.node).collect();
         // Without the vector nothing says which cards of a leaf are close.
-        let by_walk = match embedding.is_empty() || leaves.is_empty() {
-            true => vec![],
-            false => self.store.search_nodes(&embedding, &leaves).await?,
-        };
-        let near = by_walk.into_iter().filter(|h| h.score >= floor);
-        let by_walk: Vec<CardId> = near.map(|h| h.id).collect();
+        let by_walk = self.store.search_nodes(&meaning.0, &leaves).await?;
 
-        let ranked = rrf(&[by_meaning, by_words, by_walk]);
+        let ranked = self.ranked(query, meaning, self.relevant(by_walk)).await?;
         let (results, truncated) = self.answer(&l.tree, ranked, opts).await?;
         self.read_count(actor, results.len() as u64).await?;
         let took_ms = started.elapsed().as_millis() as u64;
@@ -591,16 +654,13 @@ impl Engine {
         let query = &truncate_chars(query, LONGEST_QUERY);
         let l = self.loaded();
         let k = l.policy.settings.find.search_k;
-        let (meaning, words) = futures::join!(self.by_meaning(query, k), self.by_words(query, k));
-        let (meaning, by_words) = (meaning?, words?);
+        let meaning = self.by_meaning(query, k).await?;
         let unavailable = match &meaning {
             Some(_) => vec![],
             None => vec![MEANING.to_string()],
         };
-        let (_, by_meaning) = meaning.unwrap_or_default();
-        let (results, truncated) = self
-            .answer(&l.tree, rrf(&[by_meaning, by_words]), opts)
-            .await?;
+        let ranked = self.ranked(query, meaning.unwrap_or_default(), vec![]);
+        let (results, truncated) = self.answer(&l.tree, ranked.await?, opts).await?;
         self.read_count(actor, results.len() as u64).await?;
         let took_ms = started.elapsed().as_millis() as u64;
         self.audit(
@@ -739,5 +799,65 @@ impl Engine {
         )
         .await;
         Ok(part.of(event))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn id(name: &str) -> CardId {
+        CardId::parse(&format!("dc-card-{name}")).unwrap()
+    }
+
+    /// The order of the cards. Each argument has the scores of one search.
+    fn order(near: &[(&str, f32)], words: &[(&str, f32)], reached: &[(&str, f32)]) -> String {
+        let list = |cards: &[(&str, f32)]| -> Scored {
+            cards.iter().map(|(i, score)| (id(i), *score)).collect()
+        };
+        let joined = join(0.35, list(near), list(words), list(reached));
+        let names = joined
+            .iter()
+            .map(|(id, _)| &id.as_str()["dc-card-".len()..]);
+        names.collect::<Vec<_>>().join(" ")
+    }
+
+    #[test]
+    fn the_right_meaning_goes_before_a_few_equal_words() {
+        // "other" is in both lists, and it is the first one by words.
+        let (near, words) = ([("right", 0.7), ("other", 0.5)], [("other", 0.4)]);
+        assert_eq!(order(&near, &words, &[]), "right other");
+    }
+
+    #[test]
+    fn all_the_words_go_before_a_near_meaning() {
+        let near = [("a", 0.6), ("b", 0.58)];
+        assert_eq!(order(&near, &[("ticket", 0.9)], &[]), "ticket a b");
+        // A very short text has no more than all the words.
+        let words = [("b", 1.6), ("a", 1.0)];
+        assert_eq!(order(&near, &words, &[]), "a b");
+    }
+
+    #[test]
+    fn a_wrong_turn_of_the_walk_does_not_hide_the_right_card() {
+        let near = [("right", 0.7), ("x", 0.55), ("y", 0.54)];
+        let reached = [("x", 0.55), ("y", 0.54), ("z", 0.4)];
+        assert_eq!(order(&near, &[], &reached), "right x y z");
+        // Between two that are about equally near, the walk decides.
+        let near = [("a", 0.6), ("b", 0.58)];
+        assert_eq!(order(&near, &[], &[("b", 0.58)]), "b a");
+        // It also finds a near card that the search by meaning left out.
+        assert_eq!(order(&near, &[], &[("c", 0.7)]), "c a b");
+    }
+
+    #[test]
+    fn one_search_alone_gives_its_own_order() {
+        let list = [("c", 0.9), ("a", 0.5), ("b", 0.5)];
+        assert_eq!(order(&[], &list, &[]), "c a b");
+        assert_eq!(order(&list, &[], &[]), "c a b");
+        assert_eq!(order(&[], &[], &[]), "");
+        // A floor of 1 keeps only equal texts.
+        let joined = join(1.0, vec![(id("a"), 1.0)], vec![], vec![]);
+        assert_eq!(joined, [(id("a"), 0.0)]);
     }
 }

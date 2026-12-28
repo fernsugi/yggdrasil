@@ -46,9 +46,10 @@ pub(crate) const LAST_NODE: &str = "the tree must keep at least one node";
 
 impl Engine {
     /// Only leaves hold cards. So when a leaf gets child nodes, its cards go
-    /// along, each to the child that fits best. The upkeep plans that itself.
-    /// The pointers of deleted cards have no text, so nobody sees them and
-    /// nobody can move them. They always go along, also when their node goes.
+    /// along, each to the child that fits best. The upkeep plans that itself,
+    /// but more cards can come into the leaf while its change waits. The
+    /// pointers of deleted cards have no text, so nobody sees them and nobody
+    /// can move them. They always go along, also when their node goes.
     pub(crate) async fn take_along(
         &self,
         l: &Loaded,
@@ -106,7 +107,7 @@ impl Engine {
             if let Some(first) = first {
                 places.extend(deleted.into_iter().map(|id| (id, first.clone())));
             }
-            if kind == PrKind::Admin && after.get(from).is_some() {
+            if matches!(kind, PrKind::Admin | PrKind::Upkeep) && after.get(from).is_some() {
                 let after = &after;
                 let each = cards.into_iter().map(|id| async move {
                     let card = self.unchecked.get_card(&id).await?;

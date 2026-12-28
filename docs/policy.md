@@ -13,7 +13,8 @@ default a policy change is reviewed at the highest level.
 A file that is not valid never takes effect: the merge bot closes such a pull
 request and says why. `settings.yaml` can leave out settings. Then the default
 counts. In the other files a list that you leave out is empty. For example, a
-`filters.yaml` without `topics` looks for no topic at all.
+`filters.yaml` without `topics` looks for no topic at all. Only `order` in
+`levels.yaml` is different: without it, the levels go in alphabetical order.
 
 A person can still merge a broken file in the forge, or delete one. Then a running
 process keeps the last good policy. A process that starts now has no good policy,
@@ -72,6 +73,18 @@ new commits since, the vote is refused, and the person reads the change again. A
 vote without `head` counts for the newest commit, and the answer names it. When the
 merge bot itself only took a card out, a yes still counts.
 
+**When something else merges first in the same file**, the merge bot builds the change
+again, as a new pull request. The approvals come along when it still does the same. A
+change that divides a node also takes the cards along that came into the node
+meanwhile. The people have not seen those, so it needs new approvals. The time to the
+next level goes on.
+
+It is closed instead when both changed the same thing: the same policy file (also
+different lines of it), the same node, or the same part of a card. It is also closed
+when it had all approvals and something else was first more than three times. Then the
+events of its cards are read again. When a person asked for the change, this person
+and the admins get the notice `change_dropped`, and the person can ask again.
+
 **The no of a person** is final for everybody except people of a higher level.
 Models never overrule it, waiting never does, and new commits do not take it away.
 The change moves to the next level that has a group. When there is none, it is
@@ -102,8 +115,11 @@ the sources stays until the owner decides or the hold runs out. Then it goes, un
 another card needs it.
 
 An event can be read again, for example when another event that said the same is
-deleted. When a person deleted or refused a card of this event before, its new cards
-are held too. Only a person can see if one of them is the same card in other words.
+deleted. First it waits for the end of each pull request that still brings a card of
+it. A card of it that is merged stays, also when the model does not find it this time.
+A card that waits for its owner stays with the owner, and a card that a person deleted
+or refused does not come back. A model can use other words this time. Then each new
+card of the event is held too: only a person can see if one of them is the same card.
 
 The description of the pull request tells everything that changes. What a model
 wrote about a node is only in the file of the node. GitHub cuts a
@@ -126,8 +142,9 @@ rules:
   - { if: "strict", raise: 1 }
 ```
 
-A change that no rule names gets the `default` level. So keep the rules of the
-default file when you write your own.
+These are not all of the default rules. A change that no rule names gets the `default`
+level. So start from the complete
+[default file](../crates/ygg-core/defaults/levels.yaml) when you write your own.
 
 `then` sets the lowest level for the change. `raise` adds levels. A condition can use
 `&&` (or `and`), `||` (`or`), `!` (`not`), `==`, `!=`, `<`, `<=`, `>`, `>=`, brackets, numbers, `true`,
@@ -150,9 +167,9 @@ default file when you write your own.
 | `branch` | id of a top-level node that the change touches. Empty when it touches only policy files. |
 | `strict` | this branch failed an audit a short time ago |
 | `team` | the team of the batch, and the owner of a card or a node that the change touches |
-| `author` | who said it with a tool, who confirmed it, or who asked for the change. Empty when nobody knows, for example for a chat message. |
+| `author` | who said it with a tool, who confirmed it, or who asked for the change. For an event from a connector it is the name of the connector, for example `acme-chat`. Empty when nobody knows. |
 | `author_cards_7d` | merged cards of this author in the last 7 days |
-| `kind` | `ingest` (a batch), `upkeep`, `sweep`, `admin` (a tool) or `external` (by hand in the forge, also a push to another pull request) |
+| `kind` | `ingest` (a batch of events, also of what people logged with a tool), `upkeep`, `sweep`, `admin` (a release, a deletion, a quarantine, or a change of the policy or of nodes with a tool) or `external` (by hand in the forge, also a push to another pull request) |
 
 A change can touch cards of several branches, teams and authors. The rules look at
 each card and node that it touches: new, changed, replaced and moved ones. A rule
@@ -169,12 +186,20 @@ guard: { enabled: true }
 
 A change that waits longer than `after_hours` for an approval moves one level up.
 The team and the groups of the new level get a notice. At the highest level they
-get it again after the same time.
+get it again after the same time. A change that a reviewer model refuses moves one
+level up at once. At the highest level it is closed, and the owners get its cards as
+held items.
+
 The guard puts every change of a policy file at the top level, so one AI cannot
 lower its own guard. `guard: { enabled: true, level: L2 }` picks another level.
 `enabled: false` turns it off. But the first rule of the default file also gives L3 to
 such a change, and the highest level counts. So take `config_changed` out of that
 rule too.
+
+The AI reviewers have the order to refuse a change that makes a filter, an approval,
+the retention or the emergency stop weaker. At the highest level one no closes it.
+When you really want such a change, merge its pull request by hand in the forge. That
+skips the review.
 
 ## Filters
 
@@ -201,7 +226,9 @@ injection:
 ```
 
 - `topics` are yes/no questions for the confidential model. Write them for your
-  organization. Keywords work without a model, in any language.
+  organization. Keywords work without a model, in any language. **Do not write the
+  real name of a secret project here.** The file is plain text in Git, and the
+  reviewers read each change of it.
 - `secret_patterns` are regular expressions for keys and passwords. A match is
   held at once. No model sees the text.
 - `drop_patterns` are regular expressions that drop an item without a model. A
@@ -252,9 +279,10 @@ minute. Give people time with
 drafts: { wait_hours: 24 }
 ```
 
-Each pull request with new cards then waits this long, and the people in the cards
-get a notice. It counts from the first pull request, also when the change has to
-be made again. All other changes do not wait.
+Each batch with new cards then waits this long, and the people in the cards get a
+notice. It counts from the first pull request, also when the change has to be made
+again. All other changes do not wait. That is also true for a held card that its owner
+releases.
 
 ## Settings
 
@@ -265,17 +293,17 @@ be made again. All other changes do not wait.
 | `tree.max_children` | 16 | A node with more is split. |
 | `tree.min_children` | 4 | A node at the end of a branch with fewer cards is merged into a neighbor that has room. |
 | `tree.summary_max_tokens` | 100 | Longest summary of a node. |
-| `batch.window_minutes` | 60 | One pull request per team in this time. 0 = at once. |
+| `batch.window_minutes` | 60 | One pull request per team in this time. 0 = at once. `workers.pipeline_seconds` in the program's config wins over it. The Docker stack sets that to 60 seconds. |
 | `batch.max_events` | 200 | Most events in one batch. |
 | `batch.parallel` | 8 | How many events, or checks of cards, go to the models at the same time. |
 | `proposed.review_days` | 30 | Days until a proposed card must be decided. |
 | `drafts.wait_hours` | 0 | Hours that new cards wait before the merge, so that the people in them can read them. 0 = they do not wait. |
-| `audit.sample_rate` | 0.01 | Share of AI-only merges that are checked again. It needs an `auditor` in the program's config. By default there is none. |
+| `audit.sample_rate` | 0.01 | Share of the batches that only AI approved and that are checked again. Other changes are not in the sample. It needs an `auditor` in the program's config. By default there is none. |
 | `audit.penalty_days` | 14 | Days with a stricter level after a failed check. |
 | `limits.reads_per_minute` | 120 | Read calls per person and minute: searches, cards, sources, tree nodes, pull requests and the review queue. |
 | `limits.writes_per_minute` | 60 | Write calls per person and minute: decisions, comments, votes, flags, deletion requests and the like. More is refused, and the admins get a notice: it can be a program in a loop. Connectors and admin tools have no such limit. |
 | `limits.cards_per_day` | 5000 | Cards per person and day. More is a bulk read: refused, and the admins get a notice. |
-| `limits.answer_max_tokens` | 2000 | Longest answer of `find` and `search`. A caller can ask for another length (`max_tokens`). When it is too long, very long links go first, then the texts are cut. `get_card` gives all of a card. |
+| `limits.answer_max_tokens` | 2000 | Longest answer of `find` and `search`. A caller can ask for another length (`max_tokens`). When it is too long, very long links go first, then the texts are cut, then the cards with the lowest scores go. `get_card` gives all of a card. |
 | `retention.staged_gc_hours` | 72 | Text without an open pull request is deleted after this time. |
 | `retention.hold_hours` | 168 | A held item is deleted after this time. |
 | `retention.read_log_days` | 180 | The audit log keeps for this many days who read and asked what. 0 = always. All other entries stay for good. |

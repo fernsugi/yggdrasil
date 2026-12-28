@@ -38,6 +38,20 @@ impl NodeFile {
     }
 }
 
+/// The top-level nodes that nodes without a parent were in. The folder of a file
+/// still tells it.
+#[derive(Default)]
+pub(crate) struct OldBranches(BTreeSet<(NodeId, NodeId)>);
+
+impl OldBranches {
+    /// The branches whose rules count for what is below `top`: this one, and
+    /// those that it was in before it lost its parent.
+    pub(crate) fn with<'a>(&'a self, top: &'a NodeId) -> impl Iterator<Item = &'a NodeId> {
+        let old = self.0.iter().filter(move |(lost, _)| lost == top);
+        std::iter::once(top).chain(old.map(|(_, branch)| branch))
+    }
+}
+
 /// The files that are not where they belong, each with its right place. That is
 /// empty when there is no such node.
 fn misplaced<'a>(
@@ -84,7 +98,7 @@ impl Engine {
                     kind: "misplaced_files".into(),
                     to: "admin".into(),
                     title: format!(
-                        "{} files on the main branch are in the wrong folder. Changes of their cards wait. Move them back in the forge",
+                        "{} files on the main branch are in the wrong folder. Changes of their cards wait. The tool health says where they belong. Move them there in the forge",
                         new.len()
                     ),
                     detail,
@@ -103,6 +117,18 @@ impl Engine {
         let note = self.store.kv_get(ns::SYNC, ASTRAY).await?;
         let note = note.and_then(|v| serde_json::from_value(v).ok());
         Ok(note.unwrap_or_default())
+    }
+
+    /// The branches of the nodes that lost their parent.
+    pub(crate) async fn old_branches(&self) -> Result<OldBranches> {
+        let l = self.loaded();
+        if l.lost.is_empty() {
+            return Ok(OldBranches::default());
+        }
+        let files = self.astray().await?;
+        let files = files.keys().filter_map(|path| NodeFile::of(path));
+        let lost = files.filter(|file| l.lost.contains_key(&file.id));
+        Ok(OldBranches(lost.map(|file| (file.id, file.top)).collect()))
     }
 
     /// The nodes of these files. Upkeep leaves them alone: a change of their

@@ -329,6 +329,7 @@ async fn deletion_and_hiding(s: &dyn Store, dim: usize) {
         s.search_text(
             &format!("Plan {t}"),
             50,
+            &[],
             SearchScope {
                 staged: true,
                 hidden: true
@@ -409,7 +410,7 @@ pub async fn vectors(s: &dyn Store, dim: usize) {
     };
     let has = |hits: &[Hit], v: &CardVersion| hits.iter().any(|h| h.hash == v.hash);
     assert!(near(20).await.is_empty() && in_node(20).await.is_empty());
-    let words = s.search_text(&format!("merged {t}"), 50, scope).await;
+    let words = s.search_text(&format!("merged {t}"), 50, &[], scope).await;
     assert!(has(&words.unwrap(), merged));
     let card = s.get_card(&merged.content.id).await.unwrap().unwrap();
     assert_eq!(card.content, merged.content);
@@ -473,6 +474,8 @@ pub async fn vectors(s: &dyn Store, dim: usize) {
     // An empty query finds nothing.
     assert!(s.search_vector(&[], 5, scope).await.unwrap().is_empty());
     assert!(s.search_nodes(&[], &[n]).await.unwrap().is_empty());
+    let ids = [merged.content.id.clone()];
+    assert!(s.search_cards(&[], &ids).await.unwrap().is_empty());
 }
 
 /// Read and compare several cards with one call.
@@ -542,6 +545,13 @@ async fn several_cards(s: &dyn Store, dim: usize) {
     let hits = near_in(&[right, left.clone()]).await;
     assert_eq!(ids(&hits), [near, far, old].map(|p| p.id.clone()));
     assert!(near_in(&[empty]).await.is_empty() && near_in(&[]).await.is_empty());
+    // The same for cards by their ids. One that is asked for twice comes once.
+    assert_eq!(s.search_cards(&query, &asked).await.unwrap(), hits[..2]);
+    assert_eq!(
+        s.search_cards(&query, &[old.id.clone()]).await.unwrap(),
+        hits[2..]
+    );
+    assert!(s.search_cards(&query, &[]).await.unwrap().is_empty());
     // Without a direction every card is equally far away.
     let nothing = vec![0.0; dim];
     let hits = s.search_nodes(&nothing, &[left]).await.unwrap();
@@ -662,6 +672,15 @@ async fn replaced_cards_and_old_versions(s: &dyn Store, dim: usize) {
     let now = s.get_card(&card.id).await.unwrap().unwrap();
     assert_eq!(now.pointer.hash, versions[2]);
     assert!(s.get_card(&first.id).await.unwrap().is_some());
+
+    // One of them is deleted. A card that left the main branch is not, and the
+    // store never had the new one.
+    s.remove_card(&first.id, Utc::now()).await.unwrap();
+    let mut asked = all.clone();
+    asked.extend([new.clone(), deleted.id.clone()]);
+    let gone = s.deleted_cards(&asked).await.unwrap();
+    assert_eq!(gone, std::slice::from_ref(&deleted.id));
+    assert!(s.deleted_cards(&[]).await.unwrap().is_empty());
 }
 
 async fn text_search(s: &dyn Store, dim: usize) {
@@ -670,7 +689,7 @@ async fn text_search(s: &dyn Store, dim: usize) {
     let texts = [
         (
             "Timeout",
-            format!("The payment gateway timeout is ten seconds zq{t}"),
+            format!("The payment gateway timeout is ten seconds zq{t} aq{t}"),
         ),
         ("Vendor", format!("We chose a new logistics vendor zq{t}")),
         ("決済", format!("決済APIのタイムアウトを変更 zq{t}")),
@@ -689,7 +708,7 @@ async fn text_search(s: &dyn Store, dim: usize) {
     let first = |hits: Vec<Hit>| hits.into_iter().find(|h| ids.contains(&h.id)).map(|h| h.id);
     assert_eq!(
         first(
-            s.search_text(&format!("payment gateway timeout zq{t}"), 20, scope)
+            s.search_text(&format!("payment gateway timeout zq{t}"), 20, &[], scope)
                 .await
                 .unwrap()
         ),
@@ -697,7 +716,7 @@ async fn text_search(s: &dyn Store, dim: usize) {
     );
     assert_eq!(
         first(
-            s.search_text(&format!("logistics vendor zq{t}"), 20, scope)
+            s.search_text(&format!("logistics vendor zq{t}"), 20, &[], scope)
                 .await
                 .unwrap()
         ),
@@ -705,25 +724,142 @@ async fn text_search(s: &dyn Store, dim: usize) {
     );
     assert_eq!(
         first(
-            s.search_text("決済APIのタイムアウト", 20, scope)
+            s.search_text("決済APIのタイムアウト", 20, &[], scope)
                 .await
                 .unwrap()
         ),
         Some(ids[2].clone())
     );
     assert!(
-        s.search_text("qqqqzzzzxxxx-no-such-word", 20, scope)
+        s.search_text("qqqqzzzzxxxx-no-such-word", 20, &[], scope)
             .await
             .unwrap()
             .is_empty()
     );
+    // The score is the share of the question that a text has. A word that no
+    // text has is a part of the question too.
+    let score = async |question: String| {
+        let hits = s.search_text(&question, 20, &[], scope).await.unwrap();
+        let hit = hits.iter().find(|h| h.id == ids[0]);
+        hit.expect("it has some of the words").score
+    };
+    let question = format!("payment gateway timeout zq{t}");
+    let all = score(question.clone()).await;
+    assert!((0.5..2.0).contains(&all), "{all}");
+    let one = score(format!("zq{t}")).await;
+    assert!((0.5..2.0).contains(&one), "{one}");
+    let unknown = ["a", "b", "c", "d"].map(|w| format!(" xq{t}{w}"));
+    let some = score(question + &unknown.concat()).await;
+    assert!(some < all / 2.0, "{some} of {all}");
     assert!(
-        s.search_text(&format!("zq{t}"), 2, scope)
+        s.search_text(&format!("zq{t}"), 2, &[], scope)
             .await
             .unwrap()
             .len()
             <= 2
     );
+
+    // Cards that the caller names come too, with the score that they have in a
+    // longer answer. They need a word of the question, and only the merged text
+    // of a visible card counts.
+    let question = format!("aq{t} zq{t}");
+    let all = s.search_text(&question, 20, &[], scope).await.unwrap();
+    let of = |id: &CardId| all.iter().find(|h| h.id == *id).unwrap().clone();
+    let other = content(&t, "Other", "Nothing about it");
+    for (c, state) in [(&other, "merged"), (&content(&t, "Vendor", &question), "")] {
+        let v = CardVersion::staged(c.clone(), axis(dim, 13), Utc::now());
+        s.put_version(v.clone()).await.unwrap();
+        if state == "merged" {
+            let pointer = Pointer::new(c.id.clone(), v.hash, CardStatus::Active);
+            s.apply_pointer(&n, &pointer).await.unwrap();
+        }
+    }
+    s.set_hidden(&ids[2], true).await.unwrap();
+    let unknown = CardId::parse(&format!("dc-{t}")).unwrap();
+    let mut also = ids.clone();
+    also.extend([ids[1].clone(), other.id, unknown]);
+    for scope in [
+        scope,
+        SearchScope {
+            staged: true,
+            hidden: false,
+        },
+    ] {
+        let named = async |k, also: &[CardId]| {
+            let hits = s.search_text(&question, k, also, scope).await.unwrap();
+            let hits = hits.into_iter().filter(|h| !h.staged);
+            hits.map(|h| (h.id, h.hash)).collect::<Vec<_>>()
+        };
+        let both = [&ids[0], &ids[1]].map(|id| (id.clone(), of(id).hash));
+        assert_eq!(named(2, &also).await, both, "{scope:?}");
+        assert_eq!(named(0, &also).await, both, "{scope:?}");
+        assert_eq!(named(0, &also[1..]).await, both[1..], "{scope:?}");
+        assert!(named(0, &[]).await.is_empty());
+    }
+    let hits = s.search_text(&question, 1, &also, scope).await.unwrap();
+    assert_eq!(hits.len(), 2);
+    for hit in hits {
+        assert!((hit.score - of(&hit.id).score).abs() < 0.2, "{hit:?}");
+    }
+}
+
+/// Check the scores of the word search. The store must be empty.
+///
+/// All texts are equally long. So a score is only the share of the question's
+/// words that the text has, and a rare word counts more.
+pub async fn word_scores(s: &dyn Store, dim: usize) {
+    let n = NodeId::parse("scores").unwrap();
+    let put = async |title: &str, word: &str, merged: bool| {
+        let v = CardVersion::staged(content("scores", title, word), axis(dim, 1), Utc::now());
+        s.put_version(v.clone()).await.unwrap();
+        let pointer = Pointer::new(v.content.id, v.hash, CardStatus::Active);
+        if merged {
+            s.apply_pointer(&n, &pointer).await.unwrap();
+        }
+        pointer.id
+    };
+    let mut cards = Vec::new();
+    for i in 0..60 {
+        let word = match i {
+            0..16 => "alpha",
+            16..20 => "bravo",
+            _ => "other",
+        };
+        cards.push(put(&format!("Card{i:02}"), word, true).await);
+    }
+    // How much a word counts that `with` of `texts` texts have.
+    let weight = |texts: f32, with: f32| (1.0 + (texts - with + 0.5) / (with + 0.5)).ln();
+    let check = async |question: &str, card: usize, scope: SearchScope, right: f32| {
+        let hits = s.search_text(question, 60, &[], scope).await.unwrap();
+        let score = hits.iter().find(|h| h.id == cards[card]).unwrap().score;
+        let place = format!("{question}, card {card}, {scope:?}: {score}, not {right}");
+        assert!((score - right).abs() < 0.01, "{place}");
+    };
+    let scope = SearchScope::default();
+    let (alpha, bravo, none) = (weight(60.0, 16.0), weight(60.0, 4.0), weight(60.0, 0.0));
+    check("alpha", 0, scope, 1.0).await;
+    check("alpha bravo", 0, scope, alpha / (alpha + bravo)).await;
+    check("alpha bravo", 16, scope, bravo / (alpha + bravo)).await;
+    check("alpha cable", 0, scope, alpha / (alpha + none)).await;
+
+    // No score tells that a word is in a hidden text, in one that waits for its
+    // pull request, or in an old one. Nor how many hidden texts there are.
+    for i in 62..121 {
+        let hidden = put(&format!("Card{i}"), "other", true).await;
+        s.set_hidden(&hidden, true).await.unwrap();
+    }
+    let hidden = put("Card60", "cable", true).await;
+    s.set_hidden(&hidden, true).await.unwrap();
+    put("Card61", "cable", false).await;
+    put("Card59", "cable", true).await;
+    put("Card59", "other", true).await;
+    check("alpha cable", 0, scope, alpha / (alpha + none)).await;
+    let scope = SearchScope {
+        staged: true,
+        hidden: true,
+    };
+    let (alpha, cable) = (weight(121.0, 16.0), weight(121.0, 2.0));
+    check("alpha cable", 0, scope, alpha / (alpha + cable)).await;
 }
 
 async fn sources(s: &dyn Store) {
@@ -976,6 +1112,7 @@ pub fn record(id: &str) -> PrRecord {
         applied: false,
         replaced_by: None,
         rebuilds: 0,
+        misses: 0,
         head: "abc".into(),
         earlier_heads: vec!["aaa".into()],
         flags: ["unverified".to_string()].into(),

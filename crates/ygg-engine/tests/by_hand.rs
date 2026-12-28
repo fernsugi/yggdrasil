@@ -4,12 +4,14 @@
 mod common;
 
 use common::state::{assert_whole, main_branch, merge_by_hand, open_by_hand};
-use common::{CANARY, NEWER, Setup, SlowWriter, TIMEOUT, World, card_of, carded, node, seed};
+use common::{
+    CANARY, NEWER, ScriptedWriter, Setup, SlowWriter, TIMEOUT, World, card_of, carded, node, seed,
+};
 use ygg_core::NodeId;
 use ygg_core::card::{CardRecord, CardStatus, Pointer};
 use ygg_core::ports::{Forge, Store};
 use ygg_core::repo::{CardsFile, FileChange, node_bytes, parse_node};
-use ygg_core::tree::node_dir;
+use ygg_core::tree::{NodeMeta, node_dir};
 
 const FILES: [&str; 2] = ["node.yaml", "cards.jsonl"];
 
@@ -248,6 +250,199 @@ async fn a_node_can_move_to_another_top_level_node_by_hand() {
     assert_whole(&w).await;
 }
 
+/// Two changes fit the main branch, but not each other: one takes a node away,
+/// the other one adds a node to it. Git sees no conflict, and a person merges
+/// both in the forge.
+#[tokio::test]
+async fn a_node_that_lost_its_parent_does_not_stop_the_rest() {
+    let mut w = with_apis().await;
+    let about = "Hiring: interviews, offers and the first week.";
+    let hiring = node("people-hiring", Some("people"), "Hiring", about);
+    let file = path("people", "people-hiring", FILES[0]);
+    let new = open_by_hand(&w, "hiring", vec![put(&file, node_bytes(&hiring))]).await;
+    let parent = FileChange {
+        path: path("people", "people", FILES[0]),
+        content: None,
+    };
+    let gone = open_by_hand(&w, "no-people", vec![parent]).await;
+    merge_by_hand(&w, &gone).await;
+    merge_by_hand(&w, &new).await;
+    w.settle().await;
+
+    // It counts as a top-level node, also in a process that starts now.
+    for restarted in [false, true] {
+        let l = w.engine.loaded();
+        let lost = [(hiring.id.clone(), nid("people"))].into();
+        assert_eq!(l.lost, lost, "{restarted}");
+        assert_eq!(l.tree.top_of(&hiring.id), Some(&hiring.id), "{restarted}");
+        assert!(l.tree.get(&nid("people")).is_none(), "{restarted}");
+        let health = w.engine.health(&World::admin()).await.unwrap();
+        let said = |text: &str| health.warnings.iter().any(|w| w.contains(text));
+        assert!(said(
+            "not exist, or in one of their own nodes: people-hiring (in people)"
+        ));
+        let right = path("people-hiring", "people-hiring", FILES[0]);
+        assert!(said(&format!("{file} (it belongs to {right})")));
+        if !restarted {
+            w.restart(w.store.clone()).await;
+        }
+    }
+    assert_eq!(w.notices.count("misplaced_files"), 1);
+
+    // The work goes on, also in this node.
+    w.say("slack", "t-2", "payments", NEWER).await;
+    let offer = "We decided to send a job offer within two days after the last interview.";
+    w.say("slack", "t-4", "people-ops", offer).await;
+    w.settle().await;
+    let old = card_of(&w, "slack:t-1").await.pointer;
+    let newer = card_of(&w, "slack:t-2").await.content.id;
+    assert_eq!(old.superseded_by, Some(newer));
+    let card = card_of(&w, "slack:t-4").await;
+    assert_eq!(card.node, hiring.id);
+
+    // A person repairs it: the node gets another parent.
+    let other = NodeMeta {
+        parent: Some(nid("finance")),
+        ..hiring.clone()
+    };
+    let cards = path("people-hiring", "people-hiring", FILES[1]);
+    let changes = vec![
+        put(
+            &path("finance", "people-hiring", FILES[0]),
+            node_bytes(&other),
+        ),
+        put(
+            &path("finance", "people-hiring", FILES[1]),
+            read(&w, &cards).await,
+        ),
+        FileChange {
+            path: file,
+            content: None,
+        },
+        FileChange {
+            path: cards,
+            content: None,
+        },
+    ];
+    merge(&w, "repair", changes).await;
+    let l = w.engine.loaded();
+    assert!(l.lost.is_empty());
+    assert_eq!(l.tree.top_of(&hiring.id), Some(&nid("finance")));
+    assert_eq!(card_of(&w, "slack:t-4").await, card);
+    assert_eq!(warned(&w).await, "");
+    assert_whole(&w).await;
+}
+
+/// A node without its parent counts as a top-level node. But its cards are still
+/// cards of the branch that it was in.
+#[tokio::test]
+async fn the_rules_of_a_branch_count_for_a_node_that_lost_its_parent() {
+    let (auditor, script) = ScriptedWriter::new("test/auditor");
+    script.unverifiable.lock().unwrap().push("canary".into());
+    let rule = "rules:\n  - { if: 'branch == \"engineering\"', then: L2 }\n";
+    let levels = ygg_core::policy::default_file("levels").unwrap();
+    let setup = Setup {
+        auditor: Some(auditor),
+        ..Setup::default()
+    }
+    .settings("audit: { sample_rate: 1.0, penalty_days: 14 }\n")
+    .levels(&levels.replacen("rules:\n", rule, 1));
+    let w = apis(true, setup).await;
+    let level = async |key: &str| {
+        let pr = carded(&w, key).await.1.unwrap();
+        w.store.get_pr(&pr).await.unwrap().unwrap().level
+    };
+    assert_eq!(level("slack:t-1").await, "L2");
+
+    let parent = path("engineering", "engineering", FILES[0]);
+    let gone = FileChange {
+        path: parent,
+        content: None,
+    };
+    merge(&w, "gone", vec![gone]).await;
+    assert!(w.engine.loaded().lost.contains_key(&nid("eng-apis")));
+    w.say("slack", "t-2", "payments", CANARY).await;
+    w.settle().await;
+    assert_eq!(card_of(&w, "slack:t-2").await.node, nid("eng-apis"));
+    assert_eq!(level("slack:t-2").await, "L2");
+
+    // The auditor did not agree with this card. The branch is still under the
+    // stricter level when the node has its parent again.
+    for branch in ["eng-apis", "engineering"] {
+        let strict = w.store.kv_get("strict", branch).await.unwrap();
+        assert!(strict.is_some(), "{branch}");
+    }
+    let quarter = "We decided to rotate the API certificates every quarter.";
+    w.say("slack", "t-4", "payments", quarter).await;
+    w.settle().await;
+    assert_eq!(level("slack:t-4").await, "L3");
+}
+
+/// Somebody takes a node away after the deletion of a card, and brings it back
+/// with its old text. Until then, the node below it has no parent.
+#[tokio::test]
+async fn a_node_that_comes_back_does_not_tell_about_a_deleted_card() {
+    let ids = ["eng-apis-live", "eng-apis"].map(nid);
+    let mut nodes = seed();
+    for (id, parent) in [("eng-apis", "engineering"), ("eng-apis-live", "eng-apis")] {
+        let summary = "APIs, services, payment timeouts, gateways and deploys.";
+        let mut n = node(id, Some(parent), "APIs", summary);
+        n.fixed = false;
+        nodes.push(n);
+    }
+    let w = World::with(Setup {
+        nodes: Some(nodes),
+        writer: Some(SlowWriter::new(0)),
+        ..Setup::default().settings("tree: { min_children: 1 }\n")
+    })
+    .await;
+    let summaries = || {
+        let l = w.engine.loaded();
+        ids.clone()
+            .map(|id| l.tree.get(&id).unwrap().summary.clone())
+    };
+    w.say("slack", "t-1", "payments", TIMEOUT).await;
+    w.say("slack", "t-2", "payments", CANARY).await;
+    w.settle().await;
+    for _ in 0..2 {
+        // Something changes below, so upkeep writes the summaries again.
+        for id in &ids {
+            let count = serde_json::json!(9);
+            w.store.kv_put("dirty", id.as_str(), count).await.unwrap();
+        }
+        w.engine.run_upkeep().await.unwrap();
+        w.settle().await;
+    }
+    let before = summaries();
+    assert!(before.iter().all(|s| s.contains("canary")), "{before:?}");
+
+    let card = card_of(&w, "slack:t-2").await.content.id;
+    let admin = World::admin();
+    let ask = w.engine.request_deletion(&admin, &card, "wrong");
+    ask.await.unwrap();
+    w.settle().await;
+    let file = path("engineering", "eng-apis", FILES[0]);
+    let old = read(&w, &file).await;
+    let gone = FileChange {
+        path: file.clone(),
+        content: None,
+    };
+    merge(&w, "gone", vec![gone]).await;
+    assert!(w.engine.loaded().lost.contains_key(&ids[0]));
+    w.engine.run_upkeep().await.unwrap();
+    w.settle().await;
+    merge(&w, "back", vec![put(&file, old)]).await;
+    assert_eq!(summaries(), before);
+
+    // One pass is enough for both.
+    w.engine.run_upkeep().await.unwrap();
+    w.settle().await;
+    let after = summaries();
+    assert!(after.iter().all(|s| s.contains("timeout")), "{after:?}");
+    assert!(after.iter().all(|s| !s.contains("canary")), "{after:?}");
+    assert_whole(&w).await;
+}
+
 /// Somebody copies a folder. The file that Yggdrasil writes is the one that
 /// counts.
 #[tokio::test]
@@ -273,6 +468,24 @@ async fn a_copy_of_a_folder_does_not_bring_old_things_back() {
             assert_eq!(before.superseded_by.as_ref(), Some(&new[0]));
         }
         assert_eq!(w.notices.count("cards_removed"), 0, "{other}");
+
+        // The node gets another title, and the copy still has the old one. A
+        // new title in the copy does nothing.
+        for (top, title) in [("engineering", "Interfaces"), (other, "Outdated")] {
+            let file = path(top, "eng-apis", FILES[0]);
+            let mut apis = parse_node(&read(&w, &file).await).unwrap();
+            assert_eq!(apis.title, "APIs", "{top}");
+            apis.title = title.into();
+            merge(&w, title, vec![put(&file, node_bytes(&apis))]).await;
+            for all in [false, true] {
+                if all {
+                    w.engine.sync_all().await.unwrap();
+                }
+                let l = w.engine.loaded();
+                let apis = l.tree.get(&nid("eng-apis")).unwrap();
+                assert_eq!(apis.title, "Interfaces", "{top} {other} {all}");
+            }
+        }
     }
 }
 

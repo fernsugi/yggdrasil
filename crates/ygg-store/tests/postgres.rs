@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use ygg_core::Error;
 use ygg_core::card::{CardContent, CardStatus, CardVersion, Pointer, VersionState};
-use ygg_core::ids::{ContentHash, NodeId};
+use ygg_core::ids::{CardId, ContentHash, NodeId};
 use ygg_core::ports::{
     Applied, AuditEntry, AuditQuery, Clock, Hold, HoldReason, ManualClock, SearchScope, SourceDoc,
     SourceOutcome, Store, SystemClock,
@@ -461,7 +461,9 @@ async fn vectors_can_get_another_length() {
             assert_eq!(s.count_without_vector().await.unwrap(), 1);
             let card = s.get_card(&c.id).await.unwrap().unwrap();
             assert_eq!((&card.content, &card.pointer), (&c, &p));
-            let words = s.search_text("timeout", 5, SearchScope::default()).await;
+            let words = s
+                .search_text("timeout", 5, &[], SearchScope::default())
+                .await;
             assert_eq!(words.unwrap()[0].id, c.id);
             s.set_vector(&p.hash, vector.clone()).await.unwrap();
             finds_by_meaning(&db, &s, &c, vector).await;
@@ -527,7 +529,8 @@ async fn an_older_schema_with_cards_learns_to_wait_for_vectors() {
         let mut sql = db.sql().await;
         run(
             &mut sql,
-            "drop index ygg_card_versions_no_vector; \
+            "drop index ygg_cards_hidden; \
+             drop index ygg_card_versions_no_vector; \
              drop index ygg_card_versions_zero_vector; \
              alter table ygg_card_versions alter column embedding set not null; \
              delete from ygg_migrations where version > 8",
@@ -810,7 +813,7 @@ async fn search_scripts(s: &PgStore) {
 async fn check_scripts(s: &PgStore) {
     for (lang, _, query) in SCRIPTS {
         let hits = s
-            .search_text(query, 5, SearchScope::default())
+            .search_text(query, 5, &[], SearchScope::default())
             .await
             .unwrap();
         let want = testkit::content("scripts", lang, "").id;
@@ -820,7 +823,7 @@ async fn check_scripts(s: &PgStore) {
     }
     // One character of an unspaced script is found too.
     let hits = s
-        .search_text("商", 5, SearchScope::default())
+        .search_text("商", 5, &[], SearchScope::default())
         .await
         .unwrap();
     assert_eq!(hits.len(), 1);
@@ -844,7 +847,7 @@ async fn word_search_ranks_and_does_not_read_wildcards() {
             ids.push(c.id);
         }
         let search = async |q: &str| -> Vec<_> {
-            s.search_text(q, 10, SearchScope::default())
+            s.search_text(q, 10, &[], SearchScope::default())
                 .await
                 .unwrap()
                 .into_iter()
@@ -852,6 +855,9 @@ async fn word_search_ranks_and_does_not_read_wildcards() {
                 .collect()
         };
         assert_eq!(search("art").await, ids[..2], "the whole word comes first");
+        let art = s.search_text("art", 10, &[], SearchScope::default()).await;
+        let art: Vec<f32> = art.unwrap().iter().map(|h| h.score).collect();
+        assert!((art[1] / art[0] - 0.5).abs() < 0.05, "half of it: {art:?}");
         assert_eq!(
             search("budget logistics").await[0],
             ids[2],
@@ -876,12 +882,25 @@ async fn word_search_ranks_and_does_not_read_wildcards() {
             staged: true,
             hidden: false,
         };
-        let hits = s.search_text("roadmap", 10, staged).await.unwrap();
+        let hits = s.search_text("roadmap", 10, &[], staged).await.unwrap();
         assert!(hits.len() == 1 && hits[0].staged && hits[0].status.is_none());
         s.set_hidden(&ids[2], true).await.unwrap();
         assert!(search("logistics").await.is_empty());
     })
     .await;
+}
+
+#[tokio::test]
+async fn a_score_is_the_share_of_the_question_that_a_text_has() {
+    for search in [WordSearch::Trgm, WordSearch::Pgroonga] {
+        with_db(|mut db| async move {
+            db.config.word_search = search;
+            if search == WordSearch::Trgm || has_extension(&db, "pgroonga").await {
+                testkit::word_scores(&db.open().await, DIM).await;
+            }
+        })
+        .await;
+    }
 }
 
 /// The texts of a large store that have "zeppelin".
@@ -891,6 +910,11 @@ const ZEPPELINS: [usize; 7] = [3, 2000, 3997, 5994, 7991, 9988, 11985];
 /// "the team of the shop has", two of 5 have "mango" and one of 3 "papaya". The
 /// arguments are SQL for the text with the number `i`.
 async fn large_store(db: &Db, state: &str, hidden: &str, deleted: &str) -> PgStore {
+    store_of(db, 12_000, state, hidden, deleted).await
+}
+
+/// The first texts of the large store.
+async fn store_of(db: &Db, texts: usize, state: &str, hidden: &str, deleted: &str) -> PgStore {
     let s = db.open().await;
     let mut c = db.sql().await;
     let (index, definition): (String, String) = sqlx::query_as(
@@ -901,6 +925,7 @@ async fn large_store(db: &Db, state: &str, hidden: &str, deleted: &str) -> PgSto
     .fetch_one(&mut c)
     .await
     .unwrap();
+    let last = texts - 1;
     let texts = format!(
         "create temp table texts as \
            select 'dc-' || lpad(i::text, 6, '0') as id, {state} as state, {hidden} as hidden, \
@@ -910,7 +935,7 @@ async fn large_store(db: &Db, state: &str, hidden: &str, deleted: &str) -> PgSto
                || case when i % 1997 = 3 then ' zeppelin' else '' end \
                || case when i = 5000 then ' 決済の障害' else '' end \
                || repeat(' filler', 180 + i % 40) || ' ' as text \
-           from generate_series(0, 11999) i; \
+           from generate_series(0, {last}) i; \
          insert into ygg_card_versions \
              (hash, card_id, content, search_text, embedding, state, staged_at) \
            select hash, id, '{{}}', text, array_fill(0, array[{DIM}])::vector, state, now() from texts; \
@@ -929,8 +954,8 @@ async fn large_store(db: &Db, state: &str, hidden: &str, deleted: &str) -> PgSto
 /// The numbers of the texts that a search finds, best first. The same question
 /// must give the same answer again.
 async fn found(s: &PgStore, question: &str, scope: SearchScope) -> Vec<usize> {
-    let hits = s.search_text(question, 30, scope).await.unwrap();
-    assert_eq!(s.search_text(question, 30, scope).await.unwrap(), hits);
+    let hits = s.search_text(question, 30, &[], scope).await.unwrap();
+    assert_eq!(s.search_text(question, 30, &[], scope).await.unwrap(), hits);
     assert!(hits.windows(2).all(|w| w[0].score >= w[1].score));
     hits.iter()
         .map(|h| h.id.as_str()[3..].parse().unwrap())
@@ -970,6 +995,68 @@ async fn a_large_store_finds_rare_words_and_words_together() {
         assert_eq!(sorted(hits), ZEPPELINS);
     })
     .await;
+}
+
+/// A medium store tells from a sample how many texts it has, and looks at each
+/// text with a word of the question. A large one looks only at some of them.
+#[tokio::test]
+async fn the_scores_and_the_cards_that_a_caller_names_in_larger_stores() {
+    for texts in [3_000, 12_000] {
+        with_db(|db| async move {
+            // The rare word is only in hidden texts of the second half.
+            let hidden = "i % 1997 = 3 and i > 5000";
+            let s = store_of(&db, texts, "'active'", hidden, "false").await;
+            let texts = texts as f32;
+            let weight = |with: f32| (1.0 + (texts - with + 0.5) / (with + 0.5)).ln();
+            let (mango, papaya) = (weight(texts * 0.4), weight(texts / 3.0));
+            let zeppelin = weight(if texts > 5000.0 { 3.0 } else { 2.0 });
+            let ids = [1, 2, 3, 6].map(|i| CardId::parse(&format!("dc-{i:06}")).unwrap());
+            let scores = async |question: &str| {
+                let scope = SearchScope::default();
+                let hits = s.search_text(question, 0, &ids, scope).await.unwrap();
+                assert!(hits.windows(2).all(|w| w[0].score >= w[1].score));
+                let score = |id| hits.iter().find(|h| h.id == id).map(|h| h.score);
+                ids.clone().map(score)
+            };
+            let check = |scores: [Option<f32>; 4], right: [Option<f32>; 4]| {
+                for (score, right) in scores.into_iter().zip(right) {
+                    let near = match (score, right) {
+                        (Some(score), Some(right)) => (score / right - 1.0).abs() < 0.12,
+                        (score, right) => score == right,
+                    };
+                    assert!(near, "{texts} texts: {scores:?}, not {right:?}");
+                }
+            };
+            let all = mango + papaya;
+            let right = [Some(mango / all), None, Some(papaya / all), Some(1.0)];
+            check(scores("mango papaya").await, right);
+            let all = mango + zeppelin;
+            let right = [Some(mango), None, Some(zeppelin), Some(mango)];
+            check(
+                scores("mango zeppelin").await,
+                right.map(|w| Some(w? / all)),
+            );
+
+            // They come next to the best ones, which stay the same.
+            let scope = SearchScope::default();
+            let best = s.search_text("mango papaya", 30, &[], scope).await.unwrap();
+            let more = s
+                .search_text("mango papaya", 30, &ids, scope)
+                .await
+                .unwrap();
+            assert_eq!(more[..30], best);
+            assert!(best.len() == 30 && more.len() > 31, "{}", more.len());
+
+            // A word that is only in hidden texts counts like an unknown one.
+            let sql = "update ygg_cards set hidden = true where id in \
+                       (select card_id from ygg_card_versions where search_text like '%mango%')";
+            run(&mut db.sql().await, sql).await.unwrap();
+            let hits = scores("papaya mango").await;
+            assert!(matches!(hits, [None, None, Some(_), None]), "{hits:?}");
+            assert_eq!(hits, scores("papaya unknown").await);
+        })
+        .await;
+    }
 }
 
 /// One text of ten is visible: those with a 1 at the end.
@@ -1189,7 +1276,7 @@ async fn a_word_index_that_is_not_whole_is_made_again() {
         run(&mut c, &remove).await.unwrap();
         let s = db.open().await;
         assert_eq!(
-            s.search_text("papaya", 5, SearchScope::default())
+            s.search_text("papaya", 5, &[], SearchScope::default())
                 .await
                 .unwrap()
                 .len(),

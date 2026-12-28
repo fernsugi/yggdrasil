@@ -172,7 +172,10 @@ impl Engine {
             }
         }
         for record in self.open_changes().await? {
-            if record.sources.contains(&doc.key)
+            // A sweep only joins cards of the main branch. One of them can be
+            // hidden by now.
+            if record.kind != PrKind::Sweep
+                && record.sources.contains(&doc.key)
                 && self.drafts_for(actor, &record).await?.iter().any(from_it)
             {
                 return Ok(true);

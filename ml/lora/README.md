@@ -9,7 +9,8 @@ needed). The training code may need fixes.
 `train.py` reads labelled cases (the format of `ml/eval`), builds one prompt per
 question with option letters (A, B, C, ...), and trains a LoRA adapter so the
 model answers with the right letter. The server backend `transformers` reads
-the same letters, so the adapter fits it: `--adapter-path out/adapter`.
+the same letters, so the adapter fits it. In the folder `ml`:
+`--adapter-path lora/out/adapter`.
 
 ## Use
 

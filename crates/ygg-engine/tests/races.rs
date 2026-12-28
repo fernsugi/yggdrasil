@@ -9,10 +9,11 @@ use common::*;
 use std::sync::atomic::Ordering;
 use ygg_core::Error;
 use ygg_core::card::CardStatus;
-use ygg_core::event::Event;
-use ygg_core::ports::{Forge, Merged, NewPr, PrState, Queue, SourceOutcome, Store};
+use ygg_core::ports::{
+    Forge, Hold, HoldReason, Merged, NewPr, PrState, Queue, SourceOutcome, Store,
+};
 use ygg_core::repo::{CardsFile, FileChange};
-use ygg_engine::FindOptions;
+use ygg_engine::{Actor, FindOptions};
 
 /// The only card about this topic: its sources.
 async fn sources_of(w: &World, topic: &str) -> Vec<String> {
@@ -67,7 +68,7 @@ async fn change_by_hand(w: &World, status: CardStatus) {
 async fn what_someone_else_merges_during_a_pass_reaches_the_store() {
     let w = World::new().await;
     let head = w.forge.head().await.unwrap().unwrap();
-    *w.flaky_forge.merged_before.lock().unwrap() = Some(NewPr {
+    *w.flaky_forge.merged_before.lock().unwrap() = vec![NewPr {
         branch: "by-hand/settings".into(),
         base: head,
         title: "Settings".into(),
@@ -78,7 +79,7 @@ async fn what_someone_else_merges_during_a_pass_reaches_the_store() {
             path: ygg_core::tree::config_file("settings"),
             content: Some(b"find: { results: 2 }\n".to_vec()),
         }],
-    });
+    }];
     w.say("slack", "t-1", "payments", TIMEOUT).await;
     let (p, r) = w.cycle().await;
     assert_eq!(p.prs, r.merged);
@@ -155,10 +156,58 @@ async fn a_release_that_fails_can_be_repeated() {
     assert!(release().await.unwrap().contains("processed before"));
     w.store.put_hold(hold.clone()).await.unwrap();
     let discard = w.engine.resolve_hold(&admin, &hold.id, false, "no").await;
-    assert_eq!(discard.unwrap(), "discarded");
+    let answer = discard.unwrap();
+    assert!(answer.starts_with("not discarded: "), "{answer}");
     assert_eq!(carded(&w, "slack:t-1").await.0, cards);
     assert!(doc(&w, "slack:t-1").await.event.is_some());
     assert!(w.store.list_holds().await.unwrap().is_empty());
+}
+
+/// The process stops right after it held an event, so the event is read again.
+/// Its owner sees one item. When the event comes back from there and nobody can
+/// read it, that is another item.
+#[tokio::test]
+async fn an_event_that_is_held_in_two_tries_is_one_item() {
+    let writer = SlowWriter::new(0);
+    writer.set("merger", Trouble::Invalid);
+    let mut w = World::with(Setup {
+        writer: Some(writer),
+        ..Setup::default()
+    })
+    .await;
+    let faults = w.with_outages().await;
+    let text = "We agreed the merger with Northwind closes in March.";
+    w.say("slack", "t-1", "payments", text).await;
+    faults.lose("replace_source");
+    let ids = |holds: Vec<Hold>| holds.into_iter().map(|h| h.id).collect::<Vec<_>>();
+    let mut holds = Vec::new();
+    for _ in 0..2 {
+        let report = w.engine.run_pipeline().await.unwrap();
+        assert_eq!(report.held + report.failed, 1);
+        holds.push(ids(w.store.list_holds().await.unwrap()));
+        faults.clear();
+        w.redeliver().await;
+    }
+    assert_eq!(holds[0].len(), 1);
+    assert_eq!(holds[0], holds[1]);
+
+    let admin = World::admin();
+    let released = w.engine.resolve_hold(&admin, &holds[0][0], true, "fine");
+    released.await.unwrap();
+    for n in 0..4 {
+        // The model works: it reads another event each time.
+        w.say("slack", &format!("t-1{n}"), "payments", TIMEOUT)
+            .await;
+        w.engine.run_pipeline().await.unwrap();
+        w.redeliver().await;
+    }
+    w.engine.run_review().await.unwrap();
+    let again = w.store.list_holds().await.unwrap().remove(0);
+    assert_eq!(again.reason, HoldReason::Failed);
+    assert_ne!(again.id, holds[0][0]);
+    let there = doc(&w, "slack:t-1").await.outcome;
+    assert!(matches!(there, SourceOutcome::Held { hold, .. } if hold == again.id));
+    assert!(w.store.kv_list("again").await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -300,7 +349,16 @@ async fn the_same_text_waits_while_the_first_event_is_processed_again() {
 
 #[tokio::test]
 async fn an_event_that_comes_again_keeps_its_other_cards() {
-    let w = World::new().await;
+    keeps_its_other_cards(World::new().await).await;
+}
+
+/// Then only what they say tells the two cards of the event apart.
+#[tokio::test]
+async fn an_event_that_comes_again_keeps_its_other_cards_with_one_title() {
+    keeps_its_other_cards(World::with(one_title()).await).await;
+}
+
+async fn keeps_its_other_cards(w: World) {
     // Two events with the same decision. One of them has a second decision.
     w.say("slack", "t-1", "payments", TIMEOUT).await;
     let first = w.engine.run_pipeline().await.unwrap().prs.remove(0);
@@ -308,7 +366,7 @@ async fn an_event_that_comes_again_keeps_its_other_cards() {
     let staged = &first.staged[0];
     // Two processes staged at the same moment: they cannot see each other.
     w.store.set_version_pr(staged, None).await.unwrap();
-    let both = format!("{TIMEOUT} We agreed to pay vendor invoices within 30 days.");
+    let both = format!("We agreed to pay vendor invoices within 30 days. {TIMEOUT}");
     w.say("google-meet", "rec-1", "platform", &both).await;
     assert_eq!(w.engine.run_pipeline().await.unwrap().prs.len(), 1);
     let owner = Some(first.id.as_str());
@@ -337,59 +395,7 @@ async fn an_event_that_comes_again_keeps_its_other_cards() {
 
 #[tokio::test]
 async fn two_decisions_with_the_same_title_are_two_cards() {
-    // A small model can give every decision the same title.
-    struct OneTitle;
-    #[async_trait::async_trait]
-    impl ygg_core::ports::Writer for OneTitle {
-        fn id(&self) -> String {
-            "test/one-title".into()
-        }
-        fn prompt_version(&self) -> String {
-            "1".into()
-        }
-        async fn extract(&self, event: &Event) -> ygg_core::Result<Vec<ygg_core::card::Draft>> {
-            let mut drafts = ygg_models::BaselineWriter.extract(event).await?;
-            for draft in &mut drafts {
-                draft.title = "Decision".into();
-            }
-            Ok(drafts)
-        }
-        async fn compare(
-            &self,
-            a: &ygg_core::card::CardContent,
-            b: &ygg_core::card::CardContent,
-        ) -> ygg_core::Result<ygg_core::ports::Comparison> {
-            ygg_models::BaselineWriter.compare(a, b).await
-        }
-        async fn verify(
-            &self,
-            card: &ygg_core::card::CardContent,
-            status: ygg_core::card::DraftStatus,
-            sources: &[Event],
-        ) -> ygg_core::Result<ygg_core::ports::Verdict> {
-            ygg_models::BaselineWriter
-                .verify(card, status, sources)
-                .await
-        }
-        async fn summarize(
-            &self,
-            title: Option<&str>,
-            children: &[ygg_core::ports::Brief],
-            max_tokens: usize,
-        ) -> ygg_core::Result<ygg_core::ports::Brief> {
-            ygg_models::BaselineWriter
-                .summarize(title, children, max_tokens)
-                .await
-        }
-        async fn review_change(&self, _: &str) -> ygg_core::Result<ygg_core::ports::Verdict> {
-            Ok(ygg_core::ports::Verdict::ok())
-        }
-    }
-    let w = World::with(Setup {
-        writer: Some(std::sync::Arc::new(OneTitle)),
-        ..Default::default()
-    })
-    .await;
+    let w = World::with(one_title()).await;
     let both = format!("{TIMEOUT} We agreed to pay vendor invoices within 30 days.");
     w.say("google-meet", "rec-1", "platform", &both).await;
     w.settle().await;
@@ -472,6 +478,90 @@ async fn a_person_refuses_the_new_pull_request_of_a_rebuild_that_stopped() {
             let refused = doc.outcome == SourceOutcome::Rejected && doc.event.is_none();
             assert_eq!(refused, key == "slack:t-2", "{stops}: {doc:?}");
         }
+        assert_whole(&w).await;
+    }
+}
+
+/// Two changes of the same file have their approvals. The first one merges. The
+/// process stops somewhere in the middle of the rebuild of the second one: the
+/// answer of the forge got lost (0), or the store took only so many of the
+/// records. A person who said yes says no after that. They vote on the pull
+/// request that they still see as open.
+async fn refuse_after_a_rebuild_that_stopped(w: &mut World, prs: &[String], stop: usize) {
+    w.engine.run_review().await.unwrap();
+    for pr in prs {
+        vote(w, pr).await;
+    }
+    let faults = w.with_outages().await;
+    if stop == 0 {
+        w.flaky_forge.lose_open_answers.store(1, Ordering::SeqCst);
+    } else {
+        let mut records = 0;
+        faults.set(move |call| {
+            let rebuilt = call.starts_with("put_pr") && call.contains("\"rebuilds:");
+            if rebuilt || (records > 0 && call.starts_with("put_pr")) {
+                records += 1;
+            }
+            (records > stop).then(|| Error::external("connection lost"))
+        });
+    }
+    w.engine.run_review().await.ok();
+    faults.clear();
+
+    let no = async |pr: String| w.engine.approve_change(&lead(), &pr, false, "no").await;
+    let old = w.store.get_pr(&prs[1]).await.unwrap().unwrap();
+    assert_eq!(old.state, PrState::Open, "{stop}");
+    let said = match (no(old.id.clone()).await, old.replaced_by) {
+        (Err(Error::Conflict(_)), Some(new)) => no(new).await,
+        (done, _) => done,
+    };
+    said.unwrap();
+    for _ in 0..3 {
+        w.settle().await;
+    }
+    assert!(w.forge.open_prs().await.unwrap().is_empty(), "{stop}");
+}
+
+/// Nothing of the refused change merges.
+#[tokio::test]
+async fn a_no_counts_when_a_rebuild_stopped_in_the_middle() {
+    for stop in 0..4 {
+        let mut w = World::with(with_leads()).await;
+        w.say("slack", "t-1", "payments", TIMEOUT).await;
+        w.say("slack", "t-2", "platform", CANARY).await;
+        let prs = w.engine.run_pipeline().await.unwrap().prs;
+        refuse_after_a_rebuild_that_stopped(&mut w, &prs, stop).await;
+        assert_eq!(w.store.card_count().await.unwrap(), 1, "{stop}");
+        let holds = w.store.list_holds().await.unwrap();
+        assert_eq!(holds.len(), 1, "{stop}: its owner decides");
+        assert_whole(&w).await;
+    }
+}
+
+/// The same for a deletion. No card of it is held after the no, so nothing else
+/// keeps the new pull request from its merge.
+#[tokio::test]
+async fn a_no_to_a_deletion_counts_when_its_rebuild_stopped_in_the_middle() {
+    let people = "approve: [ai:main, human:leads]";
+    let people = levels(&[("L0", people), ("L1", people)]);
+    for stop in 0..4 {
+        let mut w = World::with(Setup::default().levels(&people)).await;
+        w.say("slack", "t-1", "payments", TIMEOUT).await;
+        let mut prs = w.engine.run_pipeline().await.unwrap().prs;
+        w.engine.run_review().await.unwrap();
+        vote(&w, &prs[0]).await;
+        w.settle().await;
+        let (cards, _) = carded(&w, "slack:t-1").await;
+
+        w.say("slack", "t-2", "platform", CANARY).await;
+        prs = w.engine.run_pipeline().await.unwrap().prs;
+        let who = Actor::member("emp-1");
+        let deletion = w.engine.request_deletion(&who, &cards[0], "wrong").await;
+        prs.push(deletion.unwrap());
+        refuse_after_a_rebuild_that_stopped(&mut w, &prs, stop).await;
+        assert_eq!(w.store.card_count().await.unwrap(), 2, "{stop}");
+        let card = card(&w, &cards[0]).await.expect("it stays");
+        assert!(card.pointer.counts(), "{stop}: {card:?}");
         assert_whole(&w).await;
     }
 }

@@ -13,6 +13,11 @@ async fn memory_store_passes_the_store_suite() {
 }
 
 #[tokio::test]
+async fn a_score_is_the_share_of_the_question_that_a_text_has() {
+    testkit::word_scores(&MemoryStore::default(), 32).await;
+}
+
+#[tokio::test]
 async fn snapshot_survives_a_restart() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("store.json");
@@ -40,7 +45,7 @@ async fn snapshot_survives_a_restart() {
     );
     // The word index is rebuilt on load.
     let hits = s
-        .search_text("payment timeout", 5, SearchScope::default())
+        .search_text("payment timeout", 5, &[], SearchScope::default())
         .await
         .unwrap();
     assert_eq!(hits[0].id, c.id);

@@ -111,6 +111,15 @@ impl State {
         }
     }
 
+    /// Compare these cards with a query, best first.
+    fn nearest<'a>(&self, query: &[f32], cards: impl Iterator<Item = &'a Placed>) -> Vec<Hit> {
+        let near = |p: &Placed| {
+            let v = self.versions.get(&p.pointer.hash)?;
+            self.near(query, v, SearchScope::default())
+        };
+        top_k(cards.filter_map(near).collect(), usize::MAX)
+    }
+
     /// How near a version is to a query. `None` when it is not visible, or when
     /// one of the two has no vector.
     fn near(&self, query: &[f32], v: &CardVersion, scope: SearchScope) -> Option<Hit> {
@@ -457,6 +466,13 @@ impl Store for MemoryStore {
         Ok(placed.filter_map(|p| s.record(p)).collect())
     }
 
+    async fn deleted_cards(&self, ids: &[CardId]) -> Result<Vec<CardId>> {
+        let s = self.lock();
+        let ids: BTreeSet<&CardId> = ids.iter().collect();
+        let deleted = |id: &&CardId| s.cards.get(*id).is_some_and(|p| p.pointer.deleted);
+        Ok(ids.into_iter().filter(deleted).cloned().collect())
+    }
+
     async fn cards_in_node(&self, node: &NodeId) -> Result<Vec<CardRecord>> {
         let s = self.lock();
         let here = s.cards.values().filter(|p| p.node == *node);
@@ -502,33 +518,45 @@ impl Store for MemoryStore {
     async fn search_nodes(&self, query: &[f32], nodes: &[NodeId]) -> Result<Vec<Hit>> {
         let s = self.lock();
         let here = s.cards.values().filter(|p| nodes.contains(&p.node));
-        let hits = here
-            .filter_map(|p| {
-                let v = s.versions.get(&p.pointer.hash)?;
-                s.near(query, v, SearchScope::default())
-            })
-            .collect();
-        Ok(top_k(hits, usize::MAX))
+        Ok(s.nearest(query, here))
     }
 
-    async fn search_text(&self, query: &str, k: usize, scope: SearchScope) -> Result<Vec<Hit>> {
+    async fn search_cards(&self, query: &[f32], cards: &[CardId]) -> Result<Vec<Hit>> {
         let s = self.lock();
-        let n = s.versions.len().max(1) as f32;
-        let avg_len = (s.doc_len.values().sum::<usize>() as f32 / n).max(1.0);
+        let cards: BTreeSet<&CardId> = cards.iter().collect();
+        let these = cards.into_iter().filter_map(|id| s.cards.get(id));
+        Ok(s.nearest(query, these))
+    }
+
+    async fn search_text(
+        &self,
+        query: &str,
+        k: usize,
+        also: &[CardId],
+        scope: SearchScope,
+    ) -> Result<Vec<Hit>> {
+        let s = self.lock();
+        let given = |(hash, v)| Some((hash, s.visible(v, scope)?));
+        let texts: HashMap<&ContentHash, _> = s.versions.iter().filter_map(given).collect();
+        let n = texts.len().max(1) as f32;
+        let length = |hash: &ContentHash| *s.doc_len.get(hash).unwrap_or(&1);
+        let all: usize = texts.keys().map(|hash| length(hash)).sum();
+        let avg_len = (all as f32 / n).max(1.0);
         let mut scores: HashMap<&ContentHash, f32> = HashMap::new();
         let mut seen = BTreeSet::new();
+        let mut question = 0.0;
         for term in terms(query) {
             if !seen.insert(term.clone()) {
                 continue;
             }
-            let Some(postings) = s.index.get(&term) else {
-                continue;
-            };
+            let postings = s.index.get(&term).into_iter().flatten();
+            let with: Vec<_> = postings.filter(|hash| texts.contains_key(hash)).collect();
+            let df = with.len() as f32;
             // BM25 with one count per document (presence), which is enough for short cards.
-            let idf =
-                ((n - postings.len() as f32 + 0.5) / (postings.len() as f32 + 0.5) + 1.0).ln();
-            for hash in postings {
-                let len = *s.doc_len.get(hash).unwrap_or(&1) as f32;
+            let idf = ((n - df + 0.5) / (df + 0.5) + 1.0).ln();
+            question += idf;
+            for hash in with {
+                let len = length(hash) as f32;
                 let tf_part = 2.2 / (1.0 + 1.2 * (0.25 + 0.75 * len / avg_len));
                 *scores.entry(hash).or_default() += idf * tf_part;
             }
@@ -537,17 +565,23 @@ impl Store for MemoryStore {
             .into_iter()
             .filter_map(|(hash, score)| {
                 let v = s.versions.get(hash)?;
-                let (staged, status) = s.visible(v, scope)?;
+                let (staged, status) = *texts.get(hash)?;
                 Some(Hit {
                     id: v.content.id.clone(),
                     hash: hash.clone(),
-                    score,
+                    score: score / question,
                     staged,
                     status,
                 })
             })
             .collect();
-        Ok(top_k(hits, k))
+        let mut hits = top_k(hits, usize::MAX);
+        let mut place = 0;
+        hits.retain(|h| {
+            place += 1;
+            place <= k || (!h.staged && also.contains(&h.id))
+        });
+        Ok(hits)
     }
 
     async fn put_source(&self, doc: SourceDoc) -> Result<()> {

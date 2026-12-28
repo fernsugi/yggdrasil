@@ -10,14 +10,14 @@ use crate::describe::code;
 use crate::drafts::Draft;
 use crate::engine::{CONNECTOR_STATE, Engine, Loaded, ns};
 use crate::find::{PREVIEW_CHARS, Part, shorten_around};
-use crate::off_record::{DELETES, people_in};
+use crate::off_record::{DELETES, cards_of, people_in};
 use crate::quarantine::Quarantine;
-use crate::review::{REFUSED, is_described, state_of};
+use crate::review::{REFUSED, RELEASES, is_described, state_of};
 use crate::votes::add_votes;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-use ygg_core::card::{CardContent, CardStatus, CardVersion, Pointer};
+use ygg_core::card::{CardContent, CardRecord, CardStatus, CardVersion, Pointer};
 use ygg_core::event::{Event, Link};
 use ygg_core::ids::{CardId, NodeId, sha256_hex};
 use ygg_core::math::line_diff;
@@ -38,6 +38,8 @@ pub const PUBLIC_REPOSITORY: &str = "the repository of the tree is public: every
 
 /// The answer when somebody releases an event for the second time.
 const PROCESSED: &str = "released; the event was processed before";
+/// The answer to an owner who discards an event too late.
+const TOO_LATE: &str = "not discarded: the event was released and processed before. One of its people or an admin can take it out with `off_the_record`";
 
 /// A pull request that waits, as shown in the review queue.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -175,6 +177,12 @@ fn report_key(card: &CardId, person: &str) -> String {
 /// The card that a report is about, from its key.
 pub(crate) fn reported_card(key: &str) -> &str {
     key.split('\n').next().unwrap_or_default()
+}
+
+/// Nobody can decide about this item any more.
+fn not_held(id: &str) -> Error {
+    let why = "somebody decided about it, or its time is over";
+    Error::not_found(format!("hold {id}: {why}"))
 }
 
 /// Why nobody can vote on this pull request any more.
@@ -332,7 +340,7 @@ impl Engine {
     /// A held item that this person decides about.
     async fn held(&self, actor: &Actor, id: &str) -> Result<Hold> {
         let hold = self.store.get_hold(id).await?;
-        let hold = hold.ok_or_else(|| Error::not_found(format!("hold {id}")))?;
+        let hold = hold.ok_or_else(|| not_held(id))?;
         Self::owner_or_admin(actor, &hold.owner)?;
         Ok(hold)
     }
@@ -349,16 +357,9 @@ impl Engine {
         short("the reason", reason)?;
         let hold = self.held(actor, id).await?;
         if release && hold.event.is_none() {
-            // The description of a pull request tells it.
-            self.check_words("the reason", reason).await?;
+            return self.release_cards(actor, &hold, reason).await;
         }
-        self.audit(
-            &actor.id,
-            "admin.resolve_hold",
-            id,
-            json!({ "release": release, "reason": reason, "hold_reason": hold.reason }),
-        )
-        .await;
+        self.note_decision(actor, &hold, release, reason).await;
         let mut result = if release {
             "released".to_string()
         } else {
@@ -387,103 +388,203 @@ impl Engine {
                 }
             }
             (Some(event), false) => {
+                let key = event.key();
                 self.drop_held(event, "discarded by the owner").await?;
-            }
-            (None, true) => {
-                // Cards that did not get through their review. The owner
-                // vouches for them, and the change is marked: people who said
-                // no decide again, or the rules pick a higher level.
-                let l = self.newest_main().await?;
-                let mut ops = Vec::new();
-                let mut staged = Vec::new();
-                let mut sources = hold.sources.clone();
-                for held in &hold.cards {
-                    // Its events can have come again since. Then the card is
-                    // on the main branch, and it keeps what it has there.
-                    let merged = self.unchecked.get_card(&held.id).await?;
-                    let mut content = held.clone();
-                    if let Some(merged) = merged.as_ref().filter(|m| !is_changed(m)) {
-                        sources.retain(|key| !merged.content.source_keys().any(|k| k == key));
-                        content.links.extend(merged.content.links.clone());
-                        content.people.extend(merged.content.people.clone());
-                        content = content.normalized()?;
-                    }
-                    let embedding = self.vector_of(&content).await?;
-                    let version = CardVersion::staged(content, embedding, self.now());
-                    let hash = version.hash.clone();
-                    let (node, pointer) = match merged {
-                        Some(m) if m.pointer.hash == hash => continue,
-                        // Only the text of a merged card is held, not its state.
-                        Some(m) => (m.node, Pointer { hash, ..m.pointer }),
-                        None => {
-                            let mut pointer =
-                                Pointer::new(held.id.clone(), hash, CardStatus::Active);
-                            if self.is_undecided(held).await? {
-                                pointer.review_by = Some(self.review_day(self.now()));
-                                pointer.set_usual_status();
-                            }
-                            (self.place(&l.tree, &held.search_text()).await?, pointer)
-                        }
-                    };
-                    ops.push(Op::PutCard { node, pointer });
-                    staged.push(version.hash.clone());
-                    self.store.put_version(version).await?;
-                }
-                let (mark, why) = match &hold.level {
-                    Some(level) => (format!("{REFUSED}{level}"), "that people refused"),
-                    None => ("unverified".to_string(), "that were held as not verified"),
-                };
-                let title = format!("Release {} cards {why}", hold.cards.len());
-                let about = format!(
-                    "Released by {}: {}\n\nHeld because: {}",
-                    code(&actor.id),
-                    code(reason),
-                    code(&hold.detail)
-                );
-                if ops.is_empty() {
-                    result = "released; the main branch has these cards already".into();
+                let doc = self.store.get_source(&key).await?;
+                let doc = doc.filter(is_carded);
+                if doc.as_ref().is_some_and(|doc| doc.event.is_some()) {
+                    result = TOO_LATE.into();
                 } else {
-                    let pr = self
-                        .open_change(
-                            &l,
-                            PrKind::Admin,
-                            Some(&hold.team),
-                            Some(&actor.id),
-                            title,
-                            about,
-                            ops,
-                            staged,
-                            sources,
-                            &format!("release:{id}"),
-                            [mark].into(),
-                        )
-                        .await?;
-                    self.move_sources(None, &pr).await?;
-                    result = format!("released as pull request {}", pr.id);
+                    // The note of a release that went wrong.
+                    self.store.kv_delete(ns::CLEARED, &key).await?;
+                }
+                if let Some(doc) = doc.filter(|doc| doc.event.is_none()) {
+                    let cards = cards_of(&doc).iter().map(CardId::as_str);
+                    result = format!(
+                        "discarded; but the event was read before, and gave {}. One of its people or an admin can take it out with `off_the_record`",
+                        cards.collect::<Vec<_>>().join(", ")
+                    );
                 }
             }
-            (None, false) => {
+            (None, _) => {
+                // The owner can have released them before, and only the answer
+                // got lost. The last word counts: with this note the merge bot
+                // closes that pull request.
+                let now = json!(self.now());
+                self.store.kv_put(ns::TAKEN_BACK, id, now).await?;
+                let mut merged = Vec::new();
+                for card in &hold.cards {
+                    // It can have more sources by now.
+                    let there = self.unchecked.get_card(&card.id).await?;
+                    let has =
+                        |c: &CardRecord| card.links.iter().all(|l| c.content.links.contains(l));
+                    if there.is_some_and(|there| has(&there)) {
+                        merged.push(card.id.as_str());
+                    }
+                }
+                if !merged.is_empty() {
+                    result = format!(
+                        "discarded; but the main branch has {} already. `request_deletion` takes a card out",
+                        merged.join(", ")
+                    );
+                }
                 self.note_refused(&hold.cards).await?;
-                self.forget_unused(&hold.events(), id).await?;
             }
         }
+        if release {
+            self.store.remove_hold(id).await?;
+        } else {
+            self.end_hold(&hold).await?;
+        }
+        Ok(result)
+    }
+
+    /// Release cards that did not get through their review. The owner vouches
+    /// for them, and the change is marked: people who said no decide again, or
+    /// the rules pick a higher level.
+    async fn release_cards(&self, actor: &Actor, hold: &Hold, reason: &str) -> Result<String> {
+        let id = &hold.id;
+        // A discard before this one that stopped half way. It leaves the note
+        // first, and takes the held item away after that.
+        let taken_back = self.store.kv_get(ns::TAKEN_BACK, id).await?;
+        // The description of a pull request tells it.
+        self.check_words("the reason", reason).await?;
+        self.still_held(hold).await?;
+        self.note_decision(actor, hold, true, reason).await;
+        let l = self.newest_main().await?;
+        let mut ops = Vec::new();
+        let mut staged = Vec::new();
+        let mut sources = hold.sources.clone();
+        for held in &hold.cards {
+            // Its events can have come again since. Then the card is on the main
+            // branch, and it keeps what it has there.
+            let merged = self.unchecked.get_card(&held.id).await?;
+            let mut content = held.clone();
+            if let Some(merged) = merged.as_ref().filter(|m| !is_changed(m)) {
+                sources.retain(|key| !merged.content.source_keys().any(|k| k == key));
+                content.links.extend(merged.content.links.clone());
+                content.people.extend(merged.content.people.clone());
+                content = content.normalized()?;
+            }
+            let embedding = self.vector_of(&content).await?;
+            let version = CardVersion::staged(content, embedding, self.now());
+            let hash = version.hash.clone();
+            let (node, pointer) = match merged {
+                Some(m) if m.pointer.hash == hash => continue,
+                // Only the text of a merged card is held, not its state.
+                Some(m) => (m.node, Pointer { hash, ..m.pointer }),
+                None => {
+                    let mut pointer = Pointer::new(held.id.clone(), hash, CardStatus::Active);
+                    if self.is_undecided(held).await? {
+                        pointer.review_by = Some(self.review_day(self.now()));
+                        pointer.set_usual_status();
+                    }
+                    (self.place(&l.tree, &held.search_text()).await?, pointer)
+                }
+            };
+            ops.push(Op::PutCard { node, pointer });
+            staged.push(version.hash.clone());
+            self.store.put_version(version).await?;
+        }
+        let (mark, why) = match &hold.level {
+            Some(level) => (format!("{REFUSED}{level}"), "that people refused"),
+            None => ("unverified".to_string(), "that were held as not verified"),
+        };
+        let title = format!("Release {} cards {why}", hold.cards.len());
+        let about = format!(
+            "Released by {}: {}\n\nHeld because: {}",
+            code(&actor.id),
+            code(reason),
+            code(&hold.detail)
+        );
+        // The models needed some time. Somebody can have said no since, and the
+        // last word counts.
+        let mut held = Err(not_held(id));
+        if self.store.kv_get(ns::TAKEN_BACK, id).await? == taken_back {
+            if taken_back.is_some() {
+                self.store.kv_delete(ns::TAKEN_BACK, id).await?;
+            }
+            held = self.still_held(hold).await;
+        }
+        if let Err(e) = held {
+            self.discard(&staged, None).await?;
+            return Err(e);
+        }
+        let result = if ops.is_empty() {
+            "released; the main branch has these cards already".into()
+        } else {
+            let pr = self
+                .open_change(
+                    &l,
+                    PrKind::Admin,
+                    Some(&hold.team),
+                    Some(&actor.id),
+                    title,
+                    about,
+                    ops,
+                    staged,
+                    sources,
+                    &format!("release:{id}"),
+                    [mark, format!("{RELEASES}{id}")].into(),
+                )
+                .await?;
+            self.move_sources(None, &pr).await?;
+            format!("released as pull request {}", pr.id)
+        };
         self.store.remove_hold(id).await?;
         Ok(result)
+    }
+
+    /// Do these cards still wait, as they were read? Somebody else can have
+    /// decided about them since. A card that was deleted does not come back.
+    async fn still_held(&self, hold: &Hold) -> Result<()> {
+        let cards: Vec<CardId> = hold.cards.iter().map(|c| c.id.clone()).collect();
+        let deleted = self.store.deleted_cards(&cards).await?;
+        if !deleted.is_empty() {
+            self.drop_held_cards(&deleted.iter().collect(), None)
+                .await?;
+        }
+        match self.store.get_hold(&hold.id).await? {
+            None => Err(not_held(&hold.id)),
+            Some(now) if now != *hold => Err(Error::Conflict(format!(
+                "hold {} changed in the meantime. Read it again before you decide",
+                hold.id
+            ))),
+            Some(_) => Ok(()),
+        }
+    }
+
+    async fn note_decision(&self, actor: &Actor, hold: &Hold, release: bool, reason: &str) {
+        self.audit(
+            &actor.id,
+            "admin.resolve_hold",
+            &hold.id,
+            json!({ "release": release, "reason": reason, "hold_reason": hold.reason }),
+        )
+        .await;
     }
 
     /// Record that a held event is dropped. False when it was processed since.
     pub(crate) async fn drop_held(&self, event: &Event, reason: &str) -> Result<bool> {
         let (key, at) = (event.key(), self.now());
         self.change_record(&key, |before| {
+            let before = before.map(|(doc, _)| doc);
             let held = |d: &SourceDoc| matches!(d.outcome, SourceOutcome::Held { .. });
-            let held = before.is_none_or(|(doc, _)| held(&doc));
+            let held = before.as_ref().is_none_or(held);
+            let cards: Vec<_> = before.iter().flat_map(cards_of).cloned().collect();
+            let outcome = if cards.is_empty() {
+                SourceOutcome::Dropped {
+                    reason: reason.into(),
+                }
+            } else {
+                // They came from an earlier look at the event. They stay.
+                SourceOutcome::Carded { cards, pr: None }
+            };
             held.then(|| SourceDoc {
                 key: key.clone(),
                 content_hash: String::new(),
                 event: None,
-                outcome: SourceOutcome::Dropped {
-                    reason: reason.into(),
-                },
+                outcome,
                 at,
             })
         })
@@ -536,11 +637,14 @@ impl Engine {
                 record.head
             )));
         }
+        // A rebuild that stopped in the middle did not give it its level yet.
+        let old = self.rebuilt_from(&record).await?;
+        let level = old.map_or_else(|| record.level.clone(), |old| old.level);
         let l = self.with_policy().await?;
         let slots: Vec<Approver> = l
             .policy
             .levels
-            .spec(&record.level)
+            .spec(&level)
             .approve
             .iter()
             .filter(|a| matches!(a, Approver::Human(g) if actor.groups.contains(g)))
@@ -548,8 +652,7 @@ impl Engine {
             .collect();
         if slots.is_empty() {
             return Err(Error::Denied(format!(
-                "pull request {pr} at level {} does not wait for a group you are in",
-                record.level
+                "pull request {pr} at level {level} does not wait for a group you are in"
             )));
         }
         self.check_words("the reason", reason).await?;
@@ -560,14 +663,14 @@ impl Engine {
             reason: reason.to_string(),
             prompt_version: None,
             at: self.now(),
-            level: Some(record.level.clone()),
+            level: Some(level.clone()),
         });
         let reviews: Vec<Review> = reviews.collect();
         self.audit(
             &actor.id,
             "admin.approve",
             pr,
-            json!({ "approve": approve, "reason": reason, "level": record.level, "head": record.head }),
+            json!({ "approve": approve, "reason": reason, "level": level, "head": record.head }),
         )
         .await;
         for review in &reviews {
@@ -1014,9 +1117,8 @@ impl Engine {
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
         let quoted: Vec<String> = text.lines().map(|line| format!("> {line}")).collect();
         let text = format!("{} wrote:\n\n{}", code(&actor.id), quoted.join("\n"));
-        self.forge.comment(pr, &text).await?;
         self.audit(&actor.id, "write.comment", pr, json!({})).await;
-        Ok(())
+        self.forge.comment(pr, &text).await
     }
 
     /// Read a pull request record.
@@ -1036,7 +1138,10 @@ impl Engine {
     /// Read the audit log.
     pub async fn audit_log(&self, actor: &Actor, query: &AuditQuery) -> Result<Vec<AuditEntry>> {
         actor.require(Scope::Admin)?;
-        self.store.audit_query(query).await
+        let entries = self.store.audit_query(query).await?;
+        self.audit(&actor.id, "read.audit_log", "", json!(query))
+            .await;
+        Ok(entries)
     }
 
     /// The state of the system.
@@ -1172,6 +1277,14 @@ impl Engine {
         if !changed.is_empty() {
             let cards: Vec<&str> = changed.iter().map(CardId::as_str).collect();
             warnings.push(format!("the text of these cards does not fit its hash: {}. Somebody changed it in the database, and nobody can read these cards now. Restore the text from a backup, or delete the cards with request_deletion", cards.join(", ")));
+        }
+        if !l.lost.is_empty() {
+            let nodes = l
+                .lost
+                .iter()
+                .map(|(id, parent)| format!("{id} (in {parent})"));
+            let nodes: Vec<String> = nodes.collect();
+            warnings.push(format!("these nodes are in a node that does not exist, or in one of their own nodes: {}. They count as top-level nodes until somebody writes another parent into their files in the forge", nodes.join(", ")));
         }
         let astray = self.astray().await?;
         if !astray.is_empty() {

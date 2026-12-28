@@ -168,13 +168,17 @@ pub async fn an_unverified_card(run: &mut Run) {
     run.passes().await;
 }
 
-/// A confidential text waits for its owner, who lets it through.
+/// A confidential text waits for its owner, who lets it through. Nobody decides
+/// about another one.
 pub async fn a_held_event(run: &mut Run) {
     let text = "We agreed to tell the teams about the merger in March.";
     run.say("slack:t-4", "payments", text).await;
     run.say("slack:t-5", "payments", HIRING).await;
     run.passes().await;
     run.release().await;
+    run.passes().await;
+    let text = "We agreed that the merger needs a new name.";
+    run.say("slack:t-6", "payments", text).await;
     run.passes().await;
 }
 

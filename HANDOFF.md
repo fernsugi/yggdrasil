@@ -4,9 +4,9 @@ A working file for the AI or person that continues the implementation.
 Keep it current: update it each time you stop. Remove it (or move what is
 still useful into `docs/`) before the implementation pull request is merged.
 
-- Last update: 2026-12-27 (eleventh session)
+- Last update: 2026-12-28 (twelfth session)
 - Branch: `feat/implementation`, made from `main` at `a52ad0e`
-- State of the branch: about 1,280 Rust tests and 138 Python tests pass, also
+- State of the branch: about 1,370 Rust tests and 138 Python tests pass, also
   against real PostgreSQL, NATS and Gitea servers. CI has eight jobs. One of them
   starts the whole compose stack and sends a decision through it.
 
@@ -32,8 +32,9 @@ How this is read (the owner agreed):
 - Audit before every push (section 9). The repository is public.
 - No real company, product or person names in public files. Use neutral examples.
 - Keep the design rules:
-  - No admin UI. All administration is MCP tools, and every change is a pull
-    request. The only exception is the emergency stop (acts at once, is logged).
+  - No admin UI. All administration is MCP tools. Every change of a card, the tree
+    or the policy is a pull request. `docs/security.md` lists the few tools that act
+    at once, for example the emergency stop. They are logged.
   - AI by default everywhere. A human approver is only an option
     (`approve: human:<group>` in `config/levels.yaml`).
   - No language is hard-coded. Text handling works for every language and script.
@@ -58,7 +59,7 @@ How this is read (the owner agreed):
 | Connectors: WASM sandbox, packages, webhooks, drop folders, recordings, MCP servers as sources | `crates/ygg-connect`, `connectors/` | done |
 | Server binary | `crates/yggd` | done |
 | ML tools | `ml/` | done |
-| Deploy files, CI, docs | `deploy/`, `.github/`, `docs/` | done; the docs need a last check against the code |
+| Deploy files, CI, docs | `deploy/`, `.github/`, `docs/` | done. Four readers checked every page against the code |
 
 Five reviews with fresh eyes found more than 200 gaps in all parts. All of them
 are closed. Nearly every repair has a test that fails on the code before.
@@ -73,6 +74,8 @@ are closed. Nearly every repair has a test that fails on the code before.
   `docs/status.md`.
 - **Long runs of random histories** (`CONTRIBUTING.md`) on the newest code. The last
   ones found one gap in about 1,000 histories. Each one is repaired with a test.
+- **One more review** of the newest engine changes: held cards, events that come
+  again, notes after a crash. What it finds is repaired with a test.
 
 How a part is landed: a second agent reviews it as an attacker and fixes what
 it can prove. Then the lead brings the diff to `feat/implementation` as one
@@ -134,10 +137,11 @@ step small, commit often, push after each finished part.
 - The default top-level summaries (`default_seed`) are long word lists, so the
   baseline can place cards. Real embedders do not need that.
 - Not proven: hosted model APIs, real GitHub, more than 30,000 cards, LoRA
-  training, the transformers backend. The thresholds were measured with one
-  embedding model on a handful of cards. See `docs/status.md`.
-- Not built: Kafka, Qdrant, Milvus, GitLab, S3 for files, SCIM, one repository
-  per top-level branch. The slots are there. Pull request ids are strings, so
+  training, the transformers backend. Only the two thresholds of the embedder were
+  measured, in a small test with one model. See `docs/status.md` and
+  `docs/models.md`.
+- Not built: Kafka, Qdrant, Milvus and GitLab (their slots are there), S3 for
+  files, SCIM, one repository per top-level branch. Pull request ids are strings, so
   sharding stays possible.
 - No adapter for the "Jev" decision model: its API is not known. Use the
   generic HTTP decide contract or an OpenAI-compatible decider.

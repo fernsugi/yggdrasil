@@ -13,7 +13,7 @@
 use crate::engine::Engine;
 use crate::keep::Lease;
 use serde_json::json;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use ygg_core::card::CardContent;
@@ -39,8 +39,8 @@ pub(crate) const VECTORS: &str = "vectors";
 /// saved yet is done again.
 const BATCH: usize = 64;
 
-/// The place of a second note: a batch did not work, and nobody knows why.
-const ALONE: &str = "embedder.alone";
+/// The place of a second note, see [`Trouble`].
+const TROUBLE: &str = "embedder.trouble";
 
 /// A text as long as that of a normal card. A server that does not read it now
 /// says nothing about any other text. One word is not enough for that: a server
@@ -65,6 +65,10 @@ const TRIES_TTL: Duration = Duration::from_secs(30 * 86_400);
 /// So often a server says of one text that it cannot read it, or fails with a
 /// new one. Each time it reads the sample after that.
 const REFUSALS: usize = 3;
+/// So often a server can go down with the texts of a new event. That is on
+/// record for this time.
+const DOWN: u64 = 3;
+const DOWN_TTL: Duration = Duration::from_secs(2 * 86_400);
 
 /// The work ends for now after so many texts that failed. Each can cost a
 /// minute, and the admins hear of it at the end.
@@ -72,6 +76,16 @@ const MOST_FAILED: usize = 10;
 
 /// Texts that did not work this time, with the card and the reason.
 type Failed = BTreeMap<ContentHash, String>;
+
+/// What a pass that did not end well leaves for the next one.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct Trouble {
+    /// A batch did not work, and nobody knows why. So its texts go one by one.
+    alone: bool,
+    /// The model did not read these texts. They come last, so that no other
+    /// text waits for their tries.
+    last: BTreeSet<ContentHash>,
+}
 
 /// What [`Engine::reembed`] did.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -246,7 +260,7 @@ impl Engine {
         let unfinished = json!(format!("{before}{UNFINISHED}"));
         self.store.kv_put(NS, KEY, unfinished).await?;
         self.store.forget_vectors().await?;
-        self.store.kv_delete(NS, ALONE).await?;
+        self.store.kv_delete(NS, TROUBLE).await?;
         self.store.kv_put(NS, KEY, json!(ours)).await?;
         tracing::warn!(
             before,
@@ -261,27 +275,41 @@ impl Engine {
         // Another process can have changed the model right before.
         check_model(&*self.store, &*self.models.embedder).await?;
         let mut failed = Failed::new();
-        let mut alone = self.store.kv_get(NS, ALONE).await?.is_some();
+        let note = self.store.kv_get(NS, TROUBLE).await?;
+        let note = note.and_then(|v| serde_json::from_value(v).ok());
+        let mut trouble: Trouble = note.unwrap_or_default();
         while failed.len() < MOST_FAILED && !self.stopping.load(Ordering::Relaxed) {
-            let mut batch = self.store.without_vector(BATCH + failed.len()).await?;
-            batch.retain(|(hash, _)| !failed.contains_key(hash));
+            let most = BATCH + trouble.last.len();
+            let mut batch = self.store.without_vector(most).await?;
+            let is_last = |(hash, _): &(ContentHash, _)| trouble.last.contains(hash);
+            if batch.iter().all(is_last) {
+                // Texts that somebody deleted since are not among them.
+                batch.retain(|(hash, _)| !failed.contains_key(hash));
+                trouble.alone = true;
+            } else {
+                batch.retain(|text| !is_last(text));
+            }
+            batch.truncate(BATCH);
             if batch.is_empty() {
+                trouble.last = failed.keys().cloned().collect();
                 break;
             }
             // The store has said already that somebody changed these texts.
             for (hash, _) in batch.extract_if(.., |(hash, text)| text.hash() != *hash) {
                 self.refuse(&hash, report).await?;
             }
-            if !alone && !self.all_at_once(&batch, report).await? {
+            if !trouble.alone && !self.all_at_once(&batch, report).await? {
                 // One text is enough for that. Or a slow model needs too long
                 // for all of them. When one of them takes the server down, this
                 // pass ends without an answer. So the next one must know that
                 // they go one by one.
-                self.store.kv_put(NS, ALONE, json!(true)).await?;
-                alone = true;
+                trouble.alone = true;
+                self.note_trouble(&trouble).await?;
             }
-            if std::mem::take(&mut alone) {
-                self.one_by_one(&batch, report, &mut failed).await?;
+            if trouble.alone {
+                self.one_by_one(&batch, report, &mut failed, &mut trouble)
+                    .await?;
+                trouble.alone = false;
             }
             tracing::info!(
                 made = report.made,
@@ -289,8 +317,12 @@ impl Engine {
                 "texts got their search vector"
             );
         }
+        if trouble.last.is_empty() {
+            return self.store.kv_delete(NS, TROUBLE).await;
+        }
+        self.note_trouble(&trouble).await?;
         if failed.is_empty() {
-            return self.store.kv_delete(NS, ALONE).await;
+            return Ok(());
         }
         let n = failed.len();
         let some: Vec<String> = failed.into_values().take(3).collect();
@@ -298,6 +330,10 @@ impl Engine {
             "the embedding model works, but not with {n} of the texts. They get more tries. Perhaps they are too long for it: see max_input_chars and timeout_secs of the embedder in the config. {}",
             some.join("; ")
         )))
+    }
+
+    async fn note_trouble(&self, trouble: &Trouble) -> Result<()> {
+        self.store.kv_put(NS, TROUBLE, json!(trouble)).await
     }
 
     /// False when the model did not read these texts.
@@ -325,6 +361,7 @@ impl Engine {
         batch: &[(ContentHash, CardContent)],
         report: &mut ReembedReport,
         failed: &mut Failed,
+        trouble: &mut Trouble,
     ) -> Result<()> {
         // When the server is away, the texts are fine.
         self.server_works().await?;
@@ -353,9 +390,14 @@ impl Engine {
                 // looks like any other trouble.
                 Ok(Err(e)) if tries < TRIES && e.is_retryable() => {
                     failed.insert(hash.clone(), format!("card {}: {e}", content.id));
+                    trouble.last.insert(hash.clone());
                     continue;
                 }
-                Err(e) if tries < TRIES => return Err(e),
+                Err(e) if tries < TRIES => {
+                    trouble.last.insert(hash.clone());
+                    self.note_trouble(trouble).await?;
+                    return Err(e);
+                }
                 Ok(Err(e)) | Err(e) => e,
             };
             self.note_error("embed", content.id.as_str(), &why).await;
@@ -368,13 +410,23 @@ impl Engine {
     /// it gets the vector that is never a hit: a decision does not wait for
     /// that.
     pub(crate) async fn vector_of(&self, content: &CardContent) -> Result<Vec<f32>> {
-        match self.alone(content, REFUSALS).await? {
-            Ok(vector) => Ok(vector),
-            Err(e) => {
-                self.note_error("embed", content.id.as_str(), &e).await;
-                Ok(self.nothing())
-            }
+        // A text can take the server down for a while. Then only the number of
+        // such tries tells that it is the reason. A model can find other words
+        // each time, so they count for the event.
+        let event = content.source_keys().next().unwrap_or(content.id.as_str());
+        let key = format!("embed-down:{}:{event}", self.models.embedder.id());
+        if self.store.incr(&key, 0, DOWN_TTL).await? > 0 {
+            // An outage is not the fault of a text.
+            self.server_works().await?;
         }
+        let e = match self.alone(content, REFUSALS).await {
+            Ok(Ok(vector)) => return Ok(vector),
+            Ok(Err(e)) => e,
+            Err(e) if self.store.incr(&key, 1, DOWN_TTL).await? < DOWN => return Err(e),
+            Err(e) => e,
+        };
+        self.note_error("embed", content.id.as_str(), &e).await;
+        Ok(self.nothing())
     }
 
     /// Ask for the vector of one text, up to so many times. The inner error says

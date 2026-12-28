@@ -16,8 +16,8 @@ use ygg_core::card::{CardContent, CardRecord, CardStatus, Draft, DraftStatus, Po
 use ygg_core::event::{Event, HintAction, Hints, Link};
 use ygg_core::ids::{CardId, ContentHash, NodeId, sha256_hex};
 use ygg_core::ports::{
-    Answer, AuditQuery, Brief, Comparison, Decider, Forge, HoldReason, Merged, NewPr, PrInfo,
-    PrKind, PrRecord, PrState, Question, SourceOutcome, Store, Verdict, Writer,
+    Answer, AuditEntry, AuditQuery, Brief, Comparison, Decider, Forge, HoldReason, Merged, NewPr,
+    PrInfo, PrKind, PrRecord, PrState, Question, SourceOutcome, Store, Verdict, Writer,
 };
 use ygg_core::repo::{CardsFile, FileChange, Op, node_bytes};
 use ygg_core::tree::{NodeMeta, cards_file, config_file, node_file};
@@ -1601,7 +1601,7 @@ async fn approvals_do_not_move_to_a_change_of_somebody_else() {
         // Something else merges first in the same file, so ours is built again.
         let other = edit_card(&w, &old, |p| p.note = Some("checked".into())).await;
         let other = change_by_hand(&w, "by-hand/first", vec![other]).await;
-        *w.flaky_forge.merged_before.lock().unwrap() = Some(other);
+        *w.flaky_forge.merged_before.lock().unwrap() = vec![other];
 
         w.settle().await;
         let id = carded(&w, "slack:t-2").await.0.remove(0);
@@ -2379,6 +2379,37 @@ async fn cards_of_an_author_count_in_every_batch() {
     assert_eq!(level, "L1", "three cards of emp-1 are merged already");
 }
 
+/// An event is read again, and its record names the cards of both times. Each
+/// card counts when it merges.
+#[tokio::test]
+async fn a_card_counts_once_when_its_event_is_read_again() {
+    let levels = levels_with("author_cards_7d > 200", "author_cards_7d > 3");
+    let w = World::with(Setup::default().levels(&levels)).await;
+    w.say("google-meet", "rec-1", "payments", TIMEOUT).await;
+    w.settle().await;
+    let both = format!("We agreed to pay vendor invoices after 45 days. {AGAIN}");
+    let event = w.event("harness", "t-2", "payments", &both);
+    let author = Actor::member("emp-9");
+    w.engine.submit(&author, event).await.unwrap();
+    w.settle().await;
+    assert_eq!(carded(&w, "harness:t-2").await.0.len(), 2);
+    // The other source of its second card goes, so this one gets its own card.
+    ask(&w, "emp-1", "google-meet:rec-1").await.unwrap();
+    w.settle().await;
+    assert_eq!(carded(&w, "harness:t-2").await.0.len(), 2);
+    assert_eq!(w.store.card_count().await.unwrap(), 2);
+    let what = "Offices open at seven.";
+    w.log("emp-9", "ops", "a-1", what, what, "").await;
+    let pr = opened(&w).await;
+    w.settle().await;
+    assert_eq!(record(&w, &pr).await.level, "L0", "two cards and one more");
+    let what = "Laptops get a new image.";
+    w.log("emp-9", "ops", "a-2", what, what, "").await;
+    let pr = opened(&w).await;
+    w.settle().await;
+    assert_eq!(record(&w, &pr).await.level, "L1");
+}
+
 // ---------------------------------------------- text for models, secrets
 
 /// docs/security.md: "A scanner marks such text and the change moves to a
@@ -2658,6 +2689,39 @@ async fn a_comment_cannot_look_like_another_person() {
             "> Rejected at L0.",
         ]
     );
+}
+
+/// The forge does not answer. Then nobody knows if the comment is there. The log
+/// tells who wanted to write one. It also tells who read the log.
+#[tokio::test]
+async fn the_log_tells_who_wrote_a_comment_and_who_read_the_log() {
+    let w = World::with(with_leads()).await;
+    w.say("slack", "t-1", "payments", TIMEOUT).await;
+    let pr = w.cycle().await.0.prs[0].clone();
+    w.flaky_forge.down.store(true, Ordering::SeqCst);
+    let comment = w.engine.comment(&reader(), &pr, "Looks wrong.").await;
+    assert!(comment.unwrap_err().is_retryable());
+    let admin = World::admin();
+    let query = AuditQuery {
+        target: Some(pr),
+        action: Some("write.".into()),
+        ..AuditQuery::default()
+    };
+    let log = w.engine.audit_log(&admin, &query).await.unwrap();
+    let who = |log: &[AuditEntry]| {
+        let all = log.iter();
+        all.map(|e| format!("{} {}", e.actor, e.action))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(who(&log), ["emp-9 write.comment"]);
+
+    let reads = AuditQuery {
+        action: Some("read.audit_log".into()),
+        ..AuditQuery::default()
+    };
+    let log = w.engine.audit_log(&admin, &reads).await.unwrap();
+    assert_eq!(who(&log), ["admin-agent read.audit_log"]);
+    assert_eq!(log[0].detail, serde_json::json!(query));
 }
 
 /// People read the names of the allowlist in the description of a change. A

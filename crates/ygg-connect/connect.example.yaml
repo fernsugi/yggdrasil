@@ -108,6 +108,9 @@ folders:
     # Without this, a recording is `voice` and the others are `doc`.
     kind: meeting
     team: payments
+    # What the people ids in JSON and YAML files are: external or mapped, as for
+    # webhooks. The addresses of an e-mail are always mapped to person ids.
+    people: external
     # Take a file when it has not changed for this time, in seconds.
     settle_seconds: 5
     # Time between two looks at the folder, in seconds.

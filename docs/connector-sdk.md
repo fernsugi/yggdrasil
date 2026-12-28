@@ -108,7 +108,8 @@ The operator names a folder. Then each file that lands in it becomes events:
 | `.mp3`, `.m4a`, `.wav`, `.flac`, `.ogg`, `.oga`, `.opus`, `.webm`, `.mp4`, `.mpeg`, `.mpga` | One event of the type `voice` with the words of the recording. |
 
 A good file goes to `done/`. A bad file goes to `failed/`, with a text file
-next to it that says why. Write a file under a name that starts with a dot
+next to it that says why. Files in both folders are deleted after 30 days
+(`keep_days`; 0 keeps them). Write a file under a name that starts with a dot
 or ends with `.tmp`, and rename it when it is complete. Files that change are
 left alone until they rest for 5 seconds. You can use the same name again at any
 time: a new file is never moved away unread.
@@ -119,8 +120,9 @@ Recordings need a speech-to-text model on your own machines: the slot
 error, and the file is tried again after 1 minute, then 2, up to an hour. When the
 model fails with one recording for a day but reads others, this one goes to
 `failed/` with the last error. While the model reads nothing, all recordings
-wait. A file can have 25 MiB. For long meetings, set a larger `max_file_bytes`: the
-whole file is in the memory of `yggd` while the model works on it.
+wait. A file can have 25 MiB, a YAML file 4 MiB. For long meetings, set a larger
+`max_file_bytes`: the whole file is in the memory of `yggd` while the model works
+on it.
 
 ## Use an MCP server that exists
 
@@ -219,8 +221,8 @@ of the two examples:
 - `cursor` is what you returned last time, or nothing on the first call.
   Put in it where the next call starts, for example the id or the time of the
   last item. It can have 64 KiB.
-- Return `more: true` when more items wait. Then the server calls again at
-  once.
+- Return `more: true` and a new cursor when more items wait. Then the server
+  calls again at once. With the same cursor the poll ends with an error.
 - The server saves the cursor after it has the whole batch. After a crash you
   get the old cursor again and give the same items again. That is fine,
   because repeats are dropped by their id.
@@ -239,7 +241,9 @@ changed.
 
 The service gets 503 when the server cannot take the call now, for example during
 the emergency stop or while the package file is not there yet. It should send the
-call again later.
+call again later. A body over 1 MiB gets 413. More than 120 calls in a minute, or
+more than 4 at the same time, get 429. When the connector returns an error, the
+service gets 502. The operator can change the limits (`connect.runner`).
 
 Every connector exports both. Return an error from the one that you do not
 serve, and set `poll` or `webhook` to `false` in the manifest.
@@ -320,7 +324,8 @@ file by its sha256, so a new version is a new review.
 yggd connector verify --allowlist connectors.yaml --packages ./packages
 ```
 
-does the same checks as the server, before the pull request.
+does the same checks as the server, before the pull request. `yggd connector inspect
+<package>` shows what a package asks for, and its sha256.
 
 The entry has the tier `community`. An organization that knows you puts your public
 key into its list of `publishers`. Then you can use the tier `verified`

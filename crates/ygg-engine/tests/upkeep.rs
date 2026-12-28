@@ -4,7 +4,7 @@
 mod common;
 
 use async_trait::async_trait;
-use common::state::assert_whole;
+use common::state::{self, assert_whole};
 use common::*;
 use futures::future::BoxFuture;
 use std::collections::BTreeMap;
@@ -16,6 +16,7 @@ use ygg_core::ids::CardId;
 use ygg_core::ports::{
     Brief, Comparison, Forge, PrKind, PrRecord, PrState, Relation, Store, Verdict, Writer,
 };
+use ygg_core::repo::{CardsFile, Op};
 use ygg_core::{Error, Result};
 use ygg_models::BaselineWriter;
 
@@ -251,6 +252,56 @@ async fn a_text_that_no_model_can_read_is_tried_less_and_less() {
     assert_eq!(w.store.kv_list("left").await.unwrap(), []);
 }
 
+/// The texts of a node and of the one above tell about a card that is deleted
+/// now. The model cannot write the first text. The second one is made from it,
+/// so it waits too: until then it would tell the same again.
+#[tokio::test]
+async fn a_text_waits_for_the_one_below_it() {
+    let ids = ["eng-apis-live", "eng-apis"];
+    let mut nodes = seed();
+    for (id, parent) in [("eng-apis", "engineering"), ("eng-apis-live", "eng-apis")] {
+        let summary = "APIs, services, payment timeouts, gateways and deploys.";
+        let mut n = node(id, Some(parent), "APIs", summary);
+        n.fixed = false;
+        nodes.push(n);
+    }
+    let (w, scribe) = world(Setup {
+        nodes: Some(nodes),
+        ..Setup::default().settings("tree: { min_children: 1 }\n")
+    })
+    .await;
+    w.say("slack", "t-1", "payments", TIMEOUT).await;
+    w.say("slack", "t-2", "payments", CANARY).await;
+    w.settle().await;
+    for _ in 0..2 {
+        for id in ids {
+            stir(&w, id).await;
+        }
+        w.engine.run_upkeep().await.unwrap();
+        w.settle().await;
+    }
+    for id in ids.map(nid) {
+        let l = w.engine.loaded();
+        let summary = &l.tree.get(&id).unwrap().summary;
+        assert!(summary.contains("canary"), "{id}: {summary}");
+    }
+    let gone = card_of(&w, "slack:t-2").await.content.id;
+    let admin = World::admin();
+    let ask = w.engine.request_deletion(&admin, &gone, "wrong");
+    ask.await.unwrap();
+    w.settle().await;
+    scribe.fail("timeout", unusable);
+    let before = scribe.count("timeout");
+    w.engine.run_upkeep().await.unwrap();
+    assert_eq!(scribe.count("timeout"), before + 1);
+    scribe.fails.lock().unwrap().clear();
+    hours(&w, 24).await;
+    w.engine.run_upkeep().await.unwrap();
+    w.settle().await;
+    let text = tree_text(&w);
+    assert!(!text.contains("canary"), "{text}");
+}
+
 #[tokio::test]
 async fn two_cards_that_no_model_can_compare_do_not_stop_the_sweep() {
     for (error, stops) in [(unusable as fn() -> Error, false), (away, true)] {
@@ -457,7 +508,7 @@ async fn a_split_that_waits_does_not_go_on_when_its_card_is_deleted() {
         .engine
         .request_deletion(&admin, &cards[0], "privacy request");
     yes(&gone.await.unwrap()).await;
-    yes(&split.id).await;
+    // Nobody has to vote for it.
     let split = w.store.get_pr(&split.id).await.unwrap().unwrap();
     assert_eq!((split.state, split.replaced_by), (PrState::Closed, None));
     hours(&w, 1).await;
@@ -466,6 +517,83 @@ async fn a_split_that_waits_does_not_go_on_when_its_card_is_deleted() {
     let l = w.engine.loaded();
     assert_eq!(l.tree.child_nodes(Some(&nid("engineering"))).len(), 2);
     assert!(!tree_text(&w).contains(WORDS[0]), "{}", tree_text(&w));
+    assert_whole(&w).await;
+}
+
+/// The same when the card is hidden in the meantime.
+#[tokio::test]
+async fn a_split_that_waits_does_not_go_on_when_its_card_is_hidden() {
+    for by_tool in [true, false] {
+        a_split_ends_when_its_card_is_hidden(by_tool).await;
+    }
+}
+
+async fn a_split_ends_when_its_card_is_hidden(by_tool: bool) {
+    let setup = people_decide().settings("tree: { summary_max_tokens: 2000 }");
+    let (w, _) = world(setup).await;
+    let cards = a_leaf_that_is_too_large(&w).await;
+    w.engine.run_upkeep().await.unwrap();
+    let split = open(&w, "Tree upkeep").await.remove(0);
+    let ops = serde_json::to_string(&split.ops).unwrap();
+    assert!(ops.contains(WORDS[0]), "{ops}");
+    if by_tool {
+        let admin = World::admin();
+        let hidden = w.engine.quarantine(&admin, &cards[0], "check it").await;
+        hidden.unwrap();
+    } else {
+        let hide = |file: &mut CardsFile| {
+            let mut line = file.get(&cards[0]).unwrap().clone();
+            line.status = CardStatus::Quarantined;
+            file.put(line);
+        };
+        let change = state::edit_cards(&w, &nid("engineering"), hide).await;
+        let pr = state::open_by_hand(&w, "hide", vec![change]).await;
+        state::merge_by_hand(&w, &pr).await;
+    }
+    // Nobody has to vote for it.
+    w.settle().await;
+    let on_main = card(&w, &cards[0]).await.unwrap();
+    assert_eq!(on_main.pointer.status, CardStatus::Quarantined);
+    let split = w.store.get_pr(&split.id).await.unwrap().unwrap();
+    assert_eq!((split.state, split.replaced_by), (PrState::Closed, None));
+    hours(&w, 1).await;
+    w.engine.run_upkeep().await.unwrap();
+    w.engine.run_review().await.unwrap();
+    vote(&w, &open(&w, "Tree upkeep").await.remove(0).id).await;
+    w.settle().await;
+    let l = w.engine.loaded();
+    assert_eq!(l.tree.child_nodes(Some(&nid("engineering"))).len(), 2);
+    assert!(!tree_text(&w).contains(WORDS[0]), "{}", tree_text(&w));
+    assert_whole(&w).await;
+}
+
+/// A lead can need some days. Each card that comes into the node builds the
+/// split again. That is no reason to drop it, and its time goes on.
+#[tokio::test]
+async fn a_split_waits_while_cards_come_into_its_node() {
+    let (w, _) = world(people_decide()).await;
+    a_leaf_that_is_too_large(&w).await;
+    w.engine.run_upkeep().await.unwrap();
+    w.settle().await;
+    let first = open(&w, "Tree upkeep").await.remove(0);
+    for (i, pause) in [(20, 1), (21, 19)] {
+        hours(&w, pause).await;
+        let text = topic_card(i, "database storage");
+        w.say("slack", &format!("late-{i}"), "platform", &text)
+            .await;
+        w.settle().await;
+        w.engine.run_upkeep().await.unwrap();
+        w.settle().await;
+    }
+    hours(&w, 5).await;
+    let report = w.engine.run_review().await.unwrap();
+    let last = open(&w, "Tree upkeep").await.remove(0);
+    assert_eq!(report.escalated, [last.id.as_str()]);
+    assert_eq!((last.created, last.rebuilds), (first.created, 2));
+    w.settle().await;
+    let l = w.engine.loaded();
+    assert_eq!(l.tree.child_nodes(Some(&nid("engineering"))).len(), 2);
+    assert_eq!(w.store.card_count().await.unwrap(), 20);
     assert_whole(&w).await;
 }
 
@@ -554,15 +682,22 @@ async fn a_refused_structure_waits_until_the_node_has_another_size() {
 }
 
 /// People refuse the split at one level, and it waits for the next one. Then a
-/// new card merges into the node, and the split does not fit any more.
+/// new card merges into the node, and the split goes on in another pull
+/// request. Or a card of it is hidden, and the split does not fit any more.
 #[tokio::test]
 async fn a_no_to_upkeep_counts_also_when_the_main_branch_moves() {
+    for fits in [true, false] {
+        a_no_counts_when_the_split(fits).await;
+    }
+}
+
+async fn a_no_counts_when_the_split(fits: bool) {
     let levels = levels(&[
         ("L1", "approve: [ai, human:leads]"),
         ("L2", "approve: [ai, human:board]"),
     ]);
     let (w, _) = world(Setup::default().levels(&levels)).await;
-    a_leaf_that_is_too_large(&w).await;
+    let cards = a_leaf_that_is_too_large(&w).await;
     let pr = w.engine.run_upkeep().await.unwrap().prs.remove(0);
     w.engine.run_review().await.unwrap();
     let no = w
@@ -575,14 +710,33 @@ async fn a_no_to_upkeep_counts_also_when_the_main_branch_moves() {
     let waits = record().await;
     assert_eq!((waits.state, waits.level.as_str()), (PrState::Open, "L2"));
 
-    let text = topic_card(20, "database storage");
-    w.say("slack", "more", "platform", &text).await;
-    w.settle().await;
-    assert_eq!(card_of(&w, "slack:more").await.node, nid("engineering"));
-    assert_eq!(record().await.state, PrState::Closed, "it does not fit");
+    if fits {
+        let text = topic_card(20, "database storage");
+        w.say("slack", "more", "platform", &text).await;
+        w.settle().await;
+        assert_eq!(card_of(&w, "slack:more").await.node, nid("engineering"));
+    } else {
+        let admin = World::admin();
+        let hidden = w.engine.quarantine(&admin, &cards[0], "check it").await;
+        hidden.unwrap();
+        w.settle().await;
+    }
+    let ended = record().await;
+    assert_eq!(ended.state, PrState::Closed);
+    assert_eq!(ended.replaced_by.is_some(), fits);
+    if let Some(new) = ended.replaced_by {
+        let new = w.store.get_pr(&new).await.unwrap().unwrap();
+        assert_eq!((new.state, new.level.as_str()), (PrState::Open, "L2"));
+        assert!(new.reviews.iter().any(|r| r.by == "emp-5" && !r.approve));
+    }
     for _ in 0..24 {
         hours(&w, 1).await;
-        assert_eq!(w.engine.run_upkeep().await.unwrap().prs, [""; 0]);
+        w.engine.run_upkeep().await.unwrap();
+        // The text of the node tells about the hidden card, so that changes.
+        let mut open = open(&w, "Tree upkeep").await;
+        open.retain(|r| r.ops.iter().any(|op| matches!(op, Op::MoveCard { .. })));
+        assert_eq!(open.len(), usize::from(fits));
+        w.settle().await;
     }
 }
 
@@ -594,7 +748,7 @@ async fn a_no_to_upkeep_counts_also_when_the_main_branch_moves() {
 async fn two_splits_of_one_node_do_not_both_merge() {
     // After some days nobody knows any more that it is one of ours.
     let cases = [
-        (0, PrKind::Upkeep, "node engineering gets child nodes"),
+        (0, PrKind::Upkeep, "continues in pull request"),
         (200, PrKind::External, "is not in node engineering any more"),
     ];
     for (pause, kind, problem) in cases {
@@ -615,8 +769,9 @@ async fn two_splits_of_one_node_do_not_both_merge() {
         splits.retain(|r| r.title.starts_with("Tree upkeep"));
         splits.sort_by_key(|r| r.id.parse::<u32>().unwrap());
         let states: Vec<_> = splits.iter().map(|r| (r.kind, r.state)).collect();
-        let second = (PrKind::Upkeep, PrState::Merged);
-        assert_eq!(states, [(kind, PrState::Closed), second], "{pause}");
+        assert_eq!(states[0], (kind, PrState::Closed), "{pause}");
+        let merged = |s: &&(PrKind, PrState)| s.1 == PrState::Merged;
+        assert_eq!(states.iter().filter(merged).count(), 1, "{states:?}");
         let why = w.forge.comments(&splits[0].id).join("\n");
         assert!(why.contains(problem), "{why}");
         assert_eq!(w.store.card_count().await.unwrap(), 19);
