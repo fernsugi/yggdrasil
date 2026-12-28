@@ -286,7 +286,7 @@ name fails the whole batch.
   "abi": "yggdrasil:connector@0.1.0",
   "description": "Pages of the Acme wiki",
   "publisher": "Acme",
-  "license": "Apache-2.0",
+  "license": "MIT",
   "data_types": ["doc"],
   "languages": ["*"],
   "hosts": ["wiki.example.com"],

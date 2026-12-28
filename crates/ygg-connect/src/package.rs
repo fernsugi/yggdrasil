@@ -492,7 +492,7 @@ mod tests {
             abi: ABI.into(),
             description: "Tickets of the Acme tracker".into(),
             publisher: "Acme".into(),
-            license: "Apache-2.0".into(),
+            license: "MIT".into(),
             data_types: vec![EventKind::Ticket],
             languages: vec!["*".into()],
             hosts: vec!["tickets.example.com".into()],

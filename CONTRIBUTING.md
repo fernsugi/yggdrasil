@@ -74,4 +74,4 @@ Short sentences, simple English. Say what is tested and what is not.
 
 ## License
 
-Your contribution is under the [Apache License 2.0](LICENSE), like the project.
+Your contribution is under the [MIT license](LICENSE), like the project.

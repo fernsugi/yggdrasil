@@ -3,7 +3,7 @@ name = "github-prs"
 description = "Yggdrasil connector: merged pull requests of a GitHub repository"
 version = "0.1.0"
 edition = "2024"
-license = "Apache-2.0"
+license = "MIT"
 publish = false
 
 # Its own workspace: it is built for WebAssembly, not with the server.

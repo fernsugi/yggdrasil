@@ -234,7 +234,7 @@ impl Packages {
             abi: ABI.into(),
             description: "A test connector".into(),
             publisher: "Acme".into(),
-            license: "Apache-2.0".into(),
+            license: "MIT".into(),
             data_types: vec![EventKind::Chat],
             languages: vec!["*".into()],
             hosts: vec![],

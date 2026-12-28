@@ -240,7 +240,7 @@ async fn flow(url: String, schema: String, program: String) {
     };
     let manifest: Manifest = serde_json::from_value(json!({
         "name": "acme-chat", "version": "1.0.0", "abi": ABI, "description": "", "publisher": "Acme",
-        "license": "Apache-2.0", "data_types": [EventKind::Chat], "languages": ["*"],
+        "license": "MIT", "data_types": [EventKind::Chat], "languages": ["*"],
         "hosts": [], "secrets": [], "poll": true, "webhook": false,
     }))
     .unwrap();

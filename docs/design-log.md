@@ -70,6 +70,7 @@ READ:   IDE → MCP → local (Git + DB)          # skips pub-sub, for speed
 **Rules**
 - Every part is a **swappable slot**, including every language-related part.
 - Only **permissive licenses** (Apache-2.0, MIT, PostgreSQL) for parts that ship with Yggdrasil.
+- Yggdrasil itself has the **MIT license**. The maintainer decided this on 2026-12-28. Before, it was Apache-2.0.
 
 ## 4. Speed targets for reads — AGREED
 | Call | Target (p95) |
