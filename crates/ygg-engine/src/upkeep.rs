@@ -427,7 +427,7 @@ impl Engine {
                     events.extend(self.events_in(&version.content, changed).await?);
                 }
             }
-            let freed = self.note_freed(&events).await?;
+            let freed = self.note_freed(&events, BTreeSet::new()).await?;
             self.forget_freed(freed, Ended::Other).await?;
             for hash in unused {
                 self.store.discard_version(hash).await?;

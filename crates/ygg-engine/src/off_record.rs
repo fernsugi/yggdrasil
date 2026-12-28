@@ -175,6 +175,18 @@ pub(crate) fn mark_of(event: &Event) -> Link {
     }
 }
 
+/// Does this card name the event as what it comes from, or who confirmed it?
+pub(crate) fn names_event(card: &CardContent, doc: &SourceDoc) -> bool {
+    match &doc.event {
+        Some(event) => card.links.contains(&mark_of(event)),
+        // Its text is gone, so nothing tells if it was a confirmation.
+        None => {
+            card.source_keys().any(|key| key == doc.key)
+                || card.links.iter().any(|l| l.kind == "confirmed-by")
+        }
+    }
+}
+
 pub(crate) fn people_in(event: &Event) -> BTreeSet<String> {
     event
         .people
@@ -1249,4 +1261,64 @@ pub(crate) fn put_all(pointers: BTreeMap<CardId, (NodeId, Pointer)>) -> Vec<Op> 
         .into_values()
         .map(|(node, pointer)| Op::PutCard { node, pointer })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A held item keeps no text of its event, and a finished one neither. The
+    /// record still says which cards the event gave.
+    #[test]
+    fn a_card_names_its_events_also_when_their_text_is_gone() {
+        let id = "dc-2026-12-10-aaaaaaaaaa";
+        let event = |action: &str| -> SourceDoc {
+            serde_json::from_value(json!({
+                "key": "harness:log-1",
+                "content_hash": "",
+                "event": {
+                    "source": "harness",
+                    "type": "note",
+                    "id": "log-1",
+                    "time": "2026-12-10T09:00:00Z",
+                    "content": "I was there.",
+                    "hints": { "action": action, "card": id },
+                    "submitted_by": "emp-8",
+                },
+                "outcome": { "outcome": "carded", "cards": [id], "pr": null },
+                "at": "2026-12-10T09:00:00Z",
+            }))
+            .unwrap()
+        };
+        let card = |links: &[Link]| -> CardContent {
+            serde_json::from_value(json!({
+                "id": id,
+                "title": "API timeout",
+                "lang": "en",
+                "what": "The timeout is 10 seconds.",
+                "owner": "payments",
+                "links": links,
+                "created": "2026-12-10T09:00:00Z",
+            }))
+            .unwrap()
+        };
+        let other = Link::source("slack:t-1");
+        let confirmed = |who: &str| card(&[other.clone(), Link::new("confirmed-by", who)]);
+        let source = card(&[other.clone(), Link::source("harness:log-1")]);
+
+        let (mut log, mut confirms) = (event("log"), event("confirm"));
+        assert!(names_event(&source, &log));
+        assert!(!names_event(&confirmed("emp-8"), &log));
+        assert!(names_event(&confirmed("emp-8"), &confirms));
+        assert!(!names_event(&confirmed("emp-9"), &confirms));
+
+        // Now nothing tells who confirmed it, or if this was a confirmation.
+        log.forget_text();
+        confirms.forget_text();
+        for doc in [&log, &confirms] {
+            assert!(names_event(&source, doc));
+            assert!(names_event(&confirmed("emp-9"), doc));
+            assert!(!names_event(&card(slice::from_ref(&other)), doc));
+        }
+    }
 }

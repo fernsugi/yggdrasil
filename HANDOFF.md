@@ -6,7 +6,7 @@ still useful into `docs/`) before the implementation pull request is merged.
 
 - Last update: 2026-12-28 (twelfth session)
 - Branch: `feat/implementation`, made from `main` at `a52ad0e`
-- State of the branch: about 1,430 Rust tests and 138 Python tests pass, also
+- State of the branch: about 1,460 Rust tests and 138 Python tests pass, also
   against real PostgreSQL, NATS and Gitea servers. CI has eight jobs. One of them
   starts the whole compose stack and sends a decision through it.
 
@@ -61,7 +61,7 @@ How this is read (the owner agreed):
 | ML tools | `ml/` | done |
 | Deploy files, CI, docs | `deploy/`, `.github/`, `docs/` | done. Four readers checked every page against the code |
 
-Six reviews with fresh eyes found more than 200 gaps in all parts. All of them
+Seven reviews with fresh eyes found more than 200 gaps in all parts. All of them
 are closed. Nearly every repair has a test that fails on the code before.
 
 ### Work in progress
@@ -69,13 +69,12 @@ are closed. Nearly every repair has a test that fails on the code before.
 - **Small open models.** The questions and prompts are being tried with a small
   chat model, an embedding model and a speech model on the machine of the session.
   What they showed is repaired and measured (`docs/models.md`, `ml/README.md`).
-  Still to do: a whole day of events from end to end, `find` and
-  `yggd job reembed` with these models, then the result goes into
+  Now: a clearer question about two cards (a small model does not see that a new
+  rule breaks an older decision). Still to do: a run of a few events from end to end
+  on the final code, `find` with these models, then the result goes into
   `docs/status.md`.
 - **Long runs of random histories** (`CONTRIBUTING.md`) on the newest code. The last
   ones found one gap in about 1,000 histories. Each one is repaired with a test.
-- **One more review** of the newest engine changes: held cards, events that come
-  again, notes after a crash. What it finds is repaired with a test.
 
 How a part is landed: a second agent reviews it as an attacker and fixes what
 it can prove. Then the lead brings the diff to `feat/implementation` as one

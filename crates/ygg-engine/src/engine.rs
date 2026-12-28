@@ -132,6 +132,9 @@ pub(crate) struct Freed {
     #[serde(skip)]
     id: String,
     events: BTreeSet<String>,
+    /// The cards that end with it.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    cards: BTreeSet<CardId>,
     at: DateTime<Utc>,
 }
 
@@ -707,7 +710,7 @@ impl Engine {
         // The events of cards that a sync deleted, and what a stop left here. The
         // merge bot looks at them after its own deletions. But a restored backup
         // can be older than a deletion, and a person can write one by hand.
-        let mut events = BTreeSet::new();
+        let (mut events, mut cards) = (BTreeSet::new(), BTreeSet::new());
         let mut done = Vec::new();
         for (id, note) in self.store.kv_list(ns::FREED).await? {
             let note: Option<Freed> = serde_json::from_value(note).ok();
@@ -719,9 +722,12 @@ impl Engine {
             if !goes_on {
                 done.push(id);
             }
-            events.extend(note.into_iter().flat_map(|n| n.events));
+            if let Some(note) = note {
+                events.extend(note.events);
+                cards.extend(note.cards);
+            }
         }
-        self.forget_unused(&events, Ended::Other).await?;
+        self.forget_unused(&events, Ended::Cards(&cards)).await?;
         for id in &done {
             self.store.kv_delete(ns::FREED, id).await?;
         }
@@ -732,12 +738,17 @@ impl Engine {
     }
 
     /// Something that needs these events is about to go, and nothing names them
-    /// after that. So they are on record first. When this process stops before
-    /// [`Self::forget_freed`], the next sync does it.
-    pub(crate) async fn note_freed(&self, events: &BTreeSet<String>) -> Result<Freed> {
+    /// after that. So they are on record first, with the cards that end. When
+    /// this process stops before [`Self::forget_freed`], the next sync does it.
+    pub(crate) async fn note_freed(
+        &self,
+        events: &BTreeSet<String>,
+        cards: BTreeSet<CardId>,
+    ) -> Result<Freed> {
         let note = Freed {
             id: uuid::Uuid::now_v7().simple().to_string(),
             events: events.clone(),
+            cards,
             at: self.now(),
         };
         if !events.is_empty() {
@@ -869,7 +880,8 @@ impl Engine {
                         }
                     }
                     events.extend(self.staged_events(&pointer.id).await?);
-                    report.freed.insert(self.note_freed(&events).await?.id);
+                    let freed = self.note_freed(&events, BTreeSet::new()).await?;
+                    report.freed.insert(freed.id);
                     // First, because the new pointer does not tell it.
                     self.renew_above(&known, &card.node).await?;
                     lost_in.insert(card.node.clone());

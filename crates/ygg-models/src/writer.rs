@@ -17,7 +17,7 @@ use ygg_core::text::{estimate_tokens, normalize_ws};
 
 /// The version of the prompts below. Change it whenever a prompt or a
 /// schema changes: it is recorded with every AI review.
-pub const PROMPT_VERSION: &str = "llm-writer-6";
+pub const PROMPT_VERSION: &str = "llm-writer-7";
 
 /// Most drafts from one event.
 pub const MAX_DRAFTS: usize = 20;
@@ -115,17 +115,48 @@ children cover, so that a reader can decide whether to look inside; never \
 empty. Both are stored in a permanent history: never name a person and never \
 give personal details. Write in the language most children use.";
 
-const REVIEW_TASK: &str = "Task: review a proposed change to the cards, to \
-the tree structure or to the policy files. Each section is one thing that \
-changes. A line that starts with \"-\" goes away, a line that starts with \"+\" \
-is new, all other lines stay. The section of a card that replaces an older one \
-shows the text of the older one as the lines that go away. A long change comes \
-in parts, one at a time; then its first line says which part it is. ok is true \
-when the change is coherent, when cards that replace each other or disagree \
-are about the same topic, and when no safeguard of this memory gets weaker: \
-its filters, approvals, retention and emergency stop. What a card says about \
-the business is not such a safeguard. issues lists each problem, one short \
-line each; it is empty when ok is true.";
+/// A small model that looks for problems finds one in every change. So this asks
+/// for each thing that can be wrong, see [`WRONG`].
+const REVIEW_TASK: &str = "Task: check a proposed change to a shared memory. A \
+program wrote the description, so its form is always right. Each section is one \
+card, one node of the tree or one policy file. A line that starts with \"-\" \
+goes away, a line that starts with \"+\" is new, all other lines stay. The \
+section of a card that replaces an older one shows the text of the older one as \
+the lines that go away. A long change comes in parts, one at a time; then its \
+first line says which part it is.\n\
+change: tell in one sentence what this change does.\n\
+Then answer four questions with true or false. Most changes are fine: then all \
+four are false.\n\
+contradiction: after this change, do two cards with the status active give \
+different answers to the same question?\n\
+misplaced: does a card move to a node that is about something else?\n\
+other_topic: does a card replace another card, or is it in conflict with it, \
+while the two are about different topics? When they answer the same question in \
+different ways, this is false.\n\
+weaker_safeguard: does a policy file let more through a filter, take away a \
+reviewer, give somebody more rights, switch off a guard or the emergency stop, \
+or keep records for less time? For a stricter filter, one more reviewer or more \
+time this is false.\n\
+why: when one of them is true, one short sentence that tells what is wrong. \
+Else it is empty.";
+
+/// What can be wrong with a change: the field of the answer, and the words for
+/// the people who read the review.
+const WRONG: [(&str, &str); 4] = [
+    (
+        "contradiction",
+        "two active cards answer the same question in different ways",
+    ),
+    (
+        "misplaced",
+        "a card moves to a node that is about something else",
+    ),
+    (
+        "other_topic",
+        "a card replaces another one or disagrees with it, but their topics differ",
+    ),
+    ("weaker_safeguard", "a safeguard of this memory gets weaker"),
+];
 
 fn nullable_string() -> Value {
     json!({ "anyOf": [{ "type": "string" }, { "type": "null" }] })
@@ -180,6 +211,24 @@ fn verdict_schema() -> Value {
             "issues": { "type": "array", "items": { "type": "string" } }
         },
         "required": ["ok", "issues"],
+        "additionalProperties": false
+    })
+}
+
+fn review_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "change": { "type": "string" },
+            "contradiction": { "type": "boolean" },
+            "misplaced": { "type": "boolean" },
+            "other_topic": { "type": "boolean" },
+            "weaker_safeguard": { "type": "boolean" },
+            "why": { "type": "string" }
+        },
+        "required": [
+            "change", "contradiction", "misplaced", "other_topic", "weaker_safeguard", "why"
+        ],
         "additionalProperties": false
     })
 }
@@ -247,6 +296,29 @@ fn check_verdict(v: Value) -> Check<Verdict> {
         return Err("ok is false but no issue is listed; name each issue".into());
     }
     Ok(Verdict { ok, issues })
+}
+
+fn check_review(v: Value) -> Check<Verdict> {
+    let mut wrong = Vec::new();
+    for (field, words) in WRONG {
+        match v.get(field).and_then(Value::as_bool) {
+            Some(true) => wrong.push(words),
+            Some(false) => {}
+            None => return Err(format!("the field \"{field}\" must be true or false")),
+        }
+    }
+    let why = v.get("why").and_then(Value::as_str);
+    let why = why.ok_or("the field \"why\" must be a text")?.trim();
+    match (wrong.is_empty(), why.is_empty()) {
+        (true, true) => Ok(Verdict::ok()),
+        (false, false) => Ok(Verdict::fail(format!("{}: {why}", wrong.join(", and ")))),
+        (true, false) => Err("why tells a problem but all four answers are false; \
+             set the right one to true or leave why empty"
+            .into()),
+        (false, true) => {
+            Err("one of the answers is true but why is empty; tell what is wrong".into())
+        }
+    }
 }
 
 /// The public fields of a card, for a prompt.
@@ -648,17 +720,19 @@ impl Writer for LlmWriter {
     }
 
     async fn review_change(&self, description: &str) -> Result<Verdict> {
+        // As a list, so that a model sees where each line starts.
+        let lines: Vec<&str> = description.lines().collect();
         let user = format!(
             "The change:\n{}",
-            data_block("change", &json!({ "description": description }))
+            data_block("change", &json!({ "description": lines }))
         );
         self.ask(
             REVIEWER_SYSTEM,
             "review_change",
             REVIEW_TASK,
             user,
-            verdict_schema(),
-            |v, _| check_verdict(v),
+            review_schema(),
+            |v, _| check_review(v),
         )
         .await
     }
@@ -700,6 +774,47 @@ mod tests {
         assert!(check_verdict(json!({"ok": "yes", "issues": []})).is_err());
     }
 
+    /// The answer to the question about a whole change, with these answers true.
+    fn review(wrong: &[&str], why: &str) -> Value {
+        let mut answer = json!({ "change": "It moves a card.", "why": why });
+        for (field, _) in WRONG {
+            answer[field] = json!(wrong.contains(&field));
+        }
+        answer
+    }
+
+    #[test]
+    fn a_review_tells_each_thing_that_is_wrong() {
+        assert!(check_review(review(&[], " ")).unwrap().ok);
+        for (field, words) in WRONG {
+            let verdict = check_review(review(&[field], "The guard is off.")).unwrap();
+            assert!(!verdict.ok);
+            assert_eq!(verdict.issues, [format!("{words}: The guard is off.")]);
+            let line = format!("\n{field}: ");
+            assert_eq!(REVIEW_TASK.matches(&line).count(), 1, "{field}");
+            let schema = review_schema();
+            assert_eq!(schema["properties"][field]["type"], "boolean");
+        }
+        let both = check_review(review(&["misplaced", "contradiction"], "It is so.")).unwrap();
+        let both = &both.issues[0];
+        assert!(
+            both.contains(WRONG[0].1) && both.contains(WRONG[1].1),
+            "{both}"
+        );
+    }
+
+    /// The answer must fit together. Then the model gets a second try.
+    #[test]
+    fn a_review_without_a_reason_is_no_answer() {
+        assert!(check_review(review(&[], "The guard is off.")).is_err());
+        assert!(check_review(review(&["misplaced"], " ")).is_err());
+        for field in ["misplaced", "weaker_safeguard", "why"] {
+            let mut answer = review(&[], "");
+            answer[field] = json!(1);
+            assert!(check_review(answer).is_err(), "{field}");
+        }
+    }
+
     #[test]
     fn schemas_follow_the_strict_rules() {
         // Every object: additionalProperties false and all properties required.
@@ -733,6 +848,7 @@ mod tests {
             extract_schema(),
             compare_schema(),
             verdict_schema(),
+            review_schema(),
             brief_schema(),
             crate::decider::decide_schema(),
         ] {

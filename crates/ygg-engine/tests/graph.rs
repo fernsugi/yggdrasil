@@ -4,6 +4,7 @@
 
 mod common;
 
+use async_trait::async_trait;
 use chrono::Duration;
 use common::state::*;
 use common::*;
@@ -11,16 +12,20 @@ use futures::FutureExt as _;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
-use ygg_core::CardId;
+use std::sync::{Arc, Mutex};
 use ygg_core::card::{CardStatus, Pointer};
 use ygg_core::event::HintAction;
 use ygg_core::ids::NodeId;
+use ygg_core::math::cosine;
 use ygg_core::ports::{
-    Clock as _, Forge as _, NewPr, PrKind, PrRecord, PrState, Relation, SourceOutcome, Store,
+    Answer, Clock as _, Decider, Embedder as _, Forge as _, NewPr, PrKind, PrRecord, PrState,
+    Question, Relation, SourceOutcome, Store, Writer,
 };
 use ygg_core::repo::{CardsFile, FileChange, Op, node_bytes};
 use ygg_core::tree::{NodeMeta, cards_file, config_file, node_file};
+use ygg_core::{CardId, Result};
 use ygg_engine::{Actor, FindOptions};
+use ygg_models::HashEmbedder;
 
 const TOPICS: &[&str] = &[
     "We decided to deploy the API gateway service with canary releases.",
@@ -422,6 +427,74 @@ async fn a_description_names_other_cards_by_their_titles() {
         let text = w.forge.body(&pr.id).unwrap();
         assert!(!text.contains(&first), "{} {text}", pr.id);
     }
+    assert_whole(&w).await;
+}
+
+/// Notes what the decision model reads.
+#[derive(Default)]
+struct Reads {
+    inner: MarkerDecider,
+    all: Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl Decider for Reads {
+    fn id(&self) -> String {
+        self.inner.id()
+    }
+    async fn decide(&self, state: &str, questions: &[Question]) -> Result<Vec<Answer>> {
+        self.all.lock().unwrap().push(state.into());
+        self.inner.decide(state, questions).await
+    }
+}
+
+/// Upkeep moves cards to other nodes. A reviewer has to judge if they belong
+/// there, so the description has their titles, until one of them is deleted. The
+/// question for the level does not have them: such a move is no new rule.
+#[tokio::test]
+async fn a_description_names_the_cards_that_move_by_their_titles() {
+    let decider = Arc::new(Reads::default());
+    let (reviewer, script) = ScriptedWriter::new("test/reviewer");
+    let reviewer: Arc<dyn Writer> = reviewer;
+    let all = ["main", "judge", "judge-2"].map(|name| (name.into(), reviewer.clone()));
+    let setup = Setup {
+        decider: Some(decider.clone()),
+        reviewers: Some(all.into()),
+        ..Setup::default()
+    };
+    let w = World::with(setup.settings("tree: { max_children: 4, min_children: 1 }")).await;
+    for (i, text) in TOPICS.iter().enumerate() {
+        decide(&w, &format!("t-{i}"), "platform", text).await;
+    }
+    let pr = w.engine.run_upkeep().await.unwrap().prs.remove(0);
+    script.reads.lock().unwrap().clear();
+    decider.all.lock().unwrap().clear();
+    w.settle().await;
+    let record = w.store.get_pr(&pr).await.unwrap().unwrap();
+    assert_eq!((record.state, &*record.level), (PrState::Merged, "L1"));
+    let mut lines = Vec::new();
+    for op in &record.ops {
+        if let Op::MoveCard { card, from, to } = op {
+            let title = on_main(&w, card).await.content.title;
+            let short = format!("\n  {card}: {from} -> {to}\n");
+            lines.push((format!("\n  {title} ({card}): {from} -> {to}\n"), short));
+        }
+    }
+    assert_eq!(lines.len(), TOPICS.len());
+    let body = w.forge.body(&pr).unwrap();
+    let reviewed = script.reads.lock().unwrap().remove(0).1;
+    let leveled = decider.all.lock().unwrap().clone();
+    let leveled = leveled.iter().find(|t| t.contains("### Moved cards"));
+    for (long, short) in &lines {
+        assert!(body.contains(long), "{long}{body}");
+        assert!(reviewed.contains(long), "{long}{reviewed}");
+        assert!(leveled.unwrap().contains(short), "{short}{leveled:?}");
+    }
+
+    let gone = id_of(&w, "slack:t-1").await;
+    let title = on_main(&w, &gone).await.content.title;
+    delete(&w, &gone).await;
+    assert!(!w.forge.body(&pr).unwrap().contains(&title));
     assert_whole(&w).await;
 }
 
@@ -2058,6 +2131,41 @@ async fn a_general_rule_is_compared_with_the_cards_that_break_it() {
         decide(&w, "t-2", "platform", rule).await;
         for key in ["slack:t-1", "slack:t-2"] {
             assert_eq!(status_of(&w, key).await, status, "{semantic} {rule}");
+        }
+        assert_whole(&w).await;
+    }
+}
+
+/// The title of a rule does not tell all that it is about. So a decision model that
+/// reads meaning also gets a card that is only nearly similar to it.
+#[tokio::test]
+async fn a_rule_is_compared_with_a_card_that_is_nearly_similar() {
+    let rule = |topic: &str| format!("Each {topic} has a payment API timeout of 5s.");
+    for (semantic, topic, status) in [
+        (true, "call", CardStatus::Conflict),
+        (true, "unrelated-topic", CardStatus::Active),
+        (false, "call", CardStatus::Active),
+    ] {
+        let w = World::with(Setup {
+            semantic,
+            ..always_a_conflict()
+        })
+        .await;
+        decide(&w, "t-1", "payments", &timeout("10s")).await;
+        let old = card_of(&w, "slack:t-1").await.content;
+        let title = "Rule for everybody";
+        let why = "Long waits.";
+        w.log("emp-1", "platform", "d-1", title, &rule(topic), why)
+            .await;
+        w.settle().await;
+        let new = card_of(&w, "harness:d-1").await.content;
+        let texts = [old.search_text(), new.search_text()];
+        let vectors = HashEmbedder.embed(&texts).await.unwrap();
+        let similar = cosine(&vectors[0], &vectors[1]);
+        let threshold = HashEmbedder.duplicate_threshold();
+        assert!((0.8 * threshold..threshold).contains(&similar), "{similar}");
+        for key in ["slack:t-1", "harness:d-1"] {
+            assert_eq!(status_of(&w, key).await, status, "{semantic} {topic}");
         }
         assert_whole(&w).await;
     }

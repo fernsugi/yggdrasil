@@ -4,7 +4,7 @@
 //! which acts at once.
 
 use crate::actor::{Actor, Scope};
-use crate::again::{is_carded, is_processed};
+use crate::again::{DISCARDED, is_carded, is_processed};
 use crate::checked::is_changed;
 use crate::describe::code;
 use crate::drafts::Draft;
@@ -389,7 +389,7 @@ impl Engine {
             }
             (Some(event), false) => {
                 let key = event.key();
-                self.drop_held(event, "discarded by the owner").await?;
+                self.drop_held(event, DISCARDED).await?;
                 let doc = self.store.get_source(&key).await?;
                 let doc = doc.filter(is_carded);
                 if doc.as_ref().is_some_and(|doc| doc.event.is_some()) {
@@ -453,7 +453,7 @@ impl Engine {
         self.note_decision(actor, hold, true, reason).await;
         let l = self.newest_main().await?;
         let mut ops = Vec::new();
-        let mut staged = Vec::new();
+        let mut texts = Vec::new();
         let mut sources = hold.sources.clone();
         for held in &hold.cards {
             // Its events can have come again since. Then the card is on the main
@@ -490,9 +490,10 @@ impl Engine {
                 }
             };
             ops.push(Op::PutCard { node, pointer });
-            staged.push(version.hash.clone());
-            self.store.put_version(version).await?;
+            self.store.put_version(version.clone()).await?;
+            texts.push(version);
         }
+        let staged: Vec<_> = texts.iter().map(|v| v.hash.clone()).collect();
         let (mark, why) = match &hold.level {
             Some(level) => (format!("{REFUSED}{level}"), "that people refused"),
             None => ("unverified".to_string(), "that were held as not verified"),
@@ -535,6 +536,13 @@ impl Engine {
                     [mark, format!("{RELEASES}{id}")].into(),
                 )
                 .await?;
+            for text in texts {
+                // At this moment the card can leave the pull request that it was
+                // in, and that one deletes the same text.
+                let hash = text.hash.clone();
+                self.store.put_version(text).await?;
+                self.store.set_version_pr(&hash, Some(&pr.id)).await?;
+            }
             self.move_sources(None, &pr).await?;
             format!("released as pull request {}", pr.id)
         };

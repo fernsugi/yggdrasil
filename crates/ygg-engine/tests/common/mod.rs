@@ -603,6 +603,10 @@ pub struct FlakyForge {
     pub fail_closes: AtomicUsize,
     /// Refuse the next commits to a pull request.
     pub fail_commits: AtomicUsize,
+    /// Take the next commits to a pull request, but lose the answer.
+    pub lose_commit_answers: AtomicUsize,
+    /// Refuse the next comments.
+    pub fail_comments: AtomicUsize,
     /// Someone pushes these files to the branch right before the next merge.
     pub push_at_merge: Mutex<Vec<FileChange>>,
     /// Someone merges one of these changes right before each merge.
@@ -728,13 +732,17 @@ impl Forge for FlakyForge {
         if take(&self.fail_commits) {
             return Err(Error::external("the forge is full"));
         }
-        self.inner.commit_to_pr(id, head, changes, message).await
+        let head = self.inner.commit_to_pr(id, head, changes, message).await?;
+        if take(&self.lose_commit_answers) {
+            return Err(Error::external("the answer was lost"));
+        }
+        Ok(head)
     }
     async fn set_body(&self, id: &str, body: &str) -> Result<()> {
         self.inner.set_body(id, body).await
     }
     async fn comment(&self, id: &str, text: &str) -> Result<()> {
-        if self.down.load(Ordering::SeqCst) {
+        if self.down.load(Ordering::SeqCst) || take(&self.fail_comments) {
             return Err(Error::external("the forge does not answer"));
         }
         self.inner.comment(id, text).await
@@ -911,6 +919,8 @@ impl World {
             lose_close_answers: AtomicUsize::new(0),
             fail_closes: AtomicUsize::new(0),
             fail_commits: AtomicUsize::new(0),
+            lose_commit_answers: AtomicUsize::new(0),
+            fail_comments: AtomicUsize::new(0),
             push_at_merge: Mutex::default(),
             merged_before: Mutex::default(),
             hide_merged_paths: AtomicBool::new(false),

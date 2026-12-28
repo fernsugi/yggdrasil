@@ -5,7 +5,7 @@
 
 use crate::ask;
 use crate::asked::{Asked, NoReview};
-use crate::describe::{parts, source_only};
+use crate::describe::{Reader, parts, source_only};
 use crate::engine::{Engine, Loaded};
 use crate::review::{brought_by, by_hand};
 use crate::walk::chunks;
@@ -132,7 +132,8 @@ impl Engine {
             return Ok(None);
         }
         let mut open = 0;
-        for part in parts(&self.sections(&l.tree, diff).await?, LEVEL_CHARS) {
+        let sections = self.sections(&l.tree, diff, Reader::Level).await?;
+        for part in parts(&sections, LEVEL_CHARS) {
             // After a yes, only the levels above it can still change something.
             let left = &questions[open..];
             let answers = self.decide_once(asked, &part, left).await?;

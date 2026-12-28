@@ -4,9 +4,10 @@
 //! again, with its events and texts, and nobody else's is taken for ours: the
 //! name of a branch is no proof.
 
+use crate::again::hold_id;
 use crate::engine::{Engine, ns};
 use crate::off_record::forget_event;
-use crate::review::{described, released};
+use crate::review::{GAVE, brought_by, described, released};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -57,22 +58,16 @@ impl Engine {
         // The forge did not have the earlier try. From now on nobody would take
         // it for ours.
         match before.and_then(Opening::read) {
-            Some(before) => self.discard_unasked(&before.record.staged).await,
+            Some(before) => self.discard(&before.record.staged, None).await,
             None => Ok(()),
         }
     }
 
-    /// Delete these texts, without the ones that the forge can have in a pull
-    /// request that is not on record.
-    pub(crate) async fn discard_unasked(&self, staged: &[ContentHash]) -> Result<()> {
-        if staged.is_empty() {
-            return Ok(());
-        }
+    /// The texts that the forge can have in a pull request that is not on record.
+    pub(crate) async fn asked_for(&self) -> Result<BTreeSet<ContentHash>> {
         let notes = self.store.kv_list(ns::OPENING).await?.into_iter();
         let asked = notes.filter_map(|(_, note)| Opening::read(note));
-        let asked: BTreeSet<ContentHash> = asked.flat_map(|o| o.record.staged).collect();
-        let old = staged.iter().filter(|h| !asked.contains(h)).cloned();
-        self.discard(&old.collect::<Vec<_>>(), None).await
+        Ok(asked.flat_map(|o| o.record.staged).collect())
     }
 
     /// The forge has the pull request: put it on record.
@@ -248,9 +243,16 @@ impl Engine {
         }
         // So a release that nobody heard of is not found any more either.
         let open = self.store.list_prs(true).await?;
+        let gave = |r: &PrRecord, hold: &str| {
+            let cards = brought_by(r).into_iter().filter(|_| r.flags.contains(GAVE));
+            cards
+                .into_iter()
+                .any(|c| hold_id(&r.id, c.as_str()) == hold)
+        };
         for (hold, at) in self.store.kv_list(ns::TAKEN_BACK).await? {
             let new = serde_json::from_value(at).is_ok_and(|at: DateTime<Utc>| at >= before);
-            if !new && !open.iter().any(|r| released(r) == Some(&hold)) {
+            let waits = |r: &PrRecord| released(r) == Some(&hold) || gave(r, &hold);
+            if !new && !open.iter().any(waits) {
                 self.store.kv_delete(ns::TAKEN_BACK, &hold).await?;
             }
         }

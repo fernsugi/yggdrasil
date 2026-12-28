@@ -171,6 +171,8 @@ pub(crate) struct Plan {
     asks: Vec<CardContent>,
     /// The held items that end when the event is on record.
     late: BTreeSet<String>,
+    /// The cards of it that wait for their owner.
+    held: BTreeSet<CardId>,
     new: usize,
     updated: usize,
     linked: usize,
@@ -220,6 +222,8 @@ struct Item {
     refused: Option<String>,
     /// The held items that end when it is on record.
     late: BTreeSet<String>,
+    /// Its cards that waited for their owner when it was planned.
+    held: BTreeSet<CardId>,
     /// The part of its batch, see [`Batch`].
     part: String,
 }
@@ -496,6 +500,7 @@ impl Engine {
                         twin: false,
                         refused: None,
                         late: BTreeSet::new(),
+                        held: BTreeSet::new(),
                         part: String::new(),
                     };
                     match self.keep_owner(&mut item.event).await {
@@ -981,6 +986,11 @@ impl Engine {
             Read::Wait(why) => Outcome::Deferred(why),
             Read::WaitFor(prs) => Outcome::WaitsFor(prs),
             Read::Drop(why) => Outcome::Dropped(why),
+            // Its owner released it while the filters read it. The queue has it
+            // once more.
+            Read::Hold(..) if self.is_cleared(event).await? => {
+                Outcome::Deferred("its owner released it".into())
+            }
             Read::Hold(reason, detail) => {
                 let hold = self.hold_event(l, event, reason, &detail, refused).await?;
                 Outcome::Held(hold)
@@ -995,7 +1005,8 @@ impl Engine {
             Read::Drafts(drafts) => {
                 let given = self.without_gone(event, drafts).await?;
                 plan.doubts = given.doubts;
-                plan.cards.extend(given.held);
+                plan.cards.extend(given.held.iter().cloned());
+                plan.held = given.held;
                 let mut target = event
                     .hints
                     .as_ref()
@@ -1073,6 +1084,7 @@ impl Engine {
     ) {
         let key = item.event.key();
         item.late = std::mem::take(&mut plan.late);
+        item.held = std::mem::take(&mut plan.held);
         self.clear_note(ns::WAITS, &item).await;
         match &outcome {
             Outcome::Deferred(why) => {
@@ -1378,7 +1390,10 @@ impl Engine {
             | Outcome::Deferred(_)
             | Outcome::WaitsFor(_)
             | Outcome::OffRecord(_) => Ok(BTreeSet::new()),
-            Outcome::Carried(pr, _) => self.given_before(event, Some(pr), &item.late).await,
+            Outcome::Carried(pr, _) => {
+                let pr = Some(pr.as_str());
+                self.given_before(event, pr, &item.late).await
+            }
             _ => self.given_before(event, pr, &item.late).await,
         };
         let there = match there {
@@ -1482,12 +1497,15 @@ impl Engine {
                 .await;
         }
         let recorded = async {
-            let mut freed = None;
-            if !there.is_empty() {
-                // One of these cards can be gone since. Then nothing leads to the
-                // event any more.
-                freed = Some(self.note_freed(&[event.key()].into()).await?);
-            }
+            // One of these cards can be gone since: an owner decides at any
+            // moment. Then nothing leads to the event any more, and its record
+            // must not lead to that card.
+            let earlier: BTreeSet<CardId> = there.union(&item.held).cloned().collect();
+            let its: BTreeSet<String> = match earlier.is_empty() {
+                true => BTreeSet::new(),
+                false => [event.key()].into(),
+            };
+            let freed = self.note_freed(&its, earlier.clone()).await?;
             let all: Vec<CardId> = there.iter().cloned().collect();
             // What another worker found meanwhile counts: people can have seen
             // it. But the record names each card that has the event.
@@ -1497,9 +1515,7 @@ impl Engine {
                 None => Some(with_earlier(doc.clone(), &all, &there)),
             })
             .await?;
-            if let Some(freed) = freed {
-                self.forget_freed(freed, Ended::Other).await?;
-            }
+            self.forget_freed(freed, Ended::Cards(&earlier)).await?;
             self.end_late_holds(event, &item.late).await?;
             // The request to take it off the record can have come just now.
             if let Some(by) = self.off_record(event).await? {
@@ -1562,16 +1578,17 @@ impl Engine {
     /// What the filters say about this text of an event: its owner must look
     /// at it first. An owner who released the event has looked already.
     async fn must_hold(&self, l: &Loaded, event: &Event, text: &str) -> Result<Option<Read>> {
-        if self
-            .store
-            .kv_get(ns::CLEARED, &event.key())
-            .await?
-            .is_some()
-        {
+        if self.is_cleared(event).await? {
             return Ok(None);
         }
         let held = self.unfit(l, text).await?;
         Ok(held.map(|(reason, detail)| Read::Hold(reason, detail)))
+    }
+
+    /// Did its owner release this event?
+    async fn is_cleared(&self, event: &Event) -> Result<bool> {
+        let note = self.store.kv_get(ns::CLEARED, &event.key()).await?;
+        Ok(note.is_some())
     }
 
     /// Why a text must not be published as it is. Credentials come first, so
@@ -1972,7 +1989,7 @@ impl Engine {
         opened: Result<PrRecord>,
     ) -> Result<PrRecord> {
         if opened.is_err()
-            && let Err(e) = self.discard_unasked(staged).await
+            && let Err(e) = self.discard(staged, None).await
         {
             tracing::warn!(error = %e, "cannot delete the texts of a change that was not opened");
         }

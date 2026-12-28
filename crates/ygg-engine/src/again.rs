@@ -6,15 +6,16 @@
 //! process stops half way.
 
 use crate::asked::lacks_text;
+use crate::checked::is_changed;
 use crate::engine::{Engine, ns};
-use crate::off_record::{cards_of, mark_of};
+use crate::off_record::{cards_of, mark_of, names_event};
 use crate::review::{INCOMPLETE, forget_reasons, is_pending, refused, released};
 use chrono::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::slice;
-use ygg_core::card::{CardContent, Draft};
+use ygg_core::card::{CardContent, CardRecord, Draft};
 use ygg_core::event::Event;
 use ygg_core::ids::{CardId, sha256_hex};
 use ygg_core::ports::{Hold, HoldReason, Notice, PrKind, PrRecord, SourceDoc, SourceOutcome};
@@ -514,17 +515,34 @@ impl Engine {
         Ok(cards.into_iter().map(|c| c.id).collect())
     }
 
-    /// A person decided that these cards go. The event gave others too, so its
-    /// record stays, and names only what is there.
+    /// A person decided that these cards go, or that a merged one does not get
+    /// what the event gave it. The event gave others too, so its record stays, and
+    /// names only what is there.
     pub(crate) async fn unname(&self, key: &str, gone: &BTreeSet<&CardId>) -> Result<()> {
+        let mut merged = Vec::new();
+        for id in gone {
+            merged.extend(self.unchecked.get_card(id).await?);
+        }
         self.change_record(key, |before| {
             let (mut doc, _) = before?;
+            let has_it = |c: &CardRecord| is_changed(c) || names_event(&c.content, &doc);
+            let stay: BTreeSet<&CardId> = merged
+                .iter()
+                .filter(|c| has_it(c))
+                .map(|c| &c.content.id)
+                .collect();
             let SourceOutcome::Carded { cards, .. } = &mut doc.outcome else {
                 return None;
             };
             let all = cards.len();
-            cards.retain(|card| !gone.contains(card));
-            (cards.len() < all).then_some(doc)
+            cards.retain(|card| !gone.contains(card) || stay.contains(card));
+            if cards.len() == all {
+                return None;
+            }
+            // The text says more than what is left. So the same words from
+            // another tool are news.
+            doc.content_hash.clear();
+            Some(doc)
         })
         .await?;
         Ok(())
@@ -595,9 +613,19 @@ impl Engine {
                     self.store.remove_hold(&note.from).await?;
                 }
                 self.store.kv_delete(ns::AGAIN, &key).await?;
-            } else if let Some(event) = doc.event.filter(|_| !note.sent) {
+            } else if note.sent {
+                continue;
+            } else if let Some(event) = doc.event {
                 self.leave_open(&key).await?;
                 self.publish_again(&event, note).await?;
+            } else {
+                // Its owner released it, and the queue did not take it. The text
+                // is still in the held item.
+                let hold = self.store.get_hold(&note.from).await?;
+                match hold.and_then(|h| h.event).filter(|e| e.key() == key) {
+                    Some(event) => self.publish_again(&event, note).await?,
+                    None => self.store.kv_delete(ns::AGAIN, &key).await?,
+                }
             }
         }
         Ok(())
@@ -710,9 +738,19 @@ pub(crate) fn is_carded(doc: &SourceDoc) -> bool {
 }
 
 /// Did this event give its cards, and does it not come again? Takes the answer
-/// of [`Engine::record_of`].
+/// of [`Engine::record_of`]. A record without the text can be from a discard that
+/// stopped half way: then only the held item has the text.
 pub(crate) fn is_processed((doc, again): &(SourceDoc, bool)) -> bool {
-    is_carded(doc) && !again
+    is_carded(doc) && doc.event.is_some() && !again
+}
+
+/// Why an event is dropped that its owner said no to.
+pub(crate) const DISCARDED: &str = "discarded by the owner";
+
+/// Did the owner discard this event? A filter can drop one too, but that is no
+/// decision about a card that it gave.
+pub(crate) fn is_discarded(doc: &SourceDoc) -> bool {
+    matches!(&doc.outcome, SourceOutcome::Dropped { reason } if reason == DISCARDED)
 }
 
 /// Can the pipeline read this event once more? Its text is on record, or it

@@ -91,7 +91,11 @@ async fn chat(
             "status": "decided", "decided": null, "context": null, "owner": null, "lang": "en"
         }] }),
         "compare" => json!({ "relation": "different", "rationale": "Two topics." }),
-        "verify" | "verify_link" | "review_change" => json!({ "ok": true, "issues": [] }),
+        "verify" | "verify_link" => json!({ "ok": true, "issues": [] }),
+        "review_change" => json!({
+            "change": "It moves a card.", "contradiction": false, "misplaced": false,
+            "other_topic": false, "weaker_safeguard": false, "why": ""
+        }),
         "summarize" => json!({ "title": "Payments", "summary": "Payment decisions." }),
         other => panic!("no such task: {other}"),
     };

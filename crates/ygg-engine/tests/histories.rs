@@ -432,9 +432,15 @@ impl History {
             ),
             ("closing a pull request fails", &forge.fail_closes),
             ("the answer to a close gets lost", &forge.lose_close_answers),
+            ("a commit fails", &forge.fail_commits),
+            (
+                "the answer to a commit gets lost",
+                &forge.lose_commit_answers,
+            ),
+            ("a comment fails", &forge.fail_comments),
             ("an ack gets lost", &queue.fail_acks),
             ("the queue takes no message", &queue.fail_publishes),
-        ][self.dice.roll(6)];
+        ][self.dice.roll(9)];
         count.store(1, Ordering::SeqCst);
         format!("next time {what}")
     }
@@ -463,6 +469,9 @@ impl History {
             &forge.lose_open_answers,
             &forge.fail_closes,
             &forge.lose_close_answers,
+            &forge.fail_commits,
+            &forge.lose_commit_answers,
+            &forge.fail_comments,
             &queue.fail_acks,
             &queue.fail_publishes,
         ] {

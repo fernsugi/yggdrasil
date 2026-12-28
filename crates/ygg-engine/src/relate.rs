@@ -27,6 +27,9 @@ use ygg_core::{Error, Result};
 /// A card names at most this many cards of other branches.
 const ELSEWHERE: usize = 3;
 
+/// From this part of the threshold on, two cards can have to do with each other.
+const NEAR: f32 = 0.8;
+
 /// The mark of the pull request that relates cards that count again. The id of
 /// such a card follows.
 pub(crate) const COMPARES: &str = "compares:";
@@ -161,9 +164,9 @@ impl Engine {
     /// requests bring.
     ///
     /// A general rule and the case that breaks it can have little in common but
-    /// a few words. So a decision model that reads meaning gets all merged cards
-    /// that the word search finds. A card of another pull request must be
-    /// similar: the event waits for it.
+    /// a few words. So a decision model that reads meaning gets merged cards that
+    /// are only nearly similar too, and all that the word search finds. A card of
+    /// another pull request must be similar: the event waits for it.
     pub(crate) async fn similar(
         &self,
         l: &Loaded,
@@ -191,7 +194,8 @@ impl Engine {
     ) -> Result<Vec<Hit>> {
         let dedup = &l.policy.settings.dedup;
         let threshold = self.duplicate_threshold(l);
-        let all_words = !staged && self.models.decider.semantic();
+        let near = NEAR * threshold;
+        let reads = !staged && self.models.decider.semantic();
         let scope = SearchScope {
             staged,
             hidden: false,
@@ -200,7 +204,7 @@ impl Engine {
             .store
             .search_vector(embedding, dedup.max_candidates * 3, scope)
             .await?;
-        hits.retain(|h| h.score >= threshold);
+        hits.retain(|h| h.score >= if reads { near } else { threshold });
         for h in self
             .store
             .search_text(&content.title, dedup.max_candidates, &[], scope)
@@ -211,7 +215,7 @@ impl Engine {
             }
             if let Some(v) = self.store.get_version(&h.hash).await? {
                 let score = cosine(embedding, &v.embedding);
-                if all_words || score >= 0.8 * threshold {
+                if reads || score >= near {
                     hits.push(Hit { score, ..h });
                 }
             }
@@ -230,7 +234,7 @@ impl Engine {
         embedding: &[f32],
     ) -> Result<Vec<CardId>> {
         let max = l.policy.settings.dedup.max_candidates;
-        let near = 0.8 * self.duplicate_threshold(l);
+        let near = NEAR * self.duplicate_threshold(l);
         let hits = self
             .store
             .search_vector(embedding, max * 3, SearchScope::default())

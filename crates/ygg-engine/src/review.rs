@@ -3,14 +3,14 @@
 //! level needs, and merges. It never trusts a pull request description.
 
 use crate::admin::{NO_CREDENTIALS, has_credential};
-use crate::again::{TRIES, changes, hold_id};
+use crate::again::{TRIES, changes, hold_id, is_discarded};
 use crate::asked::{Asked, Check, NOT_ALL, NoReview, UNREADABLE, lacks_text};
 use crate::checked::is_changed;
-use crate::describe::{code, parts, source_only};
+use crate::describe::{Reader, code, parts, source_only};
 use crate::engine::{Engine, Loaded, Reviewer, ns};
 use crate::fit::{LAST_NODE, is_told};
 use crate::keep::Lease;
-use crate::off_record::{MERGED_DUPLICATE, brought, cards_of, mark_of};
+use crate::off_record::{MERGED_DUPLICATE, brought, cards_of, mark_of, names_event};
 use crate::pipeline::{OUR_BRANCHES, Plan, contained};
 use crate::quarantine::{AUDIT_FAILED, QUARANTINED};
 use crate::relate::{COMPARES, Compared};
@@ -48,6 +48,15 @@ const DECIDER: &str = "the decision model";
 const ON_RECORD: &str = "on-record";
 /// One of these events was not on record then, and the merge bot went on.
 pub(crate) const INCOMPLETE: &str = "incomplete";
+/// The mark of a pull request that gave cards to their owners. A pass can stop
+/// before these cards are out of it. Then the next one looks what became of them.
+pub(crate) const GAVE: &str = "gave-cards";
+/// The mark of a pull request that was rejected at the last level. A pass can stop
+/// before it is closed. Then the next one ends it.
+const REJECTED: &str = "rejected";
+/// The mark of a pull request with an event that its owner discarded, while the
+/// pipeline opened it.
+const UNWANTED: &str = "unwanted";
 /// The mark of a rebuilt pull request, with the id of the one that it replaces.
 const REBUILDS: &str = "rebuilds:";
 /// The mark of a pull request of ours that got commits of somebody else.
@@ -128,13 +137,29 @@ pub(crate) enum Leave {
     OffRecord,
 }
 
-/// What a person says about a card of an event that came again.
+/// What a person says about a card that a pull request still has.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Decided {
     /// It was deleted or refused.
     No,
     /// It is held, so its owner decides.
     Later,
+    /// It was held, and its owner released it.
+    Released,
+    /// The owner of one of its events discarded this event. What the others say
+    /// still counts.
+    Again,
+}
+
+impl Decided {
+    fn why(self) -> &'static str {
+        match self {
+            Self::No => "a person deleted or refused it",
+            Self::Later => "it waits for its owner",
+            Self::Released => "its owner released it, and it comes with another pull request",
+            Self::Again => "the owner of one of its sources discarded this source",
+        }
+    }
 }
 
 /// The owner of the branch that a node is in: its own, or the nearest above.
@@ -278,6 +303,8 @@ pub(crate) enum Ended<'a> {
     Closed(&'a PrRecord),
     /// This held item.
     Hold(&'a Hold),
+    /// Something that had these cards. They can be somewhere else still.
+    Cards(&'a BTreeSet<CardId>),
     /// A card, or something else that says nothing about its events.
     Other,
 }
@@ -814,15 +841,15 @@ impl Engine {
         if !ingest && released(record).is_none() || record.flags.contains(ON_RECORD) {
             return Ok(false);
         }
-        let mut complete = true;
+        let (mut complete, mut discarded) = (true, false);
         for key in &record.sources {
-            complete = match self.store.get_source(key).await? {
-                Some(doc) => !ingest || !self.comes_again(&doc).await?,
+            complete &= match self.store.get_source(key).await? {
+                Some(doc) => {
+                    discarded |= is_discarded(&doc);
+                    !ingest || !self.comes_again(&doc).await?
+                }
                 None => false,
             };
-            if !complete {
-                break;
-            }
         }
         {
             let mut waits = self.recording.lock().unwrap_or_else(|p| p.into_inner());
@@ -836,6 +863,9 @@ impl Engine {
             waits.remove(&record.id);
         }
         record.flags.insert(ON_RECORD.into());
+        if ingest && discarded {
+            record.flags.insert(UNWANTED.into());
+        }
         if !complete {
             tracing::warn!(pr = %record.id, "some events of this pull request never got on record");
             // Before a card goes to its owner. The event can come at this
@@ -1035,6 +1065,9 @@ impl Engine {
         }
 
         record.ops = diff.to_ops();
+        if record.flags.contains(REJECTED) {
+            return self.reject(record, diff, report).await;
+        }
 
         // 1. Structure.
         let moved = info.base_commit != l.head;
@@ -1092,9 +1125,6 @@ impl Engine {
         if !disputed.is_empty() {
             self.drop_cards(&mut record, &files, &disputed, Leave::Disputed)
                 .await?;
-            for (card, _) in &disputed {
-                self.forget_reports(card).await?;
-            }
             self.store.put_pr(&record).await?;
             report.waiting.push(record.id);
             return Ok(());
@@ -1245,42 +1275,7 @@ impl Engine {
                         report.waiting.push(record.id);
                         return Ok(());
                     }
-                    let level = record.level.clone();
-                    let noes = record.reviews.iter().filter(|r| !r.approve);
-                    let why = noes.map(|r| {
-                        let [by, reason] = [&r.by, &r.reason].map(|text| code(text));
-                        format!("{} ({by}): {reason}", r.approver)
-                    });
-                    let before = refused_before(&record);
-                    let why: Vec<String> = why
-                        .chain(before.map(|at| format!("people refused it at {at} before")))
-                        .collect();
-                    // The reasons can quote another card of this change. They
-                    // stay in its record only, and go when that card goes.
-                    let detail = format!(
-                        "pull request {} was rejected at {level}. `get_change` tells why",
-                        record.id
-                    );
-                    self.hold_cards(&record, diff, &detail).await?;
-                    let mut note = format!("Rejected at {level}:\n\n- {}", why.join("\n- "));
-                    if levels.next(&level, false).is_some() {
-                        note.push_str(
-                            "\n\nOnly people of a higher level can overrule this. No higher level names a group.",
-                        );
-                    }
-                    self.audit(
-                        "merge-bot",
-                        "pr.reject",
-                        &record.id,
-                        json!({ "level": record.level, "reviews": record.reviews }),
-                    )
-                    .await;
-                    self.close(&record, &note).await?;
-                    self.leave_alone(&record).await?;
-                    self.on_refused(&mut record, &format!("rejected at {level}"))
-                        .await?;
-                    report.rejected.push(record.id);
-                    return Ok(());
+                    return self.reject(record, diff, report).await;
                 };
                 let why = if people {
                     "a person rejected the change"
@@ -1298,6 +1293,56 @@ impl Engine {
             }
         }
         self.store.put_pr(&record).await
+    }
+
+    /// The last level said no. The owners get what the change brings, and the
+    /// pull request closes.
+    async fn reject(
+        &self,
+        mut record: PrRecord,
+        diff: &PrDiff,
+        report: &mut ReviewReport,
+    ) -> Result<()> {
+        // First on record. When this stops half way, the next pass goes on here.
+        // An owner can have decided about a card by then.
+        record.flags.insert(REJECTED.into());
+        self.store.put_pr(&record).await?;
+        let level = record.level.clone();
+        let noes = record.reviews.iter().filter(|r| !r.approve);
+        let why = noes.map(|r| {
+            let [by, reason] = [&r.by, &r.reason].map(|text| code(text));
+            format!("{} ({by}): {reason}", r.approver)
+        });
+        let before = refused_before(&record);
+        let why: Vec<String> = why
+            .chain(before.map(|at| format!("people refused it at {at} before")))
+            .collect();
+        // The reasons can quote another card of this change. They stay in its
+        // record only, and go when that card goes.
+        let detail = format!(
+            "pull request {} was rejected at {level}. `get_change` tells why",
+            record.id
+        );
+        self.hold_cards(&record, diff, &detail).await?;
+        let mut note = format!("Rejected at {level}:\n\n- {}", why.join("\n- "));
+        if self.loaded().policy.levels.next(&level, false).is_some() {
+            note.push_str(
+                "\n\nOnly people of a higher level can overrule this. No higher level names a group.",
+            );
+        }
+        self.audit(
+            "merge-bot",
+            "pr.reject",
+            &record.id,
+            json!({ "level": record.level, "reviews": record.reviews }),
+        )
+        .await;
+        self.close(&record, &note).await?;
+        self.leave_alone(&record).await?;
+        self.on_refused(&mut record, &format!("rejected at {level}"))
+            .await?;
+        report.rejected.push(record.id);
+        Ok(())
     }
 
     /// An answer is missing. After the waiting time the change moves up.
@@ -1805,7 +1850,8 @@ impl Engine {
         let mut change_ok = true;
         let mut reason = format!("{checked} cards checked against their sources");
         if rest {
-            let sections = self.sections(&self.loaded().tree, diff).await?;
+            let l = self.loaded();
+            let sections = self.sections(&l.tree, diff, Reader::Reviewer).await?;
             for part in parts(&sections, REVIEW_CHARS) {
                 let verdict = self.review_once(asked, reviewer, &part).await;
                 self.keep_asked(&record.id, asked).await?;
@@ -1848,12 +1894,41 @@ impl Engine {
         Ok(bad)
     }
 
-    /// The new cards of events that a person decided about, or still has to: a
-    /// card was deleted or refused, or it is held. The pipeline does not give
-    /// such a card, but it can have read the event before that.
-    async fn decided(&self, record: &PrRecord, diff: &PrDiff) -> Result<Vec<(CardId, Decided)>> {
-        if record.kind != PrKind::Ingest || diff.cards_added.is_empty() {
-            return Ok(Vec::new());
+    /// The cards that a person decided about, or still has to. A pass gave them
+    /// to their owners and stopped before they were out. Or the decision came
+    /// while the pipeline read their events.
+    async fn decided(&self, record: &PrRecord, diff: &PrDiff) -> Result<BTreeMap<CardId, Decided>> {
+        let mut decided = BTreeMap::new();
+        if record.flags.contains(GAVE) {
+            for (_, p) in diff.pointers_after() {
+                let hold = hold_id(&record.id, p.id.as_str());
+                if let Some(says) = self.owner_says(&hold, &p.id).await? {
+                    decided.insert(p.id.clone(), says);
+                }
+            }
+        }
+        if record.kind == PrKind::Ingest {
+            // In this order: the owner of a held card decides about all of it.
+            let before = self.decided_before(record, diff).await?;
+            let unwanted = self.unwanted(record, diff).await?;
+            for (card, says) in before.into_iter().chain(unwanted) {
+                decided.entry(card).or_insert(says);
+            }
+        }
+        Ok(decided)
+    }
+
+    /// New cards of events that were read before. Such a card was deleted or
+    /// refused, or it is held. The pipeline does not give it, but it can have read
+    /// the event before that.
+    async fn decided_before(
+        &self,
+        record: &PrRecord,
+        diff: &PrDiff,
+    ) -> Result<BTreeMap<CardId, Decided>> {
+        let mut decided = BTreeMap::new();
+        if diff.cards_added.is_empty() {
+            return Ok(decided);
         }
         let new: Vec<CardId> = diff.cards_added.iter().map(|(_, p)| p.id.clone()).collect();
         let mut gone: BTreeSet<CardId> = BTreeSet::new();
@@ -1868,11 +1943,62 @@ impl Engine {
             holds.retain(|h| !lacks_text(h));
         }
         let held: BTreeSet<&CardId> = holds.iter().flat_map(|h| &h.cards).map(|c| &c.id).collect();
-        let decided = new.into_iter().filter_map(|id| match held.contains(&id) {
-            true => Some((id, Decided::Later)),
-            false => gone.contains(&id).then_some((id, Decided::No)),
-        });
-        Ok(decided.collect())
+        for (_, p) in &diff.cards_added {
+            let says = match held.contains(&p.id) {
+                true => Decided::Later,
+                false if gone.contains(&p.id) => Decided::No,
+                false => continue,
+            };
+            decided.insert(p.id.clone(), says);
+        }
+        Ok(decided)
+    }
+
+    /// The cards that get something from an event that its owner discarded, while
+    /// the pipeline opened the pull request.
+    async fn unwanted(
+        &self,
+        record: &PrRecord,
+        diff: &PrDiff,
+    ) -> Result<BTreeMap<CardId, Decided>> {
+        let mut unwanted = BTreeMap::new();
+        if !record.flags.contains(UNWANTED) {
+            return Ok(unwanted);
+        }
+        for p in brought(diff) {
+            let Some(version) = self.unchecked.get_version(&p.hash).await? else {
+                continue;
+            };
+            let (mut discarded, mut others) = (false, false);
+            for key in version.content.source_keys() {
+                let doc = self.store.get_source(key).await?;
+                match doc.is_some_and(|doc| is_discarded(&doc)) {
+                    true => discarded = true,
+                    false => others = true,
+                }
+            }
+            if discarded {
+                let says = if others { Decided::Again } else { Decided::No };
+                unwanted.insert(p.id.clone(), says);
+            }
+        }
+        Ok(unwanted)
+    }
+
+    /// What the owner of a card said about this held item. `None`: there is no
+    /// such item. In this order: a discard leaves its note first, and a release
+    /// its pull request. After that the item goes.
+    async fn owner_says(&self, hold: &str, card: &CardId) -> Result<Option<Decided>> {
+        let waits = self.store.get_hold(hold).await?.is_some();
+        if self.store.kv_get(ns::TAKEN_BACK, hold).await?.is_some() {
+            return Ok(Some(Decided::No));
+        }
+        if waits {
+            return Ok(Some(Decided::Later));
+        }
+        let about = self.store.prs_about(&[card.to_string()]).await?;
+        let is_out = about.iter().any(|r| released(r) == Some(hold));
+        Ok(is_out.then_some(Decided::Released))
     }
 
     /// Take these cards out of the pull request. True when there were some.
@@ -1881,20 +2007,24 @@ impl Engine {
         if decided.is_empty() {
             return Ok(false);
         }
-        let no = decided.iter().filter(|(_, d)| *d == Decided::No);
+        let no = decided.iter().filter(|(_, says)| **says == Decided::No);
         let no: BTreeSet<&CardId> = no.map(|(id, _)| id).collect();
         for key in &record.sources {
             self.unname(key, &no).await?;
         }
-        let why = |d: &Decided| match d {
-            Decided::No => "a person deleted or refused it",
-            Decided::Later => "it waits for its owner",
-        };
-        let cards = decided.iter().map(|(id, d)| (id.clone(), why(d).into()));
+        let again = decided.iter().filter(|(_, says)| **says == Decided::Again);
+        let again: BTreeSet<&CardId> = again.map(|(id, _)| id).collect();
+        if !again.is_empty() {
+            self.note_again(record, Some(&again)).await?;
+        }
+        let cards = decided.iter().map(|(id, d)| (id.clone(), d.why().into()));
         let cards: Vec<(CardId, String)> = cards.collect();
         self.drop_cards(record, files, &cards, Leave::Decided)
             .await?;
         self.store.put_pr(record).await?;
+        if !again.is_empty() {
+            self.send_again().await?;
+        }
         Ok(true)
     }
 
@@ -1952,6 +2082,16 @@ impl Engine {
         if changes.is_empty() {
             return Ok(());
         }
+        let reason = match why {
+            Leave::Held => Some(HoldReason::Unverified),
+            Leave::Disputed => Some(HoldReason::Disputed),
+            Leave::Decided | Leave::Again | Leave::OffRecord => None,
+        };
+        if reason.is_some() && record.flags.insert(GAVE.into()) {
+            // First on record: the forge can refuse the commit, and an owner can
+            // decide before the next pass.
+            self.store.put_pr(record).await?;
+        }
         // The dropped text: versions that this pull request staged for these cards.
         let mut dropped = Vec::new();
         for (_, p) in files.diff.pointers_after() {
@@ -1959,15 +2099,14 @@ impl Engine {
                 continue;
             };
             dropped.push(p.hash.clone());
-            let reason = match why {
-                Leave::Held => Some(HoldReason::Unverified),
-                Leave::Disputed => Some(HoldReason::Disputed),
-                Leave::Decided | Leave::Again | Leave::OffRecord => None,
-            };
             if let Some(reason) = reason
                 && let Some(v) = self.store.get_version(&p.hash).await?
             {
                 self.hold_card(record, v.content, reason, issue).await?;
+            }
+            if why == Leave::Disputed {
+                // The held item tells what they said.
+                self.forget_reports(&p.id).await?;
             }
         }
         // Each event of a batch that changed the card gave it a new text.
@@ -2004,15 +2143,10 @@ impl Engine {
             Leave::Again => "They are processed again.",
             Leave::OffRecord => "What other sources say about it is processed again.",
         };
-        self.forge
-            .comment(
-                &record.id,
-                &format!(
-                    "Removed from this change:\n\n- {}\n\n{note}",
-                    names.join("\n- ")
-                ),
-            )
-            .await?;
+        let note = format!(
+            "Removed from this change:\n\n- {}\n\n{note}",
+            names.join("\n- ")
+        );
         let head = self
             .forge
             .commit_to_pr(
@@ -2027,10 +2161,17 @@ impl Engine {
         let before = std::mem::replace(&mut record.head, head);
         record.earlier_heads.push(before);
         described(record);
-        for hash in dropped {
-            // Only text that this pull request staged. Merged text stays.
-            self.store.discard_version(&hash).await?;
-            record.staged.retain(|h| h != &hash);
+        if matches!(why, Leave::Held | Leave::Disputed | Leave::Decided) {
+            // All that went to the owners is out now.
+            record.flags.remove(GAVE);
+        }
+        // Only text that this pull request staged. Merged text stays.
+        self.discard(&dropped, Some(&record.id)).await?;
+        record.staged.retain(|hash| !dropped.contains(hash));
+        // Last, because the forge can refuse the commit in each pass. The cards
+        // are out, so a comment that gets lost must not stop the rest.
+        if let Err(e) = self.forge.comment(&record.id, &note).await {
+            self.note_error("review.comment", &record.id, &e).await;
         }
         Ok(())
     }
@@ -2043,8 +2184,12 @@ impl Engine {
         reason: HoldReason,
         detail: &str,
     ) -> Result<()> {
-        let card = self.without_old_confirmations(record, card).await?;
         let id = hold_id(&record.id, card.id.as_str());
+        if self.owner_says(&id, &card.id).await?.is_some() {
+            // An earlier pass stopped after this. Its owner knows about it.
+            return Ok(());
+        }
+        let card = self.without_old_confirmations(record, card).await?;
         let l = self.loaded();
         let hours = l.policy.settings.retention.hold_hours;
         let mut sources = Vec::new();
@@ -2422,12 +2567,13 @@ impl Engine {
                     {
                         clash = Some(format!("the content store lost the text of card {card}"));
                     }
-                    (ops, record.staged.clone())
+                    let staged = self.own_texts(&record.staged, Some(&record.id));
+                    (ops, staged.await?)
                 }
             };
             if clash.is_none() && !ops.is_empty() {
                 let mut flags = record.flags.clone();
-                flags.retain(|f| !f.starts_with(REBUILDS));
+                flags.retain(|f| !f.starts_with(REBUILDS) && f != GAVE);
                 flags.insert(mark);
                 let opened = self
                     .open_change(
@@ -2764,10 +2910,8 @@ impl Engine {
         if self.loaded().head != commit {
             self.keep_history(&commit, record).await?;
         }
-        for hash in &record.staged {
-            // Staged text that did not make it into the merge.
-            self.store.discard_version(hash).await?;
-        }
+        // Staged text that did not make it into the merge.
+        self.discard(&record.staged, Some(&record.id)).await?;
         if record.kind != PrKind::Ingest {
             self.take_sources(record).await?;
         }
@@ -2783,7 +2927,7 @@ impl Engine {
         self.forget_asked(&record.id).await?;
         self.note_sample(record, &commit).await?;
         // As long as this one is open, others leave its events alone.
-        let left = self.note_freed(&left).await?;
+        let left = self.note_freed(&left, brought_by(record)).await?;
         record.state = PrState::Merged;
         record.applied = true;
         self.store.put_pr(record).await?;
@@ -3032,7 +3176,7 @@ impl Engine {
         let (pr, held) = match ended {
             Ended::Merged(record) | Ended::Closed(record) => (Some(record), None),
             Ended::Hold(hold) => (None, Some(hold)),
-            Ended::Other => (None, None),
+            Ended::Cards(_) | Ended::Other => (None, None),
         };
         let ended_pr = pr.map(|record| record.id.as_str());
         // Some of the cards that a merge brought can be deleted already. That is
@@ -3048,8 +3192,14 @@ impl Engine {
         let mut names_only = Vec::new();
         for key in events {
             seen.insert(key.clone(), Look::Forgotten);
-            let Some((doc, false)) = self.record_of(key).await? else {
-                continue;
+            let doc = match self.record_of(key).await? {
+                Some((doc, false)) => doc,
+                Some((_, true)) => {
+                    // The pipeline can write its record at this moment.
+                    seen.insert(key.clone(), Look::Kept);
+                    continue;
+                }
+                None => continue,
             };
             match (&doc.event, &doc.outcome) {
                 (Some(event), SourceOutcome::Carded { .. }) => records.push((mark_of(event), doc)),
@@ -3075,24 +3225,29 @@ impl Engine {
         };
         let others = open.iter().filter(|r| r.replaced_by.is_none());
         let others: Vec<&PrRecord> = others.filter(|r| Some(&*r.id) != ended_pr).collect();
-        let over: BTreeSet<CardId> = match held {
-            Some(hold) => hold.cards.iter().map(|c| c.id.clone()).collect(),
-            None => pr.map(brought_by).unwrap_or_default(),
+        let over: BTreeSet<CardId> = match ended {
+            Ended::Merged(record) | Ended::Closed(record) => brought_by(record),
+            Ended::Hold(hold) => hold.cards.iter().map(|c| c.id.clone()).collect(),
+            Ended::Cards(cards) => cards.clone(),
+            Ended::Other => BTreeSet::new(),
         };
-        // A card that was refused leaves the records of its events.
-        let there = async |cards: &[CardId]| -> Result<Vec<CardId>> {
+        // A card that was refused leaves the records of its events. So does a
+        // merged card that does not get what an event gave it.
+        let there = async |doc: &SourceDoc| -> Result<Vec<CardId>> {
             let mut left = Vec::new();
-            for id in cards {
-                let waits = holds.iter().flat_map(|h| &h.cards).any(|c| c.id == *id)
-                    || others.iter().any(|r| brought_by(r).contains(id));
-                if !over.contains(id) || waits || self.was_merged(id).await? {
+            for id in cards_of(doc) {
+                if !over.contains(id) || self.has_event(id, doc, &holds, &others).await? {
                     left.push(id.clone());
                 }
             }
             Ok(left)
         };
         for mut doc in names_only {
-            let left = there(cards_of(&doc)).await?;
+            let left = there(&doc).await?;
+            if left.iter().any(|id| over.contains(id)) {
+                // Something else has it still, and can end at this moment too.
+                seen.insert(doc.key.clone(), Look::Kept);
+            }
             if left == cards_of(&doc) {
                 continue;
             }
@@ -3147,10 +3302,15 @@ impl Engine {
                 }
                 needed = texts.iter().flatten().any(has_it);
             }
+            let left = there(&doc).await?;
             if !needed && next.is_none() {
-                if rejected {
-                    doc.outcome = SourceOutcome::Rejected;
-                }
+                doc.outcome = match rejected || left.is_empty() {
+                    true => SourceOutcome::Rejected,
+                    false => SourceOutcome::Carded {
+                        cards: left,
+                        pr: pr.clone(),
+                    },
+                };
                 // The mark of a confirmation names only a person.
                 if mark.kind == "source" {
                     self.clear_staged(&doc.key).await?;
@@ -3159,7 +3319,6 @@ impl Engine {
                 doc.forget_text();
             } else {
                 // It gave something else too.
-                let left = there(cards).await?;
                 if left.len() < cards.len() {
                     // The text says more than what is left. So the same words
                     // from another tool are news.
@@ -3186,14 +3345,30 @@ impl Engine {
         Ok(seen)
     }
 
-    /// Is this card on the main branch, also as a deleted one?
-    async fn was_merged(&self, id: &CardId) -> Result<bool> {
-        Ok(self.unchecked.get_card(id).await?.is_some()
-            || !self
-                .store
-                .deleted_cards(slice::from_ref(id))
-                .await?
-                .is_empty())
+    /// Does something have this card with this event: a held item, an open pull
+    /// request, or the main branch? A deleted card had it.
+    async fn has_event(
+        &self,
+        id: &CardId,
+        doc: &SourceDoc,
+        holds: &[Hold],
+        open: &[&PrRecord],
+    ) -> Result<bool> {
+        let has_it = |card: &CardContent| card.id == *id && names_event(card, doc);
+        if holds.iter().flat_map(|h| &h.cards).any(has_it) {
+            return Ok(true);
+        }
+        for record in open.iter().filter(|r| brought_by(r).contains(id)) {
+            if self.contents(record).await?.iter().any(has_it) {
+                return Ok(true);
+            }
+        }
+        if let Some(card) = self.unchecked.get_card(id).await? {
+            // The links of a changed text can be wrong.
+            return Ok(is_changed(&card) || has_it(&card.content));
+        }
+        let deleted = self.store.deleted_cards(slice::from_ref(id)).await?;
+        Ok(!deleted.is_empty())
     }
 
     /// Take deleted cards out of what is held. The `known` events said what was
@@ -3213,7 +3388,10 @@ impl Engine {
             if out.is_empty() {
                 continue;
             }
-            for card in &out {
+            // The owner can say no to them at this moment. Then their events do not
+            // give them once more.
+            let refused = self.store.kv_get(ns::TAKEN_BACK, &hold.id).await?;
+            for card in out.iter().filter(|_| refused.is_none()) {
                 let mut its = known.cloned().unwrap_or_default();
                 for key in named.iter().filter(|_| known.is_none()) {
                     if card.is_from(key) || self.gone_cards(key).await?.contains(&card.id) {
@@ -3231,7 +3409,7 @@ impl Engine {
     /// Some cards left a hold with these events. Nobody has to decide about an
     /// empty one.
     pub(crate) async fn put_hold_back(&self, hold: Hold, events: &BTreeSet<String>) -> Result<()> {
-        let freed = self.note_freed(events).await?;
+        let freed = self.note_freed(events, BTreeSet::new()).await?;
         if hold.cards.is_empty() {
             self.store.remove_hold(&hold.id).await?;
         } else {
@@ -3244,7 +3422,8 @@ impl Engine {
     /// can end at the same moment, so the look at the event comes last: then the
     /// second one sees that the first one is gone.
     pub(crate) async fn end_hold(&self, hold: &Hold) -> Result<()> {
-        let freed = self.note_freed(&hold.events()).await?;
+        let cards = hold.cards.iter().map(|c| c.id.clone()).collect();
+        let freed = self.note_freed(&hold.events(), cards).await?;
         self.store.remove_hold(&hold.id).await?;
         self.forget_freed(freed, Ended::Hold(hold)).await
     }
@@ -3280,16 +3459,36 @@ impl Engine {
     }
 
     /// Delete staged text, unless the same text belongs to another pull
-    /// request by now.
+    /// request by now, or to one that the forge can have and that is not on
+    /// record yet.
     pub(crate) async fn discard(&self, staged: &[ContentHash], pr: Option<&str>) -> Result<()> {
+        let own = self.own_texts(staged, pr).await?;
+        if own.is_empty() {
+            return Ok(());
+        }
+        let asked = self.asked_for().await?;
+        for hash in own.iter().filter(|hash| !asked.contains(*hash)) {
+            self.store.discard_version(hash).await?;
+        }
+        Ok(())
+    }
+
+    /// These texts without the ones that belong to another pull request by now:
+    /// a held card can come with the same words.
+    async fn own_texts(
+        &self,
+        staged: &[ContentHash],
+        pr: Option<&str>,
+    ) -> Result<Vec<ContentHash>> {
+        let mut own = Vec::new();
         for hash in staged {
             let version = self.unchecked.get_version(hash).await?;
             let owner = version.and_then(|v| v.pr);
             if owner.is_none() || owner.as_deref() == pr {
-                self.store.discard_version(hash).await?;
+                own.push(hash.clone());
             }
         }
-        Ok(())
+        Ok(own)
     }
 
     /// A pull request ended without a merge: delete its staged text, and the
@@ -3323,7 +3522,7 @@ impl Engine {
         self.audit("merge-bot", "pr.close", &record.id, json!({ "why": why }))
             .await;
         // As long as this one is open, others leave its events alone.
-        let left = self.note_freed(&left).await?;
+        let left = self.note_freed(&left, brought_by(record)).await?;
         record.state = PrState::Closed;
         record.applied = true;
         self.store.put_pr(record).await?;

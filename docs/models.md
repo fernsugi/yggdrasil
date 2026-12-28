@@ -110,7 +110,7 @@ these fields:
 | `dim` | | The vector length of the model. |
 | `batch_size` | 64 | Most texts in one call. |
 | `max_input_chars` | no limit | A longer text is cut. Set it when the model has a small input limit: the search finds a text that the model does not read by words only. |
-| `duplicate_threshold` | 0.6 | From this similarity on, two cards are compared. |
+| `duplicate_threshold` | 0.6 | From this similarity on, two cards are compared. With a decision model, from 80% of it on. |
 | `relevance_floor` | 0.35 | Below this similarity, the search by meaning does not give a card. The search by words still can. |
 | `send_dimensions` | `false` | Ask the model for shorter vectors of length `dim`. |
 | `timeout_secs` | 60 | Longest wait for one answer. |
@@ -122,12 +122,18 @@ your own cards. These numbers come from a small test with Qwen3-Embedding 0.6B:
 |---|---|
 | the same decision in other words, also in two languages | 0.68 to 0.94 |
 | a new value for the same thing | 0.70 to 0.86 |
-| a general rule and a decision that breaks it | 0.58 to 0.64 |
+| a general rule and a decision that breaks it | 0.32 to 0.65 |
 | different topics | 0.21 to 0.66, most of them near 0.3 |
 
 So the default compares a few cards too many, and that costs only a short question
 to the decision model. With a higher number you pay less, but some cards that
 contradict each other stay side by side and nobody sees it.
+
+A rule is the hardest case, because it can look very different from what it forbids:
+"only code with a permissive licence" and "a chart library under the GPL". We put 14
+such pairs between 462 other decisions. The older decision was among the 5 cards that
+are compared (`dedup.max_candidates`) for 7 of the 14 rules. So look for older
+decisions yourself when you make a rule.
 
 A right answer had a similarity of 0.40 or more to its question (66 questions, 462
 decisions), so the default for `relevance_floor` lost none.
@@ -256,6 +262,11 @@ in five languages to a small open model (Qwen3 4B, 4 bits, temperature 0). It ke
 of the 21 right cards, and it found 20 of the 27 wrong ones. A right card that it
 refuses is not lost: it waits for its owner. A wrong card that it lets through is on
 the main branch. So a small model is no guard, and it makes much work for the owners.
+
+A change of merged cards, of the tree or of the policy gets one more question, about
+the change as a whole. The same model kept all of 13 right changes. It found 5 of 8
+wrong ones. It did not see that two cards tell different values, and that a card
+moved to a wrong branch.
 
 A change cannot merge while a reviewer of its level is missing in the config.
 `health` warns about that too.

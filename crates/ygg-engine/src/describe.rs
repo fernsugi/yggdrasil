@@ -221,6 +221,24 @@ fn text_lines(c: &CardContent) -> String {
 /// Titles of cards that a change names, see [`Engine::titles`].
 type Titles = BTreeMap<CardId, String>;
 
+/// Another card that a change names. Nobody knows a card by its id.
+fn other(id: &CardId, titles: &Titles) -> String {
+    match titles.get(id) {
+        Some(title) => format!("{} ({id})", normalize_ws(title)),
+        None => id.to_string(),
+    }
+}
+
+/// Who reads what a change does.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Reader {
+    /// A person or a model that says yes or no to the change.
+    Reviewer,
+    /// The question for its level. It looks for new rules. A card that only moves
+    /// to another node is none, whatever its title says.
+    Level,
+}
+
 /// What Git says about a card, in plain words. All fields are named here too.
 fn state_lines(p: &Pointer, titles: &Titles) -> String {
     let Pointer {
@@ -240,22 +258,17 @@ fn state_lines(p: &Pointer, titles: &Titles) -> String {
     let mut add = |name: &str, value: &str| {
         out.push_str(&format!("{name}: {}\n", normalize_ws(value)));
     };
-    // Nobody knows a card by its id.
-    let card = |id: &CardId| match titles.get(id) {
-        Some(title) => format!("{title} ({id})"),
-        None => id.to_string(),
-    };
     for id in supersedes {
-        add("replaces", &card(id));
+        add("replaces", &other(id, titles));
     }
     if let Some(id) = superseded_by {
-        add("replaced by", &card(id));
+        add("replaced by", &other(id, titles));
     }
     for id in conflicts_with {
-        add("in conflict with", &card(id));
+        add("in conflict with", &other(id, titles));
     }
     for id in see_also {
-        add("see also", &card(id));
+        add("see also", &other(id, titles));
     }
     if let Some(day) = review_by {
         add("review by", &day.to_string());
@@ -304,7 +317,7 @@ impl Engine {
         diff: &PrDiff,
     ) -> Result<String> {
         let diff = without_model_texts(kind, diff.clone());
-        let sections = self.sections(tree, &diff).await?;
+        let sections = self.sections(tree, &diff, Reader::Reviewer).await?;
         if sections.is_empty() {
             return Ok(about.to_string());
         }
@@ -318,8 +331,13 @@ impl Engine {
     /// One section for each thing that changes, with all of its text. The text
     /// of a card is only shown when the change names this card: a deletion
     /// cleans the descriptions by the cards that they name.
-    pub(crate) async fn sections(&self, tree: &Tree, diff: &PrDiff) -> Result<Vec<Section>> {
-        let titles = self.titles(diff).await?;
+    pub(crate) async fn sections(
+        &self,
+        tree: &Tree,
+        diff: &PrDiff,
+        reader: Reader,
+    ) -> Result<Vec<Section>> {
+        let titles = self.titles(diff, reader).await?;
         let mut out = Vec::new();
         for (node, p) in &diff.cards_added {
             let card = self.text_of(p).await?;
@@ -377,8 +395,10 @@ impl Engine {
             out.push(Section::new(head, &before, &after));
         }
         if !diff.cards_moved.is_empty() {
-            let moves = diff.cards_moved.iter();
-            let moves = moves.map(|(card, from, to, _)| format!("  {card}: {from} -> {to}\n"));
+            let moves = diff
+                .cards_moved
+                .iter()
+                .map(|(card, from, to, _)| format!("  {}: {from} -> {to}\n", other(card, &titles)));
             out.push(Section {
                 head: "Moved cards".into(),
                 lines: moves.collect(),
@@ -412,14 +432,17 @@ impl Engine {
         Ok(out)
     }
 
-    /// The titles of the other cards that the new lines of a change name. An old
-    /// line can name a card that no new one names. That one has only its id: a
-    /// deletion would not find this description.
-    async fn titles(&self, diff: &PrDiff) -> Result<Titles> {
+    /// The titles of the other cards that the new lines of a change name, and of
+    /// the cards that move. An old line can name a card that no new one names.
+    /// That one has only its id: a deletion would not find this description.
+    async fn titles(&self, diff: &PrDiff, reader: Reader) -> Result<Titles> {
         let new = diff.cards_added.iter().map(|(_, p)| p);
         let new = new.chain(diff.cards_changed.iter().map(|c| &c.after));
         let new: BTreeMap<&CardId, &Pointer> = new.map(|p| (&p.id, p)).collect();
-        let named: BTreeSet<&CardId> = new.values().flat_map(|p| p.relations()).collect();
+        let mut named: BTreeSet<&CardId> = new.values().flat_map(|p| p.relations()).collect();
+        if reader == Reader::Reviewer {
+            named.extend(diff.cards_moved.iter().map(|(card, ..)| card));
+        }
         let mut titles = Titles::new();
         for id in named {
             let pointer = match new.get(id) {

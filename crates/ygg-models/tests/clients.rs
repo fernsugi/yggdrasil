@@ -122,6 +122,11 @@ fn oa_answer(content: &str) -> Value {
     })
 }
 
+/// The answer about a whole change in which nothing is wrong.
+const SOUND: &str = r#"{"change":"It splits a node.","contradiction":false,"misplaced":false,"other_topic":false,"weaker_safeguard":false,"why":""}"#;
+/// And about one that switches something off.
+const UNSOUND: &str = r#"{"change":"It changes a policy file.","contradiction":false,"misplaced":false,"other_topic":false,"weaker_safeguard":true,"why":"It is off."}"#;
+
 /// An Anthropic Messages answer holding `text`.
 fn an_answer(text: &str) -> Value {
     json!({
@@ -277,7 +282,7 @@ async fn openai_chat_sends_the_documented_request_and_meters_usage() {
 
 #[tokio::test]
 async fn openai_sends_the_extra_fields_of_the_config() {
-    let (base, m) = mock(|_, _| (200, oa_answer(r#"{"ok":true,"issues":[]}"#))).await;
+    let (base, m) = mock(|_, _| (200, oa_answer(SOUND))).await;
     let extra = "extra_body: { chat_template_kwargs: { enable_thinking: false }, top_k: 1 }";
     let w = openai_writer(&base, extra);
     assert!(w.review_change("move node a under b").await.unwrap().ok);
@@ -295,8 +300,8 @@ async fn openai_sends_the_extra_fields_of_the_config() {
 
 #[tokio::test]
 async fn openai_json_modes_differ_in_the_request() {
-    let (base, m) =
-        mock(|_, _| (200, oa_answer("```json\n{\"ok\":true,\"issues\":[]}\n```"))).await;
+    let answer = || oa_answer(&format!("```json\n{SOUND}\n```"));
+    let (base, m) = mock(move |_, _| (200, answer())).await;
     let w = openai_writer(&base, "json_mode: json_object\nmax_tokens: 900");
     assert!(w.review_change("move node a under b").await.unwrap().ok);
     let w = openai_writer(&base, "json_mode: none");
@@ -313,13 +318,13 @@ async fn openai_json_modes_differ_in_the_request() {
             system.contains("JSON schema"),
             "the schema is in the prompt"
         );
-        assert!(system.contains("\"issues\""));
+        assert!(system.contains("\"weaker_safeguard\""));
     }
 }
 
 #[tokio::test]
 async fn openai_without_key_sends_no_authorization() {
-    let (base, m) = mock(|_, _| (200, oa_answer(r#"{"ok":true,"issues":[]}"#))).await;
+    let (base, m) = mock(|_, _| (200, oa_answer(SOUND))).await;
     let cfg: WriterConfig = yaml(&format!(
         "kind: openai-compatible\nbase_url: {base}/v1\nmodel: local"
     ));
@@ -508,7 +513,7 @@ async fn the_shared_questions_can_stay_in_the_prompt_cache() {
 
 #[tokio::test]
 async fn anthropic_fallback_follows_the_model_and_the_config() {
-    let (base, m) = mock(|_, _| (200, an_answer(r#"{"ok":true,"issues":[]}"#))).await;
+    let (base, m) = mock(|_, _| (200, an_answer(SOUND))).await;
     // Another model id: no fallback by default. Effort is sent when set.
     anthropic_writer(&base, "model: claude-haiku-5-5\neffort: low")
         .review_change("x")
@@ -552,7 +557,7 @@ async fn anthropic_fallback_follows_the_model_and_the_config() {
 #[tokio::test]
 async fn anthropic_refusal_and_max_tokens_are_errors_without_retry() {
     let (base, m) = mock(|n, _| {
-        let mut a = an_answer(r#"{"ok":true,"issues":[]}"#);
+        let mut a = an_answer(SOUND);
         if n == 0 {
             a["stop_reason"] = json!("refusal");
             a["stop_details"] = json!({"type": "refusal", "category": "cyber", "explanation": "x"});
@@ -871,7 +876,8 @@ async fn verify_summarize_and_review() {
         let text = match n {
             0 => r#"{"ok":false,"issues":["the value 10s is not in the sources"]}"#,
             1 => r#"{"title":"Payments","summary":"Timeouts and retries of the payment service."}"#,
-            _ => r#"{"ok":true,"issues":[]}"#,
+            2 => SOUND,
+            _ => UNSOUND,
         };
         (200, an_answer(text))
     })
@@ -904,8 +910,19 @@ async fn verify_summarize_and_review() {
         .await
         .unwrap();
     assert_eq!(b.title, "Payments");
-    assert!(w.review_change("split node n-1").await.unwrap().ok);
-    assert_eq!(m.hits().len(), 3);
+    let change = "### `Node <n-1>`\n- id: n-1\n+ id: n-2";
+    assert!(w.review_change(change).await.unwrap().ok);
+    // The model gets the change line by line.
+    let asked = blocks_of(&m.hits().pop().unwrap().body);
+    let lines: Vec<&str> = change.lines().collect();
+    assert_eq!(asked["change"], json!({ "description": lines }));
+    let v = w.review_change(change).await.unwrap();
+    assert!(!v.ok);
+    assert_eq!(
+        v.issues,
+        ["a safeguard of this memory gets weaker: It is off."]
+    );
+    assert_eq!(m.hits().len(), 4);
 }
 
 /// The blocks with data in the first message of a request, by name.
@@ -1469,11 +1486,11 @@ async fn errors_do_not_quote_model_text() {
 async fn anthropic_schema_failure_is_sent_again_and_never_parsed() {
     // The text looks valid, but the API says that it is not.
     let (base, m) = mock(|n, _| {
-        let mut a = an_answer(r#"{"ok":true,"issues":[]}"#);
+        let mut a = an_answer(SOUND);
         if n != 1 {
             a["stop_reason"] = json!("schema_enforcement_failed");
         } else {
-            a["content"][2]["text"] = json!(r#"{"ok":false,"issues":["real answer"]}"#);
+            a["content"][2]["text"] = json!(UNSOUND);
         }
         if n == 3 {
             a["content"] = json!([]);
@@ -1483,7 +1500,7 @@ async fn anthropic_schema_failure_is_sent_again_and_never_parsed() {
     .await;
     let w = anthropic_writer(&base, "model: claude-opus-5-6");
     let v = w.review_change("x").await.unwrap();
-    assert_eq!(v.issues, ["real answer"], "the second answer counts");
+    assert!(!v.ok, "the second answer counts");
     let hits = m.hits();
     assert_eq!(hits.len(), 2);
     assert_eq!(
@@ -1502,7 +1519,7 @@ async fn anthropic_schema_failure_is_sent_again_and_never_parsed() {
 #[tokio::test]
 async fn anthropic_full_context_window_is_a_cut_off() {
     let (base, m) = mock(|_, _| {
-        let mut a = an_answer(r#"{"ok":true,"issues":[]}"#);
+        let mut a = an_answer(SOUND);
         a["stop_reason"] = json!("model_context_window_exceeded");
         (200, a)
     })
@@ -1525,9 +1542,9 @@ async fn anthropic_reads_the_answer_after_a_fallback() {
         let mut a = an_answer("");
         a["model"] = json!("claude-opus-4-8");
         a["content"] = json!([
-            { "type": "text", "text": "{\"ok\":tr" },
+            { "type": "text", "text": "{\"change\":\"It" },
             { "type": "fallback", "from": { "model": "claude-opus-5-5" }, "to": { "model": "claude-opus-4-8" } },
-            { "type": "text", "text": "{\"ok\":true,\"issues\":[]}" }
+            { "type": "text", "text": SOUND }
         ]);
         (200, a)
     })
@@ -1547,7 +1564,7 @@ async fn an_empty_answer_is_retried_with_a_valid_request() {
                 return (400, json!({"type": "error", "error": {"type": "invalid_request_error", "message": "text content blocks must be non-empty"}}));
             }
         }
-        let text = if n == 0 { " \n" } else { r#"{"ok":true,"issues":[]}"# };
+        let text = if n == 0 { " \n" } else { SOUND };
         (200, an_answer(text))
     })
     .await;
@@ -1565,15 +1582,9 @@ async fn an_empty_answer_is_retried_with_a_valid_request() {
 #[tokio::test]
 async fn thoughts_before_the_json_are_skipped() {
     // Some servers put the thoughts of a reasoning model into the content.
-    let (base, m) = mock(|_, _| {
-        (
-            200,
-            oa_answer(
-                "<think>\nIs {\"ok\":false} right? No.\n</think>\n\n{\"ok\":true,\"issues\":[]}",
-            ),
-        )
-    })
-    .await;
+    let thoughts = "<think>\nIs {\"misplaced\":true} right? No.\n</think>\n\n";
+    let answer = move || oa_answer(&format!("{thoughts}{SOUND}"));
+    let (base, m) = mock(move |_, _| (200, answer())).await;
     let w = openai_writer(&base, "json_mode: none");
     assert!(w.review_change("x").await.unwrap().ok);
     assert_eq!(m.hits().len(), 1);

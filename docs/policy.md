@@ -299,7 +299,7 @@ releases.
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `dedup.similarity_threshold` | `auto` | How similar two cards must be to be compared, 0 to 1. `auto` takes the `duplicate_threshold` of the [embedding model](models.md). From 80% of it, a card gets a link to a card about the same topic in another branch. A card that only shares words with the new one is compared too, when a decision model can say first that both are about the same matter. |
+| `dedup.similarity_threshold` | `auto` | How similar two cards must be to be compared, 0 to 1. `auto` takes the `duplicate_threshold` of the [embedding model](models.md). When a decision model can say first that both are about the same matter, 80% of it is enough, and cards that share words with the title of the new one are compared too. From 80% on, a card also gets a link to a card about the same topic in another branch. |
 | `dedup.max_candidates` | 5 | How many similar cards are compared. |
 | `tree.max_children` | 16 | A node with more is split. |
 | `tree.min_children` | 4 | A node at the end of a branch with fewer cards is merged into a neighbor that has room. |
