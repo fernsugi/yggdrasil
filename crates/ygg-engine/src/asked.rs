@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use ygg_core::card::{CardContent, DraftStatus};
 use ygg_core::event::Event;
 use ygg_core::ids::sha256_hex;
-use ygg_core::ports::{Answer, Question, Verdict};
+use ygg_core::ports::{Answer, Hold, HoldReason, Question, Verdict};
 use ygg_core::{Error, Result};
 
 /// The answers so far. The key of an answer covers everything that it depends
@@ -141,6 +141,19 @@ impl Engine {
     }
 }
 
+/// Why a card gets no yes when nothing of its sources is on record.
+const NO_TEXT: &str = "the card has no source text";
+/// The same for new sources of a card that has others already.
+const NO_NEW_TEXT: &str = "the new source has no text";
+
+/// Is this held only because its event was not on record yet? Nobody has found
+/// something wrong with it.
+pub(crate) fn lacks_text(hold: &Hold) -> bool {
+    hold.reason == HoldReason::Unverified
+        && hold.level.is_none()
+        && [NO_TEXT, NO_NEW_TEXT].contains(&hold.detail.as_str())
+}
+
 /// One check of a card against its sources.
 pub(crate) struct Check<'a> {
     pub reviewer: &'a Reviewer,
@@ -163,6 +176,12 @@ impl Check<'_> {
         &self,
         asked: &Asked,
     ) -> std::result::Result<(Verdict, Option<String>), NoReview> {
+        if self.sources.is_empty() {
+            // No source, no merge. That is not a question for a model.
+            let new = self.status.is_none();
+            let why = if new { NO_NEW_TEXT } else { NO_TEXT };
+            return Ok((Verdict::fail(why), None));
+        }
         let key = self.key()?;
         if let Some(verdict) = asked.verdicts.get(&key) {
             return Ok((verdict.clone(), None));

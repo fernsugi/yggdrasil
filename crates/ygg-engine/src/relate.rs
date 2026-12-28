@@ -10,6 +10,7 @@ use crate::ask;
 use crate::engine::{Engine, Loaded, ns};
 use crate::left::longer;
 use crate::pipeline::{Plan, Planned};
+use crate::review::is_pending;
 use chrono::{DateTime, Duration as ChronoDuration, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -19,7 +20,7 @@ use ygg_core::event::Event;
 use ygg_core::ids::{CardId, ContentHash, NodeId};
 use ygg_core::math::cosine;
 use ygg_core::policy::AutoF32;
-use ygg_core::ports::{Hit, PrKind, PrState, Relation, SearchScope};
+use ygg_core::ports::{Hit, PrKind, Relation, SearchScope};
 use ygg_core::{Error, Result};
 
 /// A card names at most this many cards of other branches.
@@ -688,7 +689,7 @@ impl Engine {
     /// True until a pull request is closed, or merged and in the store.
     pub(crate) async fn is_open(&self, pr: &str) -> Result<bool> {
         let record = self.store.get_pr(pr).await?;
-        Ok(record.is_some_and(|r| r.state != PrState::Closed && !r.applied))
+        Ok(record.is_some_and(|r| is_pending(&r)))
     }
 
     /// Put a card into the plan, with everything that it has to do with.

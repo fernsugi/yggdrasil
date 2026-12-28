@@ -1327,6 +1327,66 @@ async fn a_released_card_is_compared_with_what_came_in_the_meantime() {
     assert_whole(&w).await;
 }
 
+/// A card does not count for a moment, and a newer decision is read at this
+/// time. The older card counts again before the newer one is merged: nobody
+/// compared the two yet.
+#[tokio::test]
+async fn a_card_from_an_open_pull_request_is_compared_with_one_that_came_back() {
+    for back in ["at once", "with a pull request", "off the record"] {
+        let ask = "approve: [ai:main, human:leads]";
+        let w = World::with(Setup::default().levels(&levels(&[("L0", ask), ("L1", ask)]))).await;
+        let admin = World::admin();
+        // People say yes to everything, or not yet to the newest event.
+        let yes = async |to_all: bool| {
+            for _ in 0..6 {
+                w.settle().await;
+                for pr in w.engine.run_review().await.unwrap().waiting {
+                    let record = w.store.get_pr(&pr).await.unwrap().unwrap();
+                    if to_all || !record.sources.iter().any(|key| key == "slack:t-9") {
+                        vote(&w, &pr).await;
+                    }
+                }
+            }
+        };
+        w.say("slack", "t-1", "payments", &timeout("10s")).await;
+        yes(true).await;
+        let old = id_of(&w, "slack:t-1").await;
+        if back == "off the record" {
+            w.say("slack", "t-2", "payments", &changed("12s")).await;
+            yes(true).await;
+            let by = on_main(&w, &old).await.pointer.superseded_by;
+            assert_eq!(by, Some(id_of(&w, "slack:t-2").await));
+        } else {
+            w.engine.quarantine(&admin, &old, "check it").await.unwrap();
+        }
+        if back == "with a pull request" {
+            yes(true).await;
+        }
+        w.say("slack", "t-9", "payments", &changed("15s")).await;
+        w.engine.run_pipeline().await.unwrap();
+        w.clock.advance(Duration::minutes(1));
+        if back == "off the record" {
+            let person = Actor::member("emp-1");
+            let gone = w.engine.off_the_record(&person, "slack", "t-2").await;
+            gone.unwrap();
+        } else {
+            let end = w.engine.release_quarantine(&admin, &old, "fine").await;
+            assert_eq!(end.unwrap().is_some(), back == "with a pull request");
+        }
+        yes(false).await;
+        assert_eq!(answers(&w).await, ["10s"], "{back}: the older one counts");
+        let waits = carded(&w, "slack:t-9").await.1.unwrap();
+        let waits = w.store.get_pr(&waits).await.unwrap().unwrap();
+        assert_eq!(waits.state, PrState::Open, "{back}");
+        yes(true).await;
+        let new = id_of(&w, "slack:t-9").await;
+        let by = on_main(&w, &old).await.pointer.superseded_by;
+        assert_eq!(by, Some(new), "{back}");
+        assert_eq!(answers(&w).await, ["15s"], "{back}");
+        assert_whole(&w).await;
+    }
+}
+
 /// The store goes away right after it got the new pointer of a card.
 #[tokio::test]
 async fn a_card_that_counts_again_is_compared_also_after_a_stop() {

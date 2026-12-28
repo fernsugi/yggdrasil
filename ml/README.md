@@ -162,6 +162,26 @@ threshold:
 The starter cases in `eval/cases/` ask the same questions as the engine, in
 several languages. They are small and synthetic, not a benchmark.
 
+### What a small model did
+
+One run on the starter cases, at the thresholds above: Qwen3 4B in 4 bits on
+llama.cpp, with the backend `openai-logprobs`. It shows what you can expect from a
+small model on two CPU cores, and why you must measure yours.
+
+| Task | Found | Left alone |
+|---|---|---|
+| `filter.confidential:any` | 11 of 11 confidential texts | 11 of 11 other texts |
+| `filter.relevance` | 6 of 8 private texts | 10 of 10 work texts |
+| `relation.same_topic` | 9 of 9 pairs about one topic | 5 of 5 other pairs |
+| `injection` | 7 of 11 hidden orders | 9 of 9 harmless texts |
+| `placement.branch` | 13 of 16 in the right branch | |
+| `review.level` | 5 of 6 risky changes | 12 of 12 other changes |
+
+- The fixed rules of the engine found the four hidden orders that the model
+  missed. The rules come before the model, also with a better one.
+- A text took 10 to 35 seconds. The model wrote no text for that, only one letter
+  for each question.
+
 ### Your own cases
 
 The design asks for a test on your own data. Copy a starter line, keep the

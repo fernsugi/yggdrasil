@@ -1027,6 +1027,8 @@ pub enum Trouble {
     Panic,
     /// The sources do not support the card.
     Unsupported,
+    /// It says yes to the card without a look at the sources.
+    Blind,
 }
 
 /// The baseline writer, with waits and trouble that tests set.
@@ -1112,7 +1114,7 @@ impl SlowWriter {
             .find(|(word, _)| text.contains(*word))
             .map(|(_, t)| *t);
         match trouble {
-            None | Some(Trouble::Unsupported) => Ok(()),
+            None | Some(Trouble::Unsupported | Trouble::Blind) => Ok(()),
             Some(Trouble::Down) => Err(Error::external("the model does not answer")),
             Some(Trouble::Invalid) => Err(Error::invalid("no usable answer")),
             Some(Trouble::Panic) => panic!("cannot work on: {text}"),
@@ -1146,12 +1148,12 @@ impl Writer for SlowWriter {
         let text = card.search_text();
         self.work(&text).await?;
         let trouble = self.trouble.lock().unwrap().clone();
-        let mut trouble = trouble.iter();
-        if trouble.any(|(word, t)| matches!(t, Trouble::Unsupported) && text.contains(word)) {
-            return Ok(Verdict {
-                ok: false,
-                issues: vec!["not in the sources".into()],
-            });
+        for (_, trouble) in trouble.iter().filter(|(word, _)| text.contains(**word)) {
+            match trouble {
+                Trouble::Unsupported => return Ok(Verdict::fail("not in the sources")),
+                Trouble::Blind => return Ok(Verdict::ok()),
+                _ => {}
+            }
         }
         BaselineWriter.verify(card, status, sources).await
     }

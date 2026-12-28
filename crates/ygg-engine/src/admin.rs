@@ -4,7 +4,7 @@
 //! which acts at once.
 
 use crate::actor::{Actor, Scope};
-use crate::again::is_carded;
+use crate::again::{is_carded, is_processed};
 use crate::checked::is_changed;
 use crate::describe::code;
 use crate::drafts::Draft;
@@ -368,8 +368,8 @@ impl Engine {
         match (&hold.event, release) {
             (Some(event), true) => {
                 let key = event.key();
-                let doc = self.store.get_source(&key).await?;
-                if doc.as_ref().is_some_and(is_carded) {
+                let doc = self.record_of(&key).await?;
+                if doc.as_ref().is_some_and(is_processed) {
                     // Released once before, and processed since.
                     result = PROCESSED.into();
                 } else {
@@ -567,11 +567,18 @@ impl Engine {
     /// Record that a held event is dropped. False when it was processed since.
     pub(crate) async fn drop_held(&self, event: &Event, reason: &str) -> Result<bool> {
         let (key, at) = (event.key(), self.now());
+        let there = self.given_before(event).await?;
         self.change_record(&key, |before| {
+            // A stop can have come between the held item and the new record of
+            // the event. Then this is the one of an earlier reading.
+            let old = before.as_ref().is_some_and(|(_, again)| *again);
             let before = before.map(|(doc, _)| doc);
             let held = |d: &SourceDoc| matches!(d.outcome, SourceOutcome::Held { .. });
-            let held = before.as_ref().is_none_or(held);
-            let cards: Vec<_> = before.iter().flat_map(cards_of).cloned().collect();
+            let held = old || before.as_ref().is_none_or(held);
+            let mut cards: Vec<_> = before.iter().flat_map(cards_of).cloned().collect();
+            if old {
+                cards.retain(|id| there.contains(id));
+            }
             let outcome = if cards.is_empty() {
                 SourceOutcome::Dropped {
                     reason: reason.into(),

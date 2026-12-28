@@ -28,7 +28,8 @@ pub struct Stopped {
 impl Stopped {
     /// Wait until the call is there.
     pub async fn came(&self) {
-        self.came.notified().await;
+        let came = tokio::time::timeout(Duration::from_secs(60), self.came.notified());
+        came.await.expect("the call that the test waits for");
     }
 
     pub fn go(&self) {

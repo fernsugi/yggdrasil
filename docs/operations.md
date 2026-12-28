@@ -537,12 +537,13 @@ work, with 132 questions of 1 to 32 words and cards of 640 characters:
 
 | Cards | half of the searches take at most | 95 of 100 searches take at most |
 |---|---|---|
-| 5,000 | 0.08 seconds | 0.10 seconds |
-| 30,000 | 0.09 seconds | 0.12 seconds |
-| 300,000 | 0.11 seconds | 0.18 seconds |
+| 5,000 | 0.09 seconds | 0.12 seconds |
+| 30,000 | 0.11 seconds | 0.15 seconds |
+| 300,000 | 0.13 seconds | 0.23 seconds |
 
-These are the numbers with PGroonga. With `pg_trgm` they are the same or a little
-lower.
+These are the numbers with PGroonga. With `pg_trgm` they are a little lower: with
+300,000 cards 95 of 100 searches take at most 0.19 seconds. So with that many cards
+and PGroonga, some long questions miss the goal. The slowest one took 0.35 seconds.
 
 A small store looks at every card that has a word of the question. For a question of
 12 words that takes too long from about 5,000 cards on, for one of five words from

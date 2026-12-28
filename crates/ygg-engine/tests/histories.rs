@@ -11,12 +11,12 @@ use common::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use ygg_core::CardId;
 use ygg_core::card::{CardRecord, CardStatus};
 use ygg_core::event::{Event, HintAction};
 use ygg_core::ports::{Forge, PrState, Queue, SourceOutcome, Store};
 use ygg_core::repo::{FileChange, node_bytes};
 use ygg_core::tree::NodeMeta;
+use ygg_core::{CardId, NodeId};
 use ygg_engine::{Actor, Engine};
 
 const SUBJECTS: &[&str] = &[
@@ -76,6 +76,8 @@ struct History {
     w: World,
     /// A second process with the same store, queue and forge.
     other: Engine,
+    /// A free node with fewer cards goes into another one, when they fit.
+    least: usize,
     dice: Dice,
     said: Vec<Said>,
     events: usize,
@@ -117,8 +119,10 @@ impl History {
         } else {
             Setup::default()
         };
+        // In others the upkeep joins nodes with only one card.
+        let least = 1 + usize::from(seed % 3 == 2);
         let w = World::with(setup.settings(&format!(
-            "tree: {{ max_children: {MOST}, min_children: 1 }}\n\
+            "tree: {{ max_children: {MOST}, min_children: {least} }}\n\
              limits: {{ reads_per_minute: 1000000, writes_per_minute: 1000000, cards_per_day: 1000000 }}\n\
              proposed: {{ review_days: 5 }}\n"
         )))
@@ -135,6 +139,7 @@ impl History {
         Self {
             w,
             other,
+            least,
             dice: Dice::new(seed),
             said: Vec::new(),
             events: 0,
@@ -501,8 +506,9 @@ impl History {
         ))
     }
 
-    /// No node has too many cards or child nodes. One that people did not want
-    /// to split waits until its size changed by more than a quarter.
+    /// No node has too many cards or child nodes, and none has too few cards
+    /// that fit into another one. A node that people did not want to change
+    /// waits until its size changed by more than a quarter.
     async fn limits(&mut self) {
         let main = main_branch(&self.w).await;
         let left = self.w.store.kv_list("left").await.unwrap();
@@ -517,6 +523,22 @@ impl History {
             if (nodes > MOST || cards > MOST) && !then.is_some_and(waits) {
                 self.wrong
                     .push(format!("{id} has {nodes} nodes and {cards} cards"));
+            }
+            let node = &main.nodes[id];
+            // Also those of deleted cards.
+            let lines = |id: &NodeId| main.cards.iter().filter(|(n, _)| n == id).count();
+            let leaf = |id: &NodeId| !main.nodes.values().any(|n| n.parent.as_ref() == Some(id));
+            let free = !node.fixed && node.parent.is_some() && leaf(id);
+            let mut beside = main.nodes.values().filter(|n| {
+                n.id != *id
+                    && n.parent == node.parent
+                    && leaf(&n.id)
+                    && lines(&n.id) + lines(id) <= MOST
+            });
+            let fits = lines(id) == 0 || beside.next().is_some();
+            if free && lines(id) < self.least && fits && !then.is_some_and(waits) {
+                self.wrong
+                    .push(format!("{id} has only {} cards", lines(id)));
             }
         }
     }

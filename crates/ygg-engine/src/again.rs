@@ -5,9 +5,10 @@
 //! always on record or on the queue, also when the store, the queue or this
 //! process stops half way.
 
+use crate::asked::lacks_text;
 use crate::engine::{Engine, ns};
 use crate::off_record::{cards_of, mark_of};
-use crate::review::{forget_reasons, refused, released};
+use crate::review::{forget_reasons, is_pending, refused, released};
 use chrono::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -16,9 +17,7 @@ use std::slice;
 use ygg_core::card::{CardContent, Draft};
 use ygg_core::event::Event;
 use ygg_core::ids::{CardId, sha256_hex};
-use ygg_core::ports::{
-    Hold, HoldReason, Notice, PrKind, PrRecord, PrState, SourceDoc, SourceOutcome,
-};
+use ygg_core::ports::{Hold, HoldReason, Notice, PrKind, PrRecord, SourceDoc, SourceOutcome};
 use ygg_core::repo::Op;
 use ygg_core::{Error, Result};
 
@@ -44,6 +43,10 @@ pub(crate) struct Given {
     /// The cards that wait for their owner, or that the owner released into
     /// another pull request. They still need the event.
     pub held: BTreeSet<CardId>,
+    /// Held items with something of this event, only because the event was not
+    /// on record. Now it is here. Each with the cards that are not among the
+    /// drafts. See [`Engine::end_late_holds`].
+    pub late: Vec<(Hold, BTreeSet<CardId>)>,
     /// One of these cards is not among the drafts: a model can have written it
     /// in other words. So a person must look at each new card.
     pub unsure: bool,
@@ -255,9 +258,8 @@ impl Engine {
     /// pipeline read its event again. Then the card must not come back.
     pub(crate) async fn note_gone(&self, key: &str, card: &CardId) -> Result<()> {
         let doc = self.store.get_source(key).await?;
-        if doc.is_some_and(|doc| doc.event.is_none()) {
-            // Without its text it cannot come again. An event that is not on
-            // record yet still comes.
+        if doc.is_some_and(|doc| !can_come_again(&doc)) {
+            // An event that is not on record yet still comes.
             return Ok(());
         }
         let mut gone = self.gone_cards(key).await?;
@@ -294,14 +296,26 @@ impl Engine {
         let mut given = Given {
             drafts: ids.into_iter().zip(drafts).map(Some).collect(),
             held: BTreeSet::new(),
+            late: Vec::new(),
             unsure: false,
         };
-        let mut waiting = Vec::new();
-        for hold in self.store.holds_about(slice::from_ref(&key)).await? {
-            waiting.extend(hold.cards);
+        let holds = self.store.holds_about(slice::from_ref(&key)).await?;
+        let (late, held): (Vec<_>, Vec<_>) = holds.into_iter().partition(lacks_text);
+        let mut waiting: Vec<CardContent> = held.into_iter().flat_map(|h| h.cards).collect();
+        for hold in late {
+            let found = |id: &CardId| {
+                let mut drafts = given.drafts.iter().flatten();
+                drafts.any(|(_, d)| d.is_card(&key, day, id))
+            };
+            let missing = hold.cards.iter().filter(|c| !found(&c.id));
+            let missing: Vec<CardContent> = missing.cloned().collect();
+            // The event does not give them now. So their owner decides.
+            let ids = missing.iter().map(|c| c.id.clone()).collect();
+            waiting.extend(missing);
+            given.late.push((hold, ids));
         }
         for record in self.store.prs_about(slice::from_ref(&key)).await? {
-            if record.state == PrState::Open && released(&record).is_some() {
+            if is_pending(&record) && released(&record).is_some() {
                 waiting.extend(self.contents(&record).await?);
             }
         }
@@ -330,8 +344,44 @@ impl Engine {
         Ok(given)
     }
 
-    /// The open pull requests with cards that this event gave when it was read
-    /// before, and these cards.
+    /// The held items with something of this event, only because the event was
+    /// not on record.
+    pub(crate) async fn late_holds(&self, key: &str) -> Result<Vec<Hold>> {
+        let key = key.to_string();
+        let mut holds = self.store.holds_about(slice::from_ref(&key)).await?;
+        holds.retain(lacks_text);
+        Ok(holds)
+    }
+
+    /// An event was not on record when the merge bot looked at its cards, so
+    /// they went to their owner. Now the event is here and gives them itself. So
+    /// nobody has to decide about them any more. A merged card is not among its
+    /// drafts, but the event can back it: then `backs` says so.
+    pub(crate) async fn end_late_holds(
+        &self,
+        event: &Event,
+        late: Vec<(Hold, BTreeSet<CardId>)>,
+        backs: impl Fn(&CardId) -> bool,
+    ) -> Result<()> {
+        let known = BTreeSet::from([event.key()]);
+        for (mut hold, missing) in late {
+            if !missing.iter().all(&backs) {
+                continue;
+            }
+            let named = hold.events();
+            for card in std::mem::take(&mut hold.cards) {
+                self.again_without(&hold, &card, &known).await?;
+            }
+            let why = json!({ "why": "its event came", "event": event.key() });
+            self.audit("pipeline", "hold.end", &hold.id, why).await;
+            self.put_hold_back(hold, &named).await?;
+        }
+        Ok(())
+    }
+
+    /// The pull requests with cards that this event gave when it was read
+    /// before, and these cards. Only those that are open, or whose cards are not
+    /// in the store yet.
     async fn still_open(
         &self,
         event: &Event,
@@ -341,7 +391,7 @@ impl Engine {
         let names: Vec<String> = cards.iter().map(ToString::to_string).collect();
         let mut out = Vec::new();
         for record in self.store.prs_about(&names).await? {
-            if record.state == PrState::Open {
+            if is_pending(&record) {
                 let texts = self.contents(&record).await?.into_iter();
                 let its = texts.filter(|c| c.links.contains(&mark)).map(|c| c.id);
                 let its: BTreeSet<CardId> = its.filter(|id| cards.contains(id)).collect();
@@ -500,10 +550,10 @@ impl Engine {
     pub(crate) async fn release_event(&self, event: &Event, hold: &Hold) -> Result<bool> {
         let (key, at) = (event.key(), self.now());
         // The document can name another hold of the same event, or be missing
-        // after a crash.
+        // after a crash. Or it is from an earlier reading.
         let change = |before: Option<(SourceDoc, bool)>| {
+            let done = before.as_ref().is_some_and(is_processed);
             let before = before.map(|(doc, _)| doc);
-            let done = before.as_ref().is_some_and(is_carded);
             (!done).then(|| SourceDoc {
                 key: key.clone(),
                 content_hash: String::new(),
@@ -588,4 +638,16 @@ pub(crate) fn hold_id(from: &str, what: &str) -> String {
 
 pub(crate) fn is_carded(doc: &SourceDoc) -> bool {
     matches!(doc.outcome, SourceOutcome::Carded { .. })
+}
+
+/// Did this event give its cards, and does it not come again? Takes the answer
+/// of [`Engine::record_of`].
+pub(crate) fn is_processed((doc, again): &(SourceDoc, bool)) -> bool {
+    is_carded(doc) && !again
+}
+
+/// Can the pipeline read this event once more? Its text is on record, or it
+/// waits with the event for its owner.
+pub(crate) fn can_come_again(doc: &SourceDoc) -> bool {
+    doc.event.is_some() || matches!(doc.outcome, SourceOutcome::Held { .. })
 }

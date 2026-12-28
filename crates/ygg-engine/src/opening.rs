@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use ygg_core::Result;
+use ygg_core::card::CardContent;
 use ygg_core::event::Event;
 use ygg_core::ids::{ContentHash, from_store, sha256_hex};
 use ygg_core::ports::{Delivery, PrInfo, PrKind, PrRecord, PrState};
@@ -143,7 +144,8 @@ impl Engine {
     }
 
     /// Does this pull request bring what we ask for? An older one with the same
-    /// name can wait for its end: its events left it, or they come again.
+    /// name can wait for its end: its events left it, or they come again, or
+    /// what they gave went to its owner.
     async fn is_same(&self, known: &PrRecord, asked: &PrRecord) -> Result<bool> {
         if known.kind == PrKind::External || known.state != PrState::Open {
             return Ok(false);
@@ -156,7 +158,15 @@ impl Engine {
                 return Ok(false);
             }
         }
-        Ok(true)
+        if asked.kind != PrKind::Ingest {
+            return Ok(true);
+        }
+        let (has, wants) = (self.contents(known).await?, self.contents(asked).await?);
+        let backs = |texts: &[CardContent], key: &str| {
+            texts.iter().any(|c| c.source_keys().any(|k| k == key))
+        };
+        let mut events = asked.sources.iter();
+        Ok(events.all(|key| backs(&has, key) || !backs(&wants, key)))
     }
 
     /// Does a pull request have the files that we asked for, and no others?

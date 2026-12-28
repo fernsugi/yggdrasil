@@ -112,14 +112,19 @@ end. Its owner decides. A released card gets a new review: at a higher level, or
 the people who said no. When its sources still do not support it, it is held again.
 Then log the decision with a tool: what a person logs is a source too. The text of
 the sources stays until the owner decides or the hold runs out. Then it goes, unless
-another card needs it.
+another card needs it. The reason "the card has no source text" says that the event
+of the card is not on record. This can happen when the pipeline stands still for more
+than an hour. When the event comes after that, the held item goes away by itself, and
+the card goes on.
 
 An event can be read again, for example when another event that said the same is
 deleted. First it waits for the end of each pull request that still brings a card of
 it. A card of it that is merged stays, also when the model does not find it this time.
 A card that waits for its owner stays with the owner, and a card that a person deleted
-or refused does not come back. A model can use other words this time. Then each new
-card of the event is held too: only a person can see if one of them is the same card.
+or refused does not come back. The same for a card that a person in it reported as
+wrong, when its owner did not decide in time. A model can use other words this time.
+Then each new card of the event is held too: only a person can see if one of them is
+the same card.
 
 The description of the pull request tells everything that changes. What a model
 wrote about a node is only in the file of the node. GitHub cuts a

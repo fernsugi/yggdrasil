@@ -3,6 +3,7 @@
 //! Every change these jobs make is a pull request, like any other change.
 
 use crate::admin::reported_card;
+use crate::again::can_come_again;
 use crate::ask;
 use crate::asked::silence;
 use crate::describe::node_name;
@@ -14,7 +15,7 @@ use crate::off_record::MERGED_DUPLICATE;
 use crate::pipeline::{Plan, Planned};
 use crate::quarantine::Quarantine;
 use crate::review::Ended;
-use crate::review::UNTOLD;
+use crate::review::TELLS;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -26,7 +27,8 @@ use ygg_core::ids::{CardId, ContentHash, NodeId, sha256_hex};
 use ygg_core::math::{cosine, split_groups};
 use ygg_core::policy::{Approver, AutoF32, TreeSettings};
 use ygg_core::ports::{
-    Brief, Hold, Notice, PrKind, PrRecord, PrState, Relation, SearchScope, SourceOutcome,
+    Brief, Hold, HoldReason, Notice, PrKind, PrRecord, PrState, Relation, SearchScope,
+    SourceOutcome,
 };
 use ygg_core::repo::{CardsFile, Op};
 use ygg_core::text::{contains_phrase, has_address, sentences, truncate_chars};
@@ -455,9 +457,8 @@ impl Engine {
             }
         }
         for (event, _) in self.store.kv_list(ns::GONE).await? {
-            // Without its text the event cannot come again.
             let doc = self.store.get_source(&event).await?;
-            if doc.is_some_and(|doc| doc.event.is_none()) {
+            if doc.is_some_and(|doc| !can_come_again(&doc)) {
                 self.store.kv_delete(ns::GONE, &event).await?;
             }
         }
@@ -588,6 +589,11 @@ impl Engine {
             let why = "the hold ran out without a decision";
             self.drop_held(event, why).await?;
         }
+        if hold.reason == HoldReason::Disputed {
+            // A person in the card said that it is wrong, and nobody said no to
+            // that. So its events must not bring it back.
+            self.note_refused(&hold.cards).await?;
+        }
         self.end_hold(hold).await?;
         self.store.kv_delete(ns::REMINDED, &hold.id).await
     }
@@ -693,11 +699,9 @@ impl Engine {
                 }
             }
             self.models_answered(&left, node.id.as_str()).await?;
-            for card in &cards {
-                match is_told(card) {
-                    true => drop(told.insert(card_id(card))),
-                    false => drop(flags.insert(format!("{UNTOLD}{}", card_id(card)))),
-                }
+            for card in cards.iter().filter(|c| is_told(c)).map(card_id) {
+                flags.insert(format!("{TELLS}{card}"));
+                told.insert(card);
             }
             ops.extend(split);
             notes.push(format!(

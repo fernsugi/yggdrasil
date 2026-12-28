@@ -37,11 +37,23 @@ wait_for() {
   exit 1
 }
 
+# A registry can be down for a moment.
+again() {
+  for pause in 5 15 30 60; do
+    if "$@"; then return; fi
+    echo "'$*' did not work, once more in $pause seconds" >&2
+    sleep "$pause"
+  done
+  "$@"
+}
+
 start() {
   stop
   mkdir -p "$dir"
 
-  docker build -q -t yggdrasil-postgres deploy/postgres
+  again docker build -q -t yggdrasil-postgres deploy/postgres
+  again docker pull -q "$forge_image"
+  again docker pull -q nats:2-alpine
   # No password: the server listens on this machine only and holds test data.
   docker run -d --name ygg-test-postgres -p "127.0.0.1:$postgres_port:5432" \
     -e POSTGRES_HOST_AUTH_METHOD=trust -e POSTGRES_DB=ygg_test yggdrasil-postgres >/dev/null

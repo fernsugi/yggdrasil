@@ -142,6 +142,25 @@ fn with_a_free_node(setup: Setup) -> Setup {
     }
 }
 
+/// Two small nodes that upkeep can join, and one with a text of its own.
+fn with_small_nodes(setup: Setup) -> Setup {
+    let mut nodes = seed();
+    let apis = "APIs, services, payment timeouts, gateways and deploys.";
+    for (id, above, title, summary) in [
+        ("eng-apis", "engineering", "APIs", apis),
+        ("eng-ops", "engineering", "Incidents", "The incident log."),
+        ("fin-bills", "finance", "Bills", "Vendor invoices."),
+    ] {
+        let mut node = node(id, Some(above), title, summary);
+        node.fixed = false;
+        nodes.push(node);
+    }
+    Setup {
+        nodes: Some(nodes),
+        ..setup
+    }
+}
+
 /// A summary can name every card of a large node.
 fn long_summaries() -> Setup {
     Setup::default().settings("tree: { summary_max_tokens: 2000 }")
@@ -155,6 +174,15 @@ async fn stir(w: &World, node: &str) {
 
 async fn hours(w: &World, n: i64) {
     w.clock.advance(chrono::Duration::hours(n));
+}
+
+/// What became of this pull request, also when it goes on in others.
+async fn end_of(w: &World, pr: &str) -> PrRecord {
+    let mut record = w.store.get_pr(pr).await.unwrap().unwrap();
+    while let Some(new) = record.replaced_by {
+        record = w.store.get_pr(&new).await.unwrap().unwrap();
+    }
+    record
 }
 
 /// The open pull requests with this kind of title.
@@ -175,6 +203,18 @@ async fn refuse(w: &World, title: &str) {
     w.engine.run_review().await.unwrap();
     let record = w.store.get_pr(&pr).await.unwrap().unwrap();
     assert_eq!(record.state, PrState::Closed);
+}
+
+/// Somebody hides a card of engineering in the forge.
+async fn hide_by_hand(w: &World, card: &CardId) {
+    let hide = |file: &mut CardsFile| {
+        let mut line = file.get(card).unwrap().clone();
+        line.status = CardStatus::Quarantined;
+        file.put(line);
+    };
+    let change = state::edit_cards(w, &nid("engineering"), hide).await;
+    let pr = state::open_by_hand(w, "hide", vec![change]).await;
+    state::merge_by_hand(w, &pr).await;
 }
 
 /// Everything that the nodes of the tree say.
@@ -541,14 +581,7 @@ async fn a_split_ends_when_its_card_is_hidden(by_tool: bool) {
         let hidden = w.engine.quarantine(&admin, &cards[0], "check it").await;
         hidden.unwrap();
     } else {
-        let hide = |file: &mut CardsFile| {
-            let mut line = file.get(&cards[0]).unwrap().clone();
-            line.status = CardStatus::Quarantined;
-            file.put(line);
-        };
-        let change = state::edit_cards(&w, &nid("engineering"), hide).await;
-        let pr = state::open_by_hand(&w, "hide", vec![change]).await;
-        state::merge_by_hand(&w, &pr).await;
+        hide_by_hand(&w, &cards[0]).await;
     }
     // Nobody has to vote for it.
     w.settle().await;
@@ -565,6 +598,100 @@ async fn a_split_ends_when_its_card_is_hidden(by_tool: bool) {
     assert_eq!(l.tree.child_nodes(Some(&nid("engineering"))).len(), 2);
     assert!(!tree_text(&w).contains(WORDS[0]), "{}", tree_text(&w));
     assert_whole(&w).await;
+}
+
+/// A card came into the node while its split waited, so the new texts do not
+/// tell about it. Then it does not matter that it is hidden.
+#[tokio::test]
+async fn a_split_goes_on_when_a_card_is_hidden_that_came_later() {
+    let (w, _) = world(people_decide()).await;
+    a_leaf_that_is_too_large(&w).await;
+    w.engine.run_upkeep().await.unwrap();
+    let split = open(&w, "Tree upkeep").await.remove(0).id;
+    let text = topic_card(20, "database storage");
+    w.say("slack", "more", "platform", &text).await;
+    w.settle().await;
+    let late = card_of(&w, "slack:more").await;
+    assert_eq!(late.node, nid("engineering"));
+    let admin = World::admin();
+    let hidden = w.engine.quarantine(&admin, &late.content.id, "check it");
+    hidden.await.unwrap();
+    w.settle().await;
+    let waits = end_of(&w, &split).await;
+    assert_eq!(waits.state, PrState::Open);
+    vote(&w, &waits.id).await;
+    w.settle().await;
+    assert_eq!(end_of(&w, &split).await.state, PrState::Merged);
+    let on_main = card(&w, &late.content.id).await.unwrap();
+    assert_eq!(on_main.pointer.status, CardStatus::Quarantined);
+    let parent = w.engine.loaded().tree.get(&on_main.node).unwrap().clone();
+    assert_eq!(parent.parent, Some(nid("engineering")));
+    assert_whole(&w).await;
+}
+
+/// Upkeep joins two small nodes, and writes no text about their cards. So it does
+/// not matter that nobody may read one of them, also when that comes while the
+/// change waits. Everything else in the same change goes on too.
+#[tokio::test]
+async fn small_nodes_are_joined_also_when_nobody_may_read_one_of_their_cards() {
+    for (how, waits) in [("hidden", false), ("hidden", true), ("deleted", true)] {
+        let (w, _) = world(with_small_nodes(people_decide())).await;
+        let log = "We decided to keep the incident log for one year.";
+        for (id, text) in [("t-1", TIMEOUT), ("t-2", log), ("t-3", INVOICES)] {
+            w.say("slack", id, "payments", text).await;
+        }
+        w.settle().await;
+        let id = card_of(&w, "slack:t-1").await.content.id;
+        let places = ["eng-apis", "eng-ops", "fin-bills"];
+        for (n, place) in (1..).zip(places) {
+            let card = card_of(&w, &format!("slack:t-{n}")).await;
+            assert_eq!(card.node, nid(place));
+        }
+        let goes = async || {
+            let admin = World::admin();
+            if how == "hidden" {
+                let hidden = w.engine.quarantine(&admin, &id, "check it").await;
+                hidden.unwrap();
+            } else {
+                let gone = w.engine.request_deletion(&admin, &id, "privacy request");
+                let gone = gone.await.unwrap();
+                w.engine.run_review().await.unwrap();
+                vote(&w, &gone).await;
+            }
+            w.settle().await;
+        };
+        if !waits {
+            goes().await;
+        }
+        stir(&w, "fin-bills").await;
+        w.engine.run_upkeep().await.unwrap();
+        let change = open(&w, "Tree upkeep").await.remove(0);
+        let joins = |op: &Op| matches!(op, Op::RemoveNode { .. });
+        assert_eq!(change.ops.iter().filter(|op| joins(op)).count(), 1);
+        w.engine.run_review().await.unwrap();
+        if waits {
+            goes().await;
+        }
+        let end = end_of(&w, &change.id).await;
+        assert_eq!(end.state, PrState::Open, "{how} {waits}");
+        vote(&w, &end.id).await;
+        w.settle().await;
+        let end = end_of(&w, &change.id).await;
+        assert_eq!(end.state, PrState::Merged, "{how} {waits}");
+
+        let l = w.engine.loaded();
+        let left = l.tree.child_nodes(Some(&nid("engineering")));
+        assert_eq!(left.len(), 1);
+        assert_eq!(card_of(&w, "slack:t-2").await.node, left[0].id);
+        let on_main = card(&w, &id).await;
+        assert_eq!(on_main.is_some(), how == "hidden");
+        if let Some(card) = on_main {
+            assert_eq!(card.node, left[0].id);
+            assert_eq!(card.pointer.status, CardStatus::Quarantined);
+        }
+        assert!(tree_text(&w).contains("30 days"), "{}", tree_text(&w));
+        assert_whole(&w).await;
+    }
 }
 
 /// A lead can need some days. Each card that comes into the node builds the
@@ -686,12 +813,16 @@ async fn a_refused_structure_waits_until_the_node_has_another_size() {
 /// request. Or a card of it is hidden, and the split does not fit any more.
 #[tokio::test]
 async fn a_no_to_upkeep_counts_also_when_the_main_branch_moves() {
-    for fits in [true, false] {
-        a_no_counts_when_the_split(fits).await;
+    for end in ["fits", "has a hidden card", "has a card that people hid"] {
+        for fails in [0, 1, 2] {
+            a_no_counts_when_the_split(end, fails).await;
+        }
     }
 }
 
-async fn a_no_counts_when_the_split(fits: bool) {
+/// `fails`: so often the forge does not close the split.
+async fn a_no_counts_when_the_split(end: &str, fails: usize) {
+    let fits = end == "fits";
     let levels = levels(&[
         ("L1", "approve: [ai, human:leads]"),
         ("L2", "approve: [ai, human:board]"),
@@ -710,16 +841,25 @@ async fn a_no_counts_when_the_split(fits: bool) {
     let waits = record().await;
     assert_eq!((waits.state, waits.level.as_str()), (PrState::Open, "L2"));
 
+    match end {
+        "fits" => {
+            let text = topic_card(20, "database storage");
+            w.say("slack", "more", "platform", &text).await;
+        }
+        "has a hidden card" => {
+            let admin = World::admin();
+            let hidden = w.engine.quarantine(&admin, &cards[0], "check it").await;
+            hidden.unwrap();
+        }
+        _ => hide_by_hand(&w, &cards[0]).await,
+    }
+    w.flaky_forge.fail_closes.store(fails, Ordering::SeqCst);
+    for _ in 0..=fails {
+        w.settle().await;
+    }
+    assert_eq!(w.flaky_forge.fail_closes.load(Ordering::SeqCst), 0);
     if fits {
-        let text = topic_card(20, "database storage");
-        w.say("slack", "more", "platform", &text).await;
-        w.settle().await;
         assert_eq!(card_of(&w, "slack:more").await.node, nid("engineering"));
-    } else {
-        let admin = World::admin();
-        let hidden = w.engine.quarantine(&admin, &cards[0], "check it").await;
-        hidden.unwrap();
-        w.settle().await;
     }
     let ended = record().await;
     assert_eq!(ended.state, PrState::Closed);

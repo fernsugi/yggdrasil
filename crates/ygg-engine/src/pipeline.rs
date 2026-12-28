@@ -7,6 +7,7 @@
 
 use crate::actor::{Actor, Scope};
 use crate::ask;
+use crate::asked::lacks_text;
 use crate::engine::{Engine, Loaded, ns};
 use crate::fit::Change;
 use crate::keep::InWork;
@@ -56,6 +57,9 @@ pub(crate) const OUR_BRANCHES: &str = "ygg/";
 /// The mark of a pull request of the pipeline: the commit of the main branch
 /// that its cards were compared with follows.
 pub(crate) const COMPARED_WITH: &str = "compared-with:";
+/// The mark of a pull request of the pipeline: a card follows that was hidden
+/// when the new cards were compared, although the main branch did not say so.
+pub(crate) const NOT_SEEN: &str = "not-seen:";
 
 /// The branch of a pull request that we make. The same change gives the same
 /// name, so after a crash the pull request is found again.
@@ -166,6 +170,9 @@ pub(crate) struct Plan {
     pub planned: BTreeMap<CardId, Planned>,
     /// When the events happened, by key.
     pub said: BTreeMap<String, DateTime<Utc>>,
+    /// Cards that the comparison did not see: somebody hid them, and that is
+    /// not merged yet.
+    not_seen: BTreeSet<String>,
     cards: Vec<CardId>,
     /// New cards that a person must look at first. `None`: nobody has to.
     asks: Option<Vec<CardContent>>,
@@ -201,6 +208,7 @@ impl Plan {
         self.staged.extend(other.staged);
         self.planned.extend(other.planned);
         self.said.extend(other.said);
+        self.not_seen.extend(other.not_seen);
         self.new += other.new;
         self.updated += other.updated;
         self.linked += other.linked;
@@ -674,6 +682,12 @@ impl Engine {
             let cards = self.cards_from(record, event).await?;
             // Without its cards it only waits for its end.
             if !cards.is_empty() {
+                if !self.late_holds(&key).await?.is_empty() {
+                    // It gave another card too. Nothing is wrong with that one:
+                    // the event was only not on record. So it is read after the
+                    // end of this pull request.
+                    return Ok(Read::WaitFor([record.id.clone()].into()));
+                }
                 return Ok(Read::Carried(record.id.clone(), cards));
             }
         }
@@ -907,6 +921,10 @@ impl Engine {
             let idea = self.is_idea(id, &first.key).await?;
             self.set_idea(id, &key, idea).await?;
         }
+        // Whatever it gave when it was not on record, these cards say it.
+        let late = self.late_holds(&key).await?.into_iter();
+        let late = late.map(|hold| (hold, BTreeSet::new())).collect();
+        self.end_late_holds(event, late, |_| true).await?;
         Ok(Some((Outcome::Same(cards.into_keys().collect()), plan)))
     }
 
@@ -979,6 +997,8 @@ impl Engine {
                 for card in plan.asks.take().into_iter().flatten() {
                     self.hold_new_card(event, card, refused).await?;
                 }
+                let backs = |id: &CardId| plan.planned.contains_key(id);
+                self.end_late_holds(event, given.late, backs).await?;
                 let mut cards = Vec::new();
                 add(&mut cards, plan.cards.clone());
                 if cards.is_empty() {
@@ -1233,6 +1253,7 @@ impl Engine {
             about += &format!(" People refused these events at {level} before.");
             marks.insert(format!("{REFUSED}{level}"));
         }
+        marks.extend(plan.not_seen.iter().map(|card| format!("{NOT_SEEN}{card}")));
         let seed = format!("{team}\n{}", keys.join("\n"));
         let change = plan.into_change();
         let planned = change.staged.clone();
@@ -1663,8 +1684,10 @@ impl Engine {
             return Ok(true);
         }
         let key = event.key();
-        let held =
-            |h: &Hold| h.sources.contains(&key) && h.cards.iter().any(|c| c.id == cur.content.id);
+        let held = |h: &Hold| {
+            let has_it = h.cards.iter().any(|c| c.id == cur.content.id);
+            has_it && h.sources.contains(&key) && !lacks_text(h)
+        };
         let holds = self.store.holds_about(slice::from_ref(&key)).await?;
         if holds.iter().any(held) {
             return Ok(false);
@@ -1740,6 +1763,9 @@ impl Engine {
         let related = self
             .relate(l, batch, plan, &said, update_of.as_ref(), true)
             .await?;
+        let hidden = self.store.kv_list(ns::QUARANTINE).await?;
+        plan.not_seen
+            .extend(hidden.into_iter().map(|(card, _)| card));
         if !related.waits.is_empty() {
             return Ok(related.waits);
         }

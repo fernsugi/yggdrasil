@@ -1818,6 +1818,591 @@ async fn an_event_leads_to_its_released_card_when_it_gives_nothing_more() {
     }
 }
 
+/// A decider that says yes to question `id` when the test says so.
+fn later(id: &'static str) -> Arc<Later> {
+    Arc::new(Later {
+        id,
+        now: AtomicBool::new(false),
+        inner: MarkerDecider::default(),
+    })
+}
+
+/// Where the event is, and the cards that its record names.
+async fn names(w: &World, key: &str) -> (&'static str, Vec<CardId>) {
+    match doc(w, key).await.outcome {
+        SourceOutcome::Carded { cards, .. } => ("carded", cards),
+        SourceOutcome::Held { cards, .. } => ("held", cards),
+        SourceOutcome::Dropped { .. } => ("dropped", vec![]),
+        SourceOutcome::Rejected => ("rejected", vec![]),
+        SourceOutcome::Empty => ("empty", vec![]),
+    }
+}
+
+/// The item that holds a whole event.
+async fn event_hold(w: &World) -> Hold {
+    let holds = w.store.list_holds().await.unwrap().into_iter();
+    let mut holds: Vec<Hold> = holds.filter(|h| h.event.is_some()).collect();
+    assert_eq!(holds.len(), 1, "{holds:#?}");
+    holds.remove(0)
+}
+
+/// An event comes again, and now it is held itself. Its text waits with its
+/// owner, so it can come a third time. A person says no to its other card in the
+/// meantime. Then the event does not bring this card back.
+#[tokio::test]
+async fn a_no_to_a_card_counts_also_while_its_event_is_held() {
+    let times = [
+        "before",
+        "while it is held",
+        "while it is held, in the forge",
+        "after its release",
+    ];
+    for when in times {
+        let decider = later("insider");
+        let setup = Setup {
+            decider: Some(decider.clone()),
+            ..people_decide()
+        };
+        let (w, hold, _) = a_card_is_held_and_its_event_comes_again(false, setup).await;
+        let id = &hold.cards[0].id;
+        let admin = World::admin();
+        let no = async || {
+            let no = w.engine.resolve_hold(&admin, &hold.id, false, "wrong");
+            assert_eq!(no.await.unwrap(), "discarded");
+        };
+        if when == "before" {
+            no().await;
+        }
+        decider.now.store(true, Ordering::SeqCst);
+        w.engine.run_pipeline().await.unwrap();
+        decider.now.store(false, Ordering::SeqCst);
+        let named = match when {
+            "before" => vec![],
+            _ => vec![id.clone()],
+        };
+        assert_eq!(names(&w, "slack:t-2").await, ("held", named), "{when}");
+        if when.starts_with("while it is held") {
+            if when.ends_with("in the forge") {
+                // Its owner says yes first, and then somebody closes the pull
+                // request.
+                let yes = w.engine.resolve_hold(&admin, &hold.id, true, "right");
+                let said = yes.await.unwrap();
+                let pr = said.strip_prefix("released as pull request ").unwrap();
+                w.forge.close(pr).await.unwrap();
+                w.engine.run_review().await.unwrap();
+            } else {
+                no().await;
+            }
+            assert_eq!(names(&w, "slack:t-2").await, ("held", vec![]), "{when}");
+        }
+        // The clean-up leaves what is noted about this event alone.
+        w.clock.advance(chrono::Duration::hours(1));
+        w.engine.run_upkeep().await.unwrap();
+        let event = event_hold(&w).await;
+        let yes = w.engine.resolve_hold(&admin, &event.id, true, "checked");
+        assert_eq!(yes.await.unwrap(), "released");
+        if when == "after its release" {
+            no().await;
+        }
+        approve_all(&w).await;
+        assert!(card(&w, id).await.is_none(), "{when}");
+        assert_eq!(w.store.card_count().await.unwrap(), 1);
+        assert!(w.store.list_holds().await.unwrap().is_empty());
+        assert_only_in_event(&w, "vendor invoices", "slack:t-2").await;
+        common::state::assert_whole(&w).await;
+    }
+}
+
+/// The same when the card is merged, and a person deletes it while its event is
+/// held. Then the model writes in other words, so a person looks at each new
+/// card.
+#[tokio::test]
+async fn a_deletion_counts_also_while_the_event_is_held() {
+    let (writer, script) = ScriptedWriter::new("test/writer");
+    let decider = later("insider");
+    let (w, first) = one_card_is_the_same_as_a_merged_one(Setup {
+        writer: Some(writer),
+        decider: Some(decider.clone()),
+        ..Setup::default()
+    })
+    .await;
+    assert_eq!(w.engine.run_review().await.unwrap().merged, [first]);
+    decider.now.store(true, Ordering::SeqCst);
+    w.engine.run_pipeline().await.unwrap();
+    decider.now.store(false, Ordering::SeqCst);
+    let live = common::state::all_cards(&w).await;
+    let invoices = live.iter().find(|c| c.content.what == INVOICES);
+    let invoices = invoices.unwrap().content.id.clone();
+    let named = vec![invoices.clone()];
+    assert_eq!(names(&w, KEY).await, ("held", named));
+
+    let admin = World::admin();
+    let gone = w.engine.request_deletion(&admin, &invoices, "wrong");
+    gone.await.unwrap();
+    w.settle().await;
+    assert!(card(&w, &invoices).await.is_none());
+    w.clock.advance(chrono::Duration::hours(1));
+    w.engine.run_upkeep().await.unwrap();
+    *script.tries.lock().unwrap() = Some(0);
+    let event = event_hold(&w).await;
+    let yes = w.engine.resolve_hold(&admin, &event.id, true, "checked");
+    yes.await.unwrap();
+    w.settle().await;
+    let live = common::state::all_cards(&w).await;
+    assert!(live.iter().all(|c| !c.content.what.contains("invoices")));
+    let holds = w.store.list_holds().await.unwrap();
+    let mut held = holds.iter().flat_map(|h| &h.cards);
+    assert!(held.any(|c| c.what.contains("invoices")), "{holds:#?}");
+    assert!(holds.iter().all(|h| h.reason == HoldReason::RemovedBefore));
+    common::state::assert_whole(&w).await;
+}
+
+/// The owner says no to a held card, and to its event too. Then nothing says
+/// that the event gave something.
+#[tokio::test]
+async fn nothing_names_a_discarded_card_when_its_event_goes_too() {
+    for card_first in [true, false] {
+        let decider = later("insider");
+        let setup = Setup {
+            decider: Some(decider.clone()),
+            ..people_decide()
+        };
+        let (w, hold, _) = a_card_is_held_and_its_event_comes_again(false, setup).await;
+        decider.now.store(true, Ordering::SeqCst);
+        w.engine.run_pipeline().await.unwrap();
+        decider.now.store(false, Ordering::SeqCst);
+        let event = event_hold(&w).await;
+        let mut said = Vec::new();
+        for id in match card_first {
+            true => [&hold.id, &event.id],
+            false => [&event.id, &hold.id],
+        } {
+            let admin = World::admin();
+            let no = w.engine.resolve_hold(&admin, id, false, "wrong").await;
+            said.push(no.unwrap());
+        }
+        assert_eq!(said[1], "discarded");
+        // The card still waits when only the event is gone.
+        let id = hold.cards[0].id.as_str();
+        assert_eq!(said[0].contains(id), !card_first, "{said:?}");
+        approve_all(&w).await;
+        let end = if card_first { "dropped" } else { "rejected" };
+        assert_eq!(names(&w, "slack:t-2").await, (end, vec![]));
+        assert_eq!(w.store.card_count().await.unwrap(), 0);
+        assert_nowhere(&w, "vendor invoices").await;
+        common::state::assert_whole(&w).await;
+    }
+}
+
+/// A pull request merged, but its cards are not in the store yet. In this moment
+/// the event comes again that gave one of them, and the model does not find it
+/// any more.
+#[tokio::test]
+async fn an_event_waits_until_a_merged_card_is_in_the_store() {
+    let (writer, script) = ScriptedWriter::new("test/writer");
+    let (mut w, first) = one_card_is_the_same_as_a_merged_one(Setup {
+        writer: Some(writer),
+        ..Setup::default()
+    })
+    .await;
+    let faults = w.with_outages().await;
+    faults.lose("apply_pointer");
+    let _ = w.engine.run_review().await;
+    let record = w.store.get_pr(&first).await.unwrap().unwrap();
+    assert_eq!((record.state, record.applied), (PrState::Merged, false));
+    script.overlook(&["invoices"]);
+    let report = w.engine.run_pipeline().await.unwrap();
+    assert_eq!((report.deferred, report.carded), (1, 0));
+    faults.clear();
+    for _ in 0..3 {
+        w.settle().await;
+        w.redeliver().await;
+    }
+    let (state, cards) = names(&w, KEY).await;
+    assert_eq!((state, cards.len()), ("carded", 2));
+    ask(&w, "emp-1", KEY).await.unwrap();
+    w.settle().await;
+    w.settle().await;
+    assert_nowhere(&w, "pay vendor invoices").await;
+    common::state::assert_whole(&w).await;
+}
+
+/// The owner released a held card. Its pull request merged, but the card is not
+/// in the store yet when its event comes again.
+#[tokio::test]
+async fn an_event_does_not_give_a_released_card_that_just_merged() {
+    let (mut w, hold, _) = a_card_is_held_and_its_event_comes_again(false, people_decide()).await;
+    let faults = w.with_outages().await;
+    let admin = World::admin();
+    let yes = w.engine.resolve_hold(&admin, &hold.id, true, "checked");
+    let said = yes.await.unwrap();
+    let release = said.strip_prefix("released as pull request ").unwrap();
+    faults.lose("apply_pointer");
+    let _ = w.engine.run_review().await;
+    let record = w.store.get_pr(release).await.unwrap().unwrap();
+    assert_eq!((record.state, record.applied), (PrState::Merged, false));
+    let id = &hold.cards[0].id;
+    let new = w.engine.run_pipeline().await.unwrap().prs.remove(0);
+    let new = w.store.get_pr(&new).await.unwrap().unwrap();
+    assert!(!new.names().contains(id.as_str()), "{new:?}");
+    faults.clear();
+    w.redeliver().await;
+    approve_all(&w).await;
+    assert!(card(&w, id).await.is_some());
+    assert_eq!(names(&w, "slack:t-2").await.1.len(), 2);
+    assert_eq!(w.store.card_count().await.unwrap(), 2);
+    common::state::assert_whole(&w).await;
+}
+
+/// The event is held when it comes again, but the store does not take its new
+/// record. The owner decides before the queue gives the event back.
+#[tokio::test]
+async fn an_owner_can_decide_before_the_new_record_of_an_event_is_there() {
+    for wanted in [true, false] {
+        let decider = later("insider");
+        let (mut w, first) = one_card_is_the_same_as_a_merged_one(Setup {
+            decider: Some(decider.clone()),
+            ..Setup::default()
+        })
+        .await;
+        assert_eq!(w.engine.run_review().await.unwrap().merged, [first]);
+        let live = common::state::all_cards(&w).await;
+        let invoices = live.iter().find(|c| c.content.what == INVOICES);
+        let invoices = invoices.unwrap().content.id.clone();
+        let faults = w.with_outages().await;
+        decider.now.store(true, Ordering::SeqCst);
+        faults.lose("replace_source");
+        assert_eq!(w.engine.run_pipeline().await.unwrap().failed, 1);
+        faults.clear();
+        assert_eq!(names(&w, KEY).await.0, "carded");
+        let event = event_hold(&w).await;
+        let admin = World::admin();
+        let done = w.engine.resolve_hold(&admin, &event.id, wanted, "checked");
+        let said = done.await.unwrap();
+        // Another look would let it through.
+        decider.now.store(wanted, Ordering::SeqCst);
+        if wanted {
+            assert_eq!(said, "released");
+        } else {
+            assert!(said.starts_with("discarded; but"), "{said}");
+            assert!(said.ends_with("`off_the_record`"), "{said}");
+            let named: Vec<&str> = said.matches("dc-").collect();
+            assert_eq!(named.len(), 1, "{said}");
+            assert!(said.contains(invoices.as_str()), "{said}");
+        }
+        for _ in 0..3 {
+            w.redeliver().await;
+            w.settle().await;
+        }
+        assert!(w.store.list_holds().await.unwrap().is_empty());
+        let (state, cards) = names(&w, KEY).await;
+        assert_eq!((state, cards.len()), ("carded", 1 + usize::from(wanted)));
+        assert!(cards.contains(&invoices));
+        assert_eq!(doc(&w, KEY).await.event.is_some(), wanted);
+        assert_eq!(w.store.card_count().await.unwrap(), 2);
+        common::state::assert_whole(&w).await;
+    }
+}
+
+/// The only card of an event is held, and its pull request ends: nothing is left
+/// in it, or it merges the card of another event. The owner says no at this
+/// moment, so each side sees that the other one still needs the text.
+#[tokio::test]
+async fn the_text_of_an_event_goes_when_its_pull_request_and_its_card_end_at_once() {
+    for merges in [false, true] {
+        let main = SlowWriter::new(0);
+        main.set("timeout", Trouble::Unsupported);
+        let mut w = World::with(Setup {
+            reviewers: Some(reviewers(main.clone())),
+            ..Setup::default()
+        })
+        .await;
+        w.say("google-meet", "rec-1", "payments", TIMEOUT).await;
+        if merges {
+            w.say("slack", "t-2", "payments", INVOICES).await;
+        }
+        w.engine.run_pipeline().await.unwrap();
+        w.engine.run_review().await.unwrap();
+        let hold = w.store.list_holds().await.unwrap().remove(0);
+        let pr = carded(&w, KEY).await.1.unwrap();
+        let record = w.store.get_pr(&pr).await.unwrap().unwrap();
+        let left = usize::from(merges);
+        assert_eq!((record.state, record.ops.len()), (PrState::Open, left));
+        let faults = w.with_outages().await;
+        // The pull request has looked at its events when it forgets this.
+        let ends = faults.stop_at("kv_delete \"asked\"");
+        let engine = w.engine.clone();
+        let review = tokio::spawn(async move { engine.run_review().await });
+        ends.came().await;
+        let admin = World::admin();
+        let no = w.engine.resolve_hold(&admin, &hold.id, false, "wrong");
+        assert_eq!(no.await.unwrap(), "discarded");
+        ends.go();
+        review.await.unwrap().unwrap();
+        w.settle().await;
+        let record = w.store.get_pr(&pr).await.unwrap().unwrap();
+        assert_eq!(record.state == PrState::Merged, merges);
+        let left = doc(&w, KEY).await;
+        assert!(left.event.is_none(), "{left:?}");
+        assert_eq!(left.outcome, SourceOutcome::Rejected);
+        assert_nowhere(&w, "slow calls blocked").await;
+        common::state::assert_whole(&w).await;
+    }
+}
+
+/// The same, but both sides look and then write at the same moment. The one that
+/// comes too late looks again. Or the merge bot stops before its last look: then
+/// a later sync does it.
+#[tokio::test]
+async fn one_of_two_looks_at_an_event_is_always_the_last() {
+    for stops in [false, true] {
+        let main = SlowWriter::new(0);
+        main.set("timeout", Trouble::Unsupported);
+        let mut w = World::with(Setup {
+            reviewers: Some(reviewers(main.clone())),
+            ..Setup::default()
+        })
+        .await;
+        w.say("google-meet", "rec-1", "payments", TIMEOUT).await;
+        w.engine.run_pipeline().await.unwrap();
+        w.engine.run_review().await.unwrap();
+        let hold = w.store.list_holds().await.unwrap().remove(0);
+        let faults = w.with_outages().await;
+        let ends = faults.stop_at("kv_delete \"asked\"");
+        let engine = w.engine.clone();
+        let review = tokio::spawn(async move { engine.run_review().await });
+        ends.came().await;
+        let (engine, id) = (w.engine.clone(), hold.id.clone());
+        let writes = faults.stop_at("replace_source");
+        let no = tokio::spawn(async move {
+            let admin = World::admin();
+            engine.resolve_hold(&admin, &id, false, "wrong").await
+        });
+        // The owner's side saw the open pull request.
+        writes.came().await;
+        if stops {
+            writes.go();
+            no.await.unwrap().unwrap();
+            let closed = std::sync::atomic::AtomicBool::new(false);
+            faults.set(move |call| {
+                let stopped = closed.load(Ordering::SeqCst);
+                if call.starts_with("put_pr") && call.contains("applied: true") {
+                    closed.store(true, Ordering::SeqCst);
+                }
+                stopped.then(|| Error::external("connection lost"))
+            });
+            ends.go();
+            let _ = review.await.unwrap();
+            faults.clear();
+            assert!(doc(&w, KEY).await.event.is_some());
+            // Until then another process could still work on it.
+            w.clock.advance(chrono::Duration::minutes(11));
+            w.engine.run_review().await.unwrap();
+        } else {
+            let last = faults.stop_at("replace_source");
+            ends.go();
+            // The other side saw the record from before.
+            last.came().await;
+            writes.go();
+            no.await.unwrap().unwrap();
+            last.go();
+            review.await.unwrap().unwrap();
+        }
+        let left = doc(&w, KEY).await;
+        assert!(left.event.is_none(), "{left:?}");
+        assert_eq!(left.outcome, SourceOutcome::Rejected);
+        assert_nowhere(&w, "slow calls blocked").await;
+        common::state::assert_whole(&w).await;
+    }
+}
+
+/// The merge bot does not wait for ever until an event is on record.
+async fn held_without_its_event(w: &World) -> Hold {
+    for _ in 0..48 {
+        if let Some(hold) = w.store.list_holds().await.unwrap().pop() {
+            return hold;
+        }
+        w.clock.advance(chrono::Duration::hours(1));
+        w.engine.run_review().await.unwrap();
+    }
+    panic!("nothing is held after two days");
+}
+
+/// The answer to the opening of a pull request got lost, and after that no
+/// pipeline works for some days. The merge bot does not wait so long. It gives
+/// the card to its owner, because it has no text of the event. When the event
+/// comes at last, nobody has to decide any more.
+#[tokio::test]
+async fn an_event_that_comes_very_late_still_gives_its_card() {
+    for (ended, finds) in [(false, true), (true, true), (false, false), (true, false)] {
+        let (writer, script) = ScriptedWriter::new("test/writer");
+        // Without a source there is no merge, whatever a model says.
+        let blind = SlowWriter::new(0);
+        blind.set("timeout", Trouble::Blind);
+        let w = World::with(Setup {
+            writer: Some(writer),
+            reviewers: Some(reviewers(blind)),
+            ..Setup::default()
+        })
+        .await;
+        w.flaky_forge.lose_open_answers.store(1, Ordering::SeqCst);
+        w.say("google-meet", "rec-1", "payments", TIMEOUT).await;
+        assert_eq!(w.engine.run_pipeline().await.unwrap().failed, 1);
+        let hold = held_without_its_event(&w).await;
+        assert_eq!(hold.detail, "the card has no source text");
+        assert!(w.store.get_source(KEY).await.unwrap().is_none());
+        if ended {
+            // Nothing is left in it.
+            w.engine.run_review().await.unwrap();
+        }
+        let open = w.store.list_prs(true).await.unwrap();
+        assert_eq!(open.len(), usize::from(!ended));
+        if !finds {
+            script.overlook(&["timeout"]);
+        }
+        w.redeliver().await;
+        w.settle().await;
+        let id = &hold.cards[0].id;
+        let named = names(&w, KEY).await;
+        assert_eq!(named, ("carded", vec![id.clone()]), "{ended} {finds}");
+        // What the model does not find any more still waits for its owner.
+        let holds = w.store.list_holds().await.unwrap();
+        assert_eq!(holds.len(), usize::from(!finds));
+        assert_eq!(card(&w, id).await.is_some(), finds);
+        if !finds {
+            let admin = World::admin();
+            let yes = w.engine.resolve_hold(&admin, &hold.id, true, "right");
+            yes.await.unwrap();
+            approve_all(&w).await;
+        }
+        assert!(card(&w, id).await.is_some());
+        common::state::assert_whole(&w).await;
+    }
+}
+
+/// But a person said no to the card while its event was missing. Then its owner
+/// decides, also when the event comes after all.
+#[tokio::test]
+async fn an_event_that_comes_very_late_does_not_overrule_a_person() {
+    let ask = "approve: [ai:main, human:leads]";
+    let mut w = World::with(Setup::default().levels(&levels(&[("L0", ask), ("L1", ask)]))).await;
+    w.say("google-meet", "rec-1", "payments", TIMEOUT).await;
+    let faults = w.with_outages().await;
+    faults.lose("replace_source");
+    assert_eq!(w.engine.run_pipeline().await.unwrap().failed, 1);
+    faults.clear();
+    assert!(w.store.get_source(KEY).await.unwrap().is_none());
+    let pr = w.store.list_prs(true).await.unwrap().remove(0);
+    // The next level asks a person too, so the change goes on there.
+    let leads = lead();
+    let no = w.engine.approve_change(&leads, &pr.id, false, "wrong");
+    no.await.unwrap();
+    let hold = held_without_its_event(&w).await;
+    assert_eq!(hold.detail, "the card has no source text");
+    assert_eq!(hold.level.as_deref(), Some("L0"));
+    w.redeliver().await;
+    approve_all(&w).await;
+    let id = &hold.cards[0].id;
+    assert!(card(&w, id).await.is_none(), "nobody said yes to it");
+    assert_eq!(names(&w, KEY).await, ("carded", vec![id.clone()]));
+    let holds = w.store.list_holds().await.unwrap();
+    assert_eq!(holds.iter().map(|h| &h.id).collect::<Vec<_>>(), [&hold.id]);
+    common::state::assert_whole(&w).await;
+}
+
+/// A person in a card said that it is wrong, and its owner did not decide in
+/// time. After that its event is read again. Nobody said that the card is right,
+/// so it does not come back.
+#[tokio::test]
+async fn a_reported_card_does_not_come_back_when_nobody_decided() {
+    let (w, hold, _) = a_card_is_held_and_its_event_comes_again(true, people_decide()).await;
+    for hours in [200, 2] {
+        w.clock.advance(chrono::Duration::hours(hours));
+        w.engine.run_upkeep().await.unwrap();
+    }
+    assert!(w.store.list_holds().await.unwrap().is_empty());
+    approve_all(&w).await;
+    let id = &hold.cards[0].id;
+    assert!(
+        card(&w, id).await.is_none(),
+        "a person said that it is wrong"
+    );
+    let (_, cards) = names(&w, "slack:t-2").await;
+    assert!(!cards.contains(id));
+    assert_eq!(cards.len(), 1, "the other card of the event is there");
+    assert!(card(&w, &cards[0]).await.is_some());
+    common::state::assert_whole(&w).await;
+}
+
+/// The same for an event that says what a merged card says already, in the same
+/// words or in others. Then it only becomes a second source of this card.
+#[tokio::test]
+async fn an_event_that_comes_very_late_still_backs_a_merged_card() {
+    for words in [TIMEOUT, AGAIN] {
+        let w = World::new().await;
+        w.say("slack", "t-1", "payments", TIMEOUT).await;
+        w.settle().await;
+        let id = card_of(&w, "slack:t-1").await.content.id;
+        w.flaky_forge.lose_open_answers.store(1, Ordering::SeqCst);
+        w.say("google-meet", "rec-1", "payments", words).await;
+        assert_eq!(w.engine.run_pipeline().await.unwrap().failed, 1);
+        let hold = held_without_its_event(&w).await;
+        assert_eq!(hold.detail, "the new source has no text");
+        assert_eq!(hold.cards[0].id, id);
+        assert_eq!(sources(&card(&w, &id).await.unwrap()), ["slack:t-1"]);
+        w.redeliver().await;
+        w.settle().await;
+        assert_eq!(names(&w, KEY).await, ("carded", vec![id.clone()]));
+        assert_eq!(sources(&card(&w, &id).await.unwrap()).len(), 2);
+        assert!(w.store.list_holds().await.unwrap().is_empty(), "{words}");
+        assert_eq!(w.store.card_count().await.unwrap(), 1);
+        common::state::assert_whole(&w).await;
+    }
+}
+
+/// Two events back one card, and only one of them gets on record. So the merge
+/// bot leaves this card alone, and another one goes to its owner. The late event
+/// waits for the end of the pull request, and then it gives the other one too.
+#[tokio::test]
+async fn a_late_event_gives_the_card_that_was_held_without_it() {
+    let mut w = World::with(with_leads()).await;
+    let faults = w.with_outages().await;
+    let both = format!("{INVOICES} {TIMEOUT}");
+    w.say("google-meet", "rec-1", "payments", &both).await;
+    w.say("slack", "t-2", "payments", TIMEOUT).await;
+    let late = format!("key: {KEY:?}");
+    faults.set(move |call| {
+        let lost = call.starts_with("replace_source") && call.contains(&late);
+        lost.then(|| Error::external("connection lost"))
+    });
+    let report = w.engine.run_pipeline().await.unwrap();
+    assert_eq!((report.prs.len(), report.failed), (1, 1));
+    faults.clear();
+    let (timeout, pr) = carded(&w, "slack:t-2").await;
+    let hold = held_without_its_event(&w).await;
+    assert!(hold.cards[0].what.contains("invoices"), "{hold:?}");
+    let waits = w.engine.run_review().await.unwrap().waiting;
+    assert_eq!(waits, [pr.unwrap()]);
+    w.redeliver().await;
+    w.settle().await;
+    assert!(w.store.get_source(KEY).await.unwrap().is_none());
+    vote(&w, &waits[0]).await;
+    for _ in 0..3 {
+        w.redeliver().await;
+        approve_all(&w).await;
+    }
+    let mut cards = vec![timeout[0].clone(), hold.cards[0].id.clone()];
+    cards.sort();
+    for id in &cards {
+        assert!(card(&w, id).await.is_some(), "{id} is lost");
+    }
+    let (_, mut named) = names(&w, KEY).await;
+    named.sort();
+    assert_eq!(named, cards);
+    assert!(w.store.list_holds().await.unwrap().is_empty());
+    common::state::assert_whole(&w).await;
+}
+
 /// The log tells about a held item before it is there. So none is missing when
 /// the process stops in this moment.
 #[tokio::test]
