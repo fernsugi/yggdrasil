@@ -4,9 +4,9 @@ A working file for the AI or person that continues the implementation.
 Keep it current: update it each time you stop. Remove it (or move what is
 still useful into `docs/`) before the implementation pull request is merged.
 
-- Last update: 2026-12-28 (twelfth session)
+- Last update: 2026-12-29 (twelfth session)
 - Branch: `feat/implementation`, made from `main` at `a52ad0e`
-- State of the branch: about 1,560 Rust tests and 138 Python tests pass, also
+- State of the branch: about 1,640 Rust tests and 138 Python tests pass, also
   against real PostgreSQL, NATS and Gitea servers. CI has eight jobs. One of them
   starts the whole compose stack and sends a decision through it.
 
@@ -61,9 +61,9 @@ How this is read (the owner agreed):
 | ML tools | `ml/` | done |
 | Deploy files, CI, docs | `deploy/`, `.github/`, `docs/` | done. Four readers checked every page against the code |
 
-Nine reviews with fresh eyes found more than 200 gaps in all parts. All of them
-are closed. Nearly every repair has a test that fails on the code before. One of the
-readers compared each sentence of the two design files with the code: what is not
+More than ten reviews with fresh eyes found more than 230 gaps in all parts. All of
+them are closed. Nearly every repair has a test that fails on the code before. One of
+the readers compared each sentence of the two design files with the code: what is not
 built is in `docs/status.md`.
 
 ### Work in progress
@@ -71,8 +71,8 @@ built is in `docs/status.md`.
 Only checks are left, no part is missing.
 
 - **Long runs on the final code** (`CONTRIBUTING.md`): random histories, and every
-  crash story with every call. The last 2,000 histories, now with a person who says
-  no and who reports cards, found two rare faults. Both are repaired and have tests.
+  crash story with every call. Earlier rounds found rare faults about events that come
+  late. All of them are repaired and have tests.
 - **The steps of section 5** that check everything once more, and then the pull request.
 
 How a part is landed: a second agent reviews it as an attacker and fixes what

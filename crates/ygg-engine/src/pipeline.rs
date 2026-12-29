@@ -11,7 +11,7 @@ use crate::asked::lacks_text;
 use crate::engine::{Engine, Loaded, ns};
 use crate::fit::Change;
 use crate::keep::InWork;
-use crate::off_record::{MERGED_DUPLICATE, cards_of};
+use crate::off_record::{MERGED_DUPLICATE, cards_of, mark_of};
 use crate::relate::{Compared, Related, Said, said_when, still_newest};
 use crate::review::{Ended, INCOMPLETE, REFUSED, is_pending, released};
 use crate::walk::chunks;
@@ -34,7 +34,7 @@ use ygg_core::ports::{
     SourceOutcome,
 };
 use ygg_core::repo::{Op, PrDiff, Workspace};
-use ygg_core::text::{counted, detect_lang};
+use ygg_core::text::{counted, detect_lang, language_code};
 use ygg_core::{Error, Result};
 
 /// Failures of an event itself, after which its owner gets it.
@@ -396,9 +396,8 @@ impl Engine {
             }
         }
         event.submitted_by = Some(actor.id.clone());
-        if event.lang.is_none() {
-            event.lang = detect_lang(&event.content);
-        }
+        let lang = event.lang.as_deref().and_then(language_code);
+        event.lang = lang.or_else(|| detect_lang(&event.content));
         event.validate()?;
         // The queue takes events also while the store does not answer.
         let count = async {
@@ -489,7 +488,7 @@ impl Engine {
             // this one.
             match from_store::<Event>(&delivery.payload)
                 .map_err(Error::from)
-                .map(Event::without_long_fields)
+                .map(Event::without_bad_fields)
                 .and_then(|e| e.check().map(|()| e))
             {
                 Ok(event) => {
@@ -900,8 +899,10 @@ impl Engine {
         let mut cards: BTreeMap<CardId, Planned> = BTreeMap::new();
         let mut plan = Plan::default();
         for id in self.gone_cards(&first.key).await? {
-            // The record of the first event does not name this one any more.
-            if self.kept(batch, &plan, &id).await?.is_none() {
+            // The record of the first event does not name this one any more. Or people
+            // refused only what the first event gave it.
+            let card = self.kept(batch, &plan, &id).await?;
+            if card.is_none_or(|card| !first.cards.contains(&card.content.id)) {
                 return Ok(None);
             }
         }
@@ -930,7 +931,10 @@ impl Engine {
                     return Ok(None);
                 }
             }
-            if self.is_refused_link(&card, &key).await? {
+            if self
+                .is_refused_link(batch, &plan, &card.content, &key)
+                .await?
+            {
                 return Ok(None);
             }
             cards.insert(card.content.id.clone(), card);
@@ -953,12 +957,14 @@ impl Engine {
             return Ok(None);
         }
         plan.said.insert(key.clone(), said_when(event, self.now()));
-        for (id, card) in &cards {
-            self.plan_link(&mut plan, card, event).await?;
-            let idea = self.is_idea(id, &first.key).await?;
-            self.set_idea(id, &key, idea).await?;
+        let mut its = Vec::new();
+        for (id, card) in cards {
+            let waits = self.plan_link(batch, &mut plan, &card, event).await?;
+            let idea = self.is_idea(&id, &first.key).await?;
+            self.set_idea(&id, &key, idea).await?;
+            its.push(waits.unwrap_or(id));
         }
-        Ok(Some((Outcome::Same(cards.into_keys().collect()), plan)))
+        Ok(Some((Outcome::Same(its), plan)))
     }
 
     /// A card, or the older one that the sweep merged it into.
@@ -1008,14 +1014,14 @@ impl Engine {
                 // People refused it before it was on record.
                 Some(cur)
                     if self
-                        .is_refused(&event.key(), &[&id, &cur.content.id])
+                        .is_refused_link(batch, &plan, &cur.content, &event.key())
                         .await? =>
                 {
                     Outcome::Empty
                 }
                 Some(cur) => {
-                    self.plan_link(&mut plan, &cur, event).await?;
-                    Outcome::Carded(vec![cur.content.id])
+                    let waits = self.plan_link(batch, &mut plan, &cur, event).await?;
+                    Outcome::Carded(vec![waits.unwrap_or(cur.content.id)])
                 }
                 None => Outcome::Dropped(format!("card {id} was deleted")),
             },
@@ -1308,10 +1314,16 @@ impl Engine {
             about += &format!(" People refused these events at {level} before.");
             marks.insert(format!("{REFUSED}{level}"));
         }
-        let seed = format!("{team}\n{}", keys.join("\n"));
         let change = plan.into_change();
         let planned = change.staged.clone();
         let opened = async {
+            // Each reading of an event is a change of its own, and each try of a reading
+            // has the same name.
+            let mut seed = team.clone();
+            for key in &keys {
+                let from = self.comes_from(key).await?.map(|from| format!(" {from}"));
+                seed += &format!("\n{key}{}", from.unwrap_or_default());
+            }
             let record = self
                 .open_planned(
                     PrKind::Ingest,
@@ -1529,15 +1541,19 @@ impl Engine {
                 false => [event.key()].into(),
             };
             let freed = self.note_freed(&its, earlier.clone()).await?;
-            let all: Vec<CardId> = there.iter().cloned().collect();
             // What another worker found meanwhile counts: people can have seen
             // it. But the record names each card that has the event.
             self.change_record(&event.key(), |before| match before {
                 Some((before, false)) => Some(both(before, doc.clone())),
-                Some((before, true)) => Some(with_earlier(doc.clone(), cards_of(&before), &there)),
-                None => Some(with_earlier(doc.clone(), &all, &there)),
+                before => {
+                    let before = before.map(|(doc, _)| doc);
+                    let first = before.iter().flat_map(cards_of);
+                    let all: Vec<CardId> = first.chain(&there).cloned().collect();
+                    Some(with_earlier(doc.clone(), &all, &there))
+                }
             })
             .await?;
+            self.again_for_lost(event, &item.held, pr).await?;
             self.forget_freed(freed, Ended::Cards(&earlier)).await?;
             self.end_late_holds(event, &item.late).await?;
             // The request to take it off the record can have come just now.
@@ -1678,19 +1694,13 @@ impl Engine {
             cards: vec![],
             level: refused.map(str::to_string),
             order_read: false,
+            joins: false,
             created: self.now(),
             expires: self.now()
                 + ChronoDuration::hours(i64::from(l.policy.settings.retention.hold_hours)),
         };
-        self.audit(
-            "pipeline",
-            "hold.create",
-            &id,
-            json!({ "reason": reason, "detail": detail, "event": event.key() }),
-        )
-        .await;
-        self.store.put_hold(hold.clone()).await?;
-        self.after_hold(&hold).await?;
+        let about = json!({ "reason": reason, "detail": detail, "event": event.key() });
+        self.hold_once(hold, about).await?;
         Ok(id)
     }
 
@@ -1722,43 +1732,75 @@ impl Engine {
         Ok(hash)
     }
 
-    /// Did the owner of a merged card say no to this event as a source of it?
-    /// They could decide that before the event was on record.
-    async fn is_refused_link(&self, card: &Planned, key: &str) -> Result<bool> {
-        let has_it = card.content.source_keys().any(|k| k == key);
-        Ok(!has_it && self.is_refused(key, &[&card.content.id]).await?)
-    }
-
-    /// Did people say no to what this event gives one of these cards?
-    async fn is_refused(&self, key: &str, cards: &[&CardId]) -> Result<bool> {
-        let gone = self.gone_cards(key).await?;
-        Ok(cards.iter().any(|id| gone.contains(*id)))
-    }
-
-    /// Does what this event gave a card wait for its owner? Or did they say yes, and
-    /// the pull request with it is still open?
-    async fn waits_with(&self, card: &CardId, key: &str) -> Result<bool> {
-        let key = [key.to_string()];
-        let is_it = |c: &CardContent| c.id == *card;
-        let held = |h: &Hold| h.sources.contains(&key[0]) && h.cards.iter().any(is_it);
-        let holds = self.store.holds_about(&key).await?;
-        if holds.iter().any(|h| !lacks_text(h) && held(h)) {
-            return Ok(true);
+    /// Did people say no to what this event gives a merged card? They could decide that
+    /// before the event was on record. Or they said it about a card that the sweep merged
+    /// into this one since.
+    pub(crate) async fn is_refused_link(
+        &self,
+        batch: &Plan,
+        plan: &Plan,
+        card: &CardContent,
+        key: &str,
+    ) -> Result<bool> {
+        if card.source_keys().any(|k| k == key) {
+            return Ok(false);
         }
-        let mut releases = self.store.prs_about(&key).await?;
-        releases.retain(|r| is_pending(r) && released(r).is_some() && r.sources.contains(&key[0]));
-        for record in releases {
-            if self.contents(&record).await?.iter().any(is_it) {
+        for id in self.gone_cards(key).await? {
+            let kept = self.kept(batch, plan, &id).await?;
+            if kept.is_some_and(|kept| kept.content.id == card.id) {
                 return Ok(true);
             }
         }
         Ok(false)
     }
 
+    /// Does what an event gives a merged card wait for its owner? Or did they say yes, and
+    /// the pull request with it is still open? Gives the card that waits: the sweep can have
+    /// merged it into this one since. `mark`: the link that the event gives. An item that
+    /// only lacks its event counts when the event is still `late`.
+    pub(crate) async fn waits_with(
+        &self,
+        batch: &Plan,
+        plan: &Plan,
+        card: &CardContent,
+        key: &str,
+        mark: &Link,
+        late: bool,
+    ) -> Result<Option<CardId>> {
+        if card.links.contains(mark) {
+            return Ok(None);
+        }
+        let names = [card.id.to_string(), key.to_string()];
+        let mut waiting = Vec::new();
+        for hold in self.store.holds_about(&names).await? {
+            if late || !lacks_text(&hold) {
+                waiting.extend(hold.cards);
+            }
+        }
+        for record in self.store.prs_about(&names).await? {
+            if is_pending(&record) && released(&record).is_some() {
+                waiting.extend(self.contents(&record).await?);
+            }
+        }
+        for held in waiting.into_iter().filter(|c| c.links.contains(mark)) {
+            let kept = self.kept(batch, plan, &held.id).await?;
+            if kept.is_some_and(|kept| kept.content.id == card.id) {
+                return Ok(Some(held.id));
+            }
+        }
+        Ok(None)
+    }
+
     /// Add the links and people of an event to an existing card (no new card).
-    /// False when the event comes again, and what it gave this card is held or
-    /// released. Then only its owner decides about that.
-    async fn plan_link(&self, plan: &mut Plan, cur: &Planned, event: &Event) -> Result<bool> {
+    /// Gives a card when the event comes again, and what it gave this card is held or
+    /// released: then only its owner decides about that. See [`Engine::waits_with`].
+    async fn plan_link(
+        &self,
+        batch: &Plan,
+        plan: &mut Plan,
+        cur: &Planned,
+        event: &Event,
+    ) -> Result<Option<CardId>> {
         let mut content = cur.content.clone();
         content.links.extend(event.links.iter().cloned());
         let confirm = event
@@ -1778,12 +1820,18 @@ impl Engine {
         }
         content.people.extend(event.people.iter().cloned());
         let content = content.normalized()?;
-        plan.cards.push(cur.content.id.clone());
+        let id = &cur.content.id;
         if content == cur.content {
-            return Ok(true);
+            plan.cards.push(id.clone());
+            return Ok(None);
         }
-        if self.waits_with(&cur.content.id, &event.key()).await? {
-            return Ok(false);
+        let (key, mark) = (event.key(), mark_of(event));
+        let waits = self.waits_with(batch, plan, &cur.content, &key, &mark, false);
+        let waits = waits.await?;
+        plan.cards.push(waits.as_ref().unwrap_or(id).clone());
+        if waits.is_some() {
+            plan.held.extend(waits.clone());
+            return Ok(waits);
         }
         // The search text did not change, so the embedding stays the same.
         let embedding = self
@@ -1797,7 +1845,7 @@ impl Engine {
         card.content = content;
         plan.put(card);
         plan.linked += 1;
-        Ok(true)
+        Ok(None)
     }
 
     /// Turn one draft into planned changes. `update_of` is the card that a
@@ -1813,9 +1861,8 @@ impl Engine {
         update_of: Option<CardId>,
     ) -> Result<BTreeSet<String>> {
         let key = event.key();
-        let lang = draft
-            .lang
-            .clone()
+        let lang = draft.lang.as_deref().and_then(language_code);
+        let lang = lang
             .or_else(|| event.lang.clone())
             .or_else(|| detect_lang(&draft.what))
             .unwrap_or_else(|| "und".into());
@@ -1841,7 +1888,7 @@ impl Engine {
         .normalized()?;
         if let Some(cur) = self.current(batch, plan, &content.id).await? {
             // The event comes again. It gave this card the first time.
-            self.plan_link(plan, &cur, event).await?;
+            self.plan_link(batch, plan, &cur, event).await?;
             return Ok(BTreeSet::new());
         }
         let embedding = self.vector_of(&content).await?;
@@ -1929,12 +1976,16 @@ impl Engine {
         let missing = || Error::Conflict(format!("card {same} vanished"));
         let card = self.current(batch, plan, same).await?.ok_or_else(missing)?;
         still_newest(&card, same)?;
-        if self.is_refused_link(&card, &event.key()).await? {
+        let key = event.key();
+        if self
+            .is_refused_link(batch, plan, &card.content, &key)
+            .await?
+        {
             return Ok(());
         }
-        let linked = self.plan_link(plan, &card, event).await?;
+        let waits = self.plan_link(batch, plan, &card, event).await?;
         self.set_idea(same, &event.key(), proposed).await?;
-        if !linked {
+        if waits.is_some() {
             return Ok(());
         }
         let known = &card.pointer.conflicts_with;

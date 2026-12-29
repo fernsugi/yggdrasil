@@ -140,19 +140,14 @@ impl Engine {
     }
 
     /// Does this pull request bring what we ask for? An older one with the same
-    /// name can wait for its end: its events left it, or they come again, or
-    /// what they gave went to its owner.
+    /// name can wait for its end: its events left it, or what they gave went to
+    /// its owner.
     async fn is_same(&self, known: &PrRecord, asked: &PrRecord) -> Result<bool> {
         if known.kind == PrKind::External || known.state != PrState::Open {
             return Ok(false);
         }
-        for key in &asked.sources {
-            let doc = self.store.get_source(key).await?;
-            if !known.sources.contains(key)
-                || matches!(doc, Some(doc) if self.comes_again(&doc).await?)
-            {
-                return Ok(false);
-            }
+        if !asked.sources.iter().all(|key| known.sources.contains(key)) {
+            return Ok(false);
         }
         if asked.kind != PrKind::Ingest {
             return Ok(true);

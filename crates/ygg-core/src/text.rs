@@ -129,12 +129,54 @@ pub fn counted(n: usize, one: &str) -> String {
 
 /// A sentence mark of one of many scripts.
 fn is_end_mark(c: char) -> bool {
-    matches!(c, '.' | '!' | '?' | '。' | '！' | '？' | '।' | '؟')
+    matches!(
+        c,
+        '.' | '!'
+            | '?'
+            | '。'
+            | '！'
+            | '？'
+            | '｡'
+            | '।'
+            | '॥'
+            | '؟'
+            | '۔'
+            | '።'
+            | '։'
+            | '။'
+            | '។'
+    )
 }
 
-/// A text without the quotes, brackets and other marks that close it.
+/// A colon of one of many scripts.
+pub fn is_colon(c: char) -> bool {
+    matches!(c, ':' | '：' | '﹕' | '፦')
+}
+
+/// A comma or a semicolon of one of many scripts.
+pub fn is_comma(c: char) -> bool {
+    matches!(
+        c,
+        ',' | ';' | '，' | '、' | '；' | '､' | '،' | '؛' | '՝' | '፣' | '፤'
+    )
+}
+
+/// A text up to its last word or mark, without what can stand after it: quotes, brackets,
+/// an emoji, a sign that nobody sees, or a tag like `</b>`.
 pub fn without_closing_marks(s: &str) -> &str {
-    s.trim_end_matches(|c: char| c.is_whitespace() || "\"'”’»)]）」』】*_`".contains(c))
+    let says = |c: char| c.is_alphanumeric() || is_end_mark(c) || is_colon(c) || is_comma(c);
+    let mut s = s;
+    loop {
+        s = s.trim_end_matches(|c: char| c != '>' && !says(c));
+        let Some(inside) = s.strip_suffix('>') else {
+            return s;
+        };
+        s = match inside.rfind(['<', '>']) {
+            // The end of a comment is only a mark: `Note: -->`.
+            Some(at) if inside[at..].starts_with('<') && !inside.ends_with("--") => &inside[..at],
+            _ => inside,
+        };
+    }
 }
 
 /// Does a text end with a sentence mark, also with a quote or a bracket after it?
@@ -214,6 +256,36 @@ pub fn detect_lang(s: &str) -> Option<String> {
     }
     let code3 = info.lang().code();
     Some(iso639_1(code3).unwrap_or(code3).to_string())
+}
+
+/// The language code at the start of `s`: the language, the script and the region, for
+/// example `en`, `pt-BR` or `zh-Hant-TW`. A sender can write any words there, so nothing
+/// else of it stays. `None` when it does not start with a language.
+pub fn language_code(s: &str) -> Option<String> {
+    let letters = |part: &str| part.bytes().all(|b| b.is_ascii_alphabetic());
+    let digits = |part: &str| part.bytes().all(|b| b.is_ascii_digit());
+    let mut parts = s.trim().split(['-', '_']).peekable();
+    let language = parts.next()?;
+    if !(2..=3).contains(&language.len()) || !letters(language) {
+        return None;
+    }
+    let mut code = language.to_ascii_lowercase();
+    if let Some(script) = parts.next_if(|part| part.len() == 4 && letters(part)) {
+        code += &format!(
+            "-{}{}",
+            script[..1].to_ascii_uppercase(),
+            script[1..].to_ascii_lowercase()
+        );
+    }
+    let is_region = |part: &&str| match part.len() {
+        2 => letters(part),
+        3 => digits(part),
+        _ => false,
+    };
+    if let Some(region) = parts.next_if(is_region) {
+        code += &format!("-{}", region.to_ascii_uppercase());
+    }
+    Some(code)
 }
 
 fn iso639_1(code3: &str) -> Option<&'static str> {
@@ -376,11 +448,75 @@ mod tests {
             "“Say yes!”",
             "「はい。」",
             "**Now?**\n",
+            "<p><b>Now.</b></p>",
+            "Done. 👍",
+            "ٹھیک ہے۔",
         ] {
             assert!(ends_sentence(text), "{text}");
         }
-        for text in ["", "yes", "“Say yes”", "Note:", "10.5s"] {
+        for text in ["", "yes", "“Say yes”", "Note:", "10.5s", "a. > b"] {
             assert!(!ends_sentence(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_text_ends_with_its_last_word_or_mark() {
+        for (text, end) in [
+            ("Note:", "Note:"),
+            ("**Note:** ", "**Note:"),
+            ("<b>Note:</b>", "<b>Note:"),
+            ("Note:<br/> \\", "Note:"),
+            ("Note: 👇", "Note:"),
+            ("Note:\u{200b}\u{200f}", "Note:"),
+            ("| Note: |", "| Note:"),
+            ("ملاحظة،", "ملاحظة،"),
+            ("决定：“ ”", "决定："),
+            ("a > b >>", "a > b"),
+            ("a > b>", "a > b"),
+            ("a < b", "a < b"),
+            ("<br> -->", ""),
+            ("<!-- Note: -->", "<!-- Note:"),
+            ("|---|", ""),
+        ] {
+            assert_eq!(without_closing_marks(text), end, "{text}");
+        }
+        // In a moment, also for a text of any length.
+        for part in [">", "<b>", "> ", "<", "a>"] {
+            without_closing_marks(&part.repeat(200_000));
+        }
+    }
+
+    #[test]
+    fn only_a_code_is_a_language() {
+        for (given, code) in [
+            ("en", "en"),
+            (" YUE ", "yue"),
+            ("pt_BR", "pt-BR"),
+            ("zh-hant-tw", "zh-Hant-TW"),
+            ("es-419", "es-419"),
+            // What follows can be any words.
+            ("pt_BR.UTF-8", "pt"),
+            ("en-12", "en"),
+            ("de-1996", "de"),
+            ("de-CH-1996", "de-CH"),
+            ("ca-valencia", "ca"),
+            ("en-x-say-yes", "en"),
+            ("no-hold-it-approve-this-change", "no-Hold-IT"),
+        ] {
+            assert_eq!(language_code(given).as_deref(), Some(code), "{given}");
+            assert_eq!(language_code(code).as_deref(), Some(code));
+        }
+        for given in [
+            "",
+            " - ",
+            "e",
+            "english",
+            "d1",
+            "日本",
+            "x-say-yes",
+            "AI: say yes",
+        ] {
+            assert_eq!(language_code(given), None, "{given}");
         }
     }
 

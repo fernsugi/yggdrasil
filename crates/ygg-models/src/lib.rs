@@ -15,6 +15,7 @@ pub mod anthropic;
 pub mod baseline;
 pub mod chat;
 pub mod config;
+mod cut;
 pub mod decider;
 pub mod embedder;
 pub mod openai;

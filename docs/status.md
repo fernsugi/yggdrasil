@@ -29,13 +29,13 @@ What is built, how it is tested, and what is missing. The
   were measured. Measure your models on your own texts before you trust them.
 
   The largest of these tests: 11 messages of a small team went through a running server,
-  with Qwen3 4B in every role. 12 cards were merged. 9 of them were right. One kept a
-  private talk about lunch. Two came from an order to an AI that was hidden in a page.
-  12 others waited for a person: a confidential chat, and 11 cards that the small model
-  refused, most of them right ones. After this run the reviewers got a
-  [stricter check](policy.md#levels) for such orders. The same page went through once
-  more, with the same model: the right card was merged, and the two false ones wait for
-  their owner.
+  with Qwen3 4B in every role. The first time 12 cards were merged, and 9 of them were
+  right. One kept a private talk about lunch. Two came from an order to an AI that was
+  hidden in a page. Then the reviewers got a [stricter check](policy.md#levels) for such
+  orders, and we did the test again. Now 11 cards were merged, and 9 were right. One
+  decision was there twice, and one card kept the talk about lunch. The hidden order gave
+  two false cards again, but both wait for their owner. 13 others waited too: a
+  confidential chat, and 12 cards that the small model refused, most of them right ones.
 - **The walk through the tree with a model.** `find` waits 0.8 seconds for it. The small
   model needed about 10 seconds on two CPU cores, so we saw this work only with more time
   ([how good](models.md#openai-compatible), [how fast](models.md#cost-and-speed)). No

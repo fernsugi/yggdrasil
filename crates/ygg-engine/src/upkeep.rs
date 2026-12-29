@@ -627,8 +627,7 @@ impl Engine {
     /// the card after that.
     async fn goes_on_soon(&self, hold: &Hold) -> Result<bool> {
         for key in hold.sources.iter().filter(|_| lacks_text(hold)) {
-            let here = !self.still_waits(key).await?.is_empty();
-            if here && self.store.get_source(key).await?.is_none() {
+            if !self.still_waits(key).await?.is_empty() {
                 return Ok(true);
             }
         }
@@ -675,7 +674,7 @@ impl Engine {
         if hold.reason == HoldReason::Disputed || hold.level.is_some() {
             // A person in the card said that it is wrong, or people refused it. And
             // nobody said no to that. So its events must not bring it back.
-            self.note_refused(&hold.cards).await?;
+            self.note_refused(hold).await?;
         }
         self.end_hold(hold).await?;
         self.store.kv_delete(ns::TOLD, &hold.id).await?;

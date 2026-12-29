@@ -66,8 +66,16 @@ pub(crate) fn longer(times: u32) -> ChronoDuration {
 struct Pair {
     /// What the two say, without the links and people that others add to them.
     says: [ContentHash; 2],
-    /// The join gives links or people to the card that stays.
-    adds: bool,
+    /// The links and people that the join gives to the card that stays. Empty in a note
+    /// that does not tell them.
+    #[serde(default)]
+    gives: Vec<ContentHash>,
+}
+
+/// The links and people of a card. Only hashes, because a note has no text.
+fn extras(c: &CardContent) -> Result<Vec<ContentHash>> {
+    let links = c.links.iter().map(ContentHash::of);
+    links.chain(c.people.iter().map(ContentHash::of)).collect()
 }
 
 impl Pair {
@@ -78,12 +86,22 @@ impl Pair {
             c.people.clear();
             ContentHash::of(&c)
         };
-        let has_all = joined.links.iter().all(|link| kept.links.contains(link))
-            && joined.people.iter().all(|who| kept.people.contains(who));
+        let has = extras(kept)?;
+        let mut gives = extras(joined)?;
+        gives.retain(|hash| !has.contains(hash));
         Ok(Self {
             says: [says(kept)?, says(joined)?],
-            adds: !has_all,
+            gives,
         })
+    }
+
+    /// Does this no still count? The two say something else now, or the card that stays
+    /// has all that the join gives: then a person said yes to the held text. What came to
+    /// the other card later does not change that.
+    fn counts(&self, kept: &CardContent, joined: &CardContent) -> Result<bool> {
+        let has = extras(kept)?;
+        let yes = !self.gives.is_empty() && self.gives.iter().all(|hash| has.contains(hash));
+        Ok(!yes && self.says == Self::new(kept, joined)?.says)
     }
 }
 
@@ -109,15 +127,11 @@ impl Left {
         self.0.get(&proposal_key(id)) == Some(&json!(due))
     }
 
-    /// Somebody said that these two are not the same, and they say what they
-    /// said then. It is different when the card that stays has all sources of the
-    /// other one since: then a person said yes to the held text.
+    /// Somebody said that these two are not the same, and this still counts.
     pub(crate) fn pair(&self, kept: &CardContent, joined: &CardContent) -> bool {
         let note = self.0.get(&pair_key(&kept.id, &joined.id)).cloned();
         let then = note.and_then(|note| serde_json::from_value::<Pair>(note).ok());
-        let now = Pair::new(kept, joined).ok();
-        let both = then.zip(now);
-        both.is_some_and(|(then, now)| then.says == now.says && (now.adds || !then.adds))
+        then.is_some_and(|then| then.counts(kept, joined).unwrap_or(false))
     }
 
     /// The models could not do this a short time ago.
@@ -287,26 +301,41 @@ mod tests {
             card("b", &["slack:t-1"], &["emp-2"]),
         ] {
             let pair = Pair::new(&kept, &joined).unwrap();
-            assert!(pair.adds);
+            assert_eq!(pair.gives.len(), 1);
             let key = pair_key(&joined.id, &kept.id);
             let left = Left([(key.clone(), json!(pair))].into());
             assert!(left.pair(&kept, &joined));
             assert!(!left.pair(&all, &joined), "it has everything now");
-            // New sources and people are no news about what they say.
+            // New sources and people are no news about what they say. The yes counts too.
             let mut more = joined.clone();
             more.links.push(link("slack:t-3"));
-            assert!(left.pair(&kept, &more) && left.pair(&all, &more));
+            assert!(left.pair(&kept, &more) && !left.pair(&all, &more));
+            let mut other = kept.clone();
+            other.links.push(link("slack:t-3"));
+            assert!(left.pair(&other, &more), "only the later source is there");
             more.what = "The timeout is 20s.".into();
             assert!(!left.pair(&kept, &more));
 
             // The join gave nothing but the state of the other card.
             let pair = Pair::new(&all, &joined).unwrap();
-            assert!(!pair.adds);
+            assert!(pair.gives.is_empty());
             let left = Left([(key, json!(pair))].into());
             assert!(left.pair(&all, &joined));
             let mut more = joined.clone();
             more.people.push("emp-3".into());
             assert!(left.pair(&all, &more));
         }
+        // Another event can bring one part of it.
+        let joined = card("b", &["slack:t-2"], &["emp-2"]);
+        let pair = Pair::new(&kept, &joined).unwrap();
+        let left = Left([(pair_key(&joined.id, &kept.id), json!(pair))].into());
+        let mut other = kept.clone();
+        other.people.push("emp-2".into());
+        assert!(left.pair(&other, &joined) && !left.pair(&all, &joined));
+
+        // A note that does not tell what the join gives.
+        let old = json!({ "says": pair.says, "adds": true });
+        let left = Left([(pair_key(&joined.id, &kept.id), old)].into());
+        assert!(left.pair(&kept, &joined) && left.pair(&all, &joined));
     }
 }

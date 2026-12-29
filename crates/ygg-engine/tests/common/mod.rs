@@ -415,7 +415,8 @@ impl Writer for ScriptedWriter {
     }
 }
 
-/// A small model can give every decision the same title.
+/// A small model can give every decision the same title, and the name of a language in
+/// place of its code.
 struct OneTitle;
 
 #[async_trait]
@@ -430,6 +431,7 @@ impl Writer for OneTitle {
         let mut drafts = BaselineWriter.extract(event).await?;
         for draft in &mut drafts {
             draft.title = "Decision".into();
+            draft.lang = Some("English".into());
         }
         Ok(drafts)
     }
@@ -540,13 +542,17 @@ impl Writer for Strict {
 
 /// All reviewers are strict.
 pub async fn strict() -> World {
+    World::with(strict_setup()).await
+}
+
+/// The same for a world that needs something else too.
+pub fn strict_setup() -> Setup {
     let strict = |name: &str| (name.to_string(), Arc::new(Strict) as Arc<dyn Writer>);
     let reviewers = ["main", "judge", "judge-2"].map(strict);
-    World::with(Setup {
+    Setup {
         reviewers: Some(reviewers.into()),
         ..Setup::default()
-    })
-    .await
+    }
 }
 
 /// Every card has the same title.

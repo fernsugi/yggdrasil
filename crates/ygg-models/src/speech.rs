@@ -5,9 +5,9 @@
 use crate::chat::{Secret, http_client, post_json, server_error};
 use crate::config::OpenAiSpeechConfig;
 use async_trait::async_trait;
-use serde_json::Value;
 use ygg_core::ids::sha256_hex;
 use ygg_core::ports::{Recording, Transcriber, Transcript};
+use ygg_core::text::language_code;
 use ygg_core::{Error, Result};
 
 /// A speech-to-text client.
@@ -105,7 +105,8 @@ impl Transcriber for OpenAiSpeech {
                 .config
                 .language
                 .clone()
-                .or_else(|| language_code(&answer["language"])),
+                // Some servers send the English name of the language.
+                .or_else(|| answer["language"].as_str().and_then(language_code)),
         })
     }
 }
@@ -122,18 +123,9 @@ fn without_breaks(text: &str) -> String {
     }
 }
 
-/// The language in an answer, when it is a code. Some servers send the
-/// English name of the language.
-fn language_code(value: &Value) -> Option<String> {
-    let code = value.as_str()?.trim().to_ascii_lowercase();
-    let is_code = (2..=3).contains(&code.len()) && code.bytes().all(|b| b.is_ascii_lowercase());
-    is_code.then_some(code)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     #[test]
     fn a_line_break_inside_of_a_sentence_goes_away() {
@@ -159,20 +151,5 @@ mod tests {
         }
         assert_eq!(without_breaks(" \n \n"), "");
         assert_eq!(without_breaks("\nOne.\nTwo.\n"), "One.\nTwo.");
-    }
-
-    #[test]
-    fn only_a_code_is_a_language() {
-        assert_eq!(language_code(&json!("de")).as_deref(), Some("de"));
-        assert_eq!(language_code(&json!(" YUE ")).as_deref(), Some("yue"));
-        for other in [
-            json!("german"),
-            json!(""),
-            json!("d1"),
-            json!(null),
-            json!(3),
-        ] {
-            assert_eq!(language_code(&other), None, "{other}");
-        }
     }
 }

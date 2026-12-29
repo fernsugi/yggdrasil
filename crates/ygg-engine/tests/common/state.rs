@@ -6,7 +6,7 @@ use super::World;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use ygg_core::CardId;
-use ygg_core::card::{CardRecord, CardStatus, Pointer};
+use ygg_core::card::{CardContent, CardRecord, CardStatus, Pointer};
 use ygg_core::event::{Event, HintAction, Hints};
 use ygg_core::ids::NodeId;
 use ygg_core::ports::{AuditEntry, AuditQuery, Forge, Merged, NewPr, Queue, SourceOutcome, Store};
@@ -339,7 +339,7 @@ async fn sources(w: &World, main: &Main, bad: &mut Vec<String>) {
         .map(|c| c.as_str().unwrap())
         .collect();
     let holds = w.store.list_holds().await.unwrap();
-    let held: Vec<&CardId> = holds.iter().flat_map(|h| &h.cards).map(|c| &c.id).collect();
+    let held: Vec<_> = holds.iter().flat_map(|h| &h.cards).collect();
     let submitted = w.audited("ingest.submit").await;
     for key in submitted
         .into_iter()
@@ -361,12 +361,14 @@ async fn sources(w: &World, main: &Main, bad: &mut Vec<String>) {
         let hints = doc.event.as_ref().and_then(|e| e.hints.as_ref());
         let confirms = hints.is_some_and(|h| h.action == HintAction::Confirm);
         for c in cards {
-            let known = main.cards.iter().any(|(_, p)| &p.id == c) || held.contains(&c);
+            let mut waits = held.iter().filter(|h| h.id == *c).peekable();
+            let known = main.cards.iter().any(|(_, p)| &p.id == c) || waits.peek().is_some();
+            let has_it = |card: &CardContent| card.source_keys().any(|k| k == key);
             match w.store.get_card(c).await.unwrap() {
                 None if !known && !taken_out.contains(&c.as_str()) => {
                     bad.push(format!("source: {key} names {c}, which is unknown"));
                 }
-                Some(card) if !confirms && !card.content.source_keys().any(|k| k == key) => {
+                Some(card) if !confirms && !has_it(&card.content) && !waits.any(|h| has_it(h)) => {
                     bad.push(format!("source: {key} names {c}, that does not name it"));
                 }
                 _ => {}

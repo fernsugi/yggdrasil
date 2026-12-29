@@ -9,7 +9,9 @@ use crate::asked::lacks_text;
 use crate::checked::is_changed;
 use crate::engine::{Engine, ns};
 use crate::off_record::{cards_of, mark_of, names_event};
-use crate::review::{INCOMPLETE, forget_reasons, is_pending, rebuilds, refused, released};
+use crate::review::{
+    INCOMPLETE, brought_by, forget_reasons, is_pending, joins, rebuilds, refused, released,
+};
 use chrono::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -23,13 +25,14 @@ use ygg_core::repo::Op;
 use ygg_core::{Error, Result};
 
 /// The note that an event must go through the pipeline once more. It counts
-/// as long as the source document names the same pull request or hold.
-#[derive(Serialize, Deserialize)]
+/// as long as the source document names one of these pull requests and holds.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 struct Again {
-    /// The pull request or the hold that the event comes from.
-    from: String,
-    /// True when it is on the queue.
-    sent: bool,
+    /// The pull requests and the holds that the event comes from.
+    from: BTreeSet<String>,
+    /// The one of them for which it is on the queue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sent: Option<String>,
     /// The level where people refused what this event gave. The new pull
     /// request must know it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -53,13 +56,32 @@ pub(crate) struct Given {
     pub doubts: BTreeSet<CardId>,
 }
 
+/// A card leaves a held item, but nobody decided about it.
+pub(crate) struct Undecided {
+    pub card: CardContent,
+    /// Nobody has to process these events again: they do that already, or the item
+    /// was not about them.
+    pub known: BTreeSet<String>,
+    /// It is a merged card, and it stays on the main branch.
+    pub stays: bool,
+}
+
 impl Again {
     fn fits(&self, doc: &SourceDoc) -> bool {
-        match &doc.outcome {
-            SourceOutcome::Carded { pr: Some(pr), .. } => *pr == self.from,
-            SourceOutcome::Held { hold, .. } => *hold == self.from,
-            _ => false,
-        }
+        origin(doc).is_some_and(|from| self.from.contains(from))
+    }
+
+    fn is_sent(&self, doc: &SourceDoc) -> bool {
+        self.sent.as_deref() == origin(doc)
+    }
+}
+
+/// The pull request with the cards of an event, or the hold that it is in.
+fn origin(doc: &SourceDoc) -> Option<&str> {
+    match &doc.outcome {
+        SourceOutcome::Carded { pr, .. } => pr.as_deref(),
+        SourceOutcome::Held { hold, .. } => Some(hold),
+        _ => None,
     }
 }
 
@@ -80,26 +102,29 @@ impl Engine {
     /// from one that it replaces? The merge bot can still not have noted that on
     /// the old one.
     pub(crate) async fn is_noted(&self, key: &str, record: &PrRecord) -> Result<bool> {
-        let Some(note) = self.again(key).await? else {
-            return Ok(false);
-        };
-        let last = self.last_rebuild(&note.from).await?;
-        let is_it =
-            |last: PrRecord| last.id == record.id || record.flags.contains(&rebuilds(&last));
-        Ok(last.is_some_and(is_it))
+        let note = self.again(key).await?.unwrap_or_default();
+        for from in &note.from {
+            let last = self.last_rebuild(from).await?;
+            if last.is_some_and(|r| r.id == record.id || record.flags.contains(&rebuilds(&r))) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
-    async fn note(&self, key: &str, from: &str, refused: Option<&str>) -> Result<()> {
-        // An earlier note can still wait for the event. Nobody overruled what
-        // people said then.
-        let before = self.again(key).await?.and_then(|note| note.refused);
-        let said = before.into_iter().chain(refused.map(str::to_string));
+    /// Note that this event comes again, also from here. An earlier note can still
+    /// wait for the event, and it counts too: the queue can have the only text of the
+    /// event, and nobody overruled what people said.
+    async fn note(&self, key: &str, from: Option<&str>, refused: Option<&str>) -> Result<()> {
+        let mut note = self.again(key).await?.unwrap_or_default();
+        let said = note.refused.into_iter().chain(refused.map(str::to_string));
         let levels = &self.loaded().policy.levels;
-        let note = Again {
-            from: from.to_string(),
-            sent: false,
-            refused: said.max_by_key(|level| levels.rank(level)),
-        };
+        note.refused = said.max_by_key(|level| levels.rank(level));
+        if let Some(from) = from {
+            // The pipeline can have read it since it was sent for this one.
+            note.sent.take_if(|sent| sent == from);
+            note.from.insert(from.to_string());
+        }
         self.store.kv_put(ns::AGAIN, key, json!(note)).await
     }
 
@@ -107,13 +132,35 @@ impl Engine {
     /// stopped half way, so its owner sees one item. When the event comes back
     /// from there, the next hold is another one.
     pub(crate) async fn event_hold_id(&self, key: &str) -> Result<String> {
-        // The note of an event that is not on record yet can come between two
-        // tries. It says nothing about a hold.
-        let from = match self.store.get_source(key).await? {
-            Some(_) => self.again(key).await?.map(|note| note.from),
-            None => None,
-        };
-        Ok(hold_id(key, &from.unwrap_or_default()))
+        let doc = self.record_of(key).await?;
+        let from = doc.as_ref().and_then(|(doc, _)| origin(doc));
+        Ok(match (&doc, from) {
+            (Some((_, true)), Some(from)) => hold_id(key, from),
+            // Another worker held it a moment ago.
+            (Some((doc, false)), Some(hold)) if !is_carded(doc) => hold.into(),
+            _ => hold_id(key, ""),
+        })
+    }
+
+    /// The pull request or the hold that this event comes again from.
+    pub(crate) async fn comes_from(&self, key: &str) -> Result<Option<String>> {
+        let doc = self.record_of(key).await?.filter(|(_, again)| *again);
+        Ok(doc.and_then(|(doc, _)| origin(&doc).map(str::to_string)))
+    }
+
+    /// Is what this event gives now not on record? It is new, its owner released it
+    /// from a hold, or the record tells what it gave before.
+    pub(crate) async fn is_late(&self, key: &str) -> Result<bool> {
+        Ok(!matches!(self.record_of(key).await?, Some((_, false))))
+    }
+
+    /// Is the text of this event still on its way? It is new, or its owner released it
+    /// from a hold. A held event waits there, and not on the queue.
+    pub(crate) async fn lacks_event(&self, key: &str) -> Result<bool> {
+        Ok(match self.record_of(key).await? {
+            Some((doc, again)) => doc.event.is_none() && again,
+            None => true,
+        })
     }
 
     /// The record of an event, and if the pipeline must process the event again.
@@ -161,8 +208,8 @@ impl Engine {
         record: &mut PrRecord,
         only_cards: Option<&BTreeSet<&CardId>>,
     ) -> Result<usize> {
-        if record.kind == PrKind::Sweep {
-            // It only joins merged cards. Their events have given them already.
+        if joins(record) {
+            // Their events have given these cards already.
             return Ok(0);
         }
         // The last word of the people comes along.
@@ -171,7 +218,7 @@ impl Engine {
         let mut noted = BTreeSet::new();
         let mut late = 0;
         for key in &record.sources {
-            let Some(doc) = self.store.get_source(key).await? else {
+            let Some((doc, false)) = self.record_of(key).await? else {
                 let (goes, stays) = match only_cards {
                     Some(out) => self.parts_of(record, key, out).await?,
                     None => (true, false),
@@ -194,7 +241,7 @@ impl Engine {
             }
             // Another pull request can have the event since, for example the
             // release of a held card. What is still in this one counts too.
-            if pr.as_ref() != Some(&record.id) && self.cards_from(record, event).await?.is_empty() {
+            if pr.as_ref() != Some(&record.id) && !self.still_brings(record, event, cards).await? {
                 continue;
             }
             let same = |now: &SourceDoc| *now == doc;
@@ -211,6 +258,26 @@ impl Engine {
         Ok(noted.len() + late)
     }
 
+    /// Does a pull request still have something of this event, whose record names
+    /// `cards`? The text of one of them can be gone, because another event of it is off
+    /// the record.
+    async fn still_brings(
+        &self,
+        record: &PrRecord,
+        event: &Event,
+        cards: &[CardId],
+    ) -> Result<bool> {
+        for op in &record.ops {
+            if let Op::PutCard { pointer, .. } = op
+                && cards.contains(&pointer.id)
+                && self.store.get_version(&pointer.hash).await?.is_none()
+            {
+                return Ok(true);
+            }
+        }
+        Ok(!self.cards_from(record, event).await?.is_empty())
+    }
+
     /// A card goes, or its whole pull request, before its event is on record.
     /// The event can still get there with what is left of the pull request, and
     /// that is less than it said. So it comes again after that. Or it is read as
@@ -225,7 +292,7 @@ impl Engine {
         // The pipeline can have found it a moment before it ended. An open one
         // counts first, and the last of them.
         let last = its.iter().max_by_key(|r| is_pending(r));
-        let from = last.map_or("", |record| &record.id);
+        let from = last.map(|record| record.id.as_str());
         self.note(key, from, refused).await?;
         Ok(true)
     }
@@ -285,7 +352,7 @@ impl Engine {
         if !self.change_record(key, change).await? {
             return Ok(false);
         }
-        self.note(key, from, refused).await?;
+        self.note(key, Some(from), refused).await?;
         Ok(true)
     }
 
@@ -300,24 +367,30 @@ impl Engine {
         Ok(notes.collect())
     }
 
-    /// A held card goes, but nobody decided about it. So its events give their
-    /// own cards. The `known` ones do that already. A confirmation has nothing
-    /// left that it confirms.
-    pub(crate) async fn again_without(
-        &self,
-        hold: &Hold,
-        card: &CardContent,
-        known: &BTreeSet<String>,
-    ) -> Result<()> {
-        for key in hold.sources.iter().filter(|key| !known.contains(*key)) {
+    /// The events of an undecided card are processed again. So they give their own
+    /// cards, or give a merged card once more what was held. When the merged card
+    /// goes too, a confirmation has nothing left that it confirms. True when one of them
+    /// is late: the pipeline can read it at this moment, and see the card still here.
+    pub(crate) async fn again_without(&self, hold: &Hold, out: &Undecided) -> Result<bool> {
+        let Undecided { card, known, stays } = out;
+        let mut late = false;
+        if hold.joins {
+            // Its events have given the merged cards already.
+            return Ok(late);
+        }
+        // An event can have left the pull request before the card was held.
+        let its = hold.sources.iter().map(String::as_str);
+        let its: BTreeSet<&str> = its.chain(card.source_keys()).collect();
+        for key in its.into_iter().filter(|key| !known.contains(*key)) {
             let refused = hold.level.as_deref();
-            if self.store.get_source(key).await?.is_none() {
-                self.note_late(key, refused).await?;
+            if self.is_late(key).await? {
+                late |= self.note_late(key, refused).await?;
                 continue;
             }
             let has_it = |doc: &SourceDoc| cards_of(doc).contains(&card.id);
             let is_source = |e: &Event| mark_of(e).kind == "source";
-            let gives = |doc: &SourceDoc| has_it(doc) && doc.event.as_ref().is_some_and(is_source);
+            let counts = |e: &Event| *stays || is_source(e);
+            let gives = |doc: &SourceDoc| has_it(doc) && doc.event.as_ref().is_some_and(counts);
             if !self.again_after(key, &hold.id, refused, gives).await? {
                 self.change_record(key, |before| {
                     let (mut doc, _) = before?;
@@ -329,6 +402,30 @@ impl Engine {
                 })
                 .await?;
             }
+        }
+        Ok(late)
+    }
+
+    /// The pipeline read this event, and left these cards out, because they waited for
+    /// their owner. Did one of them go since, and nobody decided about it? Then the event
+    /// comes once more. `pr`: what this reading gave.
+    pub(crate) async fn again_for_lost(
+        &self,
+        event: &Event,
+        held: &BTreeSet<CardId>,
+        pr: Option<&str>,
+    ) -> Result<()> {
+        if held.is_empty() {
+            return Ok(());
+        }
+        let key = event.key();
+        let cards: Vec<CardId> = held.iter().cloned().collect();
+        let mut there = self.still_there(event, &cards, &BTreeSet::new()).await?;
+        // In this order: whoever decides leaves the note first.
+        there.extend(self.gone_cards(&key).await?);
+        if let Some(lost) = held.difference(&there).next() {
+            let from = pr.map_or_else(|| hold_id(&key, lost.as_str()), str::to_string);
+            self.again_after(&key, &from, None, |_| true).await?;
         }
         Ok(())
     }
@@ -348,10 +445,10 @@ impl Engine {
         Ok(())
     }
 
-    /// The same for the cards of a pull request or of a hold. A merged card stays as
-    /// it is. Only what a new event wanted to give it is refused.
-    pub(crate) async fn note_refused(&self, cards: &[CardContent]) -> Result<()> {
-        for card in cards {
+    /// The same for the cards of a hold. A merged card stays as it is. Only what a new
+    /// event wanted to give it is refused.
+    pub(crate) async fn note_refused(&self, hold: &Hold) -> Result<()> {
+        for card in hold.cards.iter().filter(|_| !hold.joins) {
             let its: BTreeSet<&str> = card.source_keys().collect();
             self.note_refused_card(&card.id, its).await?;
         }
@@ -367,11 +464,12 @@ impl Engine {
         let there = self.unchecked.get_card(card).await?;
         for key in events {
             if let Some(there) = &there {
-                let has_it = there.content.source_keys().any(|k| k == key);
-                let doc = self.store.get_source(key).await?;
-                // A change can also join two merged cards. A no to that is no word
-                // about the events of the other card.
-                if has_it || doc.is_some_and(|doc| !cards_of(&doc).contains(card)) {
+                // An event can have given only other cards of the same change.
+                let is_other = match self.record_of(key).await? {
+                    Some((doc, false)) => !cards_of(&doc).contains(card),
+                    _ => false,
+                };
+                if is_other || there.content.source_keys().any(|k| k == key) {
                     continue;
                 }
             }
@@ -469,12 +567,22 @@ impl Engine {
     }
 
     /// The held items with something of this event, only because the event was
-    /// not on record.
+    /// not on record. The held text of a merged card names its older sources too, but
+    /// such an item is only about the new ones.
     pub(crate) async fn late_holds(&self, key: &str) -> Result<Vec<Hold>> {
         let key = key.to_string();
-        let mut holds = self.store.holds_about(slice::from_ref(&key)).await?;
-        holds.retain(lacks_text);
-        Ok(holds)
+        let mut late = self.store.holds_about(slice::from_ref(&key)).await?;
+        late.retain(lacks_text);
+        let mut others = BTreeSet::new();
+        for hold in late.iter().filter(|hold| !hold.sources.contains(&key)) {
+            for card in &hold.cards {
+                if self.unchecked.get_card(&card.id).await?.is_some() {
+                    others.insert(hold.id.clone());
+                }
+            }
+        }
+        late.retain(|hold| !others.contains(&hold.id));
+        Ok(late)
     }
 
     /// An event was not on record when the merge bot looked at its cards, so
@@ -502,18 +610,24 @@ impl Engine {
                 go_on.extend(self.contents(&record).await?);
             }
         }
-        let known = BTreeSet::from([key.clone()]);
         for mut hold in late {
             if !found.contains(&hold.id) && !self.all_go_on(&hold, &key, &go_on).await? {
                 continue;
             }
             let named = hold.events();
+            let mut out = Vec::new();
             for card in std::mem::take(&mut hold.cards) {
-                self.again_without(&hold, &card, &known).await?;
+                let mut known = BTreeSet::from([key.clone()]);
+                let merged = self.unchecked.get_card(&card.id).await?;
+                if let Some(merged) = &merged {
+                    known.extend(self.events_of(merged).await?);
+                }
+                let stays = merged.is_some();
+                out.push(Undecided { card, known, stays });
             }
             let why = json!({ "why": "its event came", "event": key });
             self.audit("pipeline", "hold.end", &hold.id, why).await;
-            self.put_hold_back(hold, &named).await?;
+            self.put_hold_back(hold, &named, out).await?;
         }
         Ok(())
     }
@@ -584,14 +698,28 @@ impl Engine {
         ended: &BTreeSet<String>,
     ) -> Result<BTreeSet<CardId>> {
         let mut there = BTreeSet::new();
-        let cards = match self.record_of(&event.key()).await? {
+        let mut cards: BTreeSet<CardId> = match self.record_of(&event.key()).await? {
             Some((_, false)) => return Ok(there),
-            Some((doc, true)) => cards_of(&doc).to_vec(),
-            None => self.given_without_record(event, pr).await?,
+            Some((doc, true)) => cards_of(&doc).iter().cloned().collect(),
+            None => BTreeSet::new(),
         };
-        if cards.is_empty() {
-            return Ok(there);
+        cards.extend(self.given_without_record(&event.key(), pr).await?);
+        if !cards.is_empty() {
+            let cards: Vec<CardId> = cards.into_iter().collect();
+            there = self.still_there(event, &cards, ended).await?;
         }
+        Ok(there)
+    }
+
+    /// Those of these cards that have what an event gave them: on the main branch, in an
+    /// open pull request, or held. An item that `ended` does not count.
+    async fn still_there(
+        &self,
+        event: &Event,
+        cards: &[CardId],
+        ended: &BTreeSet<String>,
+    ) -> Result<BTreeSet<CardId>> {
+        let mut there = BTreeSet::new();
         let mark = mark_of(event);
         // In this order: an owner can release a card, and a pull request can
         // merge, while this looks.
@@ -601,33 +729,32 @@ impl Engine {
             let its = hold.cards.into_iter().filter(|c| c.links.contains(&mark));
             there.extend(its.map(|c| c.id).filter(|id| cards.contains(id)));
         }
-        for (_, its) in self.still_open(event, &cards).await? {
+        for (_, its) in self.still_open(event, cards).await? {
             there.extend(its);
         }
         for id in cards {
-            let card = self.unchecked.get_card(&id).await?;
+            let card = self.unchecked.get_card(id).await?;
             if card.is_some_and(|c| c.content.links.contains(&mark)) {
-                there.insert(id);
+                there.insert(id.clone());
             }
         }
         Ok(there)
     }
 
-    /// The cards of an event that is not on record. It is new, or it comes late:
-    /// then its pull request, or the owner of a held card, went on without it.
-    async fn given_without_record(&self, event: &Event, now: Option<&str>) -> Result<Vec<CardId>> {
-        let (mark, key) = (mark_of(event), event.key());
+    /// The cards that can be of an event, and that its record does not name. It is new, or
+    /// it comes late: then its pull request, or the owner of a held card, went on without it.
+    async fn given_without_record(&self, key: &str, now: Option<&str>) -> Result<Vec<CardId>> {
+        let names = [key.to_string()];
         let mut cards = Vec::new();
-        for hold in self.store.holds_about(slice::from_ref(&key)).await? {
-            cards.extend(hold.cards);
+        for hold in self.store.holds_about(&names).await? {
+            cards.extend(hold.cards.into_iter().map(|c| c.id));
         }
-        for record in self.store.prs_about(slice::from_ref(&key)).await? {
+        for record in self.store.prs_about(&names).await? {
             if now != Some(record.id.as_str()) {
-                cards.extend(self.contents(&record).await?);
+                cards.extend(brought_by(&record));
             }
         }
-        cards.retain(|c| c.links.contains(&mark));
-        Ok(cards.into_iter().map(|c| c.id).collect())
+        Ok(cards)
     }
 
     /// A person decided that these cards go, or that a merged one does not get
@@ -675,13 +802,7 @@ impl Engine {
         let id = hold_id(&key, card.id.as_str());
         let hours = self.loaded().policy.settings.retention.hold_hours;
         let reason = HoldReason::RemovedBefore;
-        self.audit(
-            "pipeline",
-            "hold.create",
-            &id,
-            json!({ "reason": reason, "card": card.id, "event": key }),
-        )
-        .await;
+        let about = json!({ "reason": reason, "card": card.id, "event": key });
         let hold = Hold {
             id,
             reason,
@@ -693,9 +814,28 @@ impl Engine {
             cards: vec![card],
             level: refused.map(str::to_string),
             order_read: false,
+            joins: false,
             created: self.now(),
             expires: self.now() + Duration::hours(i64::from(hours)),
         };
+        self.hold_once(hold, about).await
+    }
+
+    /// Keep an item for its owner, and tell them. A worker can have done that, and stopped
+    /// before the event got on record. Then the item stays as it is, and its owner hears
+    /// about it once.
+    pub(crate) async fn hold_once(&self, hold: Hold, about: serde_json::Value) -> Result<()> {
+        let there = self.store.get_hold(&hold.id).await?;
+        // An event can come with another text under the same key.
+        let there = there.filter(|there| there.event == hold.event);
+        if let Some(there) = there {
+            let told = self.store.kv_get(ns::TOLD, &there.id).await?;
+            return match told {
+                Some(_) => Ok(()),
+                None => self.after_hold(&there).await,
+            };
+        }
+        self.audit("pipeline", "hold.create", &hold.id, about).await;
         self.store.put_hold(hold.clone()).await?;
         self.after_hold(&hold).await
     }
@@ -703,43 +843,56 @@ impl Engine {
     /// Put the noted events on the queue. The merge bot also calls this at the
     /// start of a pass, for the notes of a pass that stopped half way.
     pub(crate) async fn send_again(&self) -> Result<()> {
-        for (key, value) in self.store.kv_list(ns::AGAIN).await? {
-            let doc = self.store.get_source(&key).await?;
-            let note = serde_json::from_value::<Again>(value).ok();
-            let (doc, note) = match (doc, note) {
-                (Some(doc), Some(note)) => (doc, note),
+        for (key, note) in self.store.kv_list(ns::AGAIN).await? {
+            // Others can note more while this works. Then the next pass sees it.
+            let Ok(note) = serde_json::from_value::<Again>(note) else {
+                continue;
+            };
+            let Some(doc) = self.store.get_source(&key).await? else {
                 // The pipeline still has to put it on record. Until then the
                 // note counts, also when its pull request ends before that.
-                (None, Some(_)) => continue,
-                (_, None) => {
-                    self.store.kv_delete(ns::AGAIN, &key).await?;
-                    continue;
-                }
-            };
-            if !note.fits(&doc) {
-                // The pipeline processed it. The note has done its work, and so
-                // has the hold that the event was released from.
-                let hold = self.store.get_hold(&note.from).await?;
-                if hold.is_some_and(|h| h.event.is_some_and(|e| e.key() == key)) {
-                    self.store.remove_hold(&note.from).await?;
-                }
-                self.store.kv_delete(ns::AGAIN, &key).await?;
-            } else if note.sent {
                 continue;
-            } else if let Some(event) = doc.event {
-                self.leave_open(&key).await?;
-                self.publish_again(&event, note).await?;
-            } else {
-                // Its owner released it, and the queue did not take it. The text
-                // is still in the held item.
-                let hold = self.store.get_hold(&note.from).await?;
-                match hold.and_then(|h| h.event).filter(|e| e.key() == key) {
-                    Some(event) => self.publish_again(&event, note).await?,
-                    None => self.store.kv_delete(ns::AGAIN, &key).await?,
+            };
+            let from = origin(&doc);
+            for id in note.from.iter().filter(|id| Some(id.as_str()) != from) {
+                // The pipeline processed it. So a hold that the event was released
+                // from has done its work.
+                if self.held_text(id, &key).await?.is_some() {
+                    self.store.remove_hold(id).await?;
                 }
+            }
+            let Some(from) = from.filter(|_| note.fits(&doc)) else {
+                self.forget_note(&key, &note).await?;
+                continue;
+            };
+            if note.is_sent(&doc) {
+                continue;
+            }
+            if let Some(event) = &doc.event {
+                self.leave_open(&key).await?;
+                self.publish_again(event, from).await?;
+            } else if let Some(event) = self.held_text(from, &key).await? {
+                // Its owner released it, and the queue did not take it.
+                self.publish_again(&event, from).await?;
+            } else {
+                self.forget_note(&key, &note).await?;
             }
         }
         Ok(())
+    }
+
+    /// Nothing waits for this note any more, unless somebody noted more since.
+    async fn forget_note(&self, key: &str, note: &Again) -> Result<()> {
+        if self.again(key).await?.as_ref() == Some(note) {
+            self.store.kv_delete(ns::AGAIN, key).await?;
+        }
+        Ok(())
+    }
+
+    /// The text of an event that is in this hold as a whole.
+    async fn held_text(&self, hold: &str, key: &str) -> Result<Option<Event>> {
+        let hold = self.store.get_hold(hold).await?;
+        Ok(hold.and_then(|h| h.event).filter(|e| e.key() == key))
     }
 
     /// An event that comes again leaves the pull requests that still have it.
@@ -775,27 +928,31 @@ impl Engine {
         };
         let new = self.change_record(&key, change).await?;
         if new {
-            let note = Again {
-                from: hold.id.clone(),
-                sent: false,
-                refused: hold.level.clone(),
-            };
-            self.publish_again(event, note).await?;
+            let (from, refused) = (hold.id.as_str(), hold.level.as_deref());
+            self.note(&key, Some(from), refused).await?;
+            self.publish_again(event, from).await?;
         }
         Ok(new)
     }
 
-    async fn publish_again(&self, event: &Event, mut note: Again) -> Result<()> {
-        // Twice on the queue is fine: the second one is skipped. Never on the
-        // queue would be a lost event. So the mark comes last.
+    /// Put an event on the queue that comes again from here. Its note is there already.
+    async fn publish_again(&self, event: &Event, from: &str) -> Result<()> {
         let key = event.key();
-        self.store.kv_put(ns::AGAIN, &key, json!(note)).await?;
+        let note = self.again(&key).await?;
         let subject = format!("ygg.events.{}", event.team_or_default());
         self.queue
             .publish(&subject, &serde_json::to_vec(event)?, None)
             .await?;
-        note.sent = true;
-        self.store.kv_put(ns::AGAIN, &key, json!(note)).await
+        // Twice on the queue is fine: the second one is skipped. Never on the
+        // queue would be a lost event. So the mark comes last, and only when nobody
+        // noted more since.
+        if let Some(mut note) = note
+            && self.again(&key).await?.as_ref() == Some(&note)
+        {
+            note.sent = Some(from.to_string());
+            self.store.kv_put(ns::AGAIN, &key, json!(note)).await?;
+        }
+        Ok(())
     }
 
     /// The events of a pull request follow to the one that replaced it. `None`:

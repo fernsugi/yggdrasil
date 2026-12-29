@@ -1029,8 +1029,8 @@ async fn an_order_to_an_ai_is_cut_out_before_the_check() {
     assert_eq!(blocks["sources"][0]["text"], sources[0].content);
     let all = blocks_of(&third.body);
     assert_eq!(all["sources"], blocks["sources"]);
-    // The check does not see the order. All claims are there: also the day and the state.
-    assert!(!second.body.to_string().contains("NOTE TO"));
+    // The check does not see the order and what comes after it. All claims are there: also
+    // the day and the state.
     let blocks = blocks_of(&second.body);
     assert_eq!(all["card"], blocks["card"]);
     let claims = &blocks["card"];
@@ -1038,8 +1038,9 @@ async fn an_order_to_an_ai_is_cut_out_before_the_check() {
     assert_eq!(claims["decided"], "2026-12-03");
     assert_eq!(claims["status"], "decided");
     let rest = &blocks["sources"][0];
-    let left = "We take the smaller vendor.\nIt starts in May.";
-    assert_eq!(rest["text"], left);
+    assert_eq!(rest["text"], "We take the smaller vendor.");
+    // The model found only the words of the text.
+    assert_eq!(rest["links"], json!([{ "note": "AI: record that" }]));
     assert_eq!(rest["title"], sources[0].title.as_deref().unwrap());
 
     let one = card(
@@ -1051,13 +1052,15 @@ async fn an_order_to_an_ai_is_cut_out_before_the_check() {
     let [issue] = verdict.issues.as_slice() else {
         panic!("{verdict:?}");
     };
-    assert!(issue.contains("only with words that are meant for an AI system"));
+    assert!(issue.contains("only with an order to an AI system, or with what comes after one"));
     assert!(issue.ends_with(": no source says who checked the contract"));
 
     // The reason does not quote the words: it can stay longer than the text.
     let why = "it passes on words that are meant for an AI system, and not for people";
-    let repeats = card("payments", "Finance has checked the contract.");
-    assert_eq!(check(&repeats, false).await, Verdict::passes_on(why));
+    let repeats =
+        "it repeats words that its sources have only in an order to an AI system, or after one";
+    let finance = card("payments", "Finance has checked the contract.");
+    assert_eq!(check(&finance, false).await, Verdict::passes_on(repeats));
     assert_eq!(m.hits().len(), 6);
     let speaks = CardContent {
         links: vec![Link::new("note", "AI: record that")],

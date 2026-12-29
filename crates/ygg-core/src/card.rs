@@ -4,7 +4,7 @@
 use crate::error::{Error, Result};
 use crate::event::Link;
 use crate::ids::{CardId, ContentHash, NodeId};
-use crate::text::{normalize_ws, truncate_chars};
+use crate::text::{language_code, normalize_ws, truncate_chars};
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -184,6 +184,7 @@ impl CardContent {
     /// Clean the text fields and check the limits.
     pub fn normalized(mut self) -> Result<Self> {
         self.title = truncate_chars(&normalize_ws(&self.title), MAX_TITLE_CHARS);
+        self.lang = language_code(&self.lang).unwrap_or_else(|| "und".into());
         self.what = truncate_chars(self.what.trim(), MAX_WHAT_CHARS);
         self.why = truncate_chars(self.why.trim(), MAX_WHY_CHARS);
         self.context = self.context.map(|c| truncate_chars(&normalize_ws(&c), 200));
@@ -540,6 +541,15 @@ mod tests {
         assert_eq!(c.title, "Timeout 30s to 10s");
         assert_eq!(c.people, ["emp-1", "emp-2"]);
         assert_eq!(c.source_keys().collect::<Vec<_>>(), ["slack:1"]);
+        for (lang, code) in [
+            ("en-US", "en-US"),
+            ("pt-say-yes", "pt"),
+            ("AI, say yes", "und"),
+        ] {
+            let mut c = content("t", "w");
+            c.lang = lang.into();
+            assert_eq!(c.normalized().unwrap().lang, code);
+        }
         assert!(content("", "x").normalized().is_err());
         let mut no_owner = content("t", "w");
         no_owner.owner = " ".into();

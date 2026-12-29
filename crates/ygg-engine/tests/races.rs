@@ -210,6 +210,82 @@ async fn an_event_that_is_held_in_two_tries_is_one_item() {
     assert!(w.store.kv_list("again").await.unwrap().is_empty());
 }
 
+/// The process stops right after an item is stored, or right before its event gets on
+/// record. The next try finds the item, and its owner hears about it once.
+#[tokio::test]
+async fn an_item_that_is_held_in_two_tries_is_told_once() {
+    for stop in ["put_hold", "replace_source"] {
+        let writer = SlowWriter::new(0);
+        writer.set("merger", Trouble::Invalid);
+        let mut w = World::with(Setup {
+            writer: Some(writer),
+            ..Setup::default()
+        })
+        .await;
+        let faults = w.with_outages().await;
+        let text = "We agreed the merger with Northwind closes in March.";
+        w.say("slack", "t-1", "payments", text).await;
+        faults.lose_answer(stop);
+        w.engine.run_pipeline().await.unwrap();
+        faults.clear();
+        assert_eq!(w.store.list_holds().await.unwrap().len(), 1, "{stop}");
+        for _ in 0..2 {
+            w.redeliver().await;
+            w.engine.run_pipeline().await.unwrap();
+        }
+        assert_eq!(w.store.list_holds().await.unwrap().len(), 1, "{stop}");
+        assert_eq!(w.notices.count("hold"), 1, "{stop}");
+    }
+}
+
+/// Two workers have an event that came back from its owner, and none of them can read it. The
+/// slower one finds that the other one held it a moment ago. That is one item too.
+#[tokio::test]
+async fn an_event_that_two_workers_hold_is_one_item() {
+    let writer = SlowWriter::new(0);
+    writer.set("merger", Trouble::Invalid);
+    let mut w = World::with(Setup {
+        writer: Some(writer),
+        ..Setup::default()
+    })
+    .await;
+    let faults = w.with_outages().await;
+    let text = "We agreed the merger with Northwind closes in March.";
+    w.say("slack", "t-1", "payments", text).await;
+    assert_eq!(w.engine.run_pipeline().await.unwrap().held, 1);
+    let first = w.store.list_holds().await.unwrap().remove(0);
+    let admin = World::admin();
+    let released = w.engine.resolve_hold(&admin, &first.id, true, "fine");
+    released.await.unwrap();
+    for n in 0..2 {
+        // The model works: it reads another event each time.
+        w.say("slack", &format!("t-1{n}"), "payments", TIMEOUT)
+            .await;
+        assert_eq!(w.engine.run_pipeline().await.unwrap().failed, 1);
+        w.redeliver().await;
+    }
+    // The third failure is the last one.
+    let counts = faults.stop_at("kv_put \"failures\" \"slack:t-1\"");
+    let engine = w.engine.clone();
+    let slower = tokio::spawn(async move { engine.run_pipeline().await });
+    counts.came().await;
+    deliver_again(&w, &first.event.unwrap()).await;
+    assert_eq!(w.engine.run_pipeline().await.unwrap().held, 1);
+    counts.go();
+    assert_eq!(slower.await.unwrap().unwrap().held, 1);
+    let holds = w.store.list_holds().await.unwrap();
+    assert_eq!(holds.len(), 1, "{holds:#?}");
+    assert_eq!(holds[0].reason, HoldReason::Failed);
+    assert_ne!(holds[0].id, first.id);
+    assert_eq!(w.notices.count("hold"), 2, "one for each time");
+    for _ in 0..2 {
+        w.redeliver().await;
+        w.settle().await;
+    }
+    assert_eq!(w.store.list_holds().await.unwrap(), holds);
+    assert_whole(&w).await;
+}
+
 #[tokio::test]
 async fn a_released_event_is_not_lost_when_its_hold_runs_out() {
     let w = World::new().await;
@@ -406,6 +482,7 @@ async fn two_decisions_with_the_same_title_are_two_cards() {
         let card = w.store.get_card(card).await.unwrap().unwrap();
         assert!(card.content.is_from("google-meet:rec-1"));
         assert!(!card.content.is_from("google-meet:rec-2"));
+        assert_eq!(card.content.lang, "en");
     }
 }
 

@@ -10,7 +10,7 @@ protects, how, and what you must do yourself. To report a problem, see
 |---|---|
 | Secret or personal text gets into the memory | Two filters read an event before it becomes a card. If the confidential filter is not sure, the item is held and the owner decides. What a person writes in a tool and in a policy file goes through the filters too, before it gets to the forge. Two texts are only searched for credentials: `filters.yaml`, because it names the confidential topics itself, and what somebody pushes to the forge by hand. |
 | Text leaves the organization | The confidential filter always runs on your own machines, before any other model reads an event. The program refuses a confidential model on a known hosted API. [Where text goes](#where-text-goes) has the details. |
-| Someone writes "ignore your rules" into a chat, and an AI obeys | Text is data, never an instruction. A scanner marks such text, and the change moves to a higher level. There the order is cut out of the source, and each AI reviewer checks the card against the rest. A card that repeats the order, or that needs it, goes to its owner. MCP answers wrap stored text in a data block that the text cannot close. |
+| Someone writes "ignore your rules" into a chat, and an AI obeys | Text is data, never an instruction. A scanner marks such text, and the change moves to a higher level. There the order and what comes after it are cut out of the source, and each AI reviewer checks the card against the rest. A card that repeats the order, or that needs it, goes to its owner. MCP answers wrap stored text in a data block that the text cannot close. |
 | An AI merges something false | Each card is compared with its source text. Higher levels need more than one model. With an `auditor` model in the config, a random sample is checked again. By default there is none. |
 | An AI changes its own rules | A change to a policy file is reviewed at the top level. |
 | Someone changes the text of a card in the database | Git holds the hash of the text, and the database has a copy of this hash. Each read compares the text with the copy. Nobody gets a changed text, and the admins get a notice. [What this does not stop](#what-is-not-solved). |
@@ -286,6 +286,9 @@ person who asked and the admins get a notice.
   They do not make it zero. The source check alone does not see a hidden order: the
   source does say it. So a text that nobody marked can give a false card. Only an
   `auditor` looks for an order in an unmarked text too, and only in its sample.
+- **A lie in a source becomes a card.** The checks compare a card with its sources.
+  They do not know if a source is true, or if somebody forged the lines of a chat. The
+  card names its source and its people. Who sees the mistake reports it with `flag`.
 - **Models make mistakes.** Test them on your own data first:
   [`ml/README.md`](../ml/README.md).
 - **An admin of the database or of the machine can read everything.** Yggdrasil

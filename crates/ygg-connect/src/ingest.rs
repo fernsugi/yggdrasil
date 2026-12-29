@@ -210,7 +210,7 @@ impl Ingest {
             hints,
             submitted_by: None,
         }
-        .without_long_fields();
+        .without_bad_fields();
         event.validate()?;
         Ok(event)
     }

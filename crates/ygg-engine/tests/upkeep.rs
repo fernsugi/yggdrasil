@@ -831,10 +831,17 @@ async fn upkeep_does_not_make_a_refused_change_again() {
 /// The older of two equal cards gets the source of the newer one. A reviewer says that this
 /// source does not support it, or people refuse the join. Then the owner hears about it once,
 /// and upkeep does not make the same join again. After a yes it does: then the older card has
-/// this source already, and only the other card changes.
+/// this source already, and only the other card changes. The newer card can get one more
+/// source (`news`) before the owner answers.
 #[tokio::test]
 async fn a_join_that_does_not_get_through_waits_for_the_owner() {
-    for (people, yes) in [(false, true), (false, false), (true, true), (true, false)] {
+    for (people, yes, news) in [
+        (false, true, false),
+        (false, true, true),
+        (false, false, true),
+        (true, true, false),
+        (true, false, false),
+    ] {
         let (reviewer, script) = ScriptedWriter::new("test/reviewer");
         let all = ["main", "judge", "judge-2"];
         let reviewers = all.map(|n| (n.to_string(), reviewer.clone() as Arc<dyn Writer>));
@@ -891,6 +898,12 @@ async fn a_join_that_does_not_get_through_waits_for_the_owner() {
             assert_eq!(sources(&card_of(&w, "slack:t-3").await).len(), 2);
         }
         script.unverifiable.lock().unwrap().clear();
+        if news {
+            w.say("slack", "t-5", "payments", AGAIN).await;
+            w.settle().await;
+            let second = card(&w, &ids[1]).await.unwrap();
+            assert_eq!(sources(&second), ["slack:t-2", "slack:t-5"]);
+        }
         let admin = World::admin();
         let hold = holds.remove(0).id;
         let said = w.engine.resolve_hold(&admin, &hold, yes, "I read both");
@@ -911,12 +924,16 @@ async fn a_join_that_does_not_get_through_waits_for_the_owner() {
         }
         a_day().await;
         assert!(w.store.list_holds().await.unwrap().is_empty());
-        let (both, note): (&[&str], _) = match yes {
-            true => (&["slack:t-1", "slack:t-2"], Some("merged-duplicate")),
-            false => (&["slack:t-1"], None),
+        let (all, note): (&[&str], _) = match (yes, news) {
+            (true, true) => (
+                &["slack:t-1", "slack:t-2", "slack:t-5"],
+                Some("merged-duplicate"),
+            ),
+            (true, false) => (&["slack:t-1", "slack:t-2"], Some("merged-duplicate")),
+            (false, _) => (&["slack:t-1"], None),
         };
-        assert_eq!(sources(&first().await), both, "{people}");
-        assert_eq!(second().await.note.as_deref(), note, "{people}");
+        assert_eq!(sources(&first().await), all, "{people} {news}");
+        assert_eq!(second().await.note.as_deref(), note, "{people} {news}");
         assert_whole(&w).await;
     }
 }

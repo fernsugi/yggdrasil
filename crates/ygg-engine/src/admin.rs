@@ -13,7 +13,7 @@ use crate::engine::{CONNECTOR_STATE, Engine, Loaded, ns};
 use crate::find::{PREVIEW_CHARS, Part, shorten_around};
 use crate::off_record::{DELETES, cards_of, people_in};
 use crate::quarantine::Quarantine;
-use crate::review::{ORDER_READ, REFUSED, RELEASES, is_described, state_of};
+use crate::review::{JOINS, ORDER_READ, REFUSED, RELEASES, is_described, state_of};
 use crate::votes::add_votes;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -461,7 +461,7 @@ impl Engine {
                         merged.join(", ")
                     );
                 }
-                self.note_refused(&hold.cards).await?;
+                self.note_refused(&hold).await?;
             }
         }
         if release {
@@ -584,6 +584,7 @@ impl Engine {
             let read = hold.cards.iter().map(|c| format!("{ORDER_READ}{}", c.id));
             flags.extend(read);
         }
+        flags.extend(hold.joins.then(|| JOINS.to_string()));
         let title = format!("Release {} {why}", counted(hold.cards.len(), "card"));
         let about = format!(
             "Released by {}: {}\n\nHeld because: {}",

@@ -161,6 +161,7 @@ sweeps! {
     deletion: Setup::default(), a_merged_duplicate, a_deletion;
     duplicate: Setup::default(), a_late_duplicate, an_upkeep;
     unverified: Setup::default(), three_cards, an_unverified_card;
+    replaced: Setup::default(), a_replaced_card_with_a_new_source, an_unverified_source;
     held: Setup::default(), three_cards, a_held_event;
     discard: Setup::default(), three_cards, a_no_of_the_owner;
     refused: with_leads(), three_voted_cards, a_refused_change;

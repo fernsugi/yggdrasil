@@ -4,7 +4,7 @@
 use crate::card::{CardKind, DraftStatus, MAX_TITLE_CHARS, MAX_WHAT_CHARS, MAX_WHY_CHARS};
 use crate::error::{Error, Result};
 use crate::ids::{CardId, sha256_hex};
-use crate::text::{normalize_ws, truncate_chars};
+use crate::text::{language_code, normalize_ws, truncate_chars};
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use serde::de::{self, MapAccess, Visitor};
 use serde::ser::SerializeMap;
@@ -19,9 +19,6 @@ const MAX_LINK_KIND_CHARS: usize = 64;
 
 /// Longest target of a link. Browsers and servers often take no longer one.
 const MAX_LINK_TARGET_CHARS: usize = 2_000;
-
-/// Longest language code (BCP 47 advises to leave room for this).
-const MAX_LANG_CHARS: usize = 35;
 
 /// The longest id of an event, in bytes.
 pub const MAX_ID_BYTES: usize = 256;
@@ -52,6 +49,13 @@ pub enum EventKind {
     Email,
     /// A note that a person or an agent logged directly.
     Note,
+}
+
+impl EventKind {
+    /// Do people talk in it? Then a line can have a name in front: `Kim: yes`.
+    pub fn is_talk(self) -> bool {
+        matches!(self, Self::Meeting | Self::Chat | Self::Voice)
+    }
 }
 
 /// Kinds of links that Yggdrasil writes itself: where a card comes from, and
@@ -323,12 +327,11 @@ impl Event {
         Ok(())
     }
 
-    /// Leave out a link or a language code that is far too long. The text
-    /// counts.
-    pub fn without_long_fields(mut self) -> Self {
+    /// Leave out a link that is far too long and a language that is no code. The
+    /// text counts.
+    pub fn without_bad_fields(mut self) -> Self {
         self.links.retain(Link::fits);
-        let fits = |l: &String| (1..=MAX_LANG_CHARS).contains(&l.chars().count());
-        self.lang = self.lang.filter(fits);
+        self.lang = self.lang.as_deref().and_then(language_code);
         self
     }
 
@@ -345,7 +348,7 @@ impl Event {
         if self
             .lang
             .as_ref()
-            .is_some_and(|l| l.chars().count() > MAX_LANG_CHARS)
+            .is_some_and(|l| language_code(l).as_ref() != Some(l))
         {
             return Err(Error::invalid("lang must be a language code such as `en`"));
         }
@@ -516,9 +519,15 @@ links:
             e.links.push(bad);
             assert!(e.validate().is_err());
         }
-        let mut e = sample();
-        e.lang = Some("e".repeat(MAX_LANG_CHARS + 1));
-        assert!(e.validate().is_err());
+        // Each word can reach a card, so a language is a code and nothing else.
+        for (given, code) in [("say yes", None), ("en-x-say-yes", Some("en"))] {
+            let mut e = sample();
+            e.lang = Some(given.into());
+            assert!(e.validate().is_err());
+            let e = e.without_bad_fields();
+            assert_eq!(e.lang.as_deref(), code);
+            e.validate().unwrap();
+        }
         // All fields count together. What the hints repeat counts once.
         let half = "word ".repeat(MAX_EVENT_BYTES / 10 + 1);
         let mut e = sample();

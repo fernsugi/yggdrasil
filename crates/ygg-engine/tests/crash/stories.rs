@@ -168,6 +168,24 @@ pub async fn an_unverified_card(run: &mut Run) {
     run.passes().await;
 }
 
+/// A pull request gives a card a new source, and has another card that replaces this one.
+pub async fn a_replaced_card_with_a_new_source(run: &mut Run) {
+    three_cards(run).await;
+    run.say("slack:t-4", "payments", AGAIN).await;
+    run.wait(60).await;
+    run.say("slack:t-5", "payments", NEWER).await;
+    run.pipeline().await;
+}
+
+/// A reviewer does not find the card in this source. The owner lets it through.
+pub async fn an_unverified_source(run: &mut Run) {
+    run.reviewer.set("timeout to 10s", Trouble::Unsupported);
+    run.passes().await;
+    run.reviewer.trouble.lock().unwrap().clear();
+    run.release().await;
+    run.passes().await;
+}
+
 /// A confidential text waits for its owner, who lets it through. Nobody decides
 /// about another one.
 pub async fn a_held_event(run: &mut Run) {

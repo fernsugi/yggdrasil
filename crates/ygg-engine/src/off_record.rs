@@ -12,7 +12,7 @@
 //! so one of them always sees the other.
 
 use crate::actor::Actor;
-use crate::again::{TRIES, changes};
+use crate::again::{TRIES, Undecided, changes};
 use crate::checked::is_changed;
 use crate::engine::{Engine, Loaded, ns};
 use crate::review::{Leave, Loaded2, OUTDATED, cut, follow, forget_reasons};
@@ -446,7 +446,7 @@ impl Engine {
             }
             let events = hold.events();
             hold.sources.retain(|k| k != key);
-            let mut left = Vec::new();
+            let (mut left, mut out) = (Vec::new(), Vec::new());
             for card in std::mem::take(&mut hold.cards) {
                 if !concerns(&card) {
                     left.push(card);
@@ -461,11 +461,15 @@ impl Engine {
                             BTreeSet::new()
                         }
                     };
-                    self.again_without(&hold, &card, &known).await?;
+                    out.push(Undecided {
+                        card,
+                        known,
+                        stays: false,
+                    });
                 }
             }
             hold.cards = left;
-            self.put_hold_back(hold, &events).await?;
+            self.put_hold_back(hold, &events, out).await?;
         }
         Ok(())
     }

@@ -3,7 +3,7 @@
 //! level needs, and merges. It never trusts a pull request description.
 
 use crate::admin::{NO_CREDENTIALS, has_credential};
-use crate::again::{TRIES, changes, hold_id, is_discarded};
+use crate::again::{TRIES, Undecided, changes, hold_id, is_discarded};
 use crate::asked::{Ask, Asked, Check, NOT_ALL, NoReview, ORDER, UNREADABLE, lacks_text, wrong};
 use crate::checked::is_changed;
 use crate::describe::{Reader, code, parts, source_only};
@@ -23,7 +23,7 @@ use std::slice;
 use std::sync::Arc;
 use std::time::Duration;
 use ygg_core::card::{CardContent, CardRecord, CardStatus, EXPIRED, Pointer, VersionState};
-use ygg_core::event::{Event, HintAction};
+use ygg_core::event::{Event, HintAction, Link};
 use ygg_core::ids::{CardId, ContentHash, NodeId};
 use ygg_core::policy::{ApprovalState, Approver, Levels, Policy, Review, votes};
 use ygg_core::ports::{
@@ -76,6 +76,8 @@ pub(crate) const RELEASES: &str = "releases:";
 /// Prefix of the flag for a released card. Its owner has read that it can pass on
 /// an order to an AI, and wants it all the same.
 pub(crate) const ORDER_READ: &str = "order-read:";
+/// The mark of a released change that joins merged cards. A sweep only does that.
+pub(crate) const JOINS: &str = "joins";
 /// Why a card with the same words as before can pass on such an order.
 const NEW_LINK: &str = "a new link or a new name looks like one";
 /// How many characters of a change a reviewer reads at once.
@@ -151,8 +153,8 @@ enum Decided {
     Later,
     /// It was held, and its owner released it.
     Released,
-    /// The owner of one of its events discarded this event. What the others say
-    /// still counts.
+    /// That is so only for what one of its events gives. What the others say still
+    /// counts.
     Again,
 }
 
@@ -162,7 +164,7 @@ impl Decided {
             Self::No => "a person deleted or refused it",
             Self::Later => "it waits for its owner",
             Self::Released => "its owner released it, and it comes with another pull request",
-            Self::Again => "the owner of one of its sources discarded this source",
+            Self::Again => "a person refused one of its sources, or still decides about it",
         }
     }
 }
@@ -230,6 +232,11 @@ pub(crate) fn released(record: &PrRecord) -> Option<&str> {
 /// The flag of a pull request that replaces this one.
 pub(crate) fn rebuilds(record: &PrRecord) -> String {
     format!("{REBUILDS}{}", record.id)
+}
+
+/// Does this change only join merged cards? A no to that is no word about their events.
+pub(crate) fn joins(record: &PrRecord) -> bool {
+    record.kind == PrKind::Sweep || record.flags.contains(JOINS)
 }
 
 /// Did the owner of this card read that it can pass on an order to an AI, and say yes?
@@ -861,10 +868,11 @@ impl Engine {
         }
         let (mut complete, mut discarded) = (true, false);
         for key in &record.sources {
-            complete &= match self.store.get_source(key).await? {
-                Some(doc) => {
+            complete &= match self.record_of(key).await? {
+                Some((doc, again)) => {
                     discarded |= is_discarded(&doc);
-                    !ingest || !self.comes_again(&doc).await?
+                    // A release needs only the text.
+                    !again || !ingest && doc.event.is_some()
                 }
                 None => false,
             };
@@ -1709,7 +1717,7 @@ impl Engine {
     /// Is one of these events on record now?
     async fn one_on_record(&self, keys: &BTreeSet<String>) -> Result<bool> {
         for key in keys {
-            if self.store.get_source(key).await?.is_some() {
+            if !self.lacks_event(key).await? {
                 return Ok(true);
             }
         }
@@ -1838,7 +1846,7 @@ impl Engine {
         // Before the models read. This can take a while.
         let mut missing = BTreeSet::new();
         for key in checks.iter().flat_map(|(.., keys)| keys) {
-            if !missing.contains(key) && self.store.get_source(key).await?.is_none() {
+            if !missing.contains(key) && self.lacks_event(key).await? {
                 missing.insert(key.clone());
             }
         }
@@ -1982,7 +1990,8 @@ impl Engine {
     async fn decided(&self, record: &PrRecord, diff: &PrDiff) -> Result<BTreeMap<CardId, Decided>> {
         let mut decided = BTreeMap::new();
         if record.flags.contains(GAVE) {
-            for (_, p) in diff.pointers_after() {
+            // A merged card whose text is out already can still be replaced by a new one.
+            for p in brought(diff) {
                 let hold = hold_id(&record.id, p.id.as_str());
                 if let Some(says) = self.owner_says(&hold, &p.id).await? {
                     decided.insert(p.id.clone(), says);
@@ -2008,7 +2017,7 @@ impl Engine {
         record: &PrRecord,
         diff: &PrDiff,
     ) -> Result<BTreeMap<CardId, Decided>> {
-        let mut decided = BTreeMap::new();
+        let mut decided = self.decided_links(record, diff).await?;
         if diff.cards_added.is_empty() {
             return Ok(decided);
         }
@@ -2032,6 +2041,57 @@ impl Engine {
                 false => continue,
             };
             decided.insert(p.id.clone(), says);
+        }
+        Ok(decided)
+    }
+
+    /// The same for what these events give to merged cards.
+    async fn decided_links(
+        &self,
+        record: &PrRecord,
+        diff: &PrDiff,
+    ) -> Result<BTreeMap<CardId, Decided>> {
+        let mut decided = BTreeMap::new();
+        let changed = diff.cards_changed.iter().filter(|c| c.content_changed());
+        let changed: Vec<_> = changed.collect();
+        let mut confirmed = BTreeMap::new();
+        for key in record.sources.iter().filter(|_| !changed.is_empty()) {
+            let doc = self.store.get_source(key).await?;
+            let mark = doc.and_then(|doc| doc.event).map(|event| mark_of(&event));
+            confirmed.extend(mark.filter(|m| m.kind != "source").map(|m| (key, m)));
+        }
+        let (nothing, late) = (Plan::default(), record.flags.contains(INCOMPLETE));
+        for change in changed {
+            let before = self.unchecked.get_version(&change.before.hash).await?;
+            let after = self.unchecked.get_version(&change.after.hash).await?;
+            let (Some(before), Some(after)) = (before, after) else {
+                continue;
+            };
+            let (before, after) = (before.content, after.content);
+            let sources = after.source_keys().map(|key| (key, Link::source(key)));
+            let people = confirmed.iter().map(|(key, m)| (key.as_str(), m.clone()));
+            let (mut refused, mut waits, mut others) = (false, false, false);
+            for (key, mark) in sources.chain(people) {
+                if before.links.contains(&mark) || !after.links.contains(&mark) {
+                    continue;
+                }
+                let no = self.is_refused_link(&nothing, &nothing, &before, key);
+                let later = self.waits_with(&nothing, &nothing, &before, key, &mark, late);
+                if no.await? {
+                    refused = true;
+                } else if later.await?.is_some() {
+                    waits = true;
+                } else {
+                    others = true;
+                }
+            }
+            let says = match (refused, waits, others) {
+                (false, false, _) => continue,
+                (true, false, false) => Decided::No,
+                (false, true, false) => Decided::Later,
+                _ => Decided::Again,
+            };
+            decided.insert(change.after.id.clone(), says);
         }
         Ok(decided)
     }
@@ -2316,6 +2376,7 @@ impl Engine {
             cards: vec![card],
             level: refused(&l.policy.levels, record),
             order_read,
+            joins: joins(record),
             created: self.now(),
             expires: self.now() + ChronoDuration::hours(i64::from(hours)),
         };
@@ -3470,29 +3531,48 @@ impl Engine {
             // The owner can say no to them at this moment. Then their events do not
             // give them once more.
             let refused = self.store.kv_get(ns::TAKEN_BACK, &hold.id).await?;
-            for card in out.iter().filter(|_| refused.is_none()) {
+            let mut undecided = Vec::new();
+            for card in out.into_iter().filter(|_| refused.is_none()) {
                 let mut its = known.cloned().unwrap_or_default();
                 for key in named.iter().filter(|_| known.is_none()) {
                     if card.is_from(key) || self.gone_cards(key).await?.contains(&card.id) {
                         its.insert(key.clone());
                     }
                 }
-                self.again_without(&hold, card, &its).await?;
+                undecided.push(Undecided {
+                    card,
+                    known: its,
+                    stays: false,
+                });
             }
             hold.cards = left;
-            self.put_hold_back(hold, &named).await?;
+            self.put_hold_back(hold, &named, undecided).await?;
         }
         Ok(())
     }
 
-    /// Some cards left a hold with these events. Nobody has to decide about an
-    /// empty one.
-    pub(crate) async fn put_hold_back(&self, hold: Hold, events: &BTreeSet<String>) -> Result<()> {
+    /// Some cards left a hold with these events. Nobody decided about the cards
+    /// `out`, so their events are processed again. Nobody has to decide about an
+    /// empty hold.
+    pub(crate) async fn put_hold_back(
+        &self,
+        hold: Hold,
+        events: &BTreeSet<String>,
+        out: Vec<Undecided>,
+    ) -> Result<()> {
+        let mut late = false;
+        for card in &out {
+            late |= self.again_without(&hold, card).await?;
+        }
         let freed = self.note_freed(events, BTreeSet::new()).await?;
         if hold.cards.is_empty() {
             self.store.remove_hold(&hold.id).await?;
         } else {
-            self.store.put_hold(hold).await?;
+            self.store.put_hold(hold.clone()).await?;
+        }
+        for card in out.iter().filter(|_| late) {
+            // The pipeline can have read one of them until now, and left the card out.
+            self.again_without(&hold, card).await?;
         }
         self.forget_freed(freed, Ended::Other).await
     }
@@ -3517,7 +3597,11 @@ impl Engine {
         for card in cards {
             self.store.kv_delete(ns::RETURNED, card).await?;
         }
-        for card in self.contents(record).await? {
+        let cards = match joins(record) {
+            true => Vec::new(),
+            false => self.contents(record).await?,
+        };
+        for card in cards {
             let mut its: BTreeSet<&str> = card.source_keys().collect();
             if self.unchecked.get_card(&card.id).await?.is_some() {
                 if record.flags.contains(REJECTED) {
@@ -3539,11 +3623,12 @@ impl Engine {
     /// Then it is read later, and what it gives needs the same people.
     async fn note_level(&self, record: &PrRecord) -> Result<()> {
         let brings = record.kind == PrKind::Ingest || released(record).is_some();
+        let brings = brings && !joins(record);
         let Some(level) = refused(&self.loaded().policy.levels, record).filter(|_| brings) else {
             return Ok(());
         };
         for key in &record.sources {
-            if self.store.get_source(key).await?.is_none() {
+            if self.is_late(key).await? {
                 self.note_late(key, Some(&level)).await?;
             }
         }

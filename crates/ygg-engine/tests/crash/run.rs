@@ -287,7 +287,7 @@ impl Run {
 
     /// One pass of the pipeline. After an error the next pass goes on. When the
     /// change to another embedding model did not end, a person runs the job.
-    async fn pipeline(&mut self) -> PipelineReport {
+    pub async fn pipeline(&mut self) -> PipelineReport {
         let pass = async |e: &Engine| match e.run_pipeline().await {
             Err(Error::Unavailable(_)) => {
                 e.reembed().await?;

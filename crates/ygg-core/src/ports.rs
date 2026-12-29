@@ -503,6 +503,10 @@ pub struct Hold {
     /// said yes. Nobody asks that again after the next release.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub order_read: bool,
+    /// The text joins two merged cards, so it names the events of both. A no to that is
+    /// no word about these events.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub joins: bool,
     /// When the hold was made.
     pub created: DateTime<Utc>,
     /// When it is deleted if nobody decides.

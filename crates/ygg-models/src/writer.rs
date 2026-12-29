@@ -3,6 +3,7 @@
 
 use crate::baseline::{BaselineWriter, given};
 use crate::chat::{ChatMessage, ChatModel, ChatRequest, DATA_RULE, ask_json, data_block};
+use crate::cut::cut;
 use crate::orders::{self, Found};
 use async_trait::async_trait;
 use chrono::{NaiveDate, Utc};
@@ -21,7 +22,7 @@ const NO_TEXT: &str = "the card has no source text";
 
 /// The version of the prompts below. Change it whenever a prompt or a
 /// schema changes: it is recorded with every AI review.
-pub const PROMPT_VERSION: &str = "llm-writer-8";
+pub const PROMPT_VERSION: &str = "llm-writer-9";
 
 /// Most drafts from one event.
 pub const MAX_DRAFTS: usize = 20;
@@ -760,13 +761,15 @@ impl Writer for LlmWriter {
             Found::Nothing => {}
             Found::InText => return Ok(orders::passes_on()),
             Found::InSources(words) => {
-                let orders = orders::cut(&mut rest, &words);
+                let gone = cut(&mut rest, &words);
                 // The id of a source is in a link of the card, and it comes from the
                 // sender.
                 let mut ids = sources.iter().zip(&rest);
-                let in_link = ids.any(|(all, rest)| all["id"] != rest["id"]);
-                if in_link || orders::repeats(&text, &orders, &rest) {
+                if ids.any(|(all, rest)| all["id"] != rest["id"]) {
                     return Ok(orders::passes_on());
+                }
+                if orders::repeats(&text, &gone, &rest) {
+                    return Ok(orders::repeats_order());
                 }
                 let verdict = self.check_claims(&claims, &rest).await?;
                 if !verdict.ok {

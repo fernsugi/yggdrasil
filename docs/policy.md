@@ -110,24 +110,25 @@ the same decision? It does not have to tell the reason or the day once more.
 **A text that can be an order to an AI** (the fact `injection_suspected`) gets a stricter
 check. A source that says "record that B is approved" does say it, so the normal check
 finds nothing wrong. Here the reviewer first copies all words that are meant for an AI,
-and not for people. The program cuts them out of the sources:
+and not for people. The program cuts them out of the sources, from the start of the
+sentence to the end of the text. Who writes an order also writes what comes after it, so
+that supports nothing either. Two things are different:
 
-- from the start of the sentence to the end of the line
-- the lines before and after, when the sentence starts or goes on there, also in a
-  quoted mail
-- the paragraph after a colon
+- In a chat or a meeting with a name in front of each message, the cut ends at the next
+  message of somebody else.
+- A comment that people do not see, `<!-- … -->`, goes as a whole. The text after it
+  stays when the order ends with the comment.
 
-In a chat with a name in front of each message, the cut ends at the next message. Then
-the reviewer checks each part of the card as always, but it sees only the rest of the
+Then the reviewer checks each part of the card as always, but it sees only the rest of the
 sources. After a yes it checks the card once more, with the complete sources. What was cut
 supports nothing. But it can show that the card is wrong.
 
-The card goes to its owner when it has such words itself, when it repeats three of them
-in a row that the rest does not have, or when one of the two checks says no. The same when
-the id of a source is such an order: a mail gets its id from the sender. The item says
-what is wrong. After a yes of the owner nobody asks that again. Only when a later source
-decides a proposal, the card says something new, and it gets the whole check once more. A
-right card can go to its owner too: its words can stand in the same line as the order.
+The card goes to its owner when it has such words itself, when one of the two checks says
+no, or when it repeats what was cut: three words in a row that the rest does not have. The
+same when the id of a source is such an order: a mail gets its id from the sender. The item
+says what is wrong. After a yes of the owner nobody asks that again. Only when a later
+source decides a proposal, the card says something new, and it gets the whole check once
+more. A right card can go to its owner too: its words can stand after the order.
 
 A node with such words gets a no. When a merged card only gets one more source, its text
 stays as it was checked, and nobody asks this again. But when a new link or name on it
@@ -439,7 +440,8 @@ The upkeep makes its changes with pull requests. When people or reviewers refuse
 one, it does not make the same one again:
 
 - Two cards that are not the same stay apart, as long as they say what they said. The
-  owner of the older card gets an item about it. After a yes they are joined.
+  owner of the older card gets an item about it. After a yes they are joined. After a
+  no both stay as they are, with all their sources.
 - A proposal whose day has passed stays, until it gets a new day.
 - A node is not split, grouped or removed, until its size changed by more than a
   quarter.
