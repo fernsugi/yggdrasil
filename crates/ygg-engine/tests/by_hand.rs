@@ -8,9 +8,10 @@ use common::{
     CANARY, NEWER, ScriptedWriter, Setup, SlowWriter, TIMEOUT, World, ask, card_of, carded, lead,
     levels, node, seed, vote, with_leads,
 };
+use std::collections::BTreeSet;
 use ygg_core::card::{CardRecord, CardStatus, Pointer};
 use ygg_core::ports::{Forge, PrState, Store};
-use ygg_core::repo::{CardsFile, FileChange, node_bytes, parse_node};
+use ygg_core::repo::{CardsFile, FileChange, Op, node_bytes, parse_node};
 use ygg_core::tree::{NodeMeta, node_dir};
 use ygg_core::{CardId, NodeId};
 
@@ -683,6 +684,228 @@ async fn a_change_takes_a_card_out_of_a_node_with_child_nodes() {
 async fn line_of(w: &World, id: &CardId) -> (NodeId, Pointer) {
     let mut cards = main_branch(w).await.cards.into_iter();
     cards.find(|(_, p)| p.id == *id).unwrap()
+}
+
+/// Everything about APIs, and a text for this node.
+const APIS: [&str; 3] = [
+    "eng-apis",
+    "APIs, services, payment timeouts, gateways and deploys.",
+    TIMEOUT,
+];
+
+/// A new card waits for people. Meanwhile its empty node is removed, and then somebody
+/// merges both in the forge. Git sees no conflict. But the node of the card is gone.
+async fn a_card_without_its_node(setup: Setup) -> (World, CardId) {
+    let (w, mut cards) = cards_without_nodes(setup, &[APIS]).await;
+    (w, cards.remove(0))
+}
+
+/// The same for each of these: the node, its summary, and the text for it.
+async fn cards_without_nodes(setup: Setup, all: &[[&str; 3]]) -> (World, Vec<CardId>) {
+    let mut nodes = setup.nodes.unwrap_or_else(seed);
+    let below = Some("engineering");
+    nodes.extend(all.iter().map(|[id, about, _]| node(id, below, id, about)));
+    let nodes = Some(nodes);
+    let w = World::with(Setup { nodes, ..setup }).await;
+    for (i, [.., text]) in all.iter().enumerate() {
+        w.say("slack", &format!("t-{}", i + 1), "payments", text)
+            .await;
+    }
+    w.settle().await;
+    let mut waiting = Vec::new();
+    for i in 1..=all.len() {
+        waiting.push(carded(&w, &format!("slack:t-{i}")).await);
+    }
+    let (admin, gone) = (World::admin(), all.iter().map(|[id, ..]| nid(id)));
+    let gone: Vec<NodeId> = gone.collect();
+    let remove = w
+        .engine
+        .propose_nodes(&admin, vec![], gone.clone(), "empty");
+    merge_by_hand(&w, &remove.await.unwrap()).await;
+    // The next pass of the merge bot would build these again.
+    let prs: BTreeSet<String> = waiting.iter().flat_map(|(_, pr)| pr.clone()).collect();
+    for pr in &prs {
+        merge_by_hand(&w, pr).await;
+    }
+    w.settle().await;
+    let mut cards = Vec::new();
+    for ((mut card, _), node) in waiting.into_iter().zip(&gone) {
+        assert_eq!(line_of(&w, &card[0]).await.0, *node);
+        assert!(w.engine.loaded().tree.get(node).is_none());
+        cards.push(card.remove(0));
+    }
+    (w, cards)
+}
+
+/// What `health` says about nodes that are gone while they still have cards.
+async fn gone(w: &World) -> Option<String> {
+    let health = w.engine.health(&World::admin()).await.unwrap();
+    let mut warnings = health.warnings.into_iter();
+    warnings.find(|w| w.contains("gone from the main branch"))
+}
+
+#[tokio::test]
+async fn a_node_comes_back_when_it_still_has_a_card() {
+    let (w, id) = a_card_without_its_node(with_leads()).await;
+    // People find the card. Nobody has to do something, so nobody is told.
+    let found = w.engine.get_card(&lead(), &id).await.unwrap();
+    assert!(found.what.contains("timeout"), "{}", found.what);
+    assert_eq!(w.notices.count("misplaced_files"), 0);
+    assert_eq!(warned(&w).await, "");
+    let says = gone(&w).await.unwrap();
+    assert!(says.contains(": eng-apis (in engineering)."), "{says}");
+
+    // A change of the card waits, and says why.
+    let admin = World::admin();
+    let ask = w.engine.request_deletion(&admin, &id, "old").await;
+    let why = ask.unwrap_err();
+    assert!(why.is_retryable());
+    assert!(why.to_string().contains("Upkeep brings it back"), "{why}");
+    w.clock.advance(chrono::Duration::minutes(5));
+    w.say("slack", "t-2", "payments", NEWER).await;
+    assert_eq!(w.cycle().await.0.failed, 1);
+
+    let prs = w.engine.run_upkeep().await.unwrap().prs;
+    assert_eq!(prs.len(), 1);
+    w.settle().await;
+    let l = w.engine.loaded();
+    let back = l.tree.get(&nid("eng-apis")).unwrap();
+    assert_eq!(back.parent, Some(nid("engineering")));
+    assert!(back.summary.contains("timeout"), "{back:?}");
+    assert_eq!(gone(&w).await, None);
+    w.redeliver().await;
+    w.settle().await;
+    let new = card_of(&w, "slack:t-2").await;
+    assert_eq!(new.pointer.supersedes, [id]);
+    assert_eq!(new.node, nid("eng-apis"));
+    assert_whole(&w).await;
+}
+
+/// A person takes a top-level node away, and it still has a card. Only people decide about these
+/// nodes. So upkeep does not bring it back, and the admins hear that its card waits.
+#[tokio::test]
+async fn a_top_level_node_comes_back_only_by_hand() {
+    let w = World::new().await;
+    let text = "We agreed to pay vendor invoices within 30 days.";
+    w.say("slack", "t-1", "payments", text).await;
+    w.settle().await;
+    let card = card_of(&w, "slack:t-1").await;
+    assert_eq!(card.node, nid("finance"));
+    let path = path("finance", "finance", FILES[0]);
+    let before = put(&path, read(&w, &path).await);
+    let content = None;
+    merge(&w, "gone", vec![FileChange { path, content }]).await;
+    assert_eq!(gone(&w).await, None);
+    assert_eq!(w.notices.count("misplaced_files"), 1);
+    assert!(warned(&w).await.contains("finance"));
+    assert_eq!(w.engine.run_upkeep().await.unwrap().prs, [""; 0]);
+    merge(&w, "back", vec![before]).await;
+    assert_eq!(warned(&w).await, "");
+    assert_eq!(card_of(&w, "slack:t-1").await, card);
+    assert_whole(&w).await;
+}
+
+/// The people do not want the node back. Upkeep does not ask them each hour. So they move the
+/// card to another node by hand.
+#[tokio::test]
+async fn people_can_refuse_that_a_node_comes_back() {
+    let people = "approve: [ai:main, human:leads]";
+    let setup = Setup::default().levels(&levels(&[("L0", people), ("L1", people)]));
+    let (w, id) = a_card_without_its_node(setup).await;
+    let prs = w.engine.run_upkeep().await.unwrap().prs;
+    assert_eq!(prs.len(), 1);
+    w.engine.run_review().await.unwrap();
+    let lead = lead();
+    let no = w
+        .engine
+        .approve_change(&lead, &prs[0], false, "not this one");
+    no.await.unwrap();
+    w.settle().await;
+    for _ in 0..3 {
+        w.clock.advance(chrono::Duration::hours(30));
+        assert_eq!(w.engine.run_upkeep().await.unwrap().prs, [""; 0]);
+    }
+    assert!(gone(&w).await.is_some());
+    let (node, line) = line_of(&w, &id).await;
+    assert_eq!(node, nid("eng-apis"));
+
+    let mut file = CardsFile::default();
+    file.put(line);
+    let old = FileChange {
+        path: path("engineering", "eng-apis", FILES[1]),
+        content: None,
+    };
+    let new = path("engineering", "engineering", FILES[1]);
+    merge(&w, "move", vec![old, put(&new, file.to_bytes())]).await;
+    assert_eq!(gone(&w).await, None);
+    let card = w.store.get_card(&id).await.unwrap().unwrap();
+    assert_eq!(card.node, nid("engineering"));
+    assert_whole(&w).await;
+}
+
+/// The node above it has cards of its own by now. They go along, and the text of the
+/// node that comes back tells about them too.
+#[tokio::test]
+async fn cards_go_along_with_a_node_that_comes_back() {
+    let (w, id) = a_card_without_its_node(with_leads()).await;
+    w.say("google-meet", "rec-1", "payments", CANARY).await;
+    w.settle().await;
+    let (other, pr) = carded(&w, "google-meet:rec-1").await;
+    vote(&w, &pr.unwrap()).await;
+    w.settle().await;
+    assert_eq!(line_of(&w, &other[0]).await.0, nid("engineering"));
+
+    let prs = w.engine.run_upkeep().await.unwrap().prs;
+    w.settle().await;
+    let record = w.store.get_pr(&prs[0]).await.unwrap().unwrap();
+    assert_eq!(record.state, PrState::Merged);
+    for card in [&id, &other[0]] {
+        assert_eq!(line_of(&w, card).await.0, nid("eng-apis"));
+        let tells = format!("tells:{card}");
+        assert!(record.flags.contains(&tells), "{:?}", record.flags);
+    }
+    let l = w.engine.loaded();
+    let text = &l.tree.get(&nid("eng-apis")).unwrap().summary;
+    for word in ["timeout", "canary"] {
+        assert!(text.contains(word), "{text}");
+    }
+    assert_whole(&w).await;
+}
+
+/// Two nodes below the same leaf are gone. Its cards go along with the first one that
+/// comes back, so only the text of that one may tell about them.
+#[tokio::test]
+async fn cards_go_along_with_one_node_only() {
+    let log = "We decided to keep the incident log in the incident channel.";
+    let ops = ["eng-ops", "The incident channel and the log.", log];
+    let (w, _) = cards_without_nodes(with_leads(), &[APIS, ops]).await;
+    w.say("google-meet", "rec-1", "payments", CANARY).await;
+    w.settle().await;
+    let (other, pr) = carded(&w, "google-meet:rec-1").await;
+    vote(&w, &pr.unwrap()).await;
+    w.settle().await;
+    assert_eq!(line_of(&w, &other[0]).await.0, nid("engineering"));
+
+    let mut back = Vec::new();
+    for _ in 0..2 {
+        let prs = w.engine.run_upkeep().await.unwrap().prs;
+        w.settle().await;
+        let record = w.store.get_pr(&prs[0]).await.unwrap().unwrap();
+        let new = record.ops.iter().filter_map(|op| match op {
+            Op::PutNode { node } => Some(node.id.clone()),
+            _ => None,
+        });
+        let new: Vec<NodeId> = new.collect();
+        assert_eq!(new.len(), 1, "{:#?}", record.ops);
+        for card in record.flags.iter().filter_map(|f| f.strip_prefix("tells:")) {
+            let card = CardId::parse(card).unwrap();
+            assert_eq!(line_of(&w, &card).await.0, new[0]);
+        }
+        back.extend(new);
+    }
+    assert_eq!(back, [nid("eng-apis"), nid("eng-ops")]);
+    assert_eq!(gone(&w).await, None);
+    assert_whole(&w).await;
 }
 
 /// Such a card can be hidden and deleted like all others.

@@ -132,11 +132,23 @@ impl Engine {
     /// The pull request of this event is the one of an earlier try, which can have
     /// left a card out that waited for its owner. That card can be gone since, with a
     /// note. So the event comes once more after this pull request too.
-    pub(crate) async fn note_found(&self, key: &str, pr: &str) -> Result<()> {
-        match self.again(key).await? {
-            Some(_) => self.note(key, Some(pr), None).await,
-            None => Ok(()),
+    ///
+    /// Not when another worker was faster: that one has looked after its cards. And not
+    /// for a confirmation that the pull request has. It is about one card only, and its
+    /// link does not say which event it is from. So this one must keep the event.
+    pub(crate) async fn note_found(&self, event: &Event, pr: &str) -> Result<()> {
+        let key = event.key();
+        if self.again(&key).await?.is_none() || !self.is_late(&key).await? {
+            return Ok(());
         }
+        let about = event.hints.as_ref().and_then(|h| h.card.as_ref());
+        if let Some(card) = about.filter(|_| mark_of(event).kind != "source") {
+            let open = self.still_open(event, slice::from_ref(card)).await?;
+            if open.iter().any(|(record, _)| record.id == pr) {
+                return Ok(());
+            }
+        }
+        self.note(&key, Some(pr), None).await
     }
 
     /// The id for a hold of this event. The same id again when an earlier try
@@ -252,6 +264,11 @@ impl Engine {
             }
             noted.insert(key.clone());
         }
+        // The others come again already. But they must know the level too.
+        let left = self.have_left(record, only_cards).await?;
+        for key in left.iter().filter(|_| refused.is_some()) {
+            self.note_late(key, refused.as_deref()).await?;
+        }
         if !noted.is_empty() {
             self.keep_events(record, |key| !noted.contains(key)).await?;
         }
@@ -265,7 +282,49 @@ impl Engine {
                     .await?;
             }
         }
-        Ok(noted.union(&late).count())
+        Ok(noted.union(&late).count() + left.len())
+    }
+
+    /// The events that left a change because they come again, while it goes on with
+    /// what they gave: to one of its cards, or to one of these.
+    pub(crate) async fn have_left(
+        &self,
+        record: &PrRecord,
+        only_cards: Option<&BTreeSet<&CardId>>,
+    ) -> Result<BTreeSet<String>> {
+        let brings = |card: &CardId| {
+            let mut ops = record.ops.iter();
+            ops.any(|op| matches!(op, Op::PutCard { pointer, .. } if pointer.id == *card))
+                && only_cards.is_none_or(|out| out.contains(card))
+        };
+        let texts = self.contents(record).await?;
+        let mut left = BTreeSet::new();
+        for (key, _) in self.store.kv_list(ns::AGAIN).await? {
+            if record.sources.contains(&key) {
+                continue;
+            }
+            let Some((doc, true)) = self.record_of(&key).await? else {
+                continue;
+            };
+            let has_it = |card: &CardContent| card.source_keys().any(|k| k == key);
+            for card in cards_of(&doc).iter().filter(|card| brings(card)) {
+                let gave = match self.unchecked.get_card(card).await? {
+                    // Only its own events give a new card. So this works also when the
+                    // store lost its text.
+                    None => true,
+                    // The main branch can have it since long ago. Or it is in another
+                    // change of the same card.
+                    Some(merged) => {
+                        let mut texts = texts.iter().filter(|text| text.id == *card);
+                        !has_it(&merged.content) && texts.any(has_it)
+                    }
+                };
+                if gave {
+                    left.insert(key.clone());
+                }
+            }
+        }
+        Ok(left)
     }
 
     /// An event is on record. Does it lose something with this pull request, or with
@@ -567,11 +626,7 @@ impl Engine {
             waiting.extend(missing);
             given.late.push((hold.id, ids));
         }
-        for record in self.store.prs_about(slice::from_ref(&key)).await? {
-            if is_pending(&record) && released(&record).is_some() {
-                waiting.extend(self.contents(&record).await?);
-            }
-        }
+        waiting.extend(self.on_their_way(slice::from_ref(&key)).await?);
         let its = waiting.into_iter().filter(|c| c.is_from(&key));
         given.held.extend(its.map(|c| c.id));
         let gone = self.gone_cards(&key).await?;
@@ -705,6 +760,31 @@ impl Engine {
             }
         }
         Ok(out)
+    }
+
+    /// The cards that these names lead to, and that their owners released into a pull
+    /// request that still waits. One that no longer fits brings nothing, also when the
+    /// forge still has it open. Its events come again.
+    pub(crate) async fn on_their_way(&self, names: &[String]) -> Result<Vec<CardContent>> {
+        let mut cards = Vec::new();
+        for record in self.store.prs_about(names).await? {
+            let waits = is_pending(&record) && !record.flags.contains(OUTDATED);
+            if waits && released(&record).is_some() {
+                cards.extend(self.contents(&record).await?);
+            }
+        }
+        Ok(cards)
+    }
+
+    /// The sources that this text of a card has, and the main branch does not.
+    pub(crate) async fn new_sources(&self, card: &CardContent) -> Result<BTreeSet<String>> {
+        let merged = self.store.get_card(&card.id).await?;
+        let known: BTreeSet<&str> = merged
+            .iter()
+            .flat_map(|m| m.content.source_keys())
+            .collect();
+        let new = card.source_keys().filter(|key| !known.contains(key));
+        Ok(new.map(str::to_string).collect())
     }
 
     /// An event comes again, but another card of it goes on in an open pull

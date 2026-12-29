@@ -173,23 +173,29 @@ impl Workspace {
         &self.tree
     }
 
-    /// Paths of existing files that the operations will read.
+    /// Paths of files that the operations will read. A node that comes back can have
+    /// cards already.
     pub fn needed_paths(tree: &Tree, ops: &[Op]) -> Vec<String> {
         let mut out = BTreeSet::new();
-        let mut cards_of = |id: &NodeId| {
-            if let Some(top) = tree.top_of(id) {
-                out.insert(cards_file(top, id));
-            }
-        };
+        let mut new: BTreeMap<&NodeId, &NodeId> = BTreeMap::new();
         for op in ops {
-            match op {
-                Op::PutCard { node, .. } => cards_of(node),
-                Op::MoveCard { from, to, .. } => {
-                    cards_of(from);
-                    cards_of(to);
+            let nodes = match op {
+                Op::PutCard { node, .. } => vec![node],
+                Op::MoveCard { from, to, .. } => vec![from, to],
+                Op::RemoveNode { id } => vec![id],
+                Op::PutNode { node } if tree.get(&node.id).is_none() => {
+                    let top_of = |id| tree.top_of(id).or_else(|| new.get(id).copied());
+                    if let Some(top) = node.parent.as_ref().map_or(Some(&node.id), top_of) {
+                        new.insert(&node.id, top);
+                    }
+                    vec![&node.id]
                 }
-                Op::RemoveNode { id } => cards_of(id),
-                Op::PutNode { .. } | Op::PutConfig { .. } => {}
+                Op::PutNode { .. } | Op::PutConfig { .. } => vec![],
+            };
+            for id in nodes {
+                if let Some(top) = tree.top_of(id).or_else(|| new.get(id).copied()) {
+                    out.insert(cards_file(top, id));
+                }
             }
         }
         out.into_iter().collect()
@@ -276,9 +282,7 @@ impl Workspace {
                         node.id
                     )));
                 }
-                let path = node_file(&top, &node.id);
-                self.files.entry(cards_file(&top, &node.id)).or_insert(None);
-                self.write(path, Some(node_bytes(node)));
+                self.write(node_file(&top, &node.id), Some(node_bytes(node)));
             }
             Op::RemoveNode { id } => {
                 let cards = self.cards_path(id)?;
@@ -765,6 +769,46 @@ mod tests {
         assert_eq!(d.cards_changed.len(), 1);
         assert!(d.cards_changed[0].status_changed() && !d.cards_changed[0].content_changed());
         assert!(d.cards_added.is_empty());
+    }
+
+    /// A node that comes back can have cards already. They stay when another one comes
+    /// into it. The same for a new node below a new one, and for a top-level node.
+    #[test]
+    fn a_new_node_keeps_the_cards_that_are_there() {
+        let t = tree();
+        let new = [("n-1", Some("eng")), ("n-2", Some("n-1")), ("top", None)];
+        let mut ops: Vec<Op> = new
+            .iter()
+            .map(|(id, parent)| Op::PutNode {
+                node: node(id, *parent),
+            })
+            .collect();
+        for (id, n) in [("n-2", 10), ("top", 11)] {
+            ops.push(Op::PutCard {
+                node: nid(id),
+                pointer: pointer(n),
+            });
+        }
+        let files = [("eng", "n-1"), ("eng", "n-2"), ("top", "top")];
+        let files = files.map(|(top, id)| cards_file(&nid(top), &nid(id)));
+        assert_eq!(Workspace::needed_paths(&t, &ops), files);
+        let mut old = CardsFile::default();
+        old.put(pointer(1));
+        let mut ws = Workspace::new(t.clone());
+        for path in &files {
+            ws.load(path.clone(), Some(old.to_bytes()));
+        }
+        ws.apply_all(&ops).unwrap();
+        for change in ws.changes() {
+            if files.contains(&change.path) {
+                let file = CardsFile::parse(&change.content.unwrap()).unwrap();
+                assert!(file.get(&pointer(1).id).is_some(), "{}", change.path);
+            }
+        }
+        // The text of a node that is there needs no cards.
+        let known = node("pay", Some("eng"));
+        let known = [Op::PutNode { node: known }];
+        assert!(Workspace::needed_paths(&t, &known).is_empty());
     }
 
     /// A card that moves has its line in the operations too. It says that the

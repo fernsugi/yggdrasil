@@ -1397,7 +1397,13 @@ impl Engine {
             let nodes: Vec<String> = nodes.collect();
             warnings.push(format!("these nodes are in a node that does not exist, or in one of their own nodes: {}. They count as top-level nodes until somebody writes another parent into their files in the forge", nodes.join(", ")));
         }
-        let astray = self.astray().await?;
+        let gone = self.gone_with_cards().await?;
+        if !gone.is_empty() {
+            let nodes = gone.iter().map(|(id, top)| format!("{id} (in {top})"));
+            let nodes: Vec<String> = nodes.collect();
+            warnings.push(format!("these nodes are gone from the main branch, but they still have cards: {}. Upkeep opens a pull request that brings them back. Changes of these cards wait until it is merged", nodes.join(", ")));
+        }
+        let astray = self.astray_for_people().await?;
         if !astray.is_empty() {
             let files = astray.iter().map(|(path, place)| match place.as_str() {
                 "" => format!("{path} (there is no such node)"),

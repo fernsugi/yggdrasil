@@ -432,9 +432,11 @@ Cards are only in nodes without child nodes. When you give child nodes to a node
 that holds cards, the same pull request moves each card to the child that fits it
 best. A card that somebody merged by hand into a node with child nodes goes down
 too, with the next upkeep or with its next change. A node that you remove must be
-empty. Deleted cards do not count: what is left of them goes to another node. The
-last node of the tree must stay. To move a card yourself, open a pull request in
-your forge that moves its line to the `cards.jsonl` of the other node.
+empty. Deleted cards do not count: what is left of them goes to another node. When
+somebody merges a card by hand into a node that is gone by then, the next upkeep
+brings this node back. The last node of the tree must stay. To move a card yourself,
+open a pull request in your forge that moves its line to the `cards.jsonl` of the
+other node.
 
 The upkeep makes its changes with pull requests. When people or reviewers refuse
 one, it does not make the same one again:

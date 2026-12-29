@@ -174,11 +174,15 @@ impl Engine {
         for record in self.open_changes().await? {
             // A sweep only joins cards of the main branch. One of them can be
             // hidden by now.
-            if record.kind != PrKind::Sweep
-                && record.sources.contains(&doc.key)
-                && self.drafts_for(actor, &record).await?.iter().any(from_it)
-            {
-                return Ok(true);
+            if record.kind == PrKind::Sweep {
+                continue;
+            }
+            // An event that comes again has left the change, but the card is from it.
+            let came = record.sources.contains(&doc.key);
+            for card in self.drafts_for(actor, &record).await? {
+                if from_it(&card) && (came || self.new_sources(&card).await?.contains(&doc.key)) {
+                    return Ok(true);
+                }
             }
         }
         let key = std::slice::from_ref(&doc.key);

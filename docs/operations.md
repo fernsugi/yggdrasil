@@ -317,7 +317,7 @@ names its receiver: a team, a person or `admin`.
 | `change_dropped` | a change that a person asked for does not fit the main branch any more; ask for it again |
 | `quarantine_refused` | the pull request of a quarantine was closed, so the card is shown again |
 | `cards_removed` | cards left the main branch without a deletion, for example by hand |
-| `misplaced_files` | somebody moved or copied the folder of a node by hand. `health` says where the files belong |
+| `misplaced_files` | somebody moved or copied the folder of a node by hand, or removed a top-level node that still has cards. `health` says where the files belong |
 | `policy_broken` | the main branch has a policy file that is not valid. The notice comes once for each new commit, and it can come again after a restart, but not every day. `health` shows the problem until it is repaired |
 | `changed_content` | the text of a card was changed in the database, so nobody can read the card now |
 | `redteam` | attack texts got past the checks |
@@ -526,7 +526,8 @@ again to get new vectors:
 | HTTP 403 for everyone after a change of the proxy | `allowed_hosts` and the `Host` header |
 | A connector is `refused` | its `last_error` in `health` says why |
 | The store and the main branch do not match | `yggd job sync`. It compares the store with every file of the main branch. |
-| `health` names files in the wrong folder | Move them in the forge to the place that it names, and merge that by hand: the merge bot takes no change that moves files. Until then their cards can be read, and new cards come in, but changes of their cards wait. |
+| `health` names files in the wrong folder | Move them in the forge to the place that it names, and merge that by hand: the merge bot takes no change that moves files. Until then their cards can be read, and new cards come in, but changes of their cards wait. When it says that there is no such node, a top-level node is gone and still has cards: bring its file `node.yaml` back in the same way. |
+| `health` names nodes that are gone, but still have cards | Somebody merged two changes by hand that do not fit together: one removed the node, and the other one brought a card into it. The cards can still be read. The next upkeep opens a pull request that brings the node back. Until that is merged, changes of its cards wait. When you do not want the node back, refuse this pull request, move the lines of its cards into the `cards.jsonl` of another node in the forge, and merge that by hand. |
 | `health` names nodes in a node that does not exist | Somebody merged by hand, for example two changes that do not fit together. These nodes count as top-level nodes, and all goes on. Policy rules for the top-level node that they were in still count for them. Write another parent into their files in the forge, move the files into the folder of the new top-level node, and merge that by hand. |
 | The log and the notice `worker_failing` say that a file on the main branch cannot be read | Repair the file in the forge, and merge that by hand. Until then nothing new from the main branch reaches the store, and nothing merges. |
 | `health` says that texts have no search vector | The embedding model has changed, and the pipeline makes the vectors. When the number does not go down, look for errors of the `embedder` in the log, and look if `emergency_stop` holds `ingest`. |

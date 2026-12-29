@@ -344,6 +344,46 @@ async fn the_source_of_a_draft_is_for_its_people() {
     assert_eq!(can().await, [true, true, false, true, false]);
 }
 
+/// An event comes again, so it has left its pull request. This one still brings the card. So
+/// its people can still read the event, and nobody else.
+#[tokio::test]
+async fn a_source_that_comes_again_is_for_the_people_of_its_draft_too() {
+    let w = World::with(with_leads()).await;
+    let reads = async |who: &Actor, key: &str| {
+        let part = w.engine.get_source(who, key, 0, None).await;
+        part.is_ok()
+    };
+    let leaves = async |key: &str, pr: &str| {
+        let note = json!({ "from": [pr] });
+        w.store.kv_put("again", key, note).await.unwrap();
+        w.engine.run_review().await.unwrap();
+        let open = record(&w, pr).await;
+        assert_eq!((open.state, open.sources.len()), (PrState::Open, 0));
+    };
+    let (one, two) = ("google-meet:rec-1", "slack:t-2");
+    let (pr, id) = draft(&w, one, TIMEOUT).await;
+    leaves(one, &pr).await;
+    for who in [person("emp-1"), owner(), lead(), World::admin()] {
+        assert!(reads(&who, one).await, "{who:?}");
+    }
+    assert!(!reads(&reader(), one).await);
+
+    // The card merges, and another event backs it. Then somebody hides the card. Who decides
+    // about the change can read the new source, but not the old one.
+    vote(&w, &pr).await;
+    w.settle().await;
+    assert!(w.store.get_card(&id).await.unwrap().is_some());
+    w.send(of(&w, two, &["emp-2"], AGAIN)).await;
+    let next = w.engine.run_pipeline().await.unwrap().prs.remove(0);
+    leaves(two, &next).await;
+    assert!(reads(&lead(), one).await && reads(&lead(), two).await);
+    w.engine
+        .quarantine(&World::admin(), &id, "check it")
+        .await
+        .unwrap();
+    assert!(!reads(&lead(), one).await);
+}
+
 /// The events of a team share a pull request. Who can read one card of it, or
 /// a merged card that an event repeats, cannot read what the others said.
 #[tokio::test]
@@ -781,6 +821,49 @@ async fn a_card_names_cards_about_the_same_in_other_branches() {
     w.settle().await;
     let third = card_of(&w, "slack:t-3").await;
     assert_eq!(third.pointer.see_also, [] as [CardId; 0]);
+    state::assert_whole(&w).await;
+}
+
+/// A card waits for people, and it names a card of another branch. Meanwhile its own node gets
+/// a child node. So the card goes there, and not to the card that it names.
+#[tokio::test]
+async fn a_card_stays_in_its_branch_when_its_node_gets_a_child_node() {
+    let (writer, script) = ScriptedWriter::new("test/writer");
+    *script.relation.lock().unwrap() = Some(Relation::Different);
+    let w = World::with(Setup {
+        semantic: true,
+        writer: Some(writer),
+        ..with_leads().settings("dedup: { similarity_threshold: 0.5 }")
+    })
+    .await;
+    let code = "We decided to set the payment API timeout to 10s after the outage.";
+    let money = "We decided to set the payment budget for vendors and contracts after the outage.";
+    w.say("slack", "t-1", "payments", code).await;
+    w.settle().await;
+    vote(&w, &carded(&w, "slack:t-1").await.1.unwrap()).await;
+    w.settle().await;
+    let first = card_of(&w, "slack:t-1").await;
+    w.say("slack", "t-2", "payments", money).await;
+    w.settle().await;
+    let child = node(
+        "vendors",
+        Some("finance"),
+        "Vendors",
+        "Vendors and contracts.",
+    );
+    let admin = World::admin();
+    let new = w
+        .engine
+        .propose_nodes(&admin, vec![child], vec![], "more room");
+    new.await.unwrap();
+    w.settle().await;
+    assert!(w.engine.loaded().tree.get(&nid("vendors")).is_some());
+    let (_, pr) = carded(&w, "slack:t-2").await;
+    vote(&w, &pr.unwrap()).await;
+    w.settle().await;
+    let second = card_of(&w, "slack:t-2").await;
+    assert_eq!(second.pointer.see_also, [first.content.id]);
+    assert_eq!(second.node, nid("vendors"));
     state::assert_whole(&w).await;
 }
 

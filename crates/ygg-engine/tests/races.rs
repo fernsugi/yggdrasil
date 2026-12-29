@@ -293,6 +293,18 @@ async fn an_event_that_two_workers_hold_is_one_item() {
 /// change, so there is only one.
 #[tokio::test]
 async fn an_event_that_comes_again_has_one_pull_request_with_two_workers() {
+    two_workers_have_an_event(false).await;
+}
+
+/// The same when the faster one reads the event some minutes later. Then its new card has another
+/// time, and the slower one finds other texts than its own. The record names the merged card
+/// all the time.
+#[tokio::test]
+async fn a_slower_worker_takes_no_card_out_of_the_record() {
+    two_workers_have_an_event(true).await;
+}
+
+async fn two_workers_have_an_event(later: bool) {
     let (writer, script) = ScriptedWriter::new("test/writer");
     let people = levels(&[("L0", "approve: [human:leads]")]);
     let mut w = World::with(
@@ -333,11 +345,19 @@ async fn an_event_that_comes_again_has_one_pull_request_with_two_workers() {
         before.go();
     }
     stop.came().await;
+    if later {
+        w.clock.advance(chrono::Duration::minutes(5));
+    }
     deliver_again(&w, &event).await;
     let mut prs = w.engine.run_pipeline().await.unwrap().prs;
     assert_eq!(prs.len(), 1);
+    let named = carded(&w, "slack:t-1").await.0;
+    assert_eq!(named.len(), 2);
     stop.go();
     assert_eq!(slower.await.unwrap().unwrap().prs, prs);
+    assert_eq!(carded(&w, "slack:t-1").await.0, named);
+    // The model does not have to find both once more.
+    script.overlook(&["timeout"]);
     let open = w.forge.open_prs().await.unwrap().into_iter();
     assert_eq!(open.map(|pr| pr.id).collect::<Vec<_>>(), prs);
     for _ in 0..2 {
@@ -347,7 +367,170 @@ async fn an_event_that_comes_again_has_one_pull_request_with_two_workers() {
     vote(&w, &prs.remove(0)).await;
     w.settle().await;
     assert_eq!(w.store.card_count().await.unwrap(), 2);
+    assert_eq!(carded(&w, "slack:t-1").await.0, named);
     assert_whole(&w).await;
+}
+
+/// Two workers read one event at the same moment, one of them together with another event. So it
+/// has two pull requests. One of them does not fit any more, and the event comes again. But what
+/// becomes of the other one still counts for it.
+#[tokio::test]
+async fn an_event_hears_about_both_of_its_pull_requests() {
+    for how in ["refused", "clash"] {
+        let (writer, script) = ScriptedWriter::new("test/writer");
+        *script.tries.lock().unwrap() = Some(0);
+        let people = levels(&[("L0", "approve: [human:leads]")]);
+        let mut w = World::with(
+            Setup {
+                writer: Some(writer),
+                ..Setup::default()
+            }
+            .levels(&people),
+        )
+        .await;
+        let event = w.event("slack", "t-1", "payments", TIMEOUT);
+        w.send(event.clone()).await;
+        w.say("slack", "t-2", "payments", CANARY).await;
+        let faults = w.with_outages().await;
+        let stop = faults.stop_at("kv_put \"opening\"");
+        let engine = w.engine.clone();
+        let slower = tokio::spawn(async move { engine.run_pipeline().await });
+        stop.came().await;
+        deliver_again(&w, &event).await;
+        let own = w.engine.run_pipeline().await.unwrap().prs.remove(0);
+        stop.go();
+        let both = slower.await.unwrap().unwrap().prs.remove(0);
+        assert_eq!(carded(&w, "slack:t-1").await.0.len(), 2);
+
+        let lose = async |pr: &str| {
+            let record = w.store.get_pr(pr).await.unwrap().unwrap();
+            for hash in &record.staged {
+                w.store.discard_version(hash).await.unwrap();
+            }
+            w.engine.run_review().await.unwrap();
+            let record = w.store.get_pr(pr).await.unwrap().unwrap();
+            assert_eq!(record.state, PrState::Closed, "{how}");
+            let said = w.forge.comments(pr).join("\n");
+            assert!(said.contains("Its events are processed again"), "{said}");
+        };
+        lose(&both).await;
+        let left = w.store.get_pr(&own).await.unwrap().unwrap();
+        assert_eq!((left.state, left.sources.len()), (PrState::Open, 0));
+        if how == "clash" {
+            lose(&own).await;
+        } else {
+            let person = lead();
+            let says = w.engine.approve_change(&person, &own, false, "no");
+            says.await.unwrap();
+            w.engine.run_review().await.unwrap();
+        }
+        w.redeliver().await;
+        w.settle().await;
+        for pr in w.store.list_prs(true).await.unwrap() {
+            vote(&w, &pr.id).await;
+        }
+        w.settle().await;
+        let holds = w.store.list_holds().await.unwrap();
+        if how == "refused" {
+            // The refused card, and the same in other words.
+            assert_eq!(holds.len(), 2);
+            let again = |h: &&Hold| h.reason == HoldReason::RemovedBefore;
+            let hold = holds.iter().find(again).unwrap();
+            assert_eq!(hold.level.as_deref(), Some("L0"));
+        } else {
+            assert_eq!(holds, []);
+        }
+        let merged = if how == "refused" { 1 } else { 2 };
+        assert_eq!(w.store.card_count().await.unwrap(), merged);
+        assert_whole(&w).await;
+    }
+}
+
+/// An event comes again, so it left its pull request. Meanwhile people refuse a change. That
+/// counts for what the event gives next, but only when the change had something of it.
+#[tokio::test]
+async fn a_no_counts_only_for_an_event_that_gave_something() {
+    const INVOICES: &str = "We agreed to pay vendor invoices within 30 days.";
+    for (how, counts) in [
+        ("its source", true),
+        ("another card of its change", false),
+        ("another change of its card", false),
+        ("its card has it already", false),
+    ] {
+        let (writer, script) = ScriptedWriter::new("test/writer");
+        let ask_leads = "approve: [human:leads]";
+        let people = levels(&[("L0", ask_leads), ("L1", ask_leads)]);
+        let w = World::with(
+            Setup {
+                writer: Some(writer),
+                ..Setup::default()
+            }
+            .levels(&people),
+        )
+        .await;
+        let open = async |id: &str, text: &str| {
+            w.say("slack", id, "payments", text).await;
+            let pr = w.engine.run_pipeline().await.unwrap().prs.remove(0);
+            w.engine.run_review().await.unwrap();
+            pr
+        };
+        let person = lead();
+        let says = async |pr: &str, yes| {
+            let said = w.engine.approve_change(&person, pr, yes, "my vote");
+            said.await.unwrap();
+            w.engine.run_review().await.unwrap();
+            w.store.get_pr(pr).await.unwrap().unwrap().state
+        };
+        let first = open("t-0", TIMEOUT).await;
+        assert_eq!(says(&first, true).await, PrState::Merged);
+
+        // The model does not find all at first.
+        script.overlook(&["invoices"]);
+        let own = if how == "another card of its change" {
+            w.say("slack", "t-2", "payments", TIMEOUT).await;
+            open("t-1", &format!("{CANARY} {INVOICES}")).await
+        } else {
+            open("t-1", &format!("{TIMEOUT} {INVOICES}")).await
+        };
+        if how == "its card has it already" {
+            assert_eq!(says(&own, true).await, PrState::Merged);
+        }
+        let refused = match how {
+            "its source" | "another card of its change" => own.clone(),
+            _ => open("t-2", TIMEOUT).await,
+        };
+        let note = json!({ "from": [own] });
+        w.store.kv_put("again", "slack:t-1", note).await.unwrap();
+        w.engine.run_review().await.unwrap();
+        let change = w.store.get_pr(&own).await.unwrap().unwrap();
+        let left = !change.sources.contains(&"slack:t-1".into());
+        assert_eq!(left, change.state == PrState::Open, "{how}");
+
+        assert_eq!(says(&refused, false).await, PrState::Open, "{how}");
+        match how {
+            "another card of its change" => {
+                ask(&w, "emp-1", "slack:t-2").await.unwrap();
+                w.engine.run_review().await.unwrap();
+                assert_eq!(says(&own, true).await, PrState::Merged);
+            }
+            _ => assert_eq!(says(&refused, false).await, PrState::Closed, "{how}"),
+        }
+        if how == "another change of its card" {
+            assert_eq!(says(&own, true).await, PrState::Merged);
+        }
+        script.overlooks.lock().unwrap().clear();
+        w.redeliver().await;
+        w.settle().await;
+        let next = carded(&w, "slack:t-1").await.1.unwrap();
+        let next = w.store.get_pr(&next).await.unwrap().unwrap();
+        assert_eq!(next.state, PrState::Open, "{how}");
+        let mut flags = next.flags.iter();
+        let needs = flags.find(|flag| flag.starts_with("refused:"));
+        let level = counts.then_some("refused:L1");
+        assert_eq!(needs.map(String::as_str), level, "{how}");
+        assert_eq!(says(&next.id, true).await, PrState::Merged, "{how}");
+        assert_whole(&w).await;
+    }
 }
 
 #[tokio::test]

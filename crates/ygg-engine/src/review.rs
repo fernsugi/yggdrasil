@@ -2022,8 +2022,15 @@ impl Engine {
             return Ok(decided);
         }
         let new: Vec<CardId> = diff.cards_added.iter().map(|(_, p)| p.id.clone()).collect();
+        let mut events: BTreeSet<String> = record.sources.iter().cloned().collect();
+        for (_, p) in &diff.cards_added {
+            // An event that comes again has left the change, but the card is from it.
+            if let Some(version) = self.unchecked.get_version(&p.hash).await? {
+                events.extend(version.content.source_keys().map(str::to_string));
+            }
+        }
         let mut gone: BTreeSet<CardId> = BTreeSet::new();
-        for key in &record.sources {
+        for key in &events {
             gone.extend(self.gone_cards(key).await?);
         }
         let names: Vec<String> = new.iter().map(ToString::to_string).collect();
@@ -2357,6 +2364,9 @@ impl Engine {
                 sources.push(key.clone());
             }
         }
+        // An event that comes again has left the change, but the card is from it.
+        let new = self.new_sources(&card).await?.into_iter();
+        sources.extend(new.filter(|key| !record.sources.contains(key)));
         self.audit(
             "merge-bot",
             "hold.create",
@@ -2982,12 +2992,14 @@ impl Engine {
     /// The node for a new card of a rebuilt change: the one it was planned
     /// for, unless that one was split or merged in the meantime.
     pub(crate) async fn leaf_for(&self, l: &Loaded, node: &NodeId, p: &Pointer) -> Result<NodeId> {
-        if l.tree.get(node).is_some() && l.tree.is_leaf(node) {
+        let is_leaf = |id: &NodeId| l.tree.get(id).is_some() && l.tree.is_leaf(id);
+        if is_leaf(node) {
             return Ok(node.clone());
         }
-        for other in p.relations() {
+        // Those that it only names (`see_also`) are in other branches.
+        for other in p.relations().filter(|id| !p.see_also.contains(id)) {
             if let Some(card) = self.unchecked.get_card(other).await?
-                && l.tree.is_leaf(&card.node)
+                && is_leaf(&card.node)
             {
                 return Ok(card.node);
             }
@@ -3619,15 +3631,16 @@ impl Engine {
         self.on_closed(record, why, true).await
     }
 
-    /// People refused this change, and an event of it is still not on record.
-    /// Then it is read later, and what it gives needs the same people.
+    /// People refused this change, and an event of it is still not on record, or it
+    /// comes again. Then it is read later, and what it gives needs the same people.
     async fn note_level(&self, record: &PrRecord) -> Result<()> {
         let brings = record.kind == PrKind::Ingest || released(record).is_some();
         let brings = brings && !joins(record);
         let Some(level) = refused(&self.loaded().policy.levels, record).filter(|_| brings) else {
             return Ok(());
         };
-        for key in &record.sources {
+        let left = self.have_left(record, None).await?;
+        for key in record.sources.iter().chain(&left) {
             if self.is_late(key).await? {
                 self.note_late(key, Some(&level)).await?;
             }
@@ -3649,9 +3662,7 @@ impl Engine {
     /// record yet.
     pub(crate) async fn discard(&self, staged: &[ContentHash], pr: Option<&str>) -> Result<()> {
         let own = self.own_texts(staged, pr).await?;
-        if own.is_empty() {
-            return Ok(());
-        }
+        // Also without a text: when this pull request ends, so does the note about it.
         let asked = self.asked_for().await?;
         for hash in own.iter().filter(|hash| !asked.contains(*hash)) {
             self.store.discard_version(hash).await?;

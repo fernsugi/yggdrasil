@@ -14,7 +14,7 @@ use crate::keep::InWork;
 use crate::off_record::{MERGED_DUPLICATE, cards_of, mark_of};
 use crate::opening::other_name;
 use crate::relate::{Compared, Related, Said, said_when, still_newest};
-use crate::review::{Ended, INCOMPLETE, REFUSED, is_pending, released};
+use crate::review::{Ended, INCOMPLETE, REFUSED};
 use crate::walk::chunks;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use futures::stream::FuturesOrdered;
@@ -1550,7 +1550,7 @@ impl Engine {
             };
             let freed = self.note_freed(&its, earlier.clone()).await?;
             if let Some(pr) = pr.as_deref().filter(|_| found) {
-                self.note_found(&event.key(), pr).await?;
+                self.note_found(event, pr).await?;
             }
             // What another worker found meanwhile counts: people can have seen
             // it. But the record names each card that has the event.
@@ -1790,11 +1790,7 @@ impl Engine {
                 waiting.extend(hold.cards);
             }
         }
-        for record in self.store.prs_about(&names).await? {
-            if is_pending(&record) && released(&record).is_some() {
-                waiting.extend(self.contents(&record).await?);
-            }
-        }
+        waiting.extend(self.on_their_way(&names).await?);
         for held in waiting.into_iter().filter(|c| c.links.contains(mark)) {
             let kept = self.kept(batch, plan, &held.id).await?;
             if kept.is_some_and(|kept| kept.content.id == card.id) {
@@ -2133,6 +2129,16 @@ impl Engine {
             ws.load(path.clone(), content);
         }
         if let Err(e) = ws.apply_all(&ops) {
+            let gone = self.gone_with_cards().await?;
+            let node = ops.iter().find_map(|op| match op {
+                Op::PutCard { node, .. } => gone.get_key_value(node),
+                _ => None,
+            });
+            if let Some((node, top)) = node {
+                return Err(Error::Conflict(format!(
+                    "node {node} in {top} is gone, but it still has cards. Upkeep brings it back, try again after that"
+                )));
+            }
             // The cards of a newer commit do not have to fit to this one.
             return Err(match self.loaded().head == l.head {
                 true => e,

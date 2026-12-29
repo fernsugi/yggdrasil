@@ -136,6 +136,15 @@ fn unnamed(node: &NodeMeta) -> bool {
     node.title == node.id.as_str()
 }
 
+/// The node that gets a card or a child node with this operation.
+fn brings_to(op: &Op) -> Option<&NodeId> {
+    match op {
+        Op::PutCard { node, .. } | Op::MoveCard { to: node, .. } => Some(node),
+        Op::PutNode { node } => node.parent.as_ref(),
+        Op::RemoveNode { .. } | Op::PutConfig { .. } => None,
+    }
+}
+
 /// A new node below this one. It has no text yet.
 fn below(node: &NodeMeta, id: NodeId) -> NodeMeta {
     NodeMeta {
@@ -705,6 +714,56 @@ impl Engine {
         let mut told: BTreeSet<CardId> = BTreeSet::new();
         let mut flags = BTreeSet::new();
         let nodes: Vec<NodeMeta> = l.tree.iter().cloned().collect();
+        // Other pull requests bring something to these. A person can merge one by hand
+        // after the node is gone, and the merge bot would have to build it again.
+        let waiting = open.iter().flat_map(|r| &r.ops);
+        let needed: BTreeSet<&NodeId> = waiting.filter_map(brings_to).collect();
+
+        // Nodes that are gone, but still have cards: that is what somebody did.
+        for (id, top) in self.gone_with_cards().await? {
+            let Some(parent) = l.tree.get(&top) else {
+                continue;
+            };
+            if steps >= MAX_STRUCTURE_STEPS {
+                break;
+            }
+            // The cards of a leaf go along with its first child node, see `take_along`.
+            let leaf = l.tree.is_leaf(&top);
+            if (leaf && touched.contains(&top))
+                || left.node(&top, self.size_of(&l, &top).await?)
+                || left.failed(id.as_str(), self.now())
+            {
+                continue;
+            }
+            let mut cards = self.store.cards_in_node(&id).await?;
+            let has = counted(cards.len(), "card");
+            if leaf {
+                cards.extend(self.store.cards_in_node(&top).await?);
+            }
+            let node = below(parent, id.clone());
+            let node = match self
+                .written(node, None, &briefs_of(&cards), &people_of(&cards))
+                .await
+            {
+                Ok(node) => node,
+                Err(e) => {
+                    self.models_failed(id.as_str(), e).await?;
+                    continue;
+                }
+            };
+            self.models_answered(&left, id.as_str()).await?;
+            for card in cards.iter().filter(|c| is_told(c)).map(card_id) {
+                flags.insert(format!("{TELLS}{card}"));
+                told.insert(card);
+            }
+            notes.push(format!(
+                "Brought back {}: it was removed, but it still has {has}.",
+                node_name(&node)
+            ));
+            ops.push(Op::PutNode { node });
+            touched.extend([id, top]);
+            steps += 1;
+        }
 
         // Cards above the leaves: somebody merged them by hand after their node
         // got child nodes. Whoever walks down the tree does not come to them.
@@ -926,7 +985,10 @@ impl Engine {
             if steps >= MAX_STRUCTURE_STEPS {
                 break;
             }
-            if touched.contains(&node.id) || left.failed(node.id.as_str(), self.now()) {
+            if touched.contains(&node.id)
+                || needed.contains(&node.id)
+                || left.failed(node.id.as_str(), self.now())
+            {
                 continue;
             }
             // Count every pointer in Git, also those of deleted cards.
@@ -1564,6 +1626,40 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_change_needs_the_nodes_that_get_something() {
+        let nid = |id: &str| NodeId::parse(id).unwrap();
+        let card = CardId::parse("dc-2026-12-03-0000000001").unwrap();
+        let hash = ContentHash::of(&1).unwrap();
+        let above = |parent: Option<&str>| NodeMeta {
+            id: nid("n-1"),
+            parent: parent.map(nid),
+            title: "One".into(),
+            summary: String::new(),
+            owner: None,
+            fixed: false,
+        };
+        let put = Op::PutCard {
+            node: nid("n-2"),
+            pointer: Pointer::new(card.clone(), hash, CardStatus::Active),
+        };
+        let moves = Op::MoveCard {
+            card,
+            from: nid("n-3"),
+            to: nid("n-4"),
+        };
+        let below = Op::PutNode {
+            node: above(Some("n-5")),
+        };
+        assert_eq!(
+            [put, moves, below].each_ref().map(brings_to),
+            [nid("n-2"), nid("n-4"), nid("n-5")].each_ref().map(Some)
+        );
+        let top = Op::PutNode { node: above(None) };
+        assert_eq!(brings_to(&top), None);
+        assert_eq!(brings_to(&Op::RemoveNode { id: nid("n-1") }), None);
+    }
 
     #[test]
     fn the_text_of_a_node_names_nobody() {

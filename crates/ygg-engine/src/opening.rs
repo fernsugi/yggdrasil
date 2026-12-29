@@ -70,11 +70,27 @@ impl Engine {
         }
     }
 
-    /// The texts that the forge can have in a pull request that is not on record.
+    /// The texts that the forge can have in a pull request that is not on record. A note
+    /// about one that is on record goes: the store went away before that, or the process
+    /// stopped. From then on the record says which texts are needed.
     pub(crate) async fn asked_for(&self) -> Result<BTreeSet<ContentHash>> {
-        let notes = self.store.kv_list(ns::OPENING).await?.into_iter();
-        let asked = notes.filter_map(|(_, note)| Opening::read(note));
-        Ok(asked.flat_map(|o| o.record.staged).collect())
+        let mut asked = BTreeSet::new();
+        let notes = self.store.kv_list(ns::OPENING).await?;
+        if notes.is_empty() {
+            return Ok(asked);
+        }
+        let open = self.store.list_prs(true).await?;
+        for (name, note) in notes {
+            let Some(Opening { record, .. }) = Opening::read(note) else {
+                continue;
+            };
+            if open.iter().any(|known| known.branch == record.branch) {
+                self.store.kv_delete(ns::OPENING, &name).await?;
+            } else {
+                asked.extend(record.staged);
+            }
+        }
+        Ok(asked)
     }
 
     /// The forge has the pull request: put it on record.

@@ -151,7 +151,7 @@ impl Engine {
     }
 
     /// The size of a node: its cards, or its child nodes.
-    async fn size_of(&self, l: &Loaded, node: &NodeId) -> Result<usize> {
+    pub(crate) async fn size_of(&self, l: &Loaded, node: &NodeId) -> Result<usize> {
         if l.tree.is_leaf(node) {
             return Ok(self.unchecked.cards_in_node(node).await?.len());
         }

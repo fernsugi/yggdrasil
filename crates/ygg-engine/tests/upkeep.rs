@@ -16,7 +16,8 @@ use ygg_core::ids::CardId;
 use ygg_core::ports::{
     Brief, Comparison, Forge, PrKind, PrRecord, PrState, Relation, Store, Verdict, Writer,
 };
-use ygg_core::repo::{CardsFile, Op};
+use ygg_core::repo::{CardsFile, FileChange, Op};
+use ygg_core::tree::node_file;
 use ygg_core::{Error, Result};
 use ygg_models::BaselineWriter;
 
@@ -573,6 +574,48 @@ async fn a_split_does_not_tell_about_a_card_that_goes_in_the_meantime() {
     }
 }
 
+/// A node is gone, but it still has a card. So upkeep brings it back, and the card above it goes
+/// along. While the model writes about both, somebody hides this one.
+#[tokio::test]
+async fn a_node_that_comes_back_does_not_tell_about_a_card_that_goes_in_the_meantime() {
+    let (w, scribe) = world(with_a_free_node(Setup::default())).await;
+    w.say("slack", "t-1", "payments", TIMEOUT).await;
+    w.settle().await;
+    let path = node_file(&nid("engineering"), &nid("eng-apis"));
+    let gone = vec![FileChange {
+        path,
+        content: None,
+    }];
+    state::merge_by_hand(&w, &state::open_by_hand(&w, "gone", gone).await).await;
+    w.settle().await;
+    w.say("slack", "t-2", "payments", CANARY).await;
+    w.settle().await;
+    let above = card_of(&w, "slack:t-2").await;
+    assert_eq!(above.node, nid("engineering"));
+    let (engine, id) = (w.engine.clone(), above.content.id);
+    let hides = async move {
+        let admin = World::admin();
+        engine.quarantine(&admin, &id, "check it").await.unwrap();
+    };
+    *scribe.meanwhile.lock().unwrap() = Some(Box::pin(hides));
+    let _ = w.engine.run_upkeep().await;
+    assert!(scribe.meanwhile.lock().unwrap().is_none());
+    assert_eq!(scribe.count("canary"), 1, "the model has read it");
+    // What the model wrote does not even get into the forge.
+    assert!(open(&w, "Tree upkeep").await.is_empty());
+    w.settle().await;
+    hours(&w, 1).await;
+    w.engine.run_upkeep().await.unwrap();
+    w.settle().await;
+    let l = w.engine.loaded();
+    let back = &l.tree.get(&nid("eng-apis")).unwrap().summary;
+    assert!(
+        back.contains("timeout") && !back.contains("canary"),
+        "{back}"
+    );
+    assert_whole(&w).await;
+}
+
 /// The split waits for a person, and its texts tell about a card that goes in
 /// the meantime. So it must not go on with these texts.
 #[tokio::test]
@@ -674,6 +717,35 @@ async fn a_split_goes_on_when_a_card_is_hidden_that_came_later() {
     assert_eq!(on_main.pointer.status, CardStatus::Quarantined);
     let parent = w.engine.loaded().tree.get(&on_main.node).unwrap().clone();
     assert_eq!(parent.parent, Some(nid("engineering")));
+    assert_whole(&w).await;
+}
+
+/// A new card waits for people, and a new node waits too. The nodes that they need are
+/// still empty. Upkeep does not take these away, only another one.
+#[tokio::test]
+async fn upkeep_keeps_the_nodes_that_waiting_changes_need() {
+    let (w, _) = world(with_small_nodes(with_leads())).await;
+    w.say("slack", "t-1", "payments", TIMEOUT).await;
+    w.settle().await;
+    let pr = carded(&w, "slack:t-1").await.1.unwrap();
+    let log = node("eng-log", Some("eng-ops"), "Log", "The incident log.");
+    let admin = World::admin();
+    let more = w.engine.propose_nodes(&admin, vec![log], vec![], "more");
+    let more = more.await.unwrap();
+
+    let prs = w.engine.run_upkeep().await.unwrap().prs;
+    let record = w.store.get_pr(&prs[0]).await.unwrap().unwrap();
+    let bills = nid("fin-bills");
+    assert_eq!(record.ops, [Op::RemoveNode { id: bills }]);
+    w.settle().await;
+    vote(&w, &pr).await;
+    w.settle().await;
+    // Nothing had to be built again.
+    for pr in [&prs[0], &pr, &more] {
+        let record = w.store.get_pr(pr).await.unwrap().unwrap();
+        assert_eq!(record.state, PrState::Merged, "{record:#?}");
+    }
+    assert_eq!(card_of(&w, "slack:t-1").await.node, nid("eng-apis"));
     assert_whole(&w).await;
 }
 

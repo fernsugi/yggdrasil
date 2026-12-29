@@ -1167,17 +1167,8 @@ impl Engine {
             _ => BTreeSet::new(),
         };
         for p in brought(diff) {
-            let Some(version) = self.store.get_version(&p.hash).await? else {
-                continue;
-            };
-            let merged = self.store.get_card(&p.id).await?.map(|c| c.content);
-            for key in version.content.source_keys() {
-                if !merged
-                    .as_ref()
-                    .is_some_and(|m| m.source_keys().any(|k| k == key))
-                {
-                    keys.insert(key.to_string());
-                }
+            if let Some(version) = self.store.get_version(&p.hash).await? {
+                keys.extend(self.new_sources(&version.content).await?);
             }
         }
         let mut found = false;

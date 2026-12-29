@@ -6,6 +6,10 @@
 //! The store still takes over what these files say, and new cards go into the
 //! right folder. But a change of the other cards waits until the files are back.
 //! So the admins hear where they belong.
+//!
+//! A person can also merge two changes that do not fit together: one takes a node
+//! away, and the other one brings a card into it. Then the node of the card is gone,
+//! and a change of this card waits too. But upkeep brings the node back.
 
 use crate::engine::{Engine, ns};
 use serde_json::json;
@@ -71,6 +75,22 @@ fn misplaced<'a>(
     files.into_iter().filter_map(wrong).collect()
 }
 
+/// The nodes that are gone, but still have cards in one of these files, each with the
+/// top-level node of the folder.
+fn gone_with_cards(tree: &Tree, files: &BTreeMap<String, String>) -> BTreeMap<NodeId, NodeId> {
+    let files = files.keys().filter_map(|path| NodeFile::of(path));
+    let is_top = |id: &NodeId| tree.get(id).is_some_and(|n| n.parent.is_none());
+    let gone = files.filter(|f| f.cards && tree.get(&f.id).is_none() && is_top(&f.top));
+    gone.map(|f| (f.id, f.top)).collect()
+}
+
+/// Those of these files that only a person can put right.
+fn for_people(tree: &Tree, mut files: BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let gone = gone_with_cards(tree, &files);
+    files.retain(|path, _| NodeFile::of(path).is_none_or(|f| !gone.contains_key(&f.id)));
+    files
+}
+
 impl Engine {
     /// Look where the files of the main branch are. The admins hear about each
     /// one once.
@@ -79,20 +99,22 @@ impl Engine {
         commit: &str,
         files: impl IntoIterator<Item = &String>,
     ) -> Result<()> {
-        let now = misplaced(&self.loaded().tree, files);
+        let l = self.loaded();
+        let now = misplaced(&l.tree, files);
         let before = self.astray().await?;
         if now == before {
             return Ok(());
         }
-        let new: BTreeMap<_, _> = now
-            .iter()
-            .filter(|(path, _)| !before.contains_key(*path))
-            .collect();
+        let mut new = now.clone();
+        new.retain(|path, _| !before.contains_key(path));
         if !new.is_empty() {
             tracing::warn!(files = ?new, "files of the main branch are in the wrong folder");
             let detail = json!({ "commit": commit, "files": new });
-            self.audit("system", "error.misplaced_files", commit, detail.clone())
+            self.audit("system", "error.misplaced_files", commit, detail)
                 .await;
+        }
+        let new = for_people(&l.tree, new);
+        if !new.is_empty() {
             self.notifier
                 .notify(Notice {
                     kind: "misplaced_files".into(),
@@ -101,7 +123,7 @@ impl Engine {
                         "Files in a wrong folder on the main branch: {}. Changes of their cards wait. The tool health says where they belong. Move them there in the forge",
                         new.len()
                     ),
-                    detail,
+                    detail: json!({ "commit": commit, "files": new }),
                 })
                 .await;
         }
@@ -117,6 +139,19 @@ impl Engine {
         let note = self.store.kv_get(ns::SYNC, ASTRAY).await?;
         let note = note.and_then(|v| serde_json::from_value(v).ok());
         Ok(note.unwrap_or_default())
+    }
+
+    /// Those that only a person can put right.
+    pub(crate) async fn astray_for_people(&self) -> Result<BTreeMap<String, String>> {
+        let files = self.astray().await?;
+        Ok(for_people(&self.loaded().tree, files))
+    }
+
+    /// The nodes that are gone while they still have cards, each with the top-level node
+    /// that it was in. Upkeep brings them back. A change of these cards waits until then.
+    pub(crate) async fn gone_with_cards(&self) -> Result<BTreeMap<NodeId, NodeId>> {
+        let files = self.astray().await?;
+        Ok(gone_with_cards(&self.loaded().tree, &files))
     }
 
     /// The branches of the nodes that lost their parent.
