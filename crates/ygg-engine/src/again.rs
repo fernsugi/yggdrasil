@@ -10,7 +10,8 @@ use crate::checked::is_changed;
 use crate::engine::{Engine, ns};
 use crate::off_record::{cards_of, mark_of, names_event};
 use crate::review::{
-    INCOMPLETE, brought_by, forget_reasons, is_pending, joins, rebuilds, refused, released,
+    INCOMPLETE, OUTDATED, brought_by, forget_reasons, is_pending, joins, rebuilds, refused,
+    released,
 };
 use chrono::Duration;
 use serde::{Deserialize, Serialize};
@@ -128,6 +129,16 @@ impl Engine {
         self.store.kv_put(ns::AGAIN, key, json!(note)).await
     }
 
+    /// The pull request of this event is the one of an earlier try, which can have
+    /// left a card out that waited for its owner. That card can be gone since, with a
+    /// note. So the event comes once more after this pull request too.
+    pub(crate) async fn note_found(&self, key: &str, pr: &str) -> Result<()> {
+        match self.again(key).await? {
+            Some(_) => self.note(key, Some(pr), None).await,
+            None => Ok(()),
+        }
+    }
+
     /// The id for a hold of this event. The same id again when an earlier try
     /// stopped half way, so its owner sees one item. When the event comes back
     /// from there, the next hold is another one.
@@ -215,8 +226,7 @@ impl Engine {
         // The last word of the people comes along.
         self.take_votes(record).await?;
         let refused = refused(&self.loaded().policy.levels, record);
-        let mut noted = BTreeSet::new();
-        let mut late = 0;
+        let (mut noted, mut late) = (BTreeSet::new(), BTreeSet::new());
         for key in &record.sources {
             let Some((doc, false)) = self.record_of(key).await? else {
                 let (goes, stays) = match only_cards {
@@ -224,24 +234,14 @@ impl Engine {
                     None => (true, false),
                 };
                 if goes && self.note_late(key, refused.as_deref()).await? {
-                    if stays {
-                        late += 1;
-                    } else {
+                    late.insert(key.clone());
+                    if !stays {
                         noted.insert(key.clone());
                     }
                 }
                 continue;
             };
-            let (Some(event), SourceOutcome::Carded { cards, pr }) = (&doc.event, &doc.outcome)
-            else {
-                continue;
-            };
-            if only_cards.is_some_and(|only| !cards.iter().any(|c| only.contains(c))) {
-                continue;
-            }
-            // Another pull request can have the event since, for example the
-            // release of a held card. What is still in this one counts too.
-            if pr.as_ref() != Some(&record.id) && !self.still_brings(record, event, cards).await? {
+            if !self.loses(record, &doc, only_cards).await? {
                 continue;
             }
             let same = |now: &SourceDoc| *now == doc;
@@ -255,7 +255,36 @@ impl Engine {
         if !noted.is_empty() {
             self.keep_events(record, |key| !noted.contains(key)).await?;
         }
-        Ok(noted.len() + late)
+        for key in &late {
+            // The pipeline can have put it on record in this moment, before the note
+            // was there.
+            if let Some((doc, false)) = self.record_of(key).await?
+                && self.loses(record, &doc, only_cards).await?
+            {
+                self.again_after(key, &record.id, refused.as_deref(), |_| true)
+                    .await?;
+            }
+        }
+        Ok(noted.union(&late).count())
+    }
+
+    /// An event is on record. Does it lose something with this pull request, or with
+    /// some cards of it?
+    async fn loses(
+        &self,
+        record: &PrRecord,
+        doc: &SourceDoc,
+        only_cards: Option<&BTreeSet<&CardId>>,
+    ) -> Result<bool> {
+        let (Some(event), SourceOutcome::Carded { cards, pr }) = (&doc.event, &doc.outcome) else {
+            return Ok(false);
+        };
+        if only_cards.is_some_and(|only| !cards.iter().any(|c| only.contains(c))) {
+            return Ok(false);
+        }
+        // Another pull request can have the event since, for example the
+        // release of a held card. What is still in this one counts too.
+        Ok(pr.as_ref() == Some(&record.id) || self.still_brings(record, event, cards).await?)
     }
 
     /// Does a pull request still have something of this event, whose record names
@@ -406,24 +435,30 @@ impl Engine {
         Ok(late)
     }
 
-    /// The pipeline read this event, and left these cards out, because they waited for
-    /// their owner. Did one of them go since, and nobody decided about it? Then the event
-    /// comes once more. `pr`: what this reading gave.
+    /// The pipeline put this event on record. These cards of it were elsewhere when it
+    /// looked: merged, held, or in another pull request. Did one of them go since, and
+    /// nobody decided about it? Then the event comes once more. `pr`: what this reading
+    /// gave.
     pub(crate) async fn again_for_lost(
         &self,
         event: &Event,
-        held: &BTreeSet<CardId>,
+        elsewhere: &BTreeSet<CardId>,
         pr: Option<&str>,
     ) -> Result<()> {
-        if held.is_empty() {
+        if elsewhere.is_empty() {
             return Ok(());
         }
         let key = event.key();
-        let cards: Vec<CardId> = held.iter().cloned().collect();
-        let mut there = self.still_there(event, &cards, &BTreeSet::new()).await?;
+        let cards: Vec<CardId> = elsewhere.iter().cloned().collect();
+        let names: Vec<String> = cards.iter().map(ToString::to_string).collect();
+        // One that no longer fits brings nothing, also when the forge still has it open.
+        let mut over = self.store.prs_about(&names).await?;
+        over.retain(|record| record.flags.contains(OUTDATED));
+        let over = over.into_iter().map(|record| record.id).collect();
+        let mut there = self.still_there(event, &cards, &over).await?;
         // In this order: whoever decides leaves the note first.
         there.extend(self.gone_cards(&key).await?);
-        if let Some(lost) = held.difference(&there).next() {
+        if let Some(lost) = elsewhere.difference(&there).next() {
             let from = pr.map_or_else(|| hold_id(&key, lost.as_str()), str::to_string);
             self.again_after(&key, &from, None, |_| true).await?;
         }
@@ -703,7 +738,7 @@ impl Engine {
             Some((doc, true)) => cards_of(&doc).iter().cloned().collect(),
             None => BTreeSet::new(),
         };
-        cards.extend(self.given_without_record(&event.key(), pr).await?);
+        cards.extend(self.given_without_record(event, pr).await?);
         if !cards.is_empty() {
             let cards: Vec<CardId> = cards.into_iter().collect();
             there = self.still_there(event, &cards, ended).await?;
@@ -712,7 +747,8 @@ impl Engine {
     }
 
     /// Those of these cards that have what an event gave them: on the main branch, in an
-    /// open pull request, or held. An item that `ended` does not count.
+    /// open pull request, or held. The items and the pull requests that `ended` do not
+    /// count.
     async fn still_there(
         &self,
         event: &Event,
@@ -729,8 +765,10 @@ impl Engine {
             let its = hold.cards.into_iter().filter(|c| c.links.contains(&mark));
             there.extend(its.map(|c| c.id).filter(|id| cards.contains(id)));
         }
-        for (_, its) in self.still_open(event, cards).await? {
-            there.extend(its);
+        for (record, its) in self.still_open(event, cards).await? {
+            if !ended.contains(&record.id) {
+                there.extend(its);
+            }
         }
         for id in cards {
             let card = self.unchecked.get_card(id).await?;
@@ -743,8 +781,8 @@ impl Engine {
 
     /// The cards that can be of an event, and that its record does not name. It is new, or
     /// it comes late: then its pull request, or the owner of a held card, went on without it.
-    async fn given_without_record(&self, key: &str, now: Option<&str>) -> Result<Vec<CardId>> {
-        let names = [key.to_string()];
+    async fn given_without_record(&self, event: &Event, now: Option<&str>) -> Result<Vec<CardId>> {
+        let names = [event.key()];
         let mut cards = Vec::new();
         for hold in self.store.holds_about(&names).await? {
             cards.extend(hold.cards.into_iter().map(|c| c.id));
@@ -753,6 +791,12 @@ impl Engine {
             if now != Some(record.id.as_str()) {
                 cards.extend(brought_by(&record));
             }
+        }
+        if mark_of(event).kind != "source" {
+            // The mark names only the person, who can have confirmed others too. The
+            // event says which card it is.
+            let about = event.hints.as_ref().and_then(|h| h.card.as_ref());
+            cards.retain(|card| about == Some(card));
         }
         Ok(cards)
     }

@@ -4,8 +4,9 @@
 mod common;
 
 use chrono::Duration as ChronoDuration;
-use common::state::{assert_whole, open_by_hand};
+use common::state::{assert_whole, edit_cards, merge_by_hand, open_by_hand};
 use common::*;
+use serde_json::json;
 use std::sync::atomic::Ordering;
 use ygg_core::Error;
 use ygg_core::card::CardStatus;
@@ -13,6 +14,7 @@ use ygg_core::ports::{
     Forge, Hold, HoldReason, Merged, NewPr, PrState, Queue, SourceOutcome, Store,
 };
 use ygg_core::repo::{CardsFile, FileChange};
+use ygg_core::tree::config_file;
 use ygg_engine::{Actor, FindOptions};
 
 /// The only card about this topic: its sources.
@@ -283,6 +285,68 @@ async fn an_event_that_two_workers_hold_is_one_item() {
         w.settle().await;
     }
     assert_eq!(w.store.list_holds().await.unwrap(), holds);
+    assert_whole(&w).await;
+}
+
+/// Two workers have an event that comes again. The faster one opens its pull request and puts it
+/// on record, right after the other one saw that nobody did that yet. Both ask for the same
+/// change, so there is only one.
+#[tokio::test]
+async fn an_event_that_comes_again_has_one_pull_request_with_two_workers() {
+    let (writer, script) = ScriptedWriter::new("test/writer");
+    let people = levels(&[("L0", "approve: [human:leads]")]);
+    let mut w = World::with(
+        Setup {
+            writer: Some(writer),
+            ..Setup::default()
+        }
+        .levels(&people),
+    )
+    .await;
+    script.overlook(&["invoices"]);
+    let event = w.event(
+        "slack",
+        "t-1",
+        "payments",
+        &format!("{TIMEOUT} We agreed to pay vendor invoices within 30 days."),
+    );
+    w.send(event.clone()).await;
+    let pr = w.engine.run_pipeline().await.unwrap().prs.remove(0);
+    vote(&w, &pr).await;
+    w.settle().await;
+    script.overlooks.lock().unwrap().clear();
+    let note = json!({ "from": [pr] });
+    w.store.kv_put("again", "slack:t-1", note).await.unwrap();
+    w.engine.run_review().await.unwrap();
+
+    let faults = w.with_outages().await;
+    let mut stop = faults.stop_at("put_version");
+    let engine = w.engine.clone();
+    let slower = tokio::spawn(async move { engine.run_pipeline().await });
+    // The last look before it opens the pull request.
+    for next in [
+        "kv_get \"flags\" \"stop.ingest\"",
+        "kv_get \"otr.asked\" \"slack:t-1\"",
+    ] {
+        stop.came().await;
+        let before = std::mem::replace(&mut stop, faults.stop_at(next));
+        before.go();
+    }
+    stop.came().await;
+    deliver_again(&w, &event).await;
+    let mut prs = w.engine.run_pipeline().await.unwrap().prs;
+    assert_eq!(prs.len(), 1);
+    stop.go();
+    assert_eq!(slower.await.unwrap().unwrap().prs, prs);
+    let open = w.forge.open_prs().await.unwrap().into_iter();
+    assert_eq!(open.map(|pr| pr.id).collect::<Vec<_>>(), prs);
+    for _ in 0..2 {
+        w.redeliver().await;
+        w.settle().await;
+    }
+    vote(&w, &prs.remove(0)).await;
+    w.settle().await;
+    assert_eq!(w.store.card_count().await.unwrap(), 2);
     assert_whole(&w).await;
 }
 
@@ -662,6 +726,95 @@ async fn a_rebuild_that_stopped_early_makes_no_second_replacement() {
     assert_eq!(w.store.list_prs(false).await.unwrap().len(), 3);
     assert_eq!(w.store.card_count().await.unwrap(), 2);
     assert_eq!(carded(&w, "slack:t-2").await.1, Some(made));
+}
+
+/// Somebody asks for the same deletion again. As long as its pull request waits for the people,
+/// that one is the answer. But it can be over, and the forge did not close it yet: people
+/// refused it, or it was built again. Then the answer is a pull request that goes on.
+#[tokio::test]
+async fn a_deletion_that_is_asked_for_again_does_not_end_with_the_first_one() {
+    let people = levels(&[("L1", "approve: [human:leads]")]);
+    for refused in [true, false] {
+        let w = World::with(Setup::default().levels(&people)).await;
+        w.say("slack", "t-1", "payments", TIMEOUT).await;
+        w.settle().await;
+        let there = card_of(&w, "slack:t-1").await;
+        let (who, id) = (Actor::member("emp-1"), &there.content.id);
+        let ask = async || w.engine.request_deletion(&who, id, "wrong").await.unwrap();
+        let first = ask().await;
+        assert_eq!(ask().await, first);
+        w.engine.run_review().await.unwrap();
+        if refused {
+            let no = w.engine.approve_change(&lead(), &first, false, "no").await;
+            no.unwrap();
+        } else {
+            vote(&w, &first).await;
+            let mut line = there.pointer.clone();
+            line.note = Some("checked".into());
+            let file = edit_cards(&w, &there.node, |file| file.put(line)).await;
+            let other = NewPr {
+                branch: "by-hand/note".into(),
+                base: String::new(),
+                title: "A note".into(),
+                body: String::new(),
+                message: "A note".into(),
+                author: None,
+                changes: vec![file],
+            };
+            w.flaky_forge.merged_before.lock().unwrap().push(other);
+        }
+        w.flaky_forge.fail_closes.store(1, Ordering::SeqCst);
+        w.engine.run_review().await.unwrap();
+        let old = w.store.get_pr(&first).await.unwrap().unwrap();
+        assert_eq!(old.state, PrState::Open);
+        let second = ask().await;
+        assert_ne!(second, first, "{refused}");
+        assert_eq!(old.replaced_by, (!refused).then(|| second.clone()));
+        if refused {
+            w.engine.run_review().await.unwrap();
+            vote(&w, &second).await;
+        }
+        w.settle().await;
+        assert!(card(&w, id).await.is_none(), "{refused}");
+        assert!(w.forge.open_prs().await.unwrap().is_empty());
+        assert_whole(&w).await;
+    }
+}
+
+/// The same for a policy file that somebody else changed first, so that the first pull request
+/// does not fit any more.
+#[tokio::test]
+async fn a_policy_change_that_is_asked_for_again_does_not_end_with_the_first_one() {
+    let people = levels(&[("L3", "approve: [human:leads]")]);
+    let w = World::with(Setup::default().levels(&people)).await;
+    let (admin, new) = (World::admin(), "find: { results: 2 }\n");
+    let ask = async || {
+        w.engine
+            .propose_config(&admin, "settings", new, "shorter")
+            .await
+    };
+    let first = ask().await.unwrap();
+    let file = FileChange {
+        path: config_file("settings"),
+        content: Some(b"find: { results: 3 }\n".to_vec()),
+    };
+    let by_hand = open_by_hand(&w, "settings", vec![file]).await;
+    w.engine.run_review().await.unwrap();
+    merge_by_hand(&w, &by_hand).await;
+    vote(&w, &first).await;
+    w.flaky_forge.fail_closes.store(1, Ordering::SeqCst);
+    w.engine.run_review().await.unwrap();
+    let old = w.store.get_pr(&first).await.unwrap().unwrap();
+    assert_eq!((old.state, old.replaced_by), (PrState::Open, None));
+    let second = ask().await.unwrap();
+    assert_ne!(second, first);
+    w.engine.run_review().await.unwrap();
+    vote(&w, &second).await;
+    w.settle().await;
+    for (pr, state) in [(first, PrState::Closed), (second, PrState::Merged)] {
+        assert_eq!(w.forge.get_pr(&pr).await.unwrap().state, state);
+    }
+    assert_eq!(w.engine.loaded().policy.settings.find.results, 2);
 }
 
 #[tokio::test]

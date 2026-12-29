@@ -12,6 +12,7 @@ use crate::engine::{Engine, Loaded, ns};
 use crate::fit::Change;
 use crate::keep::InWork;
 use crate::off_record::{MERGED_DUPLICATE, cards_of, mark_of};
+use crate::opening::other_name;
 use crate::relate::{Compared, Related, Said, said_when, still_newest};
 use crate::review::{Ended, INCOMPLETE, REFUSED, is_pending, released};
 use crate::walk::chunks;
@@ -170,7 +171,8 @@ pub(crate) struct Plan {
     asks: Vec<CardContent>,
     /// The held items that end when the event is on record.
     late: BTreeSet<String>,
-    /// The cards of it that wait for their owner.
+    /// The cards of it that this change does not bring: one waits for its owner, or it
+    /// is merged and has all that the event gives it.
     held: BTreeSet<CardId>,
     new: usize,
     updated: usize,
@@ -221,8 +223,10 @@ struct Item {
     refused: Option<String>,
     /// The held items that end when it is on record.
     late: BTreeSet<String>,
-    /// Its cards that waited for their owner when it was planned.
+    /// Its cards that are not in its pull request, see [`Plan::held`].
     held: BTreeSet<CardId>,
+    /// Its pull request is the one of an earlier try.
+    found: bool,
     /// The part of its batch, see [`Batch`].
     part: String,
 }
@@ -499,6 +503,7 @@ impl Engine {
                         refused: None,
                         late: BTreeSet::new(),
                         held: BTreeSet::new(),
+                        found: false,
                         part: String::new(),
                     };
                     match self.keep_owner(&mut item.event).await {
@@ -1277,6 +1282,9 @@ impl Engine {
         if waiting.is_empty() {
             return;
         }
+        // Before the last look. After it another worker can still put an event on
+        // record, and that must not give this reading another name.
+        let seed = self.names_of(&team, &waiting).await;
         // The emergency stop can come while the models read. An event can also
         // be taken off the record then, or another worker finished it: plan
         // the others again without it.
@@ -1317,13 +1325,7 @@ impl Engine {
         let change = plan.into_change();
         let planned = change.staged.clone();
         let opened = async {
-            // Each reading of an event is a change of its own, and each try of a reading
-            // has the same name.
-            let mut seed = team.clone();
-            for key in &keys {
-                let from = self.comes_from(key).await?.map(|from| format!(" {from}"));
-                seed += &format!("\n{key}{}", from.unwrap_or_default());
-            }
+            let seed = seed?;
             let record = self
                 .open_planned(
                     PrKind::Ingest,
@@ -1341,6 +1343,7 @@ impl Engine {
                 // The forge has an earlier try, and a model found other words
                 // for its cards then.
                 for (item, outcome) in &mut waiting {
+                    item.found = true;
                     item.late.clear();
                     if let Outcome::Carded(cards) | Outcome::Same(cards) = outcome {
                         let found = self.cards_from(&record, &item.event).await?;
@@ -1386,6 +1389,18 @@ impl Engine {
         }
     }
 
+    /// What stands for the change of a batch. Each reading of an event is a change of
+    /// its own, and each try of a reading has the same name.
+    async fn names_of(&self, team: &str, waiting: &[(Item, Outcome)]) -> Result<String> {
+        let mut names = team.to_string();
+        for (item, _) in waiting {
+            let key = item.event.key();
+            let from = self.comes_from(&key).await?.map(|from| format!(" {from}"));
+            names += &format!("\n{key}{}", from.unwrap_or_default());
+        }
+        Ok(names)
+    }
+
     /// The next try of this event is with this part of its batch.
     async fn note_part(&self, key: &str, part: String) -> Result<()> {
         let before = self.store.kv_get(ns::FAILURES, key).await?;
@@ -1415,16 +1430,17 @@ impl Engine {
         report: &mut PipelineReport,
     ) {
         let event = &item.event;
+        let found = item.found || matches!(outcome, Outcome::Carried(..));
+        let pr = match &outcome {
+            Outcome::Carried(pr, _) => Some(pr.clone()),
+            _ => pr.map(str::to_string),
+        };
         let there = match &outcome {
             Outcome::Skipped
             | Outcome::Deferred(_)
             | Outcome::WaitsFor(_)
             | Outcome::OffRecord(_) => Ok(BTreeSet::new()),
-            Outcome::Carried(pr, _) => {
-                let pr = Some(pr.as_str());
-                self.given_before(event, pr, &item.late).await
-            }
-            _ => self.given_before(event, pr, &item.late).await,
+            _ => self.given_before(event, pr.as_deref(), &item.late).await,
         };
         let there = match there {
             Ok(there) => there,
@@ -1464,7 +1480,7 @@ impl Engine {
                 &mut report.skipped,
                 SourceOutcome::Carded {
                     cards,
-                    pr: pr.map(str::to_string),
+                    pr: pr.clone(),
                 },
                 true,
             ),
@@ -1492,19 +1508,11 @@ impl Engine {
                 false,
             ),
             Outcome::Empty => (&mut report.empty, SourceOutcome::Empty, false),
-            Outcome::Carded(cards) => (
+            Outcome::Carded(cards) | Outcome::Carried(_, cards) => (
                 &mut report.carded,
                 SourceOutcome::Carded {
                     cards,
-                    pr: pr.map(str::to_string),
-                },
-                true,
-            ),
-            Outcome::Carried(pr, cards) => (
-                &mut report.carded,
-                SourceOutcome::Carded {
-                    cards,
-                    pr: Some(pr),
+                    pr: pr.clone(),
                 },
                 true,
             ),
@@ -1541,6 +1549,9 @@ impl Engine {
                 false => [event.key()].into(),
             };
             let freed = self.note_freed(&its, earlier.clone()).await?;
+            if let Some(pr) = pr.as_deref().filter(|_| found) {
+                self.note_found(&event.key(), pr).await?;
+            }
             // What another worker found meanwhile counts: people can have seen
             // it. But the record names each card that has the event.
             self.change_record(&event.key(), |before| match before {
@@ -1553,7 +1564,9 @@ impl Engine {
                 }
             })
             .await?;
-            self.again_for_lost(event, &item.held, pr).await?;
+            let elsewhere = &there | &item.held;
+            self.again_for_lost(event, &elsewhere, pr.as_deref())
+                .await?;
             self.forget_freed(freed, Ended::Cards(&earlier)).await?;
             self.end_late_holds(event, &item.late).await?;
             // The request to take it off the record can have come just now.
@@ -1823,6 +1836,7 @@ impl Engine {
         let id = &cur.content.id;
         if content == cur.content {
             plan.cards.push(id.clone());
+            plan.held.insert(id.clone());
             return Ok(None);
         }
         let (key, mark) = (event.key(), mark_of(event));
@@ -2197,13 +2211,18 @@ impl Engine {
         self.note_opening(name, &record, &changes).await?;
         let mut info = self.forge.open_pr(new(&record)).await;
         if let Err(Error::Conflict(_)) = info {
-            // Another worker had the same change and was faster.
-            if let Some(known) = self.opened_before(name).await? {
+            // Another worker had the same change and was faster. When that is on
+            // record already, there is no note about it any more.
+            let known = match self.opened_before(name).await? {
+                None => self.on_record_as(name, &record).await?,
+                known => known,
+            };
+            if let Some(known) = known {
                 return self.keep_opened(known, &record.staged).await;
             }
-            // Somebody has a branch with this name. It is not ours.
-            let other = uuid::Uuid::new_v4().simple().to_string();
-            record.branch = format!("{name}-{}", &other[..6]);
+            // Somebody has a branch with this name. It is not ours, or it is the one of
+            // a change that is over.
+            record.branch = other_name(name);
             self.note_opening(name, &record, &changes).await?;
             info = self.forge.open_pr(new(&record)).await;
         }

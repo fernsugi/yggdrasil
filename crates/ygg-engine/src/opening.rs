@@ -8,7 +8,7 @@ use crate::admin::{Refused, noted_card};
 use crate::again::hold_id;
 use crate::engine::{Engine, ns};
 use crate::off_record::forget_event;
-use crate::review::{GAVE, brought_by, described, released};
+use crate::review::{GAVE, OUTDATED, REJECTED, brought_by, described, released};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -19,6 +19,12 @@ use ygg_core::event::Event;
 use ygg_core::ids::{ContentHash, from_store, sha256_hex};
 use ygg_core::ports::{Delivery, PrInfo, PrKind, PrRecord, PrState};
 use ygg_core::repo::FileChange;
+
+/// A branch for this change when its own name is taken.
+pub(crate) fn other_name(name: &str) -> String {
+    let end = uuid::Uuid::new_v4().simple().to_string();
+    format!("{name}-{}", &end[..6])
+}
 
 /// What we ask the forge for.
 #[derive(Serialize, Deserialize)]
@@ -134,24 +140,48 @@ impl Engine {
         }
         self.store.kv_delete(ns::OPENING, name).await?;
         match known {
-            Some(known) if self.is_same(&known, &record).await? => Ok(Some(known)),
-            _ => Ok(None),
+            Some(known) => self.if_same(&known, &record).await,
+            None => Ok(None),
         }
     }
 
-    /// Does this pull request bring what we ask for? An older one with the same
-    /// name can wait for its end: its events left it, or what they gave went to
-    /// its owner.
-    async fn is_same(&self, known: &PrRecord, asked: &PrRecord) -> Result<bool> {
-        if known.kind == PrKind::External || known.state != PrState::Open {
-            return Ok(false);
+    /// The open pull request that is on record for this change already. Its branch can
+    /// have an end of its own, see [`other_name`].
+    pub(crate) async fn on_record_as(
+        &self,
+        name: &str,
+        asked: &PrRecord,
+    ) -> Result<Option<PrRecord>> {
+        for known in self.store.list_prs(true).await? {
+            let end = known.branch.strip_prefix(name);
+            if end.is_some_and(|end| end.is_empty() || end.starts_with('-'))
+                && let Some(known) = self.if_same(&known, asked).await?
+            {
+                return Ok(Some(known));
+            }
         }
-        if !asked.sources.iter().all(|key| known.sources.contains(key)) {
-            return Ok(false);
-        }
-        if asked.kind != PrKind::Ingest {
-            return Ok(true);
-        }
+        Ok(None)
+    }
+
+    /// This pull request, or the last one that it was built again as, if it brings what we
+    /// ask for. An older one with the same name can wait for its end: people refused it, it
+    /// does not fit any more, its events left it, or what they gave went to its owner.
+    async fn if_same(&self, known: &PrRecord, asked: &PrRecord) -> Result<Option<PrRecord>> {
+        let Some(known) = self.last_rebuild(&known.id).await? else {
+            return Ok(None);
+        };
+        let ends = |mark: &&str| known.flags.contains(*mark);
+        let same = known.kind != PrKind::External
+            && known.state == PrState::Open
+            && ![OUTDATED, REJECTED].iter().any(ends)
+            && asked.sources.iter().all(|key| known.sources.contains(key))
+            && (asked.kind != PrKind::Ingest || self.has_what_they_gave(&known, asked).await?);
+        Ok(same.then_some(known))
+    }
+
+    /// Does each event that gives a card in the change that we ask for give one in the
+    /// known pull request too?
+    async fn has_what_they_gave(&self, known: &PrRecord, asked: &PrRecord) -> Result<bool> {
         let (has, wants) = (self.contents(known).await?, self.contents(asked).await?);
         let backs = |texts: &[CardContent], key: &str| {
             texts.iter().any(|c| c.source_keys().any(|k| k == key))

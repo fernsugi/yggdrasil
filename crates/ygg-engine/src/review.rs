@@ -53,7 +53,7 @@ pub(crate) const INCOMPLETE: &str = "incomplete";
 pub(crate) const GAVE: &str = "gave-cards";
 /// The mark of a pull request that was rejected at the last level. A pass can stop
 /// before it is closed. Then the next one ends it.
-const REJECTED: &str = "rejected";
+pub(crate) const REJECTED: &str = "rejected";
 /// The mark of a pull request with an event that its owner discarded, while the
 /// pipeline opened it.
 const UNWANTED: &str = "unwanted";

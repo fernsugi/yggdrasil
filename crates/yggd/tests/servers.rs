@@ -887,13 +887,18 @@ async fn a_killed_worker_loses_and_doubles_nothing() {
             gateway.log(d).await;
         }
         // Kill a worker as soon as it changed something. The next one starts
-        // from there.
+        // from there. A fast one can have done all the work by then.
+        let all = json!([DECISIONS.len(), 0, {}]);
         let state = || async {
             let h = gateway.health().await;
-            json!([h["cards"], h["queue_depth"], h["open_prs"], h["head"]])
+            let work = json!([h["cards"], h["queue_depth"], h["open_prs"]]);
+            (work, h["head"].clone())
         };
         for _ in 0..3 {
             let before = state().await;
+            if before.0 == all {
+                break;
+            }
             let worker = w.serve(&worker_config).await;
             until("the worker does something", || async {
                 (state().await != before).then_some(())
